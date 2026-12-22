@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
+    let on = *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
-    })
+    });
+    crate::abtest::pick(var, on)
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but
@@ -76,6 +77,17 @@ pub(crate) fn async_resident() -> bool {
 pub(crate) fn upload_arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")
+}
+
+/// Near textures and the kept mips go by the card's target without the room
+/// for frame generation (`crate::cardmem` `Figures::base_target`,
+/// `LARP_NEAR_BASE_TARGET`; off unless 1, until the pictures are compared).
+#[inline]
+pub(crate) fn near_base_target() -> bool {
+    const SWITCH: &str = "LARP_NEAR_BASE_TARGET";
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = env_bool_default_off(&ON, SWITCH, "near textures and kept mips apart from the frame generation reserve");
+    crate::abtest::pick(SWITCH, on)
 }
 
 /// Retain bounded upload capacity across bursts, subject to memory pressure.
@@ -202,7 +214,7 @@ pub(crate) fn opt_in(cell: &OnceLock<Explicit>, var: &'static str, label: &str) 
         tracing::info!(on = resolve(choice, false), ?choice, "perf: {label} ({var}, default off; 1 enables)");
         choice
     });
-    resolve(choice, false)
+    crate::abtest::pick(var, resolve(choice, false))
 }
 
 /// Wave 4: shader store provenance for UAV/depth-twin tracking (default OFF,
@@ -212,6 +224,16 @@ pub(crate) fn opt_in(cell: &OnceLock<Explicit>, var: &'static str, label: &str) 
 pub(crate) fn store_provenance() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
     opt_in(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
+}
+
+/// Promoted table SRVs whose program reads less than the 16 bytes they are
+/// promoted with are bound where they lie, not copied into a padded buffer
+/// ahead of each command (`crate::pipeline::host` `promoted_srv_bytes`;
+/// default OFF, `1` enables, [`opt_in`]).
+#[inline]
+pub(crate) fn promoted_srv_exact() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    opt_in(&CHOICE, "LARP_PROMOTED_SRV_EXACT", "short promoted table SRVs bound where they lie")
 }
 
 /// The in-list depth-twin ledger (`crate::barriers` `TwinLedger`,
@@ -257,6 +279,15 @@ pub(crate) fn deep_barriers() -> bool {
 pub(crate) fn copy_batch_barriers() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
     opt_in(&CHOICE, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
+}
+
+/// Depth textures' twins given their texture's contents only ahead of the
+/// first command that may need them, and not at all where none does
+/// (`crate::host::HostList::twin_in`; default OFF, `1` enables, [`opt_in`]).
+#[inline]
+pub(crate) fn twin_give_late() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    opt_in(&CHOICE, "LARP_TWIN_GIVE_LATE", "depth twins given their texture's contents at the first need")
 }
 
 /// Wave 4: batch graphics prelude lists into ExecuteCommandLists (default ON; `0`/`off` disables).

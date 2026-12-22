@@ -25,20 +25,21 @@
 //   translation reads that texture with; here they are one pass with that flag (half the code).
 // - The console lane of a host lane is taken from the wave's first SV_GroupIndex (aligned to 32) plus the
 //   lane, in place of the translation's LDS counter, store, barrier and atomic. Each host wave of 32 still
-//   holds 32 consecutive console lanes, so every quad (the derivative source of the SampleGrad calls) is the
-//   same four pixels.
+//   holds 32 consecutive console lanes.
 // - The 9-tap loop takes its signed offsets from two packed constants in the original order.
-// Where outputs may differ from the translation: the derivative reads (QuadReadLaneAt) of a quad whose lanes
-// do not all run them, as in the translation (a lane that left the 9-tap loop early or took the other path).
-// The values read from such a lane are whatever its register holds, in the translation too. Quads that
-// straddle the two console copies (one lane bit-clear, one bit-set) now run the reads with every lane live.
+// - The point reads of t2, t3 and t4 take level 0 outright. The console samples them with implicit
+//   derivatives (SampleGrad of quad differences in the translation), which with point filters and no
+//   anisotropy only choose a level, and these textures have one: every texture seen made in their formats and
+//   sizes (960x540, 1112x624, 1440x812) has one, and the passes that write them store at full size only. A
+//   gradient costs four more operands a read and the six quad reads of the jitter, in a pass whose lanes
+//   mostly wait for the texture unit.
 //
-// Original replacement checked offline on an RTX 4080 against the runtime translation
+// Original replacement (with the gradients) checked offline on an RTX 4080 against the runtime translation
 // (W6 cache, both variants, and this tree's translator): the same inputs
 // (random textures with mips, constants, biases, both copies, sky, 4-tap, 9-tap and froxel fallbacks,
 // height-fog blend), 256x128 pixels, several seeds. Every pixel of a quad whose four lanes take the same path
 // is bit-identical; every pixel that differs (also on fully random data) is in a quad whose lanes take
-// different paths at the derivative reads.
+// different paths at the derivative reads, which are gone now.
 //
 // Original DXIL (dxc -dumpbin), translation (W6 cache 1,770 / this tree 1,655 instructions) -> 713 instructions,
 // 100 -> 51 memory reads (texture 60 -> 27, raw 26 -> 15, cbuffer 14 -> 9), 1 -> 0 barriers, 60 -> 18 quad
@@ -86,13 +87,6 @@ ByteAddressBuffer tables : register(t252, space1);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
-// Coarse quad derivatives as the translation forms them: (lane 1 - lane 0, lane 2 - lane 0).
-float2 quad_grad(float v)
-{
-    float a = QuadReadLaneAt(v, 0u);
-    return float2(QuadReadLaneAt(v, 1u) - a, QuadReadLaneAt(v, 2u) - a);
-}
-
 // The console's multiply where 0 * anything is 0 (`v_mul_legacy`).
 float legacy_mul(float a, float r)
 {
@@ -106,30 +100,43 @@ static const uint TAP_Y = 0x5f130000u;
 
 static const float K_GOLD   = asfloat(0x3f1e377au); // 0.618034
 static const float K_BELOW1 = asfloat(0x3f7fffffu); // 0.99999994
-static const float K_THIRD  = asfloat(0xbeaaaaabu); // -1/3
 static const float K_EPS5   = asfloat(0x3727c5acu); // 1e-5
 static const float K_EPS4   = asfloat(0x38d1b717u); // 1e-4
+static const float K_RCP3   = asfloat(0x3eaaaaabu); // 1/3
 static const float K_LUM_R  = asfloat(0x3e59999au); // 0.2125
 static const float K_LUM_G  = asfloat(0x3f372474u); // 0.7154
 static const float K_LUM_B  = asfloat(0x3d93a92au); // 0.0721
+
+// Exact reciprocal for tap count 1..4 without an fdiv or branch.
+float rcp_1_to_4(uint count)
+{
+    const uint p2 = 0x3f800000u - ((count & 6u) << 22);
+    return asfloat(select(count == 3u, 0x3eaaaaabu, p2));
+}
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     const uint sh = ud[1].z;
-    const uint lane = (WaveReadLaneFirst(gi) & 32u) | WaveGetLaneIndex();
+    const uint b131 = (sh >> 4) & 12u;
+    const uint2 maskSize = rawFrame.Load2(900u + b131);
+    const uint li = WaveGetLaneIndex();
+    const uint lane = (WaveReadLaneFirst(gi) & 32u) | li;
     const uint x = (gid.x << 3) + (lane & 7u);
     const uint y = (gid.y << 3) + (lane >> 3);
-    const uint bit = 1u << (y & 15u);
     const uint b128 = (sh & 3u) << 2;
-    const uint b131 = (sh >> 4) & 12u;
 
-    const uint2 maskSize = rawFrame.Load2(900u + b131);
-    const uint mx = min(maskSize.x - 1u, x);
-    const uint my = min(maskSize.y - 1u, gid.y >> 1); // Eight rows per group, sixteen per mask bitfield.
     const float d = depthA.Load(int3(x, y, 0)).x;
-    const bool isB = (tileMask.Load(int3(mx, my, 0)).x & bit) != 0u;
+    const uint mx0 = min(maskSize.x - 1u, x);
+    const uint my0 = min(maskSize.y - 1u, gid.y >> 1); // Eight rows per group, sixteen per mask bitfield.
+    // All four rows in a Wave32 share the same eight mask texels; issue once per column.
+    uint maskWord = 0u;
+    if (li < 8u)
+        maskWord = tileMask.Load(int3(mx0, my0, 0)).x;
+    maskWord = WaveReadLaneAt(maskWord, li & 7u);
+    const uint bit = 1u << (y & 15u);
+    const bool isB = (maskWord & bit) != 0u;
     precise float Z0 = cbM[26].z * (1.0f / ((cbM[26].w + 1.0f) - d));
     const bool sky = 0.0f >= d;
 
@@ -144,28 +151,27 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
 
     const float2 scale = asfloat(rawView.Load2(76u + b128));
+    const float n0 = noise.Load(int4(x & 63u, y & 63u, 0, 0)).x;
+    const float n1 = noise.Load(int4(y & 63u, x & 63u, 0, 0)).x;
+    const float frame = float(rawFrame.Load(1520u + b131) & 15u);
     precise float u = scale.x * (0.5f + float(x));
     precise float v = scale.y * (0.5f + float(y));
     float3 T, I; // transmittance and exposed in-scatter
     {
         // Jittered footprint of the 4-tap test.
         const float4 g = lowT.GatherAlpha(s0, float2(u, v));
-        const float n0 = noise.Load(int4(x & 63u, y & 63u, 0, 0)).x;
-        const float n1 = noise.Load(int4(y & 63u, x & 63u, 0, 0)).x;
-        const float frame = float(rawFrame.Load(1520u + b131) & 15u);
         const float2 texel = cbM[27].xy;
         const float4 c79 = cbM[79];
         const float4 c80 = cbM[80];
         precise float fade = mad(c80.x - c79.y, saturate(mad(Z0, c80.y, c80.z)), c79.y - c79.x);
-        // The positive affine map is monotone, including its rounding.
-        precise float gmax = mad(3.0f, max(max(g.x, g.y), max(g.z, g.w)), 1.0f);
+        precise float gmax = max(max(g.x, g.y), max(g.z, g.w));
         precise float j0 = frac(mad(K_GOLD, frame, n0));
         precise float j1 = frac(mad(K_GOLD, frame, n1));
         j0 = j0 >= 1.0f ? K_BELOW1 : j0;
         j1 = j1 >= 1.0f ? K_BELOW1 : j1;
-        precise float amp = mad(fade, mad(K_THIRD, min(3.0f, -1.0f + gmax), 1.0f), c79.x);
-        precise float ox = texel.x * (j0 * amp);
-        precise float oy = texel.y * (j1 * amp);
+        precise float amp = mad(fade, 1.0f - min(1.0f, gmax), c79.x);
+        precise float hx = (0.5f * texel.x) * (j0 * amp);
+        precise float hy = (0.5f * texel.y) * (j1 * amp);
 
         // Depth to compare with: the view depth, or for sky pixels the nearer exit of the ray from a sphere.
         precise float Z = Z0;
@@ -197,123 +203,141 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 precise float inv = 1.0f / (a + a);
                 precise float t0 = legacy_mul(-bq - sq, inv);
                 precise float t1 = legacy_mul(sq - bq, inv);
-                if (!((0.0f > t0) && (0.0f > t1)))
+                // A negative t1 requires bq > sq and a positive inverse.
+                // Then -bq - sq is at least as negative as sq - bq, so t0
+                // is negative too. An unordered t1 still takes the min path.
+                if (!(0.0f > t1))
                     Z = min(min(twoC, t0), t1);
             }
         }
 
-        // 4-tap edge test at the jittered corners: (uL, vT) (uR, vT) (uR, vB) (uL, vB).
-        precise float uL = mad(-0.5f, ox, u);
-        precise float vT = mad(0.5f, oy, v);
-        precise float uR = mad(0.5f, ox, u);
-        precise float vB = mad(-0.5f, oy, v);
-        const float2 gL = quad_grad(uL);
-        const float2 gT = quad_grad(vT);
-        const float2 gR = quad_grad(uR);
-        const float2 gB = quad_grad(vB);
         const float thr = asfloat(rawView.Load(56u + b128));
-        const bool far = thr < Z;
-        float2 tp[4] = { float2(uL, vT), float2(uR, vT), float2(uR, vB), float2(uL, vB) };
-        float2 tdx[4] = { float2(gL.x, gT.x), float2(gR.x, gT.x), float2(gR.x, gB.x), float2(gL.x, gB.x) };
-        float2 tdy[4] = { float2(gL.y, gT.y), float2(gR.y, gT.y), float2(gR.y, gB.y), float2(gL.y, gB.y) };
-        bool edge[4];
-        bool anyEdge = false;
+        const bool notFar = !(thr < Z); // fcmp uge, matching NaN thr handling
+        // Issue all four independent depth samples before testing any result.
+        float depths[4];
         [unroll]
         for (uint i = 0; i < 4u; ++i)
         {
-            const float s = lowZ.SampleGrad(s1, tp[i], tdx[i], tdy[i]).x;
-            precise float diff = abs(s - Z);
-            precise float w = (!far || thr >= s) ? diff : 0.0f;
-            precise float rel = w * (1.0f / max(K_EPS5, s));
-            edge[i] = 0.25f > rel;
-            anyEdge = anyEdge || edge[i];
+            const bool right = (i == 1u) || (i == 2u);
+            const bool bot = i >= 2u;
+            const float2 tp = float2(right ? (u + hx) : (u - hx), bot ? (v - hy) : (v + hy));
+            depths[i] = lowZ.SampleLevel(s1, tp, 0.0f).x;
         }
 
-        float3 sumT = float3(0.0f, 0.0f, 0.0f);
-        float3 sumI = float3(0.0f, 0.0f, 0.0f);
-        precise float n = 0.0f;
-        if (anyEdge)
-        {
-            [unroll]
-            for (uint i = 0; i < 4u; ++i)
-            {
-                if (edge[i])
-                {
-                    n = 1.0f + n;
-                    sumI = lowI.SampleGrad(s1, tp[i], tdx[i], tdy[i]).xyz + sumI;
-                    sumT = lowT.SampleGrad(s1, tp[i], tdx[i], tdy[i]).xyz + sumT;
-                }
-            }
-        }
-        else
-        {
-            [loop]
-            for (uint shift = 0; shift < 18u; shift += 2u)
-            {
-                const float ofx = float(int(TAP_X << shift) >> 30);
-                const float ofy = float(int(TAP_Y << shift) >> 30);
-                precise float pu = mad(texel.x, ofx, u);
-                precise float pv = mad(texel.y, ofy, v);
-                const float2 gu = quad_grad(pu);
-                const float2 gv = quad_grad(pv);
-                const float s = lowZ.SampleGrad(s1, float2(pu, pv), float2(gu.x, gv.x), float2(gu.y, gv.y)).x;
-                precise float rel = abs(s - Z) * (1.0f / max(K_EPS5, s));
-                if (0.25f > rel)
-                {
-                    sumI = lowI.SampleGrad(s1, float2(pu, pv), float2(gu.x, gv.x), float2(gu.y, gv.y)).xyz + sumI;
-                    n = 1.0f + n;
-                    sumT = lowT.SampleGrad(s1, float2(pu, pv), float2(gu.x, gv.x), float2(gu.y, gv.y)).xyz + sumT;
-                    if (n == 4.0f)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-
+        // Both tap paths use the same exposure, including the froxel fallback.
         const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
-        if (0.0f < n)
+
+        // Count the passing taps directly. On the fallback path count starts at zero.
+        bool passed[4];
+        uint count = 0u;
+        [unroll]
+        for (uint i = 0; i < 4u; ++i)
         {
-            // n is 1..4. A positive finite scale and +0 addend preserve the
-            // legacy multiply's +0 for either sign of a zero sum.
-            precise float rn = 1.0f / n;
+            const float s = depths[i];
+            const bool farSkip = (!notFar) & (!(thr >= s));
+            const bool pass = farSkip | (abs(s - Z) < 0.25f * max(K_EPS5, s));
+            passed[i] = pass;
+            count += uint(pass);
+        }
+
+        precise float exposure = ex.x * ex.y;
+        if (count != 0u)
+        {
+            float3 sumT = float3(0.0f, 0.0f, 0.0f);
+            float3 sumI = float3(0.0f, 0.0f, 0.0f);
+            if (passed[0])
+            {
+                const float2 tp = float2(u - hx, v + hy);
+                sumI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                sumT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
+            }
+            if (passed[1])
+            {
+                const float2 tp = float2(u + hx, v + hy);
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
+            }
+            if (passed[2])
+            {
+                const float2 tp = float2(u + hx, v - hy);
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
+            }
+            if (passed[3])
+            {
+                const float2 tp = float2(u - hx, v - hy);
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
+            }
+            const float rn = rcp_1_to_4(count);
+            precise float re = rn * exposure;
             precise float3 avgT = mad(sumT, rn, 0.0f);
-            precise float3 avgI = mad(sumI, rn, 0.0f);
+            precise float3 avgI = mad(sumI, re, 0.0f);
             T = avgT;
             I = avgI;
         }
         else
         {
-            // No tap kept (only the 9-tap path gets here): the froxel volumes at the depth's slice.
-            const uint b130 = (sh >> 2) & 12u;
-            const float2 f592 = asfloat(rawFroxel.Load2(592u + b130));
-            precise float w = 0.0f;
-            if (!(f592.x == 0.0f))
+            float3 sumT = float3(0.0f, 0.0f, 0.0f);
+            float3 sumI = float3(0.0f, 0.0f, 0.0f);
+            [loop]
+            for (uint shift = 0; (shift < 18u) & (count != 4u); shift += 2u)
             {
-                precise float zr = 1.0f / asfloat(rawFroxel.Load(576u + b130));
-                precise float zs = saturate(legacy_mul(Z, zr));
-                w = f592.x * log2(mad(zs, f592.y, 1.0f));
+                const float ofx = float(int(TAP_X << shift) >> 30);
+                const float ofy = float(int(TAP_Y << shift) >> 30);
+                precise float pu = mad(texel.x, ofx, u);
+                precise float pv = mad(texel.y, ofy, v);
+                const float s = lowZ.SampleLevel(s1, float2(pu, pv), 0.0f).x;
+                if (abs(s - Z) < 0.25f * max(K_EPS5, s))
+                {
+                    const float3 tapI = lowI.SampleLevel(s1, float2(pu, pv), 0.0f).xyz;
+                    const float3 tapT = lowT.SampleLevel(s1, float2(pu, pv), 0.0f).xyz;
+                    sumI = tapI + sumI;
+                    sumT = tapT + sumT;
+                    count += 1u;
+                }
             }
-            const float3 vi = volI.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
-            T = volT.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
-            I = ex.y * vi;
+
+            if (count != 0u)
+            {
+                const float rn = rcp_1_to_4(count);
+                precise float re = rn * exposure;
+                precise float3 avgT = mad(sumT, rn, 0.0f);
+                precise float3 avgI = mad(sumI, re, 0.0f);
+                T = avgT;
+                I = avgI;
+            }
+            else
+            {
+                // No tap kept (only the 9-tap path gets here): the froxel volumes at the depth's slice.
+                const uint b130 = (sh >> 2) & 12u;
+                const float2 f592 = asfloat(rawFroxel.Load2(592u + b130));
+                precise float w = 0.0f;
+                if (!(f592.x == 0.0f))
+                {
+                    precise float zr = 1.0f / asfloat(rawFroxel.Load(576u + b130));
+                    precise float zs = saturate(legacy_mul(Z, zr));
+                    w = f592.x * log2(mad(zs, f592.y, 1.0f));
+                }
+                const float3 vi = volI.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
+                T = volT.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
+                precise float ef = exposure * ex.y;
+                I = float3(ef * vi.x, ef * vi.y, ef * vi.z);
+            }
         }
 
-        // Exposure: y * (x * I), in the bit-set pass (x * y) * I, as the host compiler evaluates the
-        // translation's fast multiplies in each copy (measured on the RTX 4080; header).
-        if (isB)
-        {
-            precise float e = ex.x * ex.y;
-            I = float3(e * I.x, e * I.y, e * I.z);
-        }
-        else
-        {
-            I = float3(ex.y * (ex.x * I.x), ex.y * (ex.x * I.y), ex.y * (ex.x * I.z));
-        }
+        // Issue the target read before height-fog so its latency overlaps the gbuf/material/mask chain.
+        const float4 c184 = cbM[184];
+        const float4 o = target[uint2(x, y)];
 
         // Height-fog blend for materials whose flags ask for it, where the table 0 entry 23 bit of this
         // pixel's mask texel is clear (bit-clear pass) or set (bit-set pass).
-        const float4 c184 = cbM[184];
         if (!sky && c184.x > 0.0f)
         {
             // Non-sky lanes still have Z == Z0.
@@ -326,17 +350,18 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const uint flags = matFlags.Load(((rec >> 16) << 5) + 4u + ((sh >> 28) & 12u));
                 if ((flags & 0x8004u) == 4u)
                 {
+                    // Same clamped mask coordinates and row bit as the tile test.
                     const uint slot = min(tables.Load(((ud[1].x >> 5) << 2) + 92u), NULL_SLOT);
                     uint bits;
                     if (isB)
                     {
                         Texture2D<uint4> m = ResourceDescriptorHeap[slot];
-                        bits = m.Load(int3(mx, my, 0)).x;
+                        bits = m.Load(int3(mx0, my0, 0)).x;
                     }
                     else
                     {
                         Texture2D<float4> m = ResourceDescriptorHeap[slot];
-                        bits = asuint(m.Load(int3(mx, my, 0)).x);
+                        bits = asuint(m.Load(int3(mx0, my0, 0)).x);
                     }
                     if (((bits & bit) != 0u) == isB)
                     {
@@ -350,10 +375,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 }
             }
         }
-    }
 
-    const float4 o = target[uint2(x, y)];
-    precise float lum = mad(K_LUM_B, I.z, mad(K_LUM_R, I.x, K_LUM_G * I.y));
-    target[uint2(x, y)] = float4(mad(o.x, T.x, I.x), mad(o.y, T.y, I.y), mad(o.z, T.z, I.z),
-        mad(o.w, max(max(T.x, T.y), T.z), lum));
+        precise float lum = mad(K_LUM_B, I.z, mad(K_LUM_R, I.x, K_LUM_G * I.y));
+        target[uint2(x, y)] = float4(mad(o.x, T.x, I.x), mad(o.y, T.y, I.y), mad(o.z, T.z, I.z),
+            mad(o.w, max(max(T.x, T.y), T.z), lum));
+    }
 }

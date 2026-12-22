@@ -104,6 +104,55 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
             saturate((LARP_ROUGH_CUTOFF - rough) / (LARP_ROUGH_CUTOFF - LARP_FADE_START)));
     return hit;
 }
+
+// `larp_hit_distance` of a scene with two texels to one of the snapshot each way (keep the two alike).
+// The texels it reads around the pixels of an 8x8 group are 8x8 in all: each thread reads one for the group.
+groupshared float2 larp_taps[64]; // the hit distance (0: does not count) and the linear depth there
+groupshared uint larp_glossy; // whether a pixel of the group takes them
+static bool larp_hit_later = false; // the pass leaves the hit distance to the group,
+static float larp_hit_rough = 2.0; // of this roughness; 2: it is written already
+
+float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, uint2 hit_size,
+    bool has_depth, bool inverted, float near_plane, float far_plane)
+{
+    q = clamp(q, int2(0, 0), int2(int(hit_size.x) - 1, int(hit_size.y) - 1));
+    float raw = hit_tex.Load(int3(q, 0));
+    float d = abs(raw);
+    float z = 0.0;
+    [branch] if (has_depth)
+        z = larp_linear_depth(depth_tex.Load(int3(2 * q, 0)), inverted, near_plane, far_plane);
+    return float2(!isfinite(raw) || d <= 0.001 ? 0.0 : d, z);
+}
+
+// The hit distance of the pixel at `at` in its group, `zc` its linear depth.
+float larp_hit_shared(uint2 at, float zc, float rough, bool has_depth)
+{
+    float hit = LARP_SKY_HIT;
+    if (!(rough < LARP_ROUGH_CUTOFF))
+        return hit;
+    int2 hc = int2(at / 2u) + 2;
+    bool edges = has_depth && zc > 0.0;
+    float eps = zc > 0.0 ? max(zc * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN) : 1e9;
+    float inv_sum = 0.0;
+    float w_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+    {
+        [unroll] for (int dx = -2; dx <= 2; ++dx)
+        {
+            float2 tap = larp_taps[(hc.y + dy) * 8 + hc.x + dx];
+            bool centre = dx == 0 && dy == 0;
+            float w = centre ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            bool other = !centre && edges && (tap.y <= 0.0 || abs(tap.y - zc) > eps);
+            w = tap.x == 0.0 || other ? 0.0 : w;
+            inv_sum += w / clamp(tap.x, LARP_MIN_HIT, LARP_SKY_HIT);
+            w_sum += w;
+        }
+    }
+    if (inv_sum > 0.0)
+        hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
+            saturate((LARP_ROUGH_CUTOFF - rough) / (LARP_ROUGH_CUTOFF - LARP_FADE_START)));
+    return hit;
+}
 "#;
 
 /// The `#define`s [`HLSL`] reads, from the constants above.

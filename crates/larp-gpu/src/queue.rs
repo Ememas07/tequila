@@ -153,10 +153,9 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 ///
 /// `LARP_FAST_VALUE_WATCH=1` (`crate::perf_flags::fast_value_watch`, default
 /// off; ported from `larp-more-better v0.6.3`, GPL-3.0-or-later): while a
-/// queue stands, the memory is spin-polled for [`SPIN_BUDGET`] and then read
-/// every [`VALUE_WATCH`] on a high-resolution timer (`crate::frame`
-/// `sleep_coarse`) rather than `Sleep`, whose 100 us is a whole system tick
-/// (0.5-1 ms+) of cross-queue latency per met value.
+/// queue stands, spin-poll for [`SPIN_BUDGET`] before sleeping. Both modes
+/// check immediately on wake and use the high-resolution timer so a 100 us
+/// nap need not take a whole system tick.
 fn watch_values() {
     crate::host::frame_thread();
     let fast = crate::perf_flags::fast_value_watch();
@@ -177,10 +176,14 @@ fn watch_values() {
             WAIT_US.fetch_add(watched.wait_us, Ordering::Relaxed);
             continue;
         }
-        std::thread::sleep(VALUE_WATCH);
-        if STANDING.load(Ordering::Acquire) && value_met_now() {
-            value_met_hit();
-        }
+        watch_stand(
+            value_met_now,
+            || STANDING.load(Ordering::Acquire),
+            value_met_hit,
+            std::time::Duration::ZERO,
+            VALUE_WATCH,
+            crate::frame::sleep_coarse,
+        );
     }
 }
 
@@ -482,7 +485,16 @@ impl Ahead {
         self.lists
     }
 
-    pub(crate) fn run(self) {
+    pub(crate) fn head_len(&self) -> usize {
+        self.head.as_ref().map_or(0, |(_, order)| order.len())
+    }
+
+    pub(crate) fn prepare(&self) -> crate::host::sendprep::AheadPreparation {
+        let (taken, order) = self.head.as_ref().expect("only immediate prefixes are offered");
+        crate::host::sendprep::prepare_ahead(taken, order, &self.counts)
+    }
+
+    pub(crate) fn run(self, prepared: Option<crate::host::sendprep::AheadPreparation>) {
         let this = self.queue as This;
         let Some(host) = crate::host::host() else {
             return;
@@ -494,7 +506,9 @@ impl Ahead {
         let mut behind = self.head;
         if held.is_empty() && let Some((taken, order)) = behind.take() {
             drop(held);
-            crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to);
+            crate::submitahead::own_lists(|| {
+                crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to, prepared);
+            });
             if self.tail.is_empty() {
                 release_held(false, Releaser::Queue);
                 return;
@@ -522,7 +536,10 @@ impl Ahead {
 
 /// `LARP_SUBMIT_AHEAD_WAIT=worker`: a title submission whose lists' calls are
 /// written down, closed on the title's thread ([`execute`]) and queued on
-/// `larp-submit-ahead` before their translation is done ([`run_written`]).
+/// `larp-submit-ahead` before their translation is done: waited for there
+/// at its turn, or ahead of it (`crate::submitahead`'s translate-ahead
+/// thread) while earlier calls are sent ([`WrittenDown::translate`]), then
+/// sent at its turn ([`Translated::run`]).
 pub(crate) struct WrittenDown {
     queue: usize,
     closed: crate::list::ThinClosed,
@@ -537,18 +554,40 @@ impl WrittenDown {
         self.closed.lists()
     }
 
-    pub(crate) fn run(self) {
-        run_written(self.queue as This, self.closed);
+    /// Waits for the translation of the submission's lists
+    /// ([`crate::list::ThinClosed::wait`], helping with it), on whichever
+    /// thread: nothing is sent, and the lists of ours made are held until
+    /// [`Translated::run`] detaches them, in line.
+    pub(crate) fn translate(self) -> Translated {
+        Translated { queue: self.queue, made: self.closed.wait() }
     }
 }
 
-/// On `larp-submit-ahead`, in line with the queue's other calls: waits for
-/// the translation of a submission's lists ([`crate::list::ThinClosed::wait`],
-/// helping with it) and then submits the lists of ours as [`execute`] does
-/// with submit ahead on, there and then: anything queued behind it (a
-/// signal) is run after it, so it is not queued again ([`Ahead::run`]).
-pub(crate) fn run_written(this: This, closed: crate::list::ThinClosed) {
-    let made = closed.wait();
+/// A [`WrittenDown`] submission whose translation is done ([`WrittenDown::translate`]),
+/// to be sent in line on `larp-submit-ahead` ([`Translated::run`]).
+pub(crate) struct Translated {
+    queue: usize,
+    made: crate::list::ThinMade,
+}
+
+// SAFETY: the lists of ours made and their recordings are handed to the one
+// thread that sends them; the queue stays live until `release`, which drains
+// `submitahead` first.
+unsafe impl Send for Translated {}
+
+impl Translated {
+    pub(crate) fn run(self) {
+        run_written(self.queue as This, &self.made);
+    }
+}
+
+/// On `larp-submit-ahead`, in line with the queue's other calls, once the
+/// translation of a submission's lists is done ([`WrittenDown::translate`]):
+/// submits the lists of ours as [`execute`] does with submit ahead on,
+/// there and then: anything queued behind it (a signal) is run after it, so
+/// it is not queued again ([`Ahead::run`]). `made` is kept by the caller
+/// until the lists are detached.
+fn run_written(this: This, made: &crate::list::ThinMade) {
     let lists = &made[..];
     if crate::host::host().is_none() {
         return;
@@ -564,7 +603,7 @@ pub(crate) fn run_written(this: This, closed: crate::list::ThinClosed) {
     tele(crate::queues::for_kind(queue(this).kind), T_SUBMITS, 1);
     let ahead = Ahead::take(this, lists);
     crate::dlssfg::submitted(lists);
-    ahead.run();
+    ahead.run(None);
 }
 
 /// Publish exactly on the empty-to-nonempty transition under the queue
@@ -958,12 +997,14 @@ fn drain_held(all: bool) {
                 match held.pop_front().expect("the queue holds the entry just checked") {
                     Held::Sending => unreachable!("only the sending pass consumes this queue"),
                     Held::Wait(fence, _, stood) => {
+                        crate::submitahead::wait_passed();
                         run_behind = false;
                         if let Some(since) = stood {
                             fence_waited(host_queue, fence.addr(), since);
                         }
                     }
                     Held::Value(wait) => {
+                        crate::submitahead::wait_passed();
                         // Met in memory, the part behind may join the run
                         // before; behind a mark or forced, it may not.
                         if met != Some([0; 2]) {
@@ -1008,6 +1049,7 @@ fn drain_held(all: bool) {
                             while let Some(values) = joinable(held.iter().map(look), order.len(), HELD_RUN_MERGE_MOST) {
                                 // Waits met in memory: nothing to carry.
                                 held.drain(..values);
+                                crate::submitahead::wait_passed();
                                 let Some(Held::Run(more, more_order, _)) = held.pop_front() else {
                                     unreachable!("joinable stops at a run");
                                 };
@@ -1507,6 +1549,8 @@ fn wait_now(this: This, fence: This, value: u64, retained: Option<crate::fence::
         if behind {
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
+        } else {
+            crate::submitahead::wait_passed();
         }
     }
     let _ = (this, value);
@@ -1873,6 +1917,29 @@ mod tests {
             std::thread::sleep,
         );
         (watched, start.elapsed(), hits.get())
+    }
+
+    #[test]
+    fn non_spinning_watch_checks_on_wake_and_sleeps_only_for_unmet_values() {
+        let done = std::cell::Cell::new(false);
+        let naps = std::cell::Cell::new(0);
+        for expected in [0, 2] {
+            done.set(false);
+            naps.set(0);
+            watch_stand(
+                || naps.get() == expected,
+                || !done.get(),
+                || done.set(true),
+                std::time::Duration::ZERO,
+                VALUE_WATCH,
+                |d| {
+                    assert_eq!(d, VALUE_WATCH);
+                    naps.set(naps.get() + 1);
+                    assert!(naps.get() <= expected);
+                },
+            );
+            assert_eq!(naps.get(), expected);
+        }
     }
 
     #[test]

@@ -55,7 +55,9 @@
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. Upload memory is made with no lock held,
-//!   then installed under a separate cursor lock ([`upload`]).
+//!   then installed under a separate cursor lock ([`upload`]). A piece whose
+//!   bytes could not go up at its making is given back at once
+//!   ([`Went::keeps`]): the title makes a buffer once.
 //!   The ready queue has its own lock
 //!   ([`PENDING`], VODKA v0.7.7 `d0ac26f`), so a submission's drain never
 //!   waits for the piece table. A queued copy pins its sparse mapping
@@ -714,7 +716,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeUnits>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -939,7 +941,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     drop(span);
                 }
@@ -1032,7 +1034,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(FreeUnits::new);
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -1059,7 +1061,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -1069,7 +1071,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -1079,7 +1081,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -1088,6 +1090,13 @@ impl State {
             None => None,
         };
         Some((slot, offset, span))
+    }
+
+    /// Releases the piece at `address` if it is still the one made as `id`.
+    fn give_back(&mut self, address: u64, id: u64, bounds: &LiveBounds) {
+        if self.current(address, id).is_some() {
+            self.release(address, bounds);
+        }
     }
 
     /// Invalidate staged views immediately. Storage remains pinned through
@@ -1162,38 +1171,135 @@ fn upload(len: u64) -> Option<Cut> {
     })
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+// A failed first-fit scan also tells us the longest remaining run.
+// Allocations can only shrink it. A return can grow just the joined run.
+struct FreeUnits {
+    runs: BTreeMap<u32, u32>,
+    upper: u32,
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
+impl FreeUnits {
+    fn new() -> Self {
+        Self { runs: BTreeMap::from([(0, UNITS)]), upper: UNITS }
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
+
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n > self.upper {
+            return None;
+        }
+        let mut longest = 0;
+        for (&first, &len) in &self.runs {
+            if len >= n {
+                self.runs.remove(&first);
+                if len > n {
+                    self.runs.insert(first + n, len - n);
+                }
+                if self.runs.is_empty() {
+                    self.upper = 0;
+                }
+                return Some(first);
+            }
+            longest = longest.max(len);
+        }
+        self.upper = longest;
+        None
     }
-    free.insert(first, n);
+
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.runs.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.runs.remove(&(first + n)) {
+            n += len;
+        }
+        self.upper = self.upper.max(n);
+        self.runs.insert(first, n);
+    }
+}
+
+#[test]
+fn fragmented_units_keep_first_fit_after_misses_and_joins() {
+    let mut free = FreeUnits::new();
+    assert_eq!(free.take(UNITS), Some(0));
+    free.give(9, 3);
+    free.give(1, 2);
+    free.give(5, 2);
+    assert_eq!(free.take(3), Some(9));
+    assert_eq!(free.take(3), None);
+    assert_eq!(free.upper, 2);
+    free.give(3, 2);
+    assert_eq!(free.take(5), Some(1));
+    assert_eq!(free.take(1), Some(6));
+    assert_eq!(free.take(1), None);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
-static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
+}
+
+/// What became of a piece's bytes ([`go_up`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Went {
+    /// On their way up. Or nothing to send: no bytes, or the piece is not
+    /// the one that asked any more.
+    Up,
+    /// Not sent, for want of upload memory: the piece holds whatever its
+    /// space held before.
+    Nowhere,
+    /// The system copy could not be read: zeros went up.
+    Zeros,
+}
+
+/// How often bytes did not go up, by [`Went`]: without upload memory, and
+/// as zeros. Release builds too: what the piece draws is missing or wrong.
+static NOT_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Went {
+    /// Whether [`make`] keeps the piece. The title makes a buffer once, when
+    /// it loads the object, and only a vertex copy is filled again. So a
+    /// piece made without its bytes draws nothing, or something else, until
+    /// the title loads the object again. Given back, its buffer is served
+    /// from title memory like one refused a piece: slower, and right.
+    fn keeps(self, fall_back: bool) -> bool {
+        self == Went::Up || !fall_back
+    }
+
+    /// Counts and says that `len` bytes of the system copy at `system` did
+    /// not go up into the piece at `address`: the first time, the second,
+    /// the fourth and so on.
+    #[cold]
+    fn say(self, address: u64, system: usize, len: usize) {
+        let (count, what) = match self {
+            Went::Up => return,
+            Went::Nowhere => (&NOT_UP[0], "no upload memory; a buffer's bytes did not go up"),
+            Went::Zeros => (&NOT_UP[1], "a buffer's bytes could not be read; zeros went up"),
+        };
+        let n = count.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                piece = format_args!("{address:#x}"),
+                system = format_args!("{system:#x}"),
+                len,
+                "pieces: {what} (said at 1, 2, 4, 8 ...)"
+            );
+        }
+    }
+}
+
+/// `LARP_PIECES_FALL_BACK` (on unless `0`, `off` or `false`): a piece whose
+/// bytes did not go up at its making is given back ([`Went::keeps`]). Off:
+/// it is kept without them, as before. Read once.
+fn fall_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_PIECES_FALL_BACK"))
 }
 
 /// The title creates buffer object `object` (its vtable `vtable`, bind
@@ -1201,8 +1307,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the bytes could not
+/// go up: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -1286,7 +1392,14 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    let went = go_up(address, id, system, len, 0);
+    if !went.keeps(fall_back()) {
+        if let Some(s) = state().as_mut() {
+            s.give_back(address, id, &LIVE);
+        }
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -1325,9 +1438,9 @@ pub fn ended(object: usize, system: usize) {
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`. Only publish if the same piece is still live
 /// after preparing the upload.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> Went {
     if len == 0 {
-        return;
+        return Went::Up;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     // Overlap fetching the source's first lines with the upload allocation.
@@ -1335,18 +1448,24 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        Went::Nowhere.say(address, system, len);
+        return Went::Nowhere;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let (read, how) = read_system(system, into);
+    match how {
+        SystemRead::InPlace => add(IN_PLACE, 1),
+        SystemRead::Faulted => add(IN_PLACE_FAULTED, 1),
+        SystemRead::Guarded => {}
+    }
+    if !read {
         add(UNREADABLE, 1);
     }
     let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let Some(piece) = s.current(address, id) else { return };
-    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let Some(s) = g.as_ref() else { return Went::Up };
+    let Some(piece) = s.current(address, id) else { return Went::Up };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return Went::Up };
     let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to: destination.resource.clone(),
@@ -1358,6 +1477,104 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
     drop(g);
+    if read {
+        return Went::Up;
+    }
+    Went::Zeros.say(address, system, len);
+    Went::Zeros
+}
+
+/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
+/// piece's system copy in the streaming allocator's arena is read where it
+/// is ([`read_system`]). Off, through the guarded reader alone, as before.
+/// Read once.
+fn read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::draw::opt_flag("LARP_PIECES_READ_IN_PLACE");
+        if !on {
+            tracing::info!("pieces: system copies are read through the kernel (LARP_PIECES_READ_IN_PLACE=0)");
+        }
+        on
+    })
+}
+
+/// How a piece's system copy was read ([`read_system`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemRead {
+    /// Copied where it is, with no call into the system.
+    InPlace,
+    /// The copy in place faulted, and the guarded reader was asked.
+    Faulted,
+    /// By the guarded reader alone (`crate::host::read_title`).
+    Guarded,
+}
+
+/// The `into.len()` bytes of a piece's system copy at `system` into `into`
+/// (upload memory of ours: written, never read). Whether every byte was
+/// read, and how.
+///
+/// The system copy is memory of the streaming allocator's arena
+/// (`crate::pager`): no heap committed at its reservation and no view the
+/// runtime shows, so the guarded reader's copy in place refuses it and
+/// every piece made went through the kernel (`ReadProcessMemory`: 0.36
+/// CPU-ms a frame on the title's resource thread while a city streams in).
+/// The arena is the pager's own reservation: its pages are committed
+/// readable and writable or not committed at all, never a guard page. At a
+/// piece's making and at a vertex copy's fill the title's thread is inside
+/// the call that owns the chunk, so the pages are there, and the bytes are
+/// copied where they are (`crate::safecopy::copy_known`). The pager may
+/// still take a block back on another thread; the copy then faults, the
+/// vectored handler returns it as failed, and the guarded reader is asked
+/// as before: it reads through the kernel and writes every byte of `into`
+/// again, or says the copy is not readable, which is the pager's contract
+/// for an address gone stale. Outside the arena, and with
+/// [`read_in_place`] off, the guarded reader alone.
+///
+/// A copy not all readable goes up as zeros, every byte of `into`: either
+/// reader may have written part of it before it stopped, and the rest is
+/// whatever the upload memory held before. The piece may still be live
+/// (the read can fail for a page not there yet), and its upload is sent
+/// all the same.
+fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
+    let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_with(
+        system,
+        into,
+        in_arena,
+        |src, dst, len| {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read_any(src as usize, len);
+            crate::safecopy::copy_known(src, dst, len)
+        },
+        crate::host::read_title,
+    )
+}
+
+/// [`read_system`] with whether the copy lies in the arena and in place
+/// reads are on (`in_arena`), the copy in place (`in_place`: source,
+/// destination, bytes; false if it faulted, part of the destination
+/// written) and the guarded reader (`guarded`).
+fn read_system_with(
+    system: usize,
+    into: &mut [u8],
+    in_arena: bool,
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> (bool, SystemRead) {
+    let how = if !in_arena {
+        SystemRead::Guarded
+    } else if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+        return (true, SystemRead::InPlace);
+    } else {
+        SystemRead::Faulted
+    };
+    let read = guarded(system as *const u8, into);
+    if !read {
+        // Never part of a copy beside what the upload memory held before.
+        into.fill(0);
+    }
+    (read, how)
 }
 
 /// Only queued bytes leave with a drain. Other producers may still be
@@ -1703,6 +1920,188 @@ pub(crate) fn released(system: usize, len: usize) {
 }
 
 #[cfg(test)]
+mod system_read_tests {
+    use super::*;
+
+    fn source(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect()
+    }
+
+    #[test]
+    fn a_system_copy_in_the_arena_is_copied_where_it_is_and_the_kernel_is_not_asked() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                assert_eq!((from, len), (src.as_ptr(), src.len()));
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+                true
+            },
+            |_, _| panic!("the guarded reader was asked for a copy read in place"),
+        );
+        assert_eq!(how, (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+    }
+
+    #[test]
+    fn a_fault_in_place_asks_the_guarded_reader_which_writes_every_byte_again() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |_, to, len| {
+                // Part of the destination is written before the fault.
+                // SAFETY: the test's destination, `len` bytes.
+                unsafe { std::ptr::write_bytes(to, 0xee, len / 2) };
+                false
+            },
+            |from, into| {
+                // SAFETY: the test's source, as long as `into`.
+                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
+                true
+            },
+        );
+        assert_eq!(how, (true, SystemRead::Faulted));
+        assert_eq!(into, src, "bytes written before the fault are left in the upload");
+    }
+
+    /// A copy that faults in place after part of it is written, with the
+    /// guarded reader failing too after part of it: nothing of either part
+    /// and nothing the upload memory held before is left, and the upload
+    /// of the piece, still live, is published with zeros.
+    #[test]
+    fn a_copy_neither_reader_can_read_goes_up_as_zeros_for_a_piece_still_live() {
+        let src = source(5000);
+        // Upload memory used before.
+        let mut into = vec![0xddu8; src.len()];
+        let pending = Mutex::new(PendingUploads::<u64, ()>::new());
+        let drained = Condvar::new();
+        let mut reservation = reserve(&pending, &drained, src.len() as u64, || unreachable!());
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len / 2) };
+                false
+            },
+            |_, into| {
+                let part = into.len() / 4;
+                into[..part].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; src.len()], "part of a copy, or bytes of an earlier upload, would go up");
+        // The piece is still live: its upload is published, as `go_up` does.
+        let copy = crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from: 7, offset: 0, at: 0, len: src.len() as u64 };
+        reservation.publish(copy, None);
+        drop(reservation);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 7, src.len() as u64)]);
+        assert_eq!(into, vec![0u8; src.len()]);
+        // The guarded reader alone, failing after part of it: zeros too.
+        into.fill(0xdd);
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            false,
+            |_, _, _| panic!("read in place outside the arena"),
+            |_, into| {
+                into[..100].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Guarded));
+        assert_eq!(into, vec![0u8; src.len()]);
+    }
+
+    #[test]
+    fn outside_the_arena_or_switched_off_only_the_guarded_reader_reads() {
+        let src = source(300);
+        let mut into = vec![0u8; src.len()];
+        for readable in [true, false] {
+            let how = read_system_with(
+                src.as_ptr() as usize,
+                &mut into,
+                false,
+                |_, _, _| panic!("read in place outside the arena"),
+                |from, into| {
+                    assert_eq!(from, src.as_ptr());
+                    into.copy_from_slice(&src);
+                    readable
+                },
+            );
+            assert_eq!(how, (readable, SystemRead::Guarded));
+            // Readable: the bytes. Not: zeros, whatever the reader left.
+            assert_eq!(into, if readable { src.clone() } else { vec![0u8; src.len()] });
+        }
+        // (No arena is open in a test process: the real reader goes the
+        // same way.)
+        into.fill(0);
+        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
+        assert_eq!(into, src);
+    }
+
+    /// With the real copies on real pages, as the pager leaves them: read
+    /// in place while committed; a page decommitted under the copy faults
+    /// into the kernel's read, which fails without a crash; committed
+    /// again, the next read is in place again.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn decommitted_pages_fault_into_the_kernels_read_and_the_next_copy_is_in_place_again() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let real = |system: usize, into: &mut [u8]| {
+            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
+        };
+        // SAFETY: three pages of our own, reserved and committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let src = source(3 * PAGE);
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
+        let mut into = vec![0xccu8; 3 * PAGE];
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+        // An unaligned part that ends inside the last page.
+        let mut part = vec![0u8; PAGE + 123];
+        assert_eq!(real(base as usize + 1000, &mut part), (true, SystemRead::InPlace));
+        assert_eq!(part, src[1000..1000 + PAGE + 123]);
+
+        // The pager takes the middle page back.
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; 3 * PAGE], "the page read before the fault is left in the upload");
+        // What lies before the page is still read in place.
+        let mut first = vec![0u8; PAGE];
+        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
+        assert_eq!(first, src[..PAGE]);
+
+        // Committed again (zeros): readable in place.
+        // SAFETY: the page decommitted above, inside our reservation.
+        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into[..PAGE], src[..PAGE]);
+        assert_eq!(into[PAGE..2 * PAGE], [0u8; PAGE]);
+        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
+        // SAFETY: our whole allocation, released once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1860,6 +2259,33 @@ mod tests {
         assert!(s.at(UNIT).unwrap().1.written);
         assert!(s.at_mut(end).is_none());
         assert!(!s.at_mut(next).unwrap().written);
+    }
+
+    #[test]
+    fn a_piece_made_without_its_bytes_is_not_kept() {
+        for went in [Went::Up, Went::Nowhere, Went::Zeros] {
+            assert_eq!(went.keeps(true), went == Went::Up);
+            assert!(went.keeps(false), "off: kept as before");
+        }
+    }
+
+    #[test]
+    fn only_the_piece_that_was_made_is_given_back() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 0, 4096);
+        insert(&mut s, &bounds, 32 * UNIT, 4096, 4096);
+        // (The tests' pieces have their address for an id.)
+        s.give_back(UNIT, 32 * UNIT, &bounds);
+        s.give_back(2 * UNIT, 2 * UNIT, &bounds);
+        assert_eq!((s.pieces.len(), s.resting.len()), (2, 0));
+        s.give_back(UNIT, UNIT, &bounds);
+        assert!(s.at(UNIT).is_none() && s.at(32 * UNIT).is_some());
+        assert_eq!((s.by_object.len(), s.resting.len()), (1, 1));
+        // Its space rests like any released piece's: recorded lists may name it.
+        assert_eq!(s.by_system[&0], [32 * UNIT]);
+        s.give_back(UNIT, UNIT, &bounds);
+        assert_eq!(s.resting.len(), 1);
     }
 
     #[test]
@@ -2135,7 +2561,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if s.pieces.get(&address).is_some_and(|p| size > p.len) {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -2151,10 +2577,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     }
     let g = state();
     let Some(s) = g.as_ref() else { return };
-    let same = match (s.at(header), s.at(vb)) {
-        (Some((a, _)), Some((b, _))) => a == b,
-        _ => false,
-    };
+    let same = s.at(vb).is_some_and(|(&start, p)| header >= start && header - start < p.len.max(UNIT));
     if !same {
         add(HEADER_OUTSIDE, 1);
     }
@@ -2210,7 +2633,9 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const IN_PLACE: usize = 56;
+    pub(super) const IN_PLACE_FAULTED: usize = 57;
+    pub(super) const COUNTS: usize = 58;
 }
 use at::*;
 
@@ -2415,7 +2840,8 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, system copies read in place {:.2} (of them faulted and read through the kernel {}), waits \
+         for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -2442,6 +2868,8 @@ pub(crate) fn report(frames: f64) {
         c[NO_BUFFER],
         c[NO_UPLOAD],
         c[UNREADABLE],
+        per(IN_PLACE) + per(IN_PLACE_FAULTED),
+        c[IN_PLACE_FAULTED],
         per(WAITS),
         per(WAIT_TIMEOUTS),
     );

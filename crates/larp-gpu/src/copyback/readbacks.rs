@@ -309,7 +309,11 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+#[cfg(feature = "diagnostics")]
+const STAGING_JOINED: usize = 41;
+#[cfg(feature = "diagnostics")]
+const STAGING_PADDING: usize = 42;
+const N: usize = 43;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -421,6 +425,16 @@ pub(crate) struct Writes {
 
 impl Writes {
     pub(crate) fn insert(&mut self, from: usize, to: usize) {
+        // Boxed copies normally declare rows in pitch order. Handle a
+        // disjoint next row or an extension of the last row in O(1).
+        if let Some(last) = self.ranges.last_mut() && from >= last.0 {
+            if from <= last.1 {
+                last.1 = last.1.max(to);
+            } else {
+                self.ranges.push((from, to));
+            }
+            return;
+        }
         let first = self.ranges.partition_point(|&(_, end)| end < from);
         let after = self.ranges.partition_point(|&(start, _)| start <= to);
         if first == after {
@@ -440,7 +454,7 @@ pub(crate) struct Back {
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
-    /// Sorted, joined ranges copied, as offsets in the object.
+    /// Exact sorted, joined ranges to land, as offsets in the object.
     ranges: Vec<(usize, usize)>,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
@@ -449,9 +463,37 @@ pub(crate) struct Back {
 }
 
 impl Back {
+    /// One source per live generation, including diagnostic comparisons.
+    /// All intervals in a generation share its buffer dependency.
+    pub(super) fn source(&self) -> &ID3D12Resource {
+        &self.shadow.buffer
+    }
+
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
+}
+
+/// The same live card buffer supplies the final bytes for every list.
+/// Avoid accumulating a second set of rows for a repeated list, or any
+/// partial writes already covered by one contiguous write. Only the
+/// staging work is redundant, never the actual GPU writes.
+fn combine_writes(merged: &mut Vec<(usize, usize)>, incoming: Vec<(usize, usize)>) {
+    if let [(lo, hi)] = merged.as_mut_slice() {
+        let first = incoming[0].0;
+        let last = incoming[incoming.len() - 1].1;
+        if *lo <= first && last <= *hi {
+            return;
+        }
+        if incoming.len() == 1 && first <= *hi && *lo <= last {
+            *lo = first.min(*lo);
+            *hi = last.max(*hi);
+            return;
+        }
+    } else if merged == &incoming {
+        return;
+    }
+    merged.extend(incoming);
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -463,7 +505,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    let mut writes = smallvec::SmallVec::<[(Arc<Readback>, Arc<Shadow>, Vec<_>); 4]>::new();
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
@@ -476,7 +518,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
                 continue;
             }
             match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
+                Some((_, _, merged)) => combine_writes(merged, ranges),
                 None => writes.push((rb, shadow, ranges)),
             }
         }
@@ -526,20 +568,124 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Combine dense rows in the submission's private read-back buffer only.
+/// Both buffers cover the entire object, and the source dependency is
+/// buffer-wide. Charge each gap to the following row, at most one pitch
+/// alignment and 1/8 of that row. For a run of at least three equal rows
+/// at a texture pitch, allow up to 1/4 padding per row, capped at 64 KiB
+/// of extra traffic per span. Never widen the first or last endpoint or
+/// alter Back::ranges (landing, hashes and write tracking).
+fn staging_spans(mut ranges: &[(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    std::iter::from_fn(move || {
+        let (&(from, mut to), rest) = ranges.split_first()?;
+        let width = to - from;
+        let alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize;
+        let mut extra = 0;
+        let pitch = match rest {
+            &[(b, end_b), (c, end_c), ..] if end_b - b == width && end_c - c == width
+                && b - from == c - b && (b - from).is_multiple_of(alignment) => b - from,
+            _ => 0,
+        };
+        ranges = rest;
+        while let Some((&(next, end), rest)) = ranges.split_first() {
+            let gap = next - to;
+            if gap > ((end - next) / 8).min(alignment) {
+                if gap > alignment || gap > width / 4 || end - next != width || end - to != pitch
+                    || extra + gap > 64 * 1024
+                {
+                    break;
+                }
+                extra += gap;
+            }
+            to = end;
+            ranges = rest;
+        }
+        Some((from, to))
+    })
+}
+
+/// The caller established the copy-source dependency alongside the
+/// texture brackets. The private buffer is leased until completion.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Back]) {
-    if copies.is_empty() {
-        return;
-    }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
-            for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+            #[cfg(feature = "diagnostics")]
+            let mut staged = (0, 0);
+            for (from, to) in staging_spans(&c.ranges) {
+                list.CopyBufferRegion(&c.buffer, from as u64, c.source(), from as u64, (to - from) as u64);
+                #[cfg(feature = "diagnostics")]
+                {
+                    staged.0 += 1;
+                    staged.1 += (to - from) as u64;
+                }
             }
+            #[cfg(feature = "diagnostics")]
+            if staged.0 < c.ranges.len() {
+                add(STAGING_JOINED, (c.ranges.len() - staged.0) as u64);
+                add(STAGING_PADDING, staged.1 - c.bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_and_overwritten_rows_preserve_exact_landing_intervals() {
+    let rows = vec![(31, 255), (287, 511), (543, 767)];
+    let mut combined = rows.clone();
+    combine_writes(&mut combined, rows.clone());
+    assert_eq!(combined, rows);
+    combine_writes(&mut combined, vec![(1, 65), (80, 298), (767, 790)]);
+    assert_eq!(joined(combined), [(1, 511), (543, 790)]);
+    let mut whole = vec![(23, 800)];
+    combine_writes(&mut whole, rows);
+    assert_eq!(whole, [(23, 800)]);
+    combine_writes(&mut whole, vec![(0, 1024)]);
+    assert_eq!(whole, [(0, 1024)]);
+}
+
+#[test]
+fn dense_pitched_rows_share_staging_but_keep_destination_offsets_and_slice_gaps() {
+    let rows = [(31, 255), (287, 511), (543, 767), (1055, 1279), (1311, 1535), (1567, 1791)];
+    assert_eq!(staging_spans(&rows).collect::<Vec<_>>(), [(31, 767), (1055, 1791)]);
+    assert!(staging_spans(&rows[..2]).eq(rows[..2].iter().copied()));
+    let narrow = [(31, 159), (287, 415), (543, 671)];
+    assert!(staging_spans(&narrow).eq(narrow));
+    let long: Vec<_> = (0..4096).map(|i| (256 * i, 256 * i + 224)).collect();
+    assert_eq!(staging_spans(&long).count(), 2);
+}
+
+#[test]
+fn staging_groups_pitch_padding_but_lands_only_boxed_rows() {
+    let rows = [(8, 248), (264, 504), (520, 760), (792, 1032)];
+    let mut staged = [0u8; 1040];
+    let mut guest = [1u8; 1040];
+    let spans: Vec<_> = staging_spans(&rows).collect();
+    assert_eq!(spans, [(8, 760), (792, 1032)]);
+    for (from, to) in spans {
+        staged[from..to].fill(2);
+    }
+    for (from, to) in rows {
+        guest[from..to].copy_from_slice(&staged[from..to]);
+    }
+    for (i, byte) in guest.into_iter().enumerate() {
+        assert_eq!(byte, if rows.iter().any(|&(a, b)| (a..b).contains(&i)) { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn sparse_staging_keeps_gaps_and_bounds_extra_traffic() {
+    assert_eq!(staging_spans(&[]).count(), 0);
+    let sparse = [(0, 4), (5, 9), (266, 4362), (usize::MAX - 64, usize::MAX)];
+    assert!(staging_spans(&sparse).eq(sparse));
+    for size in [1, 8, 31, 128, 2048, 4096] {
+        for gap in [1, 4, 16, 255, 256, 257] {
+            let start = 1 + gap;
+            let ranges = [(0, 1), (start, start + size)];
+            let bytes: usize = staging_spans(&ranges).map(|(a, b)| b - a).sum();
+            assert_eq!(bytes, 1 + size + if gap <= 256 && gap * 8 <= size { gap } else { 0 });
         }
     }
 }
@@ -861,6 +1007,10 @@ pub(super) fn report(frames: f64) {
         h.1 += rb.len as u64;
     }
     let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    tracing::debug!(
+        "  readback staging per frame removed {:.2} CopyBufferRegion calls with {:.0} bytes of private padding",
+        per(STAGING_JOINED), per(STAGING_PADDING),
+    );
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \

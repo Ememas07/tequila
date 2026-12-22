@@ -261,9 +261,13 @@ struct Shared {
 struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
-    /// Last reserved slot per stream, for ordering concurrent dispatches.
-    tail: Vec<Option<Arc<Slot>>>,
+    /// Zero-based FIFO sequence of each nonempty stream's last slot.
+    /// At most 500 * 16 slots are live, so wrapping subtraction is unique.
+    tail: Vec<u32>,
     results: VecDeque<Arc<Slot>>,
+    /// Published FIFO prefix observed under the queue lock. A slot cannot
+    /// revert to pending until it has left the queue and been recycled.
+    ready: usize,
     free: Vec<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
@@ -539,8 +543,9 @@ pub extern "system" fn XApuConnect(
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
-            tail: vec![None; streams],
+            tail: vec![0; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+            ready: 0,
             free: Vec::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
@@ -648,7 +653,7 @@ fn enqueue(
     dispatch: impl FnOnce(u32, Job),
 ) -> HRESULT {
     let stream = id.stream as usize;
-    let signal = id.options & SIGNAL != 0;
+    let signal = connection.shared.event != 0 && id.options & SIGNAL != 0;
     let fresh = Slot {
         signal,
         dispatched: OnceLock::new(),
@@ -679,21 +684,36 @@ fn enqueue(
     } else {
         Arc::new(fresh)
     };
+    // The FIFO owns the prior slot. Only a concurrent dispatch needs
+    // another reference to wait outside the lock.
+    let notify = matches!(command, Command::Notify);
+    let mut inline_notify = notify;
+    let mut pending = None;
+    if state.queued[stream] != 0 {
+        let index = state.tail[stream].wrapping_sub(state.dequeued) as usize;
+        let previous = &state.results[index];
+        if previous.dispatched.get().is_none() {
+            pending = Some(Arc::clone(previous));
+        } else {
+            inline_notify = notify && previous.is_done();
+        }
+    }
+    state.tail[stream] = state.commands;
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
-    let previous = state.tail[stream].replace(Arc::clone(&slot));
     state.results.push_back(Arc::clone(&slot));
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
     let commands = state.commands;
     drop(state);
-    // Never bypass an outstanding decode on this stream. The connection
-    // result queue still enforces FIFO across different streams.
-    let inline_notify = matches!(command, Command::Notify) && previous.is_none();
     // A packet cannot overtake its activation (#3858). Wait only for the
     // previous send on this stream, never for the worker to finish decoding.
     // The common single-producer path observes an already published marker.
-    if let Some(previous) = previous {
+    if let Some(previous) = pending {
         previous.dispatched.wait();
+        // A completed tail can still be awaiting dequeue. A notification
+        // needs no worker in that case. Pending tails stay on the same
+        // worker and the connection result queue retains FIFO order.
+        inline_notify = notify && previous.is_done();
     }
     let job = Job {
         shared: Arc::clone(&connection.shared),
@@ -1165,21 +1185,20 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
     let mut state = lock(connection);
-    if !state.results.front().is_some_and(|s| s.is_done()) {
+    if state.ready != 0 {
+        state.ready -= 1;
+    } else if !state.results.front().is_some_and(|s| s.is_done()) {
         return PENDING_RESULTS;
     }
     let slot = state.results.pop_front().expect("checked front");
     if slot.signal {
         connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
     }
-    // SAFETY: is_done acquired this slot's publication under the queue lock.
+    // SAFETY: this dequeue or an earlier count acquired publication under
+    // the same queue lock, which transfers visibility between consumers.
     let result = unsafe { slot.result.get().read() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
-    if state.queued[stream] == 0 {
-        // A dequeued result has already run, including inline fallback.
-        state.tail[stream] = None;
-    }
     state.free.push(slot);
     state.dequeued = state.dequeued.wrapping_add(1);
     // SAFETY: the title passes room for one result.
@@ -1192,12 +1211,15 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let mut state = lock(unsafe { &*handle });
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.iter().take_while(|s| s.is_done()).count() as u32
+    while state.results.get(state.ready).is_some_and(|s| s.is_done()) {
+        state.ready += 1;
+    }
+    state.ready as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1395,9 +1417,11 @@ fn auto_reset_wake_survives_out_of_order_completion_and_rearms_after_a_drain() {
         run(jobs.pop().unwrap());
         assert_eq!(wait(), WAIT_OBJECT_0);
         assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 3);
-        for _ in 0..3 {
+        for remaining in (0..3).rev() {
             let mut out = std::mem::MaybeUninit::uninit();
             assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+            assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), remaining);
+            assert_eq!(lock(connection).ready, remaining as usize);
         }
         assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
         assert_eq!(wait(), WAIT_TIMEOUT);
@@ -1634,6 +1658,40 @@ mod tests {
             processing_length: 0,
             processing: std::ptr::null_mut(),
         }
+    }
+
+    #[test]
+    fn notifications_skip_the_worker_only_after_the_stream_tail_completes() {
+        let (handle, _) = connect(DECODE_OPUS, 0, RESULT_EVENT);
+        // SAFETY: test owns the connection until disconnect below.
+        let connection = unsafe { &*handle };
+        // Keep a live tail across the public command counter's wrap.
+        {
+            let mut state = lock(connection);
+            state.commands = u32::MAX;
+            state.dequeued = state.commands;
+        }
+        let mut pending = Vec::new();
+        for sequence in 0..3 {
+            let cmd = CommandId { sequence, ..id(NOTIFY, 0) };
+            assert_eq!(enqueue(connection, cmd, Command::Notify, |_, job| {
+                assert_eq!(job.inline_notify, sequence != 1);
+                pending.push(job);
+            }), S_OK);
+            if sequence != 0 {
+                for job in pending.drain(..) {
+                    super::run(job);
+                }
+            }
+        }
+        for sequence in 0..3 {
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+            // SAFETY: successful dequeue initialized the result.
+            let actual = unsafe { out.assume_init() }.id.sequence;
+            assert_eq!(actual, sequence);
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     #[test]

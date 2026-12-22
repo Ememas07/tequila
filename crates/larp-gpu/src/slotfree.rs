@@ -17,7 +17,7 @@
 //!
 //! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
 //! on the title's thread) queues the slot, and it is pushed ([`send`], and
-//! at each later free) when [`FRAMES`] frames have begun since and every
+//! at each later free, via the return worker) when [`FRAMES`] frames have begun since and every
 //! submission started by then has finished ([`wait_frames`]: one more than
 //! the swap chain's buffers, at least four). The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
@@ -65,14 +65,21 @@
 //! waiting is taken as a fault of this module's: the oldest are pushed
 //! early, their holds ended first all the same, counted and said once.
 //!
+//! The host slots of a frame reset's frees do not wait as long ([`let_go`]):
+//! they hold the old render-size targets, and the title makes the new ones
+//! within a frame. The slots themselves go back on the clock above.
+//!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
-//! thread.
+//! thread. A dedicated return thread drains finished batches so that
+//! registry callbacks and pool pushes need no time on the submit worker.
+//! Limit enforcement and worker startup failure retain synchronous returns.
 
 use smallvec::SmallVec;
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::time::{Duration, Instant};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment) at the least: the count assumed double
@@ -83,7 +90,7 @@ const FRAMES: u64 = 3;
 /// them: Streamline's count while it owns the swap chain (and XeFG does not),
 /// else `LARP_SWAP_BUFFERS` (2 to 4, 3 when unset or unreadable).
 pub(crate) fn swap_buffers() -> u64 {
-    if !crate::xefg::on() && crate::streamline::active() {
+    if !crate::xefg::on() && crate::streamline::owns_swap_chain() {
         u64::from(crate::streamline::buffers())
     } else {
         static COUNT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -136,8 +143,8 @@ fn stamp_allowed(busy: bool, on_worker: impl FnOnce() -> bool) -> bool {
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
-// A frame's frees share both gates. Detach whole batches under the
-// lock, leaving per-slot work to the caller. Bound growth per batch.
+// A frame's frees share both gates. The consumer detaches whole
+// batches before running any callbacks. Bound growth per batch.
 const BATCH: usize = 2048;
 
 struct Batch {
@@ -166,30 +173,24 @@ impl Queue {
         {
             last.slots.push_back(slot);
         } else {
-            let mut slots = VecDeque::with_capacity(128);
+            let mut slots = VecDeque::with_capacity(1024);
             slots.push_back(slot);
             self.entries.push_back(Batch { slots, frame, stamp: 0 });
         }
         self.len += 1;
     }
 
-    fn drain_ready(
-        &mut self,
-        frame: u64,
-        started: u64,
-        finished: u64,
-        can_stamp: bool,
-        wait: u64,
-    ) -> (Ready, u64, u64) {
-        if can_stamp {
-            while let Some(batch) = self.entries.get_mut(self.stamped) {
-                if frame < batch.frame.saturating_add(wait) {
-                    break;
-                }
-                batch.stamp = started.saturating_add(1);
-                self.stamped += 1;
+    fn stamp(&mut self, frame: u64, started: u64, wait: u64) {
+        while let Some(batch) = self.entries.get_mut(self.stamped) {
+            if frame < batch.frame.saturating_add(wait) {
+                break;
             }
+            batch.stamp = started.saturating_add(1);
+            self.stamped += 1;
         }
+    }
+
+    fn drain(&mut self, frame: u64, finished: u64) -> (Ready, u64, u64) {
         let mut ready = Ready::new();
         let mut early = 0;
         let mut waited_frames = 0;
@@ -216,10 +217,85 @@ impl Queue {
     }
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-/// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
-/// `QUEUE` when idle.
-static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+// Submit and title threads publish to the same FIFO. Only the worker
+// normally touches the receiver and batch cursor. Keep a mutex for the
+// synchronous emergency path so it always takes the oldest slots first.
+enum Event {
+    Free { slot: u64, frame: u64 },
+    Stamp { frame: u64, started: u64, wait: u64 },
+}
+
+struct Returns {
+    tx: mpsc::Sender<Event>,
+    consumer: Mutex<(mpsc::Receiver<Event>, Queue)>,
+    // Includes events not yet batched, excludes detached callbacks.
+    waiting: AtomicUsize,
+    // Zero means no stamped front or an already requested wake.
+    fence: AtomicU64,
+    stamped_frame: AtomicU64,
+}
+
+impl Returns {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            consumer: Mutex::new((rx, Queue::new())),
+            waiting: AtomicUsize::new(0),
+            fence: AtomicU64::new(0),
+            stamped_frame: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn push(&self, slot: u64, frame: u64) -> usize {
+        // Count before publication: even a simultaneous drain can never
+        // refund an uncharged slot. Recheck after send for racing producers.
+        self.waiting.fetch_add(1, AcqRel);
+        self.tx.send(Event::Free { slot, frame }).unwrap();
+        self.waiting.load(Acquire)
+    }
+
+    fn stamp(&self, frame: u64, started: u64, wait: u64) {
+        self.tx.send(Event::Stamp { frame, started, wait }).unwrap();
+        self.stamped_frame.store(frame, Release);
+    }
+
+    fn due(&self, finished: impl FnOnce() -> u64) -> bool {
+        let fence = self.fence.load(Acquire);
+        fence != 0 && finished() >= fence
+            && self.fence.compare_exchange(fence, 0, AcqRel, Acquire).is_ok()
+    }
+
+    fn detach(&self, frame: u64, finished: impl FnOnce() -> u64) -> (Ready, u64, u64) {
+        let mut guard = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        let (rx, queue) = &mut *guard;
+        for event in rx.try_iter() {
+            match event {
+                Event::Free { slot, frame } => queue.push(slot, frame),
+                Event::Stamp { frame, started, wait } => queue.stamp(frame, started, wait),
+            }
+        }
+        // Publish the next fence before testing completion. A producer
+        // observing completion during this drain can schedule another pass.
+        let front = queue.entries.front().map_or(0, |b| b.stamp);
+        self.fence.store(front, Release);
+        let before = queue.len;
+        let out = queue.drain(frame, finished());
+        if before != queue.len {
+            self.waiting.fetch_sub(before - queue.len, AcqRel);
+            self.fence.store(queue.entries.front().map_or(0, |b| b.stamp), Release);
+        }
+        out
+    }
+}
+
+fn returns() -> &'static Returns {
+    static RETURNS: OnceLock<Returns> = OnceLock::new();
+    RETURNS.get_or_init(Returns::new)
+}
+
+// One pending notification suffices even if callbacks are still running.
+static RETURNER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -242,7 +318,7 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// Adapted from lemonteaau's iceboerg00/larp-amd#209 via vodka-rdna
 /// 1d86ea3. A Radeon draw can still read the descriptor and its stride
 /// after the title has cleared the record. Keep a separate index because
-/// registration must precede that clear, before the slot enters QUEUE.
+/// registration must precede that clear, before the slot enters the FIFO.
 // At 32-byte strides the pool normally spans one or two 16 MiB
 // regions. Preserve the low five bits in the key so differently aligned
 // addresses never alias. Readers never wait for region initialization.
@@ -257,7 +333,6 @@ struct Region {
 
 #[derive(Default)]
 struct Holds {
-    count: AtomicUsize,
     first: OnceLock<Box<Region>>,
 }
 
@@ -285,31 +360,49 @@ impl Holds {
 
     fn register(&self, slot: u64) {
         let (word, mask) = self.bit(slot, true).unwrap();
-        if word.fetch_or(mask, Release) & mask == 0 {
-            self.count.fetch_add(1, Release);
-        }
+        word.fetch_or(mask, Release);
     }
 
     fn contains(&self, slot: u64) -> bool {
-        // The queue can still be empty before record clear. This count
-        // also covers detached batches pending return.
-        self.count.load(Acquire) != 0
-            && self.bit(slot, false).is_some_and(|(word, mask)| word.load(Acquire) & mask != 0)
+        // A missing first region is already a fast negative. Read the
+        // bitmap directly: it also covers holds before record clear and
+        // detached batches. No shared counter for all producers to update.
+        self.bit(slot, false).is_some_and(|(word, mask)| word.load(Acquire) & mask != 0)
     }
 
     fn release(&self, ready: impl IntoIterator<Item = u64>) {
-        let mut removed = 0;
+        // Only bits 5..11 select a bit within one bitmap word. Preserve
+        // the low alignment bits and the entire region key when grouping.
+        const BIT_MASK: u64 = 63 << 5;
+        let mut pending: Option<(u64, &AtomicU64, u64)> = None;
         for slot in ready {
+            let key = slot & !BIT_MASK;
+            if let Some((prev, _, bits)) = &mut pending && *prev == key {
+                *bits |= 1 << ((slot & BIT_MASK) >> 5);
+                continue;
+            }
             if let Some((word, mask)) = self.bit(slot, false) {
-                removed += usize::from(word.fetch_and(!mask, Release) & mask != 0);
+                if let Some((_, prev, bits)) = pending {
+                    prev.fetch_and(!bits, Release);
+                }
+                pending = Some((key, word, mask));
             }
         }
-        // No slot can be reused until its push after this call.
-        self.count.fetch_sub(removed, Release);
+        if let Some((_, word, bits)) = pending {
+            word.fetch_and(!bits, Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        std::iter::successors(self.first.get(), |r| r.next.get())
+            .flat_map(|r| r.bits.iter())
+            .map(|word| word.load(Acquire).count_ones() as usize)
+            .sum()
     }
 }
 
-static WAITING: Holds = Holds { count: AtomicUsize::new(0), first: OnceLock::new() };
+static WAITING: Holds = Holds { first: OnceLock::new() };
 
 fn track_holds() -> bool {
     cfg!(feature = "diagnostics") || larp_shader::emit::host_is_amd()
@@ -327,7 +420,41 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
-    PUSH.store(push, Relaxed);
+    if push != 0 {
+        RETURNER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let run = move || {
+                while rx.recv().is_ok() {
+                    drain();
+                }
+            };
+            match std::thread::Builder::new().name("larp-slot-return".into()).spawn(run) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(%error, "slot returns will run synchronously");
+                    None
+                }
+            }
+        });
+    }
+    PUSH.store(push, Release);
+}
+
+fn schedule() {
+    if let Some(Some(worker)) = RETURNER.get()
+        && matches!(worker.try_send(()), Ok(()) | Err(mpsc::TrySendError::Full(())))
+    {
+        return;
+    }
+    drain();
+}
+
+fn drain() {
+    let push = PUSH.load(Acquire);
+    if push != 0 {
+        let (ready, early, waited) = returns().detach(crate::frame::current(), crate::host::finished);
+        finish_send(push, ready, early, waited);
+    }
 }
 
 fn clear_record(slot: u64, holds: Option<&Holds>) {
@@ -349,67 +476,42 @@ fn clear_record(slot: u64, holds: Option<&Holds>) {
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
+/// (module comment). Schedule a return if the fence has advanced.
 pub fn defer(slot: u64) {
     clear_record(slot, track_holds().then_some(&WAITING));
     if cfg!(feature = "diagnostics") {
         FRAME[DEFERRED].fetch_add(1, Relaxed);
     }
-    let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        let was_empty = q.len == 0;
-        q.push(slot, frame);
-        if was_empty {
-            HAS_WAITING.store(true, Release);
-        }
-        if cfg!(feature = "diagnostics") && q.len as u64 > MOST.load(Relaxed) {
-            MOST.store(q.len as u64, Relaxed);
-        }
-        // Frees never stamp. Skip swap-chain and submit state, and only
-        // read the fence for stamped batches or forced returns.
-        if push == 0 || (q.stamped == 0 && q.len <= LIMIT) {
-            return;
-        }
-        let finished = crate::host::finished();
-        if q.len <= LIMIT && q.entries[0].stamp > finished {
-            return;
-        }
-        let out = q.drain_ready(frame, 0, finished, false, 0);
-        if q.len == 0 {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    let queue = returns();
+    let waiting = queue.push(slot, crate::frame::current());
+    if cfg!(feature = "diagnostics") && waiting as u64 > MOST.load(Relaxed) {
+        MOST.fetch_max(waiting as u64, Relaxed);
+    }
+    if waiting > LIMIT {
+        drain();
+    } else if queue.due(crate::host::finished) {
+        schedule();
+    }
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
+/// Only the submit thread can authorize a stamp. Capture the gates here:
+/// by the time the worker processes it several submissions may have run.
+/// Further frees in this frame cannot qualify for this frame's stamp.
 pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
-    if push == 0 || !HAS_WAITING.load(Acquire) {
+    if PUSH.load(Acquire) == 0 {
         return;
     }
-    let wait = wait_frames();
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
-        }
-        let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.drain_ready(frame, started, finished, may_stamp(), wait);
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    let queue = returns();
+    if queue.waiting.load(Acquire) == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if frame != queue.stamped_frame.load(Acquire) && may_stamp() {
+        queue.stamp(frame, crate::host::started(), wait_frames());
+        schedule();
+    } else if queue.due(crate::host::finished) {
+        schedule();
+    }
 }
 
 fn finish_send(push: usize, ready: Ready, early: u64, waited_frames: u64) {
@@ -475,13 +577,85 @@ pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, h
 
 /// The title's frame reset begins (`crate::dlss::resetting`): diagnostics
 /// builds say the next [`SAID`] nulls of [`nulled`] again, those of what the
-/// reset releases.
+/// reset releases. What the views it released showed is let go of
+/// ([`let_go`]) unless `LARP_RESET_LET_GO=0`.
 pub(crate) fn frame_reset() {
     #[cfg(feature = "diagnostics")]
     {
         NULLED_SAID.store(0, Relaxed);
         tracing::debug!("freed view slots: the title's frame reset begins (frame {})", crate::frame::current());
     }
+    if crate::optimization("LARP_RESET_LET_GO") {
+        let_go();
+    }
+}
+
+/// The longest [`let_go`] waits for what was sent last.
+const IDLE_WAIT: Duration = Duration::from_millis(250);
+
+/// The title has waited for all its frames and released its whole pool of
+/// render-size targets just before this, and makes the new ones within the
+/// next frame. The host slots of the freed views would hold the old ones
+/// [`wait_frames`] frames longer, both sets on the card at once: the one
+/// change measured with neural rendering on, at 3840x2160, went 905 MB past
+/// the card's budget, and a target took up to 114 ms to make. No list is left
+/// that could read such a slot, so all of them let go here. Their slots go
+/// back to the title's pool no sooner than before, so no new view meets this.
+/// Should something still run after [`IDLE_WAIT`], all stays as it was.
+fn let_go() {
+    let began = Instant::now();
+    if !idle_within(IDLE_WAIT, || {
+        !crate::submitahead::busy() && crate::host::finished() >= crate::host::started()
+    }) {
+        tracing::info!("frame reset: the card is not done; the old targets go as their view slots return");
+        return;
+    }
+    let waited = began.elapsed();
+    let before = card_mb();
+    let slots = crate::descriptor::let_go_of_ended();
+    if slots != 0 {
+        // The reaper drops what they held, in the order given, so this one
+        // goes once all of it has.
+        crate::renderopt::hand_over(vec![(LetGo { slots, before, waited, began }, 0)]);
+    }
+}
+
+fn card_mb() -> u64 {
+    crate::cardmem::fresh_figures().map_or(0, |f| f.used >> 20)
+}
+
+/// Says, as it is dropped behind the old targets, how much they gave back.
+struct LetGo {
+    slots: u32,
+    before: u64,
+    waited: Duration,
+    began: Instant,
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        let after = card_mb();
+        tracing::info!(
+            slots = self.slots,
+            freed_mb = self.before.saturating_sub(after),
+            card_mb = after,
+            waited_ms = format_args!("{:.1}", self.waited.as_secs_f64() * 1e3),
+            ms = format_args!("{:.1}", self.began.elapsed().as_secs_f64() * 1e3),
+            "frame reset: the old targets are let go of before the new ones are made (LARP_RESET_LET_GO)"
+        );
+    }
+}
+
+/// Whether `idle` holds within `most`, asked every millisecond.
+fn idle_within(most: Duration, mut idle: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    while !idle() {
+        if began.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// The nulls [`nulled`] says at most, from the start and from each frame
@@ -503,7 +677,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len;
+        let waiting = returns().waiting.load(Acquire);
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -547,6 +721,15 @@ mod tests {
     }
 
     impl Queue {
+        fn drain_ready(&mut self, frame: u64, started: u64, finished: u64, can_stamp: bool, wait: u64)
+            -> (Ready, u64, u64)
+        {
+            if can_stamp {
+                self.stamp(frame, started, wait);
+            }
+            self.drain(frame, finished)
+        }
+
         fn take_ready(&mut self, frame: u64, started: u64, finished: u64, can_stamp: bool, wait: u64)
             -> (Vec<u64>, u64, u64)
         {
@@ -559,6 +742,113 @@ mod tests {
     const W: u64 = frames_for(3);
 
     #[test]
+    fn worker_wake_covers_multiple_batches_and_never_stamps_new_frees() {
+        let q = Returns::new();
+        for slot in 1..=3_000 {
+            q.push(slot, 1);
+        }
+        assert!(!q.due(|| unreachable!()));
+        q.stamp(1 + W, 100, W);
+        assert!(q.detach(1 + W, || 100).0.is_empty());
+        assert!(!q.due(|| 100));
+        assert!(q.due(|| 101));
+        q.push(3_001, 1 + W);
+        assert!(!q.due(|| 101), "a wake is already pending");
+        let (ready, early, waited) = q.detach(1 + W, || 101);
+        assert_eq!((early, waited), (0, 3_000 * W));
+        assert!(ready.into_iter().flatten().eq(1..=3_000));
+        assert_eq!(q.waiting.load(Acquire), 1);
+        assert!(q.detach(10, || 200).0.is_empty());
+    }
+
+    #[test]
+    fn pending_worker_does_not_disable_emergency_returns() {
+        let q = Returns::new();
+        for slot in 0..=LIMIT as u64 {
+            q.push(slot, 1);
+        }
+        let (ready, early, _) = q.detach(1, || 0);
+        assert!(ready.into_iter().flatten().eq([0]));
+        assert_eq!(early, 1);
+        assert_eq!(q.waiting.load(Acquire), LIMIT);
+    }
+
+    #[test]
+    fn delayed_worker_obeys_each_stamp_in_fifo_order() {
+        let q = Returns::new();
+        q.push(1, 0);
+        q.push(2, 1);
+        q.stamp(W, 10, W);
+        q.push(3, W);
+        q.stamp(W + 1, 20, W);
+        // The worker slept through two stamp events. Neither the later
+        // frame nor its fence can change which frees the first one saw.
+        assert!(q.detach(20, || 10).0.is_empty());
+        assert!(q.detach(20, || 11).0.into_iter().flatten().eq([1]));
+        assert!(!q.due(|| 20));
+        assert!(q.due(|| 21));
+        assert!(q.detach(20, || 21).0.into_iter().flatten().eq([2]));
+        assert_eq!(q.waiting.load(Acquire), 1);
+        q.stamp(20, 21, W);
+        assert!(q.detach(20, || 21).0.is_empty());
+        assert!(q.detach(20, || 22).0.into_iter().flatten().eq([3]));
+    }
+
+    #[test]
+    fn producers_publish_while_consumer_is_busy_without_losing_or_reordering_frees() {
+        let q = Returns::new();
+        let held = q.consumer.lock().unwrap();
+        std::thread::scope(|scope| {
+            for producer in 0..6 {
+                let q = &q;
+                scope.spawn(move || {
+                    for sequence in 0..1000 {
+                        q.push(producer * 1000 + sequence, 10);
+                    }
+                });
+            }
+        });
+        q.stamp(10 + W, 99, W);
+        drop(held);
+        let (ready, early, waited) = q.detach(10 + W, || 100);
+        let mut next = [0; 6];
+        for slot in ready.into_iter().flatten() {
+            let index = (slot / 1000) as usize;
+            assert_eq!(slot % 1000, next[index]);
+            next[index] += 1;
+        }
+        assert_eq!(next, [1000; 6]);
+        assert_eq!((early, waited), (0, 6000 * W));
+        assert_eq!(q.waiting.load(Acquire), 0);
+    }
+
+    #[test]
+    fn grouped_release_keeps_alignment_and_region_in_word_key() {
+        let holds = Holds::default();
+        let region = 1 << 24;
+        for base in [0, 1, region] {
+            holds.register(base);
+            holds.register(base + 32);
+        }
+        holds.release([0, 33, region]);
+        assert_eq!(holds.count(), 3);
+        assert!(holds.contains(32) && holds.contains(1) && holds.contains(region + 32));
+    }
+
+    #[test]
+    fn grouped_mask_clears_only_registered_bits_across_word_boundaries() {
+        let holds = Holds::default();
+        for i in 0..130 {
+            holds.register(i * 32);
+        }
+        holds.release([0, 32, 32, 63 * 32, 64 * 32, 65 * 32, 129 * 32, 130 * 32, 0]);
+        assert_eq!(holds.count(), 124);
+        for i in 0..130 {
+            assert_eq!(holds.contains(i * 32), ![0, 1, 63, 64, 65, 129].contains(&i));
+        }
+    }
+
+    #[test]
     fn wait_frames_follow_the_swap_chain_buffers() {
         assert_eq!(frames_for(2), 4);
         assert_eq!(frames_for(3), 4, "triple buffering waits four frames");
@@ -568,6 +858,18 @@ mod tests {
         assert_eq!(plain_swap_buffers(Some("9")), 4);
         assert_eq!(plain_swap_buffers(Some("1")), 2);
         assert_eq!(plain_swap_buffers(Some("x")), 3);
+    }
+
+    #[test]
+    fn a_reset_waits_for_the_card_but_not_forever() {
+        assert!(idle_within(Duration::ZERO, || true));
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(10), || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        assert!(!idle_within(Duration::from_millis(3), || false));
     }
 
     #[test]
@@ -737,7 +1039,7 @@ mod tests {
         assert!(ready.iter().flatten().copied().eq(slots(2)));
         holds.release(ready.into_iter().flatten());
         holds.release(slots(1));
-        assert_eq!(holds.count.load(Acquire), 0);
+        assert_eq!(holds.count(), 0);
     }
 
     #[test]
@@ -756,7 +1058,7 @@ mod tests {
             holds.release([slot]);
             assert!(slots[..=i].iter().all(|&s| !holds.contains(s)));
         }
-        assert_eq!(holds.count.load(Acquire), 0);
+        assert_eq!(holds.count(), 0);
     }
 
     fn ref_take_ready(
@@ -894,7 +1196,7 @@ mod tests {
     fn benchmark_slotfree_batch() {
         use std::time::Instant;
 
-        let queue = Mutex::new(Queue::new());
+        let queue = Returns::new();
         let holds = Holds::default();
         let mut samples = Vec::new();
         for frame in 1..=205 {
@@ -902,10 +1204,11 @@ mod tests {
             for i in 0..1_500 {
                 let slot = ((frame % 8) * 1_500 + i) * 32;
                 holds.register(slot);
-                queue.lock().unwrap().push(slot, frame);
+                queue.push(slot, frame);
                 std::hint::black_box(holds.contains(slot));
             }
-            let ready = queue.lock().unwrap().drain_ready(frame, frame, frame, true, W).0;
+            queue.stamp(frame, frame, W);
+            let ready = queue.detach(frame, || frame).0;
             holds.release(ready.into_iter().flatten());
             if frame > 5 {
                 samples.push(start.elapsed());

@@ -24,7 +24,7 @@
 pub(crate) mod rules;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use rules::{Load, Tier};
@@ -127,7 +127,6 @@ pub(crate) fn step(state: &mut State, load: Option<Load>, sources: &mut impl Sou
 }
 
 static TIER: AtomicU8 = AtomicU8::new(Tier::Calm as u8);
-static STATE: Mutex<State> = Mutex::new(State::new());
 static AT_ONCE: AtomicBool = AtomicBool::new(false);
 static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 /// `[ticks, wakes, releases, bytes released]`.
@@ -145,6 +144,7 @@ pub(crate) fn start() {
         // SAFETY: setting our own background worker thread's priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let tiered = on();
+        let mut state = State::new();
         let mut said = Said::default();
         let mut next = Instant::now() + Duration::from_millis(rules::TICK_MS);
         loop {
@@ -152,7 +152,7 @@ pub(crate) fn start() {
             let fresh = AT_ONCE.swap(false, Ordering::AcqRel);
             let periodic = periodic_due(&mut next, Instant::now());
             if fresh || periodic {
-                live_tick(fresh, periodic, tiered, &mut said);
+                live_tick(fresh, periodic, tiered, &mut state, &mut said);
             }
         }
     });
@@ -179,7 +179,9 @@ fn since_start_ms() -> u64 {
 }
 
 /// The live sources.
-struct Live;
+struct Live {
+    current: Option<super::Figures>,
+}
 
 impl Sources for Live {
     fn now_ms(&self) -> u64 {
@@ -201,8 +203,17 @@ impl Sources for Live {
     }
 
     fn sweep(&mut self) {
-        crate::ownedslab::sweep();
+        crate::ownedslab::sweep(self.current);
     }
+}
+
+/// Bypass periodic cooldown on a real allocation refusal. Leave the
+/// worker's tier, deadline and cold-mip cadence untouched. Over includes
+/// the RT spares and the last empty small-buffer heap.
+pub(super) fn trim_urgent(current: Option<super::Figures>) -> u64 {
+    let mut live = Live { current };
+    live.sweep();
+    live.release_empty_heaps(Tier::Over)
 }
 
 #[derive(Default)]
@@ -211,13 +222,18 @@ struct Said {
     releases: u64,
 }
 
-/// The last figures the layer looked at (no new DXGI query, no reset of the
-/// frame's placement accounting), or fresh ones when `fresh`.
-fn figures_readonly(fresh: bool) -> Option<super::Figures> {
-    if fresh {
-        return super::fresh_figures();
+/// Read the last sample without resetting frame placement accounting.
+/// If placement owns LOOK, query independently so a periodic cold pass
+/// still gets figures even during a refusal burst.
+fn figures_readonly(fresh: bool) -> (Option<super::Figures>, Live) {
+    if !fresh && let Ok(look) = super::LOOK.try_lock() {
+        let current = look.figures.filter(|_| {
+            super::sample_current(look.frame, look.at, crate::frame::current(), Instant::now())
+        });
+        return (look.figures, Live { current });
     }
-    super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures
+    let current = super::fresh_figures();
+    (current, Live { current })
 }
 
 // An explicit wake requests a fresh sample. Repeated commit refusals must
@@ -231,20 +247,17 @@ fn periodic_due(next: &mut Instant, now: Instant) -> bool {
 }
 
 fn cold_mips_due(f: super::Figures, tier: Tier, dedicated: impl FnOnce() -> u64) -> bool {
-    // A 16 GiB adapter can lose several GiB of DXGI budget under load.
-    // Don't switch off cold relief precisely when that crosses 12 GiB.
-    // Preserve smaller cards, unknown budgets and explicit lower caps.
+    // A 12 or 16 GiB adapter can lose DXGI budget under load. Don't switch
+    // off cold relief precisely when that crosses 10 GiB. Preserve smaller
+    // cards, unknown budgets and explicit lower caps.
     f.trim_cold()
-        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > super::cold_trim_floor())
+        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > 10 << 30)
 }
 
-fn live_tick(at_once: bool, periodic: bool, tiered: bool, said: &mut Said) {
-    let figures = figures_readonly(at_once);
+fn live_tick(at_once: bool, periodic: bool, tiered: bool, state: &mut State, said: &mut Said) {
+    let (figures, mut live) = figures_readonly(at_once);
     let load = figures.map(|f| Load { used: f.used, budget: f.budget });
-    let tick = {
-        let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        step(&mut state, load, &mut Live, tiered)
-    };
+    let tick = step(state, load, &mut live, tiered);
     let tier = tick.tier.unwrap_or(Tier::Calm);
     // Commit refusals can wake this thread repeatedly within one frame.
     // Only the regular worker tick does preventive cache maintenance.
@@ -252,6 +265,9 @@ fn live_tick(at_once: bool, periodic: bool, tiered: bool, said: &mut Said) {
         && let Some(f) = figures.filter(|&f| cold_mips_due(f, tier, super::dedicated_bytes))
     {
         crate::mips::trim_cold(f);
+    }
+    if periodic {
+        crate::coldtargets::tick(figures);
     }
     TIER.store(tier as u8, Ordering::Relaxed);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -338,18 +354,23 @@ mod tests {
 
     #[test]
     fn critical_dxgi_cut_on_a_large_card_keeps_cold_relief() {
-        let f = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 10 * GIB };
+        let f = super::super::Figures { budget: 9 * GIB, system: 9 * GIB, used: 8 * GIB + (512 << 20) };
         let tier = rules::tier(&Load { used: f.used, budget: f.budget }, Tier::Calm);
         assert_eq!(tier, Tier::Critical);
+        assert!(cold_mips_due(f, tier, || 12 * GIB));
         assert!(cold_mips_due(f, tier, || 16 * GIB));
-        for dedicated in [0, 8 * GIB, 12 * GIB] {
+        for dedicated in [0, 8 * GIB, 10 * GIB] {
             assert!(!cold_mips_due(f, tier, || dedicated));
         }
         assert!(!cold_mips_due(f, Tier::Warm, || 16 * GIB));
         assert!(!cold_mips_due(super::super::Figures { system: 15 * GIB, ..f }, tier, || 16 * GIB));
         assert!(!cold_mips_due(super::super::Figures { budget: 0, system: 0, ..f }, tier, || 16 * GIB));
-        let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
+        let mid = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 9 * GIB };
+        assert!(cold_mips_due(mid, Tier::Warm, || panic!("12 GB card above 80% is already eligible")));
+        // A 16 GB card past four fifths and what its textures' heaps may hold free.
+        let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 13 * GIB };
         assert!(cold_mips_due(large, Tier::Warm, || panic!("already eligible")));
+        assert!(!cold_mips_due(super::super::Figures { used: 12 * GIB, ..large }, Tier::Warm, || 16 * GIB));
     }
 
     #[test]

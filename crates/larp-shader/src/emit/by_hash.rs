@@ -1663,11 +1663,25 @@ mod wave32_patch_tests {
             (25920, 0x0ec8_5304_869e_2e06),
             (85120, 0xdf3a_5dc8_4c08_1844),
             (71424, 0xd4ad_cd05_ee09_9342),
+            (35712, 0xb6e6_48d7_6401_6f9a),
+            (8256, 0xe24e_9a0b_e755_8999),
+            (9344, 0x800a_232e_1ee0_e0e0),
+            (3200, 0x341c_6a6c_dba8_3002),
+            (3392, 0xb4d3_3e4d_b74a_1092),
+            (5120, 0x2394_a868_4b6d_c08e),
+            (3200, 0x097f_e919_6880_ab95),
+            (6528, 0x2cbf_f27c_9df3_bed6),
+            (3776, 0x1a8b_3395_2a60_4777),
+            (5312, 0x6c2e_8c1e_6b79_6062),
+            (6400, 0x07ac_afcb_4c3f_5d18),
+            (6528, 0xe2e9_6157_7632_74c1),
+            (4416, 0xe857_bbed_be05_ccb1),
         ] {
             let mut end = 0;
             let mut rules: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == (len, fnv)).collect();
             assert!(!rules.is_empty());
             rules.sort_by_key(|r| r.from);
+            let wave64 = (len, fnv) != (35712, 0xb6e6_48d7_6401_6f9a);
             for r in rules {
                 assert!(!r.every_host);
                 assert_eq!((r.from % 4, r.to % 4), (0, 0));
@@ -1676,9 +1690,110 @@ mod wave32_patch_tests {
                 let bytes: Vec<_> = r.words.iter().copied().chain([0xbf81_0000])
                     .flat_map(u32::to_le_bytes).collect();
                 let decoded = crate::gfx10::decode(&bytes).unwrap();
-                assert_eq!(decoded.last().unwrap().text(true), "s_endpgm");
+                assert_eq!(decoded.last().unwrap().text(wave64), "s_endpgm");
                 end = r.to;
             }
+        }
+    }
+
+    #[test]
+    fn dtvc_cascade_channel_w32_matches_original_and_preserves_vcc() {
+        let rule = CODE
+            .iter()
+            .find(|r| (r.len, r.fnv, r.from) == (35712, 0xb6e6_48d7_6401_6f9a, 0x7ec))
+            .expect("5cf00dc3 cascade_channel_w32 patch");
+        let bytes: Vec<_> = rule.words.iter().copied().chain([0xbf81_0000])
+            .flat_map(u32::to_le_bytes).collect();
+        let text: Vec<_> = crate::gfx10::decode(&bytes).unwrap()
+            .into_iter().map(|i| i.text(false)).collect();
+        assert!(text.iter().all(|t| !t.contains("vcc")), "must not clobber live vcc_lo: {text:?}");
+        assert!(text.iter().any(|t| t == "v_cmp_lt_f32 s0, 0, v26"), "{text:?}");
+        assert!(text.iter().any(|t| t == "v_cndmask_b32 v24, 0, v24, s0"), "{text:?}");
+        assert!(text.iter().any(|t| t == "v_cmp_ne_u32 s0, 0, v38"), "{text:?}");
+        assert!(text.iter().any(|t| t == "v_cndmask_b32 v38, 0, v26, s0"), "{text:?}");
+        assert!(text.iter().any(|t| t == "s_mov_b32 s0, exec_lo"), "{text:?}");
+        assert!(text.iter().any(|t| t == "v_cmpx_eq_u32 exec_lo, 27, v35"), "{text:?}");
+        assert!(text.iter().any(|t| t == "s_mov_b32 exec_lo, s0"), "{text:?}");
+
+        // Exhaustive semantic check over all 32 5-bit material IDs and edge floats.
+        const FLAGS: [u32; 32] = [
+            0, 1, 4, 2, 64, 16, 128, 8,
+            0x1000, 0x200, 0x4000, 0x8000, 0x18000, 5, 0x8001, 0x18001,
+            3, 0x1001, 12, 44, 10, 0x422, 0x622, 0x240,
+            0x8040, 0x8200, 0x21000, 0x21010, 0x40000, 0x2020, 0, 0,
+        ];
+        const SET_IF_POS: u32 = 0x101c_189c;
+        const ALWAYS_CP: u32 = 0x001c_0020;
+        let orig = |id: u32, x_pos: bool| -> Option<(u32, u8)> {
+            let f = FLAGS[id as usize];
+            if (f & 0x2480) != 0 {
+                return None;
+            }
+            if (f & 5) == 5 || (f & 0x8001) == 0x8001 || (f & 3) == 3 || (f & 0x1001) == 0x1001 {
+                Some((f, 0))
+            } else if (f & 12) == 12 || (f & 10) == 10 {
+                Some((f | if x_pos { 16 } else { 0 }, 1))
+            } else if (f & 0x8040) == 0x8040 {
+                Some((f, 0))
+            } else if (f & 0x1000) == 0 {
+                if (f & 16) == 0 {
+                    if (f & 0x4200) == 0 && (f & 1) == 0 && f != 0 && x_pos {
+                        Some((f | 16, 1))
+                    } else {
+                        Some((f, 0))
+                    }
+                } else {
+                    Some((f, if id == 27 { 2 } else { 1 }))
+                }
+            } else if (f & 0x20010) == 0x20010 {
+                Some((f, 2))
+            } else {
+                Some((f, 0))
+            }
+        };
+        for id in 0..32u32 {
+            for x in [-1.0f32, -0.0, 0.0, f32::NAN, 0.5] {
+                let x_pos = 0.0 < x;
+                let Some(want) = orig(id, x_pos) else { continue };
+                let tmp = if x_pos { (SET_IF_POS >> id) & 1 } else { 0 };
+                let out_f = FLAGS[id as usize] | (tmp << 4);
+                let ch = if id == 27 { 2 } else if (((ALWAYS_CP >> id) & 1) | tmp) != 0 { 1 } else { 0 };
+                assert_eq!((out_f, ch), want, "id={id} x={x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dtvc_mesh_counts_128_decodes_both_null_masks() {
+        for (len, fnv, from, null_pair, verts, prims) in [
+            (8256, 0xe24e_9a0b_e755_8999, 0x1e28, "s[2:3]", "s72", "s74"),
+            (9344, 0x800a_232e_1ee0_e0e0, 0x2278, "s[2:3]", "s72", "s74"),
+            (3200, 0x341c_6a6c_dba8_3002, 0x0a34, "s[2:3]", "s76", "s78"),
+            (3392, 0xb4d3_3e4d_b74a_1092, 0x0b24, "s[14:15]", "s82", "s84"),
+            (5120, 0x2394_a868_4b6d_c08e, 0x11dc, "s[2:3]", "s72", "s74"),
+            (3200, 0x097f_e919_6880_ab95, 0x0a80, "s[2:3]", "s44", "s46"),
+            (6528, 0x2cbf_f27c_9df3_bed6, 0x1738, "s[2:3]", "s78", "s80"),
+            (3776, 0x1a8b_3395_2a60_4777, 0x0c68, "s[14:15]", "s82", "s84"),
+            (5312, 0x6c2e_8c1e_6b79_6062, 0x12a4, "s[2:3]", "s72", "s74"),
+            (6400, 0x07ac_afcb_4c3f_5d18, 0x16f0, "s[2:3]", "s72", "s74"),
+            (6528, 0xe2e9_6157_7632_74c1, 0x1738, "s[2:3]", "s78", "s80"),
+        ] {
+            let rule = CODE.iter().find(|r| (r.len, r.fnv, r.from) == (len, fnv, from)).unwrap();
+            let bytes: Vec<_> = rule.words.iter().copied().chain([0xbf81_0000])
+                .flat_map(u32::to_le_bytes).collect();
+            let text: Vec<_> = crate::gfx10::decode(&bytes).unwrap()
+                .into_iter().map(|i| i.text(true)).collect();
+            assert_eq!(
+                &text[..5],
+                &[
+                    "s_mov_b64 s[0:1], exec".to_string(),
+                    format!("s_mov_b64 {null_pair}, 0"),
+                    "s_mov_b64 s[4:5], -1".to_string(),
+                    format!("s_mov_b32 s6, {verts}"),
+                    format!("s_mov_b32 s7, {prims}"),
+                ],
+                "len={len} fnv={fnv:016x}"
+            );
         }
     }
 

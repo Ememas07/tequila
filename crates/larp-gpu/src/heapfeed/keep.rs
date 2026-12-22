@@ -154,7 +154,9 @@ pub(super) fn cut_from(staging: &mut Staging, len: u64, made: &mut Option<Made>)
 impl Want {
     pub(super) fn make(self) -> Option<Made> {
         let len = match self {
-            Self::Staging(want) => return want.make().map(Made::Staging),
+            // The title announces a range once: without memory for a whole
+            // arena, make just this piece, as for a close.
+            Self::Staging(want) => return want.make_for_close().map(Made::Staging),
             Self::Dedicated(len) => len,
         };
         let hit = POOL

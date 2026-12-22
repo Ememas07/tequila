@@ -9,7 +9,9 @@
 //! there before the swap chain is made, which is then made through
 //! Streamline's factory and is Streamline's proxy (Present, GetBuffer,
 //! ResizeBuffers and GetCurrentBackBufferIndex go through it), with frame
-//! generation on or off. The integration is Streamline's "manual hooking":
+//! generation on or off; with `LARP_SL_ON_DEMAND=1` only from the first
+//! present frame generation is asked for on ([`takes_swap_chain`]). The
+//! integration is Streamline's "manual hooking":
 //! the device and queues stay the system's; only the factory, and through
 //! it the swap chain, are Streamline's. Where it is not set up (no files,
 //! another card, an old driver) the swap chain is the system's, Reflex is
@@ -38,7 +40,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -77,13 +79,37 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeUIAlpha: how much the
+/// interface covers each pixel of the picture shown, in one channel.
+const BUFFER_UI_ALPHA: u32 = 69;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
 const ONLY_VALID_NOW: u32 = 0;
 
+/// `ResourceLifecycle::eValidUntilPresent`: Streamline keeps a reference to
+/// the resource and reads it itself at the present, in the state tagged.
+const VALID_UNTIL_PRESENT: u32 = 1;
+
+/// How long a tagged resource keeps its contents ([`Tag::lasts`]).
+const fn lifecycle(lasts: bool) -> u32 {
+    if lasts { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW }
+}
+
+/// `DLSSGFlags::eShowOnlyInterpolatedFrame`.
+const SHOW_ONLY_GENERATED: u32 = 1 << 0;
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+
+/// `LARP_FG_ONLY_GENERATED=1` (a test aid, off unless asked for): while
+/// DLSS-G runs the title's own frames are not shown, only those it
+/// generates, so every picture taken of the screen is one of these.
+/// (`crate::capture` has none: behind a frame it reads back nothing is
+/// generated.)
+pub(crate) fn only_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_ONLY_GENERATED"))
+}
 
 const INVALID_FLOAT: f32 = f32::MAX;
 
@@ -338,6 +364,58 @@ pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
 }
 
+/// `LARP_SL_ON_DEMAND=1` (off by default): the swap chain is the system's
+/// own until DLSS frame generation is asked for. One made through Streamline
+/// is a proxy, and with frame generation off too each picture goes to a
+/// texture of the proxy's first and from there, on a queue of Streamline's
+/// that ours is held in step with, to the screen's buffer (section 18 of the
+/// DLSS-G guide, which has the swap chain made again at each change for
+/// that). The low latency mode and its markers do not go through it.
+fn on_demand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SL_ON_DEMAND").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The swap chain in use, or being made, is the system's own although
+/// Streamline is set up ([`on_demand`]). Written under the presenter's lock.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+const fn plain(on_demand: bool, set_up: bool, wanted: bool) -> bool {
+    on_demand && set_up && !wanted
+}
+
+/// Whether the swap chain is Streamline's proxy.
+pub(crate) fn owns_swap_chain() -> bool {
+    active() && !PLAIN.load(Relaxed)
+}
+
+/// A swap chain is about to be made: whether through Streamline. One that
+/// is stays so for the run.
+pub(crate) fn takes_swap_chain() -> bool {
+    let plain = plain(on_demand(), active(), crate::dlssfg::dlss_wanted());
+    PLAIN.store(plain, Relaxed);
+    if on_demand() {
+        tracing::info!(proxy = !plain, "Streamline: the swap chain is its proxy only for DLSS frame generation (LARP_SL_ON_DEMAND)");
+    }
+    !plain
+}
+
+/// Whether DLSS frame generation is asked for and the swap chain is the
+/// system's own: it has to be made again, through Streamline.
+pub(crate) fn wants_swap_chain() -> bool {
+    PLAIN.load(Relaxed) && crate::dlssfg::dlss_wanted()
+}
+
+/// The swap chain could not be made. Through Streamline the one before may
+/// still be on its way out: the next presents try again, and after thirty
+/// the picture goes before the generated ones.
+pub(crate) fn swap_chain_refused() {
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    if on_demand() && owns_swap_chain() && REFUSED.fetch_add(1, Relaxed) == 30 {
+        crate::dlssfg::no_swap_chain();
+    }
+}
+
 /// Swap-chain buffer count when Streamline owns the swap chain.
 /// Defaults to 2 (proven to engage RTX 50 flip metering); `LARP_SL_BUFFERS`
 /// overrides within `2..=8` for diagnostics.
@@ -372,6 +450,7 @@ pub(crate) fn init(device: &ID3D12Device) {
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
+        Ok(_) if on_demand() => tracing::info!("Streamline: on; DLSS frame generation and Reflex go through it"),
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
@@ -1078,6 +1157,10 @@ pub(crate) struct Tag<'a> {
     pub texture: &'a ID3D12Resource,
     pub state: u32,
     pub extent: Extent,
+    /// It keeps its contents and `state` until the frames made from it at
+    /// the present are done: Streamline reads it there instead of copying
+    /// it now.
+    pub lasts: bool,
 }
 
 /// Whether a texture `width` x `height` holds a non-empty `extent`: a tag
@@ -1099,12 +1182,22 @@ impl Tag<'_> {
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there. Depth or motion vectors that cannot be tagged are not
+/// copies each there, but for those that last ([`Tag::lasts`]). Depth or
+/// motion vectors that cannot be tagged are not
 /// given at all (false: the caller has DLSS-G off for the present, so
 /// Streamline never looks for a `kBufferTypeDepth` or
 /// `kBufferTypeMotionVectors` the frame lacks); an optional input that
-/// cannot be is left out.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+/// cannot be is left out. `cover`: how much the interface covers of the
+/// HUD-less picture; with both, DLSS-G moves the two apart ([`APART`]).
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    cover: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     if !depth.fits() || !vectors.fits() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1118,6 +1211,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         return false;
     }
     let hudless = hudless.filter(Tag::fits);
+    let cover = cover.filter(|cover| hudless.is_some() && cover.fits());
     let distortion = distortion.filter(Tag::fits);
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1143,12 +1237,13 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         }
     };
     let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        Some((resource(&depth), BUFFER_DEPTH, depth.extent, depth.lasts)),
+        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent, vectors.lasts)),
+        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent, h.lasts)),
+        cover.as_ref().map(|c| (resource(c), BUFFER_UI_ALPHA, c.extent, c.lasts)),
+        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent, d.lasts)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1156,12 +1251,12 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         extent: Extent::default(),
     });
     let mut count = 0usize;
-    for (r, kind, extent) in inputs.iter_mut().flatten() {
+    for (r, kind, extent, lasts) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
+            lifecycle: lifecycle(*lasts),
             extent: *extent,
         };
         count += 1;
@@ -1171,12 +1266,32 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
+    if result == 0 && cover.is_some() {
+        APART.store(true, Relaxed);
+    }
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
+/// Whether DLSS-G is asked to move the interface apart from the scene
+/// (`enableUserInterfaceRecomposition`): from the first frame that had a
+/// HUD-less picture and the interface's cover until there is no cover any
+/// more ([`no_cover`]). Not frame by frame: a change makes the feature anew.
+static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The interface's cover is given with no frame from here on, until
+/// [`tag`] has one again.
+pub(crate) fn no_cover() {
+    APART.store(false, Relaxed);
+}
+
+/// The DLSS-G options last given ([`options_key`]): 0 for none yet.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// 1 + mode * 8 + frames generated, and 16 more with the interface apart.
+const fn options_key(on: bool, count: u32, apart: bool) -> u32 {
+    1 + (apart as u32) * 16 + (on as u32) * 8 + count
+}
+
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
@@ -1203,7 +1318,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
+    let apart = APART.load(Relaxed);
+    let key = options_key(on, effective, apart);
     if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
@@ -1214,7 +1330,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: RETAIN_RESOURCES_WHEN_OFF,
+            flags: RETAIN_RESOURCES_WHEN_OFF | if only_generated() { SHOW_ONLY_GENERATED } else { 0 },
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
@@ -1230,7 +1346,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -1244,8 +1360,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(options_key(on, try_count, apart), Relaxed);
+            tracing::debug!(on, count = try_count, apart, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1504,6 +1620,13 @@ mod tests {
     }
 
     #[test]
+    fn only_a_tag_that_lasts_is_read_at_the_present() {
+        use super::lifecycle;
+        // sl_core_types.h: eOnlyValidNow 0, eValidUntilPresent 1.
+        assert_eq!([lifecycle(false), lifecycle(true)], [0, 1]);
+    }
+
+    #[test]
     fn tags_need_a_non_empty_extent_inside_their_texture() {
         use super::{Extent, extent_fits};
         let at = |left, top, width, height| Extent { top, left, width, height };
@@ -1514,6 +1637,28 @@ mod tests {
         assert!(!extent_fits(1707, 960, at(0, 0, 0, 960)), "empty width");
         assert!(!extent_fits(1707, 960, at(0, 0, 1707, 0)), "empty height");
         assert!(!extent_fits(u64::from(u32::MAX), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)), "no overflow");
+    }
+
+    #[test]
+    fn options_are_given_again_for_a_change_of_any_of_them() {
+        let mut keys = std::collections::HashSet::from([0]);
+        for on in [false, true] {
+            for count in 1..=5 {
+                for apart in [false, true] {
+                    assert!(keys.insert(super::options_key(on, count, apart)), "{on} {count} {apart}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_swap_chain_is_the_systems_own_until_frame_generation_is_asked_for() {
+        assert!(super::plain(true, true, false));
+        assert!(!super::plain(true, true, true));
+        for wanted in [false, true] {
+            assert!(!super::plain(false, true, wanted), "without the switch always the proxy");
+            assert!(!super::plain(true, false, wanted), "no Streamline to leave out");
+        }
     }
 
     #[test]

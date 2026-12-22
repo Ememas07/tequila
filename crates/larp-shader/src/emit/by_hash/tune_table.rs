@@ -480,12 +480,20 @@ const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
 fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
     use super::OptProfile;
     match hash {
-        // Tiled lighting: 5017/151 -> 5009/149 (loop 2401 -> 2400) and 4308/149 -> 4301/147 (loop 2410 -> 2409).
-        0x1cd9_bc63_4417_a981 | 0x48e7_4d16_cbfa_45e3 => Some((
+        // Tiled lighting: 5017/151 -> 5009/149 (loop 2401 -> 2400).
+        0x1cd9_bc63_4417_a981 => Some((
             OptProfile::BalancedSinkRemat,
             ShaderTuneVec {
                 licm_mode: Some(LicmMode::PureOnly),
                 d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // 48e74d16 (1.076 ms DTVC): 4263/154 -> 4260/153 (loop 2399 -> 2398, peak_all 194 -> 193, same 79/152/48 reads).
+        0x48e7_4d16_cbfa_45e3 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
                 ..ShaderTuneVec::EMPTY
             },
         )),
@@ -635,6 +643,129 @@ fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
         0x5630_e9f8_8a7b_f24d => Some((
             OptProfile::BalancedSinkRemat,
             ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..TUNE_NO_PRESSURE_HOIST },
+        )),
+        // Downtown Vice City unreplaced programs (NVIDIA Wave32 + native f16, dxil.dll validated).
+        // Vehicle livery pixels: block-local CSE lets 27 scalar i32 loads coalesce into 6x Load4 + 1x Load3.
+        // 2af15279 (1.250 ms): 8453/136 -> 8462/133 (peak_all 145 -> 142, raw 256 -> 236, reads 303 -> 283, -8 hnd/ann, -384 B).
+        0x2af1_5279_e972_b948 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // 3b8e20bf (up to 1.250 ms Drive): 8551/145 -> 8611/133 (peak_all 154 -> 142, raw 261 -> 245, reads 311 -> 295).
+        0x3b8e_20bf_bc47_af72 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // b3d05023 (0.323 ms): 8415/131 -> 8419/128 (peak_all 140 -> 137, raw 258 -> 239, reads 302 -> 283, -8 hnd/ann, -472 B).
+        // 19acd330 (0.516 ms P1): 7930/138 -> 7941/136 (peak_all 147 -> 144, raw 236 -> 216, reads 275 -> 255, -6 hnd/ann, -336 B).
+        0xb3d0_5023_ed08_e15e | 0x19ac_d330_dacc_8f32 => Some((
+            OptProfile::AggressiveSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::HandlesOnly),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Paired meshes for 3b8e20bf (0.837 ms / 0.412 ms), 19acd330, 345dcf88, 2af15279, b3d05023, and d4f7cbbb
+        // (combined with `code.rs` mesh_counts_128 + mesh_bounds):
+        // 674e860f: 2967/155 -> 2891/153 (-2.56%), raw loads 125 -> 122, all reads 149 -> 146.
+        // dbbc6ccc: 3409/155 -> 3333/153 (-2.23%), raw loads 148 -> 145, all reads 172 -> 169.
+        // 0a2ea81c: 1968/95 -> 1885/90 (-4.22%), raw loads 111 -> 106, all reads 116 -> 111.
+        // fd08d25a (0.771 ms): 2021/82 -> 1951/82 (-3.46%), raw loads 109 -> 106, all reads 114 -> 111.
+        // b6837618: 2373/117 -> 2317/114 (-2.36%, peak_all 150 -> 148), raw loads 108 -> 107, all reads 113 -> 112.
+        0x674e_860f_9713_b8ce
+        | 0xdbbc_6ccc_5696_3935
+        | 0x0a2e_a81c_a59d_6510
+        | 0xfd08_d25a_8c75_5b78
+        | 0xb683_7618_1e9c_8b2f => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // 18bbb989 mesh (0.479 ms, combined with `code.rs`): 2476/105 -> 2406/104 (-2.83%, peak_all 126 -> 129), raw 132 -> 129, all reads 137 -> 134.
+        0x18bb_b989_c875_c8fb => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // 99daf52a mesh (combined with `code.rs`): 2384/130 -> 2327/129 (-2.39%), raw 108 -> 107, all reads 113 -> 112.
+        0x99da_f52a_34e3_b6a4 => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // da22b2ad mesh (combined with `code.rs`): 1113/64 -> 1113/63 (peak_all 105), same reads (46/51).
+        // ba8d52f4 mesh (pair b3756505, `code.rs`): 1002/45 -> 1002/43 (peak_all 65 -> 60), same reads (48/56).
+        0xda22_b2ad_fd4f_76d3 | 0xba8d_52f4_ea1a_1bac => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // 3c067b19 mesh (pair 3ec62eca, `code.rs`): 1159/56 -> 1158/55 (peak_all 112 -> 111), same reads (51/58).
+        0x3c06_7b19_9b10_fea2 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::CbvOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // bad29c92 mesh (pair 26319e68, `code.rs` checked mesh_counts + mesh_bounds): 1390/67 -> 1386/64 (peak_all 130 -> 125), same reads (48/55).
+        0xbad2_9c92_addf_a881 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..TUNE_MESH_BYTE_EARLY },
+        )),
+        // Compute (0.560 ms, max 2.313 ms): 4233/193 -> 4151/189, loop 3246 -> 3172, reads 281 -> 259 (loop 211 -> 189).
+        0xdf3a_ef23_e6df_0b24 => Some((OptProfile::NoHoistRemat, ShaderTuneVec::EMPTY)),
+        // Compute (0.300 ms): 4901/184 -> 4772/180 (-2.63%), loop 3880 -> 3757, peak_all 249 -> 241, raw 73 -> 70, reads 325 -> 297 (loop 256 -> 228).
+        0x90f6_6a7c_e8cd_6085 => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // Compute (0.513 ms): 9049/168 -> 8918/165, loop 8705 -> 8555, raw 158 -> 146, reads 301 -> 287 (loop 277 -> 263); load_vec_span 32: 8909 -> 8908.
+        0xb461_7349_31c9_23ed => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { load_vec_span: Some(32), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.366 ms): 7270/99 -> 7247/99, loop 226, peak_all 146, same reads (168/377/15).
+        0xd4f7_cbbb_f181_e452 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.467 ms P1): 4961/174 -> 4951/172, loop 2812 -> 2802, peak_all 216, same reads (86/162/49).
+        0xd36c_1d9b_2c71_eb0e => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (0.246 ms): 1876/66 -> 1837/61 (-2.08%, peak_all 97 -> 87), raw 48 -> 46, reads 112 -> 110.
+        0x2631_9e68_357c_ef57 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(32),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Pixel (0.262 ms): 6386/158 -> 6216/158, loop 3238 -> 3184, raw 112 -> 99, reads 187 -> 174 (loop 52 -> 50).
+        0x7e39_ed4b_9938_3eeb => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Glass pixel (0.236 ms): leaves `pressure_hoist` unset (forcing false under BalancedRemat
+        // raises peak live SSA 165 -> 172 and peak_all 192 -> 199); STATIC_TUNE_TABLE keeps its
+        // v0.6.3 fallback when native f16 is off.
+        // 7572/167 -> 7484/165 (-1.16%), loop 3695 -> 3562, peak_all 193 -> 192, raw 162 -> 156, loop reads 102 -> 96.
+        0xb375_6505_5f2f_7d3b => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                load_vec_span: Some(0),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Compute (0.128 ms): 22710/185 -> 22311/183, loop 7138 -> 6953, peak_all 255 -> 242, raw 646 -> 617, loop reads 300 -> 289.
+        0x2302_56e2_0bfd_61ab => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::GuaranteedReads),
+                sink_lca: Some(SinkLcaMode::Off),
+                ..ShaderTuneVec::EMPTY
+            },
         )),
         _ => None,
     }
@@ -1256,10 +1387,37 @@ mod tests {
             0x3989_71d1_222d_8f95,
             0xadc5_c689_b055_2cc2,
             0x6539_386a_badf_88c7,
+            0x3b8e_20bf_bc47_af72,
+            0x674e_860f_9713_b8ce,
+            0xdbbc_6ccc_5696_3935,
+            0x0a2e_a81c_a59d_6510,
+            0x99da_f52a_34e3_b6a4,
+            0xda22_b2ad_fd4f_76d3,
+            0xdf3a_ef23_e6df_0b24,
+            0xb461_7349_31c9_23ed,
+            0x7e39_ed4b_9938_3eeb,
+            0xb375_6505_5f2f_7d3b,
+            0x2302_56e2_0bfd_61ab,
+            0x2af1_5279_e972_b948,
+            0xfd08_d25a_8c75_5b78,
+            0x18bb_b989_c875_c8fb,
+            0xd4f7_cbbb_f181_e452,
+            0xb3d0_5023_ed08_e15e,
+            0xb683_7618_1e9c_8b2f,
+            0x90f6_6a7c_e8cd_6085,
+            0xba8d_52f4_ea1a_1bac,
+            0x3c06_7b19_9b10_fea2,
+            0x2631_9e68_357c_ef57,
+            0xbad2_9c92_addf_a881,
+            0x19ac_d330_dacc_8f32,
+            0xd36c_1d9b_2c71_eb0e,
         ] {
             TEST_TUNED_HOST.set(Some(true));
             crate::emit::set_host_native_16bit(false);
             assert_eq!(measured_default(h), None, "{h:016x}");
+            if h == 0xb375_6505_5f2f_7d3b {
+                assert_eq!(tune_for(h), Some(TUNE_NO_PRESSURE_HOIST), "{h:016x}");
+            }
             crate::emit::set_host_native_16bit(true);
             let (p, tv) = measured_pair(h).unwrap();
             assert_eq!(opt_profile_of(h), p, "{h:016x}");
@@ -1273,6 +1431,9 @@ mod tests {
             }
             assert_eq!(tune_for(h), None, "{h:016x}");
         }
+        // Glass shader leaves pressure_hoist unset under BalancedRemat (falls back to
+        // STATIC_TUNE_TABLE's TUNE_NO_PRESSURE_HOIST above when native f16 is off).
+        assert_eq!(measured_pair(0xb375_6505_5f2f_7d3b).unwrap().1.pressure_hoist, None);
     }
 
     #[test]

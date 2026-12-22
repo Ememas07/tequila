@@ -43,14 +43,45 @@ struct CacheLine<T>(T);
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 
-/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// The backing of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-type RegistryShard = LazyLock<Mutex<HashMap<usize, Layout>>>;
-static REGISTRY: [CacheLine<RegistryShard>; 32] =
-    [const { CacheLine(LazyLock::new(|| Mutex::new(HashMap::new()))) }; 32];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Heap(Layout),
+    GuestSlab,
+}
 
-fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+type BlockMap = HashMap<usize, Block, std::hash::BuildHasherDefault<BlockHasher>>;
+static REGISTRY: [CacheLine<Mutex<BlockMap>>; 32] =
+    [const { CacheLine(Mutex::new(BlockMap::with_hasher(std::hash::BuildHasherDefault::new()))) }; 32];
+
+// Only host allocation addresses can be inserted. Mix aligned pointers with
+// the SplitMix64 finalizer so both bucket and tag bits vary within a shard.
+// The map still compares the full user address, including its low bits.
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl std::hash::Hasher for BlockHasher {
+    fn write_usize(&mut self, address: usize) {
+        self.0 = address as u64;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(257).wrapping_add(u64::from(byte));
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
+fn registry_for(user: usize) -> &'static Mutex<BlockMap> {
     // Fold high bits too. At 2 MiB strides the low 19 bits never change.
     let mut mixed = user >> 4; // minimum alignment is 16 bytes
     mixed ^= mixed >> 20;
@@ -59,17 +90,17 @@ fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
     &REGISTRY[mixed & (REGISTRY.len() - 1)].0
 }
 
-/// Records `user`'s layout in `registry`, reserving room for the entry
+/// Records `user`'s backing in `registry`, reserving room for the entry
 /// first, under the same lock acquisition: `false` (nothing recorded) when
 /// the reserve fails. Reserving fallibly matters because this runs inside
 /// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<BlockMap>,
     user: usize,
-    layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    block: Block,
+    reserve: impl FnOnce(&mut BlockMap) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -77,7 +108,7 @@ fn register_block(
     }
     // Cannot allocate: the reserve above made room for this entry while
     // holding this same lock.
-    registry.insert(user, layout);
+    registry.insert(user, block);
     true
 }
 
@@ -307,6 +338,10 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+    // Fixed coherent heaps retain write-watch and ordinary pages.
+    if constrained && kind & MEM_COMMIT != 0 {
+        larp_core::large_pages::record_guest_commit(size, 0, None);
+    }
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
     }
@@ -367,7 +402,7 @@ pub extern "system" fn XMemVirtualQuery(
 // from 2), then the memory type, then bit 33: a 32-bit address.
 const ALIGNMENT_SHIFT: u64 = 24;
 const ALLOC_32BIT: u64 = 1 << 33;
-/// Our block header: the block's size and alignment, just below the
+/// Our heap block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
 
@@ -446,9 +481,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
-    alloc_default(size, attributes, |user, layout| {
-        register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
-    })
+    alloc_default(size, attributes, larp_core::large_pages::try_guest_slab, register_default)
+}
+
+fn register_default(user: usize, block: Block) -> bool {
+    register_block(registry_for(user), user, block, |registry| registry.try_reserve(1))
 }
 
 /// Allocates one non-32-bit block and records it through `register`
@@ -457,11 +494,33 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 fn alloc_default(
     size: usize,
     attributes: u64,
-    register: impl FnOnce(usize, Layout) -> bool,
+    try_slab: impl FnOnce(usize) -> Result<(std::ptr::NonNull<u8>, usize), larp_core::large_pages::GuestPageFallback>,
+    register: impl FnOnce(usize, Block) -> bool,
 ) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, record_guest_commit};
+
+    // Only independently backed, whole-release blocks are eligible. Slabs
+    // need no prefix, since the registry identifies their exact base.
+    let fallback = if size >= DEFAULT_LARGE_PAGE_BYTES && layout.align() <= DEFAULT_LARGE_PAGE_BYTES {
+        match try_slab(size) {
+            Ok((ptr, rounded)) => {
+                if !register(ptr.as_ptr() as usize, Block::GuestSlab) {
+                    // SAFETY: registration failed, so we still own this entire slab.
+                    unsafe { larp_core::large_pages::free_virtual_alloc_large(ptr) };
+                    return std::ptr::null_mut();
+                }
+                record_guest_commit(0, rounded, None);
+                return ptr.as_ptr().cast();
+            }
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -481,11 +540,14 @@ fn alloc_default(
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
     }
-    if !register(user as usize, layout) {
+    if !register(user as usize, Block::Heap(layout)) {
         // SAFETY: `block` came from `alloc(layout)` above and was never
         // published.
         unsafe { dealloc(block, layout) };
         return std::ptr::null_mut();
+    }
+    if fallback.is_some() {
+        record_guest_commit(layout.size(), 0, fallback);
     }
     user.cast()
 }
@@ -515,13 +577,18 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // A plausible but altered header could select the wrong base. Only
     // the exact pointer registered at allocation can claim the layout.
     let user = address as usize;
-    let layout = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
-    let Some(layout) = layout else {
+    let block = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
+    let Some(block) = block else {
         tracing::warn!("xmem: ignoring free of unknown block {address:p}");
         return;
     };
     // SAFETY: removing the live entry claims this allocation exactly once.
-    unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
+    match block {
+        Block::Heap(layout) => unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) },
+        Block::GuestSlab => unsafe {
+            larp_core::large_pages::free_virtual_alloc_large(std::ptr::NonNull::new_unchecked(address.cast()));
+        },
+    }
 }
 
 /// A retail console has no tools memory.
@@ -569,23 +636,32 @@ impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
-    fn take(&self, wanted: Option<usize>) -> usize {
+    fn take(&self, places: &mut Places, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
         let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
+        let at = match wanted.filter(|&i| i < n && free(places, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
+                // All bits below next are occupied permanently. Skip full
+                // words when a long run of preferred offsets precedes a gap.
+                while places.next < n {
+                    let word = places.next / 64;
+                    let used = places.taken[word].trailing_ones() as usize;
+                    places.next = word * 64 + used;
+                    if used < 64 {
+                        break;
+                    }
                 }
                 places.next.min(n.saturating_sub(1))
             }
         };
         places.taken[at / 64] |= 1 << (at % 64);
+        if at == places.next {
+            places.next += 1;
+        }
         at
     }
 }
@@ -734,9 +810,26 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn place(&mut self, page: usize, wanted: Option<usize>) {
-        if let Some(p) = self.pages.get_mut(&page) {
-            p.place.get_or_insert_with(|| p.section.take(wanted));
+    fn place(&mut self, pages: &[usize], wanted: Option<usize>) {
+        // Keep the section alive independently of the mutable page table.
+        // Take its bitmap lock once per run, never across a section change.
+        // Already placed pages (including duplicates) need no bitmap access.
+        let mut k = 0;
+        while k < pages.len() {
+            let Some(first) = self.pages.get(&pages[k]).filter(|p| p.place.is_none()) else {
+                k += 1;
+                continue;
+            };
+            let section = Arc::clone(&first.section);
+            let mut places = section.3.lock().unwrap_or_else(|e| e.into_inner());
+            while k < pages.len() {
+                let Some(p) = self.pages.get_mut(&pages[k]) else { break };
+                if !Arc::ptr_eq(&section, &p.section) {
+                    break;
+                }
+                p.place.get_or_insert_with(|| section.take(&mut places, wanted.map(|w| w + k)));
+                k += 1;
+            }
         }
     }
 
@@ -915,6 +1008,34 @@ pub extern "system" fn XMemMapPhysicalPages(
     if mapped { address } else { std::ptr::null_mut() }
 }
 
+/// Maps `count` pages from `address` on, for an aliased target of the
+/// title's: `page` gives the number of each. The title makes a call for
+/// every page, and each page that joins the view before it has that view
+/// taken away and mapped again a page longer ([`map_joined`]): 64 views are
+/// made for the last one. Here that one is mapped at once. Pages that cannot
+/// be mapped together go through `one` (address, page number), the title's
+/// way.
+pub fn map_alias_target(
+    address: usize,
+    count: usize,
+    page: impl Fn(usize) -> usize,
+    one: impl Fn(usize, usize),
+) {
+    let mut pages = [0; VIEW_MOST / PAGE];
+    for from in (0..count).step_by(pages.len()) {
+        let n = (count - from).min(pages.len());
+        for (i, number) in pages[..n].iter_mut().enumerate() {
+            *number = page(from + i);
+        }
+        let at = address + from * PAGE;
+        if XMemMapPhysicalPages(at as *mut c_void, n, pages.as_ptr()).is_null() {
+            for (i, &number) in pages[..n].iter().enumerate() {
+                one(at + i * PAGE, number);
+            }
+        }
+    }
+}
+
 struct Plan {
     from: usize,
     to: usize,
@@ -994,9 +1115,7 @@ fn map_pages(
     // Pages mapped for the first time take their places by their
     // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
-    for (k, page) in pages.iter().enumerate() {
-        physical.place(*page, wanted.map(|w| w + k));
-    }
+    physical.place(pages, wanted);
     let mut i = 0;
     while i < n {
         let Some((section, index)) = physical.placed(pages[i]) else {
@@ -1581,15 +1700,20 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     if !slice.section.4 {
         return Ok(());
     }
-    let masks = commit_masks(slice.index, len.div_ceil(PAGE));
+    let mut masks = commit_masks(slice.index, len.div_ceil(PAGE));
     let committed = &slice.section.1;
-    if masks.clone().all(|(word, mask)| committed[word].load(Acquire) & mask == mask) {
+    // Bits only transition to committed. A growing view need not write
+    // back the already committed prefix after the host call succeeds.
+    let Some((first, missing)) = masks.find(|&(word, mask)| committed[word].load(Acquire) & mask != mask) else {
         return Ok(());
-    }
+    };
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        committed[first].fetch_or(missing, Release);
         for (word, mask) in masks {
-            committed[word].fetch_or(mask, Release);
+            if committed[word].load(Acquire) & mask != mask {
+                committed[word].fetch_or(mask, Release);
+            }
         }
         return Ok(());
     }
@@ -1774,15 +1898,17 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.
     static ASKED: CacheLine<std::sync::atomic::AtomicU64> = CacheLine(std::sync::atomic::AtomicU64::new(0));
-    let asked = ASKED.0.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
-        tracing::debug!(
-            asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
-            "title memory: the title asked how much it uses"
-        );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let asked = ASKED.0.fetch_add(1, Ordering::Relaxed);
+        if asked.is_multiple_of(1024) {
+            tracing::debug!(
+                asked = asked + 1,
+                which = _which,
+                limit_mb = stats.title_limit >> 20,
+                used_mb = stats.title_used >> 20,
+                "title memory: the title asked how much it uses"
+            );
+        }
     }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
@@ -2196,6 +2322,32 @@ mod placeholder_tests {
     }
 
     #[test]
+    fn fallback_placement_skips_full_words_without_missing_holes() {
+        let section = section(131);
+        let mut places = Places::default();
+        for i in (1..131).rev().filter(|&i| i != 127 && i != 129) {
+            assert_eq!(section.take(&mut places, Some(i)), i);
+        }
+        assert_eq!(section.take(&mut places, None), 0);
+        assert_eq!(section.take(&mut places, Some(3)), 127);
+        assert_eq!(section.take(&mut places, Some(131)), 129);
+    }
+
+    #[test]
+    fn batch_places_preserve_offsets_duplicates_and_section_boundaries() {
+        let mut state = Physical::default();
+        let a = section(4);
+        let b = section(2);
+        for (id, section) in [(1, &a), (2, &a), (3, &b), (4, &a)] {
+            state.pages.insert(id, Page { section: section.clone(), place: None });
+        }
+        state.place(&[1, 1, 2, 99, 3, 4], Some(1));
+        assert_eq!([1, 2, 3, 4].map(|id| state.placed(id).unwrap().1), [1, 3, 0, 0]);
+        state.place(&[4, 3, 2, 1], None);
+        assert_eq!([1, 2, 3, 4].map(|id| state.placed(id).unwrap().1), [1, 3, 0, 0]);
+    }
+
+    #[test]
     fn reservation_reuse_prunes_both_edges_and_preserves_adjacent_ranges() {
         let mut state = Physical::default();
         for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 2), (8, 2)] {
@@ -2383,6 +2535,91 @@ mod placeholder_tests {
 
     #[cfg(windows)]
     #[test]
+    fn an_alias_target_mapped_whole_shows_what_it_shows_page_by_page() {
+        // Two targets, the second after the first in memory. It takes pages
+        // of the first again and leaves some out, as the title's placer does.
+        let first: Vec<usize> = (40..60).collect();
+        let second: Vec<usize> = (0..70).chain(200..260).chain(90..110).collect();
+        let len = first.len() + second.len();
+        let map = |target: &dyn Fn(usize, &[usize], &[usize])| {
+            // SAFETY: reserves a placeholder of our own.
+            let base = unsafe {
+                VirtualAlloc2(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    len * PAGE,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } as usize;
+            assert_ne!(base, 0);
+            let mut pages = vec![0; 260];
+            let mut count = pages.len();
+            assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), true), 1);
+            target(base, &first, &pages);
+            target(base + first.len() * PAGE, &second, &pages);
+            let mut shown = Vec::new();
+            while !mapped_pages(base, base + len * PAGE, &mut shown) {
+                std::thread::yield_now();
+            }
+            // SAFETY: a page of the first target and the same one in the second, both committed.
+            unsafe {
+                (base as *mut u64).write(0x1234);
+                assert_eq!(((base + (first.len() + 40) * PAGE) as *const u64).read(), 0x1234);
+            }
+            assert!(physical().views.range(base..base + len * PAGE).all(|(_, (len, _))| *len <= VIEW_MOST));
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, len, std::ptr::null()) as usize, base);
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+            let mut table = physical();
+            assert!(join(&mut table, base, len * PAGE));
+            table.placeholders.forget(base, len * PAGE);
+            // SAFETY: releases the one placeholder of our own that is left.
+            assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+            shown.into_iter().map(|(at, [_, place])| ((at - base) / PAGE, place)).collect::<Vec<_>>()
+        };
+        let apart = map(&|at, indexes, pages| {
+            for (i, &index) in indexes.iter().enumerate() {
+                let at = (at + i * PAGE) as *mut c_void;
+                assert_eq!(XMemMapPhysicalPages(at, 1, &pages[index]), at);
+            }
+        });
+        assert_eq!(apart.len(), len);
+        let whole = map(&|at, indexes, pages| {
+            map_alias_target(at, indexes.len(), |i| pages[indexes[i]], |_, _| panic!("these can be mapped together"));
+        });
+        assert_eq!(whole, apart);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_alias_target_with_a_page_unknown_goes_page_by_page() {
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut pages = [0; 3];
+        let mut count = pages.len();
+        assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), true), 1);
+        // No page has the number 1.
+        let numbers = [pages[0], 1, pages[2]];
+        let tried = std::cell::RefCell::new(Vec::new());
+        map_alias_target(
+            base,
+            3,
+            |i| numbers[i],
+            |at, page| {
+                let mapped = !XMemMapPhysicalPages(at as *mut c_void, 1, &page).is_null();
+                tried.borrow_mut().push(((at - base) / PAGE, page, mapped));
+            },
+        );
+        assert_eq!(*tried.borrow(), [(0, pages[0], true), (1, 1, false), (2, pages[2], true)]);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        physical().placeholders.forget(base, PAGES * PAGE);
+        placeholders_there(base);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn mixed_scatter_preserves_order_aliases_and_partial_failure() {
         let (base, mut state) = placeholders_cut(&[], &[], None);
         let section = section(4);
@@ -2555,6 +2792,85 @@ mod default_allocator_tests {
     // After a free the heap may immediately reuse that address in another test.
     static ALLOC_TEST: Mutex<()> = Mutex::new(());
 
+    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, GuestPageFallback};
+
+    #[test]
+    fn guest_large_pages_live_probe_and_release() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let block = XMemAllocDefault(size, 0);
+        assert!(!block.is_null());
+        // SAFETY: the allocation holds the entire requested payload.
+        unsafe {
+            let user = block.cast::<u8>();
+            user.add(size - 1).write(0xa5);
+            assert_eq!(user.add(size - 1).read(), 0xa5);
+        }
+        let registry = registry_for(block as usize);
+        let large = registry.lock().unwrap().get(&(block as usize)) == Some(&Block::GuestSlab);
+        println!("guest slab: {}", if large { "2 MiB pages" } else { "standard fallback" });
+        if large {
+            assert!((block as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES));
+        }
+        XMemFreeDefault(block, 0);
+        assert!(!registry.lock().unwrap().contains_key(&(block as usize)));
+        if std::env::var("LARP_GUEST_LARGE_PAGES").as_deref() == Ok("0") {
+            assert!(!large);
+        }
+    }
+
+    #[test]
+    fn guest_large_pages_fall_back_to_the_regular_allocator() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let layout = layout(size, 0).unwrap();
+        let block = alloc_default(
+            size,
+            0,
+            |bytes| {
+                assert_eq!(bytes, size);
+                Err(GuestPageFallback::PrivilegeUnavailable(1300))
+            },
+            register_default,
+        );
+        assert!(!block.is_null());
+        assert!((block as usize).is_multiple_of(layout.align()));
+        // SAFETY: the block owns size bytes and the header directly before it.
+        unsafe {
+            let user = block.cast::<u8>();
+            assert_eq!(user.sub(HEADER).cast::<usize>().read(), layout.size());
+            user.write(0xa5);
+            user.add(size - 1).write(0x5a);
+            assert_eq!(user.read(), 0xa5);
+            assert_eq!(user.add(size - 1).read(), 0x5a);
+        }
+        XMemFreeDefault(block, 0);
+    }
+
+    #[test]
+    fn guest_slab_registry_releases_only_the_exact_base() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        // Exercise whole-reservation release even without lock-memory privilege.
+        let block = alloc_default(
+            size,
+            0,
+            |bytes| {
+                // SAFETY: fresh whole reservation with the same release contract as a slab.
+                let ptr = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                Ok((std::ptr::NonNull::new(ptr.cast()).unwrap(), bytes))
+            },
+            register_default,
+        );
+        assert!(!block.is_null());
+        let registry = registry_for(block as usize);
+        XMemFreeDefault(block.wrapping_byte_add(16), 0);
+        assert_eq!(registry.lock().unwrap().get(&(block as usize)), Some(&Block::GuestSlab));
+        XMemFreeDefault(block, 0);
+        assert!(!registry.lock().unwrap().contains_key(&(block as usize)));
+        XMemFreeDefault(block, 0);
+    }
+
     #[test]
     fn a_free_that_names_no_live_block_frees_nothing() {
         let _guard = ALLOC_TEST.lock().unwrap();
@@ -2585,6 +2901,27 @@ mod default_allocator_tests {
         }
         XMemFreeDefault(block, 0);
         assert!(!registry_for(block as usize).lock().unwrap().contains_key(&(block as usize)));
+    }
+
+    #[test]
+    fn aligned_blocks_in_one_shard_spread_across_buckets_and_tags() {
+        use std::hash::BuildHasher;
+        let map = BlockMap::default();
+        for shift in [4, 12, 16, 21] {
+            let mut buckets = [false; 128];
+            let mut tags = [false; 128];
+            for i in 1usize..=32768 {
+                let address = i << shift;
+                if std::ptr::eq(registry_for(address), registry_for(0)) {
+                    let hash = map.hasher().hash_one(address);
+                    buckets[hash as usize & 127] = true;
+                    tags[(hash >> 57) as usize] = true;
+                }
+            }
+            for bits in [buckets, tags] {
+                assert!(bits.into_iter().filter(|&used| used).count() >= 120, "stride 2^{shift}");
+            }
+        }
     }
 
     #[test]
@@ -2627,19 +2964,19 @@ mod default_allocator_tests {
 
     #[test]
     fn a_failed_registry_reserve_records_nothing() {
-        let registry = Mutex::new(HashMap::new());
+        let registry = Mutex::new(BlockMap::default());
         let layout = layout(1000, 0).expect("a plain block's layout");
-        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        let failed = register_block(&registry, 42, Block::Heap(layout), |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");
         assert!(registry.lock().unwrap().is_empty(), "nothing is recorded on failure");
-        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        let recorded = register_block(&registry, 42, Block::Heap(layout), |map| map.try_reserve(1));
         assert!(recorded);
-        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&Block::Heap(layout)));
     }
 
     #[test]
     fn an_allocation_whose_registration_fails_is_null() {
-        let block = alloc_default(1000, 0, |_, _| false);
+        let block = alloc_default(1000, 0, |_| panic!("small block requested a slab"), |_, _| false);
         assert!(block.is_null());
     }
 }

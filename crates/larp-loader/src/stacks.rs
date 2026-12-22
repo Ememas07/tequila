@@ -88,8 +88,9 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
+    // Every thread's frames first, the text after: what a short stall waits
+    // for is over by the time some two hundred stacks are named and written.
+    let mut taken = Vec::with_capacity(ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -102,7 +103,11 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base)) = frames_of(thread);
+        taken.push((id, thread, frames_of(thread)));
+    }
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(stderr, "larp: stacks of {} threads", taken.len());
+    for (id, thread, (frames, (priority, base))) in taken {
         let _ = writeln!(
             stderr,
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",

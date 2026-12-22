@@ -29,6 +29,7 @@ pub mod recguard;
 // Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later): `LARP_RR_RAW_TITLE=beer` boot
 // arm for raw reflections under DLSS RR (off by default; every refusal leaves the stock path).
 pub mod rrtitle;
+pub mod repairguard;
 // Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): always-on Q3 ray-tracing guards (NaN
 // roughness/remap vectors, SR_UPSCALE/GI tier sync, SR_DESTROY double free) and opt-in RT tuning.
 pub mod rtultra;
@@ -38,6 +39,7 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod viewwatch;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -57,7 +59,7 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
-pub use modules::xmem::alias_pool_pages;
+pub use modules::xmem::{alias_pool_pages, map_alias_target};
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;

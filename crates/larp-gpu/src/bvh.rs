@@ -155,7 +155,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (all of them read: #2282); 0
+/// The scan covers all blocks unless the format maximum is reached (#2282). Returns 0
 /// if the header cannot be read. The bytes are read from the system copy
 /// of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -180,6 +180,14 @@ fn packed_len_read(d0: u32, d1: u32, mut read: impl FnMut(usize, &mut [u8]) -> b
     if len == 0 {
         return packed_indices_end(d0, d1, 0x1FFFF);
     }
+    // A short list fits in one cache line. Avoid borrowing or growing
+    // the per-thread buffer for these, including on nested calls.
+    if len <= 64 {
+        let mut local = [0u8; 64];
+        let records = &mut local[..len];
+        let furthest = if read(0, records) { furthest_record(records) } else { 0x1FFFF };
+        return packed_indices_end(d0, d1, furthest);
+    }
     // Scan whole records in bounded chunks. Even a 2 MiB outlier reuses
     // the same allocation, and any failed chunk invalidates the entire scan.
     with_records_scratch(len.min(RECORDS_SCRATCH_KEEP), |scratch| {
@@ -190,6 +198,10 @@ fn packed_len_read(d0: u32, d1: u32, mut read: impl FnMut(usize, &mut [u8]) -> b
                 return packed_indices_end(d0, d1, 0x1FFFF);
             }
             furthest = furthest.max(furthest_record(&scratch[..n]));
+            // No later record (or failed read) can extend the format maximum.
+            if furthest == 0x1FFFF {
+                break;
+            }
         }
         packed_indices_end(d0, d1, furthest)
     })
@@ -259,13 +271,65 @@ fn packed_indices_end(d0: u32, d1: u32, furthest: u64) -> u64 {
 }
 
 fn furthest_record(records: &[u8]) -> u64 {
-    let mut furthest = 0u64;
-    for r in records.chunks_exact(16) {
-        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    // Keep four independent 17-bit maxima so the reduction can run
+    // in parallel. Widen only the final offset for address arithmetic.
+    fn placement(r: &[u8; 16]) -> u32 {
+        // One load covers bit 14 of x and the low half of y.
+        let xy = u64::from_le_bytes(r[..8].try_into().unwrap());
+        ((xy as u32 & 0x4000) << 2) | ((xy >> 32) as u32 & 0xffff)
     }
-    furthest
+    let (records, _) = records.as_chunks::<16>();
+    let (groups, tail) = records.as_chunks::<4>();
+    let mut maxima = [0u32; 4];
+    for group in groups {
+        for i in 0..4 {
+            maxima[i] = maxima[i].max(placement(&group[i]));
+        }
+    }
+    u64::from(tail.iter().map(placement).chain(maxima).max().unwrap())
+}
+
+#[test]
+fn small_packed_scans_read_exactly_the_records_and_reject_partial_reads() {
+    for blocks in 1..=5 {
+        for success in [true, false] {
+            let end = packed_len_read(blocks, 10, |offset, bytes| {
+                assert_eq!((offset, bytes.len()), (0, blocks as usize * 16));
+                bytes.fill(0);
+                let last = bytes.last_chunk_mut::<16>().unwrap();
+                last[1] = 0x40;
+                last[4] = 42;
+                success
+            });
+            assert_eq!(end, packed_indices_end(blocks, 10, if success { 0x1002a } else { 0x1ffff }));
+        }
+    }
+}
+
+#[test]
+fn packed_offsets_match_scalar_for_every_lane_and_tail() {
+    let mut records = Vec::new();
+    let mut expected = 0;
+    for i in 0..129u32 {
+        let x = i.wrapping_mul(0x915a_7253);
+        let y = i.wrapping_mul(0xdafe_3417);
+        records.extend(x.to_le_bytes());
+        records.extend(y.to_le_bytes());
+        records.extend([255; 8]);
+        expected = expected.max(((x << 2) & 0x10000) | (y & 0xffff));
+        assert_eq!(furthest_record(&records), u64::from(expected));
+    }
+}
+
+#[test]
+fn maximum_packed_offset_needs_no_more_chunk_reads() {
+    let blocks = (RECORDS_SCRATCH_KEEP / 16 + 1) as u32;
+    let len = packed_len_read(blocks, 5, |offset, dst| {
+        assert_eq!(offset, 0);
+        dst.fill(255);
+        true
+    });
+    assert_eq!(len, packed_indices_end(blocks, 5, 0x1FFFF));
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -349,6 +413,7 @@ pub fn structure_freed(at: u64) -> bool {
 pub fn now_hooked(console_prebuild: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
+    crate::rt::compile_ahead();
     tracing::info!(
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
          and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"

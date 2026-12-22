@@ -15,8 +15,9 @@ void grid_views(uint aBase, uint bBase)
     uint3 a80Slots = table_lists.Load3(aBase + (0x80u >> 3));
     rA_80 = raw(a80Slots.x);
     sA_c0 = min(a80Slots.z, NULL_SLOT);
-    rA_120 = raw(table_lists.Load(aBase + (0x120u >> 3)));
-    rA_180 = raw(table_lists.Load(aBase + (0x180u >> 3)));
+    uint4 a120Slots = table_lists.Load4(aBase + (0x120u >> 3));
+    rA_120 = raw(a120Slots.x);
+    rA_180 = raw(a120Slots.w);
     uint4 a1e0 = table_lists.Load4(aBase + (0x1e0u >> 3));
     rA_1e0 = raw(a1e0.x);
     rA_200 = raw(a1e0.y);
@@ -31,8 +32,9 @@ void grid_views(uint aBase, uint bBase)
     uint2 a2c0 = min(table_lists.Load2(aBase + (0x2c0u >> 3)), NULL_SLOT);
     sA_2c0 = a2c0.x;
     sA_2e0 = a2c0.y;
-    sA_3e0 = min(table_lists.Load(aBase + (0x3e0u >> 3)), NULL_SLOT);
-    sA_440 = min(table_lists.Load(aBase + (0x440u >> 3)), NULL_SLOT);
+    uint4 a3e0Slots = table_lists.Load4(aBase + (0x3e0u >> 3));
+    sA_3e0 = min(a3e0Slots.x, NULL_SLOT);
+    sA_440 = min(a3e0Slots.w, NULL_SLOT);
     uint3 a4a0Slots = table_lists.Load3(aBase + (0x4a0u >> 3));
     sA_4a0 = min(a4a0Slots.x, NULL_SLOT);
     sA_4e0 = min(a4a0Slots.z, NULL_SLOT);

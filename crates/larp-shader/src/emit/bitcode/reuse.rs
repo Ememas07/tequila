@@ -289,15 +289,46 @@ pub(super) fn even_low_bits(m: &Module, v: V, depth: u32) -> u32 {
         return 0;
     }
     let low = |x: V| even_low_bits(m, x, depth - 1);
-    match inst.op {
-        Op::Bin(Bin::Shl, a, s) => match m.int_k(s) {
-            Some((32, k)) if k < 32 => (low(a) + k as u32).min(32),
+    match &inst.op {
+        Op::Bin(Bin::Shl, a, s) => match m.int_k(*s) {
+            Some((32, k)) if k < 32 => (low(*a) + k as u32).min(32),
             _ => 0,
         },
-        Op::Bin(Bin::Mul, a, b) => (low(a) + low(b)).min(32),
-        Op::Bin(Bin::And, a, b) => low(a).max(low(b)),
-        Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => low(a).min(low(b)),
-        Op::Select(_, t, f) => low(t).min(low(f)),
+        Op::Bin(Bin::Mul, a, b) => (low(*a) + low(*b)).min(32),
+        Op::Bin(Bin::And, a, b) => low(*a).max(low(*b)),
+        Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => low(*a).min(low(*b)),
+        Op::Select(_, t, f) => low(*t).min(low(*f)),
+        Op::Cast(Cast::ZExt, a) => {
+            let bits = int_bits(
+                m,
+                inst_of(m, *a)
+                    .map(|i| i.ty)
+                    .or_else(|| match *a {
+                        V::Const(c) => m.consts.get(c as usize).map(|c| c.0),
+                        _ => None,
+                    })
+                    .unwrap_or(inst.ty),
+            )
+            .unwrap_or(32);
+            let z = low(*a);
+            if z >= bits { 32 } else { z }
+        }
+        Op::Call(f, args) => match (
+            m.funcs.get(*f as usize).map(|f| f.name.as_str()),
+            args.as_slice(),
+        ) {
+            (Some("dx.op.binary.i32"), &[code, a, b])
+                if matches!(m.int_k(code), Some((32, 39 | 40))) =>
+            {
+                low(a).min(low(b))
+            }
+            (Some("dx.op.tertiary.i32"), &[code, a, b, c])
+                if matches!(m.int_k(code), Some((32, 48 | 49))) =>
+            {
+                (low(a) + low(b)).min(low(c)).min(32)
+            }
+            _ => 0,
+        },
         _ => 0,
     }
 }
@@ -329,6 +360,11 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
             _ => None,
         },
         Op::Bin(Bin::Add, a, b) => bound(*a)?.checked_add(bound(*b)?),
+        Op::Bin(Bin::Mul, a, b) => bound(*a)?.checked_mul(bound(*b)?),
+        Op::Bin(Bin::Shl, a, s) => match m.int_k(*s) {
+            Some((32, k)) if k < 32 => bound(*a)?.checked_shl(k as u32),
+            _ => None,
+        },
         Op::Bin(Bin::Or, a, b) => {
             let x = bound(*a)?.max(bound(*b)?);
             Some(if x == 0 { 0 } else { u32::MAX >> x.leading_zeros() })
@@ -341,17 +377,55 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
             })?)?;
             (bits < 32).then(|| (1u32 << bits) - 1)
         }
-        Op::Call(f, args) if m.funcs.get(*f as usize).is_some_and(|f| f.name == "dx.op.binary.i32") => {
+        Op::Call(f, args) => match (
+            m.funcs.get(*f as usize).map(|f| f.name.as_str()),
+            args.as_slice(),
+        ) {
             // `UMin` (opcode 40).
-            match args[..] {
-                [code, a, b] if m.int_k(code) == Some((32, 40)) => match (bound(a), bound(b)) {
+            (Some("dx.op.binary.i32"), &[code, a, b]) if m.int_k(code) == Some((32, 40)) => {
+                match (bound(a), bound(b)) {
                     (Some(x), Some(y)) => Some(x.min(y)),
                     (Some(x), None) | (None, Some(x)) => Some(x),
                     (None, None) => None,
-                },
-                _ => None,
+                }
             }
-        }
+            // `UMax` (opcode 39).
+            (Some("dx.op.binary.i32"), &[code, a, b]) if m.int_k(code) == Some((32, 39)) => {
+                Some(bound(a)?.max(bound(b)?))
+            }
+            // `UMad` (opcode 49).
+            (Some("dx.op.tertiary.i32"), &[code, a, b, c]) if m.int_k(code) == Some((32, 49)) => {
+                bound(a)?.checked_mul(bound(b)?)?.checked_add(bound(c)?)
+            }
+            // `Ubfe` (opcode 52).
+            (Some("dx.op.tertiary.i32"), &[code, w, off, x]) if m.int_k(code) == Some((32, 52)) => {
+                let w = (m.int_k(w)?.1 & 31) as u32;
+                if w == 0 {
+                    return Some(0);
+                }
+                if let Some((32, o)) = m.int_k(off) {
+                    let o = (o & 31) as u32;
+                    let eff = w.min(32 - o);
+                    let field_max = (1u32 << eff) - 1;
+                    Some(
+                        bound(x)
+                            .map_or(field_max, |bx| (bx >> o).min(field_max)),
+                    )
+                } else {
+                    Some((1u32 << w) - 1)
+                }
+            }
+            // `Countbits` (opcode 31).
+            (Some("dx.op.unaryBits.i32"), &[code, _]) if m.int_k(code) == Some((32, 31)) => {
+                Some(32)
+            }
+            (
+                Some("dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32"),
+                _,
+            ) => Some(1023),
+            (Some("dx.op.waveGetLaneIndex"), _) => Some(127),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1294,22 +1368,29 @@ fn is_undef(m: &Module, v: V) -> bool {
     matches!(v, V::Const(c) if matches!(m.consts.get(c as usize), Some((_, Const::Undef))))
 }
 
-/// `v = a + k` with a 32-bit constant `k`: `(a, k)`.
+/// `v = a + k` (or disjoint `a | k`) with a 32-bit constant `k`: `(a, k)`.
 fn add_const_parts(m: &Module, v: V) -> Option<(V, u64)> {
     let inst = inst_of(m, v)?;
-    let Op::Bin(Bin::Add, a, b) = inst.op else {
+    let Op::Bin(op @ (Bin::Add | Bin::Or), a, b) = inst.op else {
         return None;
     };
     if int_bits(m, inst.ty) != Some(32) {
         return None;
     }
-    if let Some((32, k)) = m.int_k(b) {
-        Some((a, k))
+    let (base, k) = if let Some((32, k)) = m.int_k(b) {
+        (a, k)
     } else if let Some((32, k)) = m.int_k(a) {
-        Some((b, k))
+        (b, k)
     } else {
-        None
+        return None;
+    };
+    if op == Bin::Or && k != 0 {
+        let bits_needed = u32::BITS - (k as u32).leading_zeros();
+        if bits_needed >= 32 || even_low_bits(m, base, 8) < bits_needed {
+            return None;
+        }
     }
+    Some((base, k))
 }
 
 /// `aligned + bias` with `aligned` a multiple of 16 and `bias <= 12`.
@@ -2469,5 +2550,57 @@ mod tests {
         // `b` feeds a non-uniform index, `a` a uniform one: both stay.
         assert!(m.blocks[later].body.iter().any(|&i| V::Inst(i) == b));
         assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn extended_bounds_and_disjoint_or_raw_offsets_coalesce() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let kit = raw_kit(&mut m, b, 11);
+        let (i32t, i8t, f32t) = (m.int(32), m.int(8), m.float());
+        let input = function(&mut m, "input", vec![], false);
+        let tid_fn = function(&mut m, "dx.op.threadIdInGroup.i32", vec![i32t], false);
+        let cb_fn = function(&mut m, "dx.op.unaryBits.i32", vec![i32t; 2], false);
+        let ter_fn = function(&mut m, "dx.op.tertiary.i32", vec![i32t; 4], false);
+        let sink = function(&mut m, "sink", vec![f32t; 2], true);
+        let (_k0, k2, k4, k8, k31, k49, k52, k96) = (
+            m.i32(0),
+            m.i32(2),
+            m.i32(4),
+            m.i32(8),
+            m.i32(31),
+            m.i32(49),
+            m.i32(52),
+            m.i32(96),
+        );
+        let x = m.call(b, input, vec![]);
+        let tid = m.call(b, tid_fn, vec![k96]);
+        let cb = m.call(b, cb_fn, vec![k31, x]);
+        let ubfe = m.call(b, ter_fn, vec![k52, k4, k2, tid]);
+        let umad = m.call(b, ter_fn, vec![k49, ubfe, k4, k8]);
+        let shl = m.bin(b, Bin::Shl, cb, k2);
+        let u8_undef = m.undef(i8t);
+        let small = m.cast(b, Cast::ZExt, u8_undef, i32t);
+        let aligned = m.bin(b, Bin::Shl, x, k4);
+        assert_eq!(even_low_bits(&m, umad, 6), 2);
+        assert_eq!(u32_max_bound(&m, tid, 6), Some(1023));
+        assert_eq!(u32_max_bound(&m, cb, 6), Some(32));
+        assert_eq!(u32_max_bound(&m, ubfe, 6), Some(15));
+        assert_eq!(u32_max_bound(&m, umad, 6), Some(15 * 4 + 8));
+        assert_eq!(u32_max_bound(&m, shl, 6), Some(128));
+        assert_eq!(u32_max_bound(&m, small, 6), Some(255));
+
+        let off4 = m.bin(b, Bin::Or, aligned, k4);
+        let off8 = m.bin(b, Bin::Or, aligned, k8);
+        let l4 = m.call(b, kit.raw, vec![kit.k0, kit.handle, off4, kit.undef, kit.mask1, kit.align]);
+        let e4 = m.extract(b, l4, 0);
+        let l8 = m.call(b, kit.raw, vec![kit.k0, kit.handle, off8, kit.undef, kit.mask1, kit.align]);
+        let e8 = m.extract(b, l8, 0);
+        m.call(b, sink, vec![e4, e8]);
+        m.terminate(b, Term::Ret);
+        assert!(reuse_raw_loads(&mut m));
+        assert_eq!(extract_of(&m, e4), (l4, 0));
+        assert_eq!(extract_of(&m, e8), (l4, 1));
+        assert_eq!(m.int_k(args_of(&m, l4)[4]), Some((8, 3)));
     }
 }

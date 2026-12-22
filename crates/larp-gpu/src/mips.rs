@@ -162,7 +162,10 @@
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
+//! reserve, which the next textures take. (The target here is
+//! `Figures::base_target`: the room for frame generation, asked for on top
+//! of the reserve, emptied the store with the card still under its target.)
+//! With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
 //! system by the allocator. The measure is the heaps' free space and not
@@ -172,7 +175,7 @@
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
 //! kept after). Looked
-//! at once a frame, where a texture is kept or a submission is sent
+//! at once a frame and again on a release after the shared sample changes
 //! ([`submission`]); the bytes dropped count as free until their textures
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
@@ -492,6 +495,10 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
+// Bound the time spent detaching small blocks under the upload pool lock.
+const TRIM_BLOCKS: usize = 256;
+type TrimBatch = smallvec::SmallVec<[(usize, usize); TRIM_BLOCKS]>;
+
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
@@ -528,23 +535,26 @@ impl Pool {
 
     // Detach large classes first. Only blocks returned by their last owner
     // are in the free lists. Keep smaller blocks ready for the next burst.
-    fn trim_idle(&mut self, now: u64) -> Vec<(usize, Vec<usize>)> {
-        let mut removed = Vec::new();
+    fn trim_idle(&mut self, now: u64) -> TrimBatch {
         if self.bytes <= POOL_WARM_BYTES || now.saturating_sub(*self.idle_since.get_or_insert(now)) < POOL_IDLE_MS {
-            return removed;
+            return TrimBatch::new();
         }
+        self.detach_above(POOL_WARM_BYTES)
+    }
+
+    fn detach_above(&mut self, keep: usize) -> TrimBatch {
+        let mut removed = TrimBatch::new();
         for (class, free) in self.free.iter_mut().enumerate().rev() {
-            if self.bytes <= POOL_WARM_BYTES {
+            if self.bytes <= keep || removed.len() == TRIM_BLOCKS {
                 break;
             }
             if free.is_empty() {
                 continue;
             }
             let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
-            let count = (self.bytes - POOL_WARM_BYTES).div_ceil(cap).min(free.len());
-            let blocks = if count == free.len() { std::mem::take(free) } else { free.split_off(free.len() - count) };
+            let count = (self.bytes - keep).div_ceil(cap).min(free.len()).min(TRIM_BLOCKS - removed.len());
+            removed.extend(free.drain(free.len() - count..).map(|at| (cap, at)));
             self.bytes -= count * cap;
-            removed.push((cap, blocks));
         }
         removed
     }
@@ -552,15 +562,31 @@ impl Pool {
 
 /// Called on the heap release worker. Deallocate outside the pool lock.
 pub(crate) fn trim_idle_read_pool() {
-    let removed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(crate::host::now_ms());
-    for (cap, blocks) in removed {
-        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-        for at in blocks {
+    trim_read_pool(false);
+}
+
+// A commit refusal also gives back the warm reserve. Cap the work at
+// one pool's worth even if a concurrent reader continually returns blocks.
+fn trim_read_pool(emergency: bool) -> u64 {
+    let now = crate::host::now_ms();
+    let mut freed = 0;
+    while freed < POOL_BYTES {
+        let Ok(mut pool) = POOL.try_lock() else { break };
+        let removed = if emergency { pool.detach_above(0) } else { pool.trim_idle(now) };
+        drop(pool);
+        let full = removed.len() == TRIM_BLOCKS;
+        for (cap, at) in removed {
+            freed += cap;
+            let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
             // SAFETY: for_read allocated this class with this layout. Detaching
             // the returned block under the lock transfers sole ownership here.
             unsafe { std::alloc::dealloc(at as *mut u8, layout) };
         }
+        if !full {
+            break;
+        }
     }
+    freed as u64
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
@@ -708,7 +734,10 @@ fn sync_kept_bytes(m: &mut Mips) {
 }
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let lock = larp_tracy::zone!("mips: wait for the handles' lock");
     let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    drop(lock);
+    let _zone = larp_tracy::zone!("mips: under the handles' lock");
     let m = g.get_or_insert_with(Mips::default);
     drain_sent(m);
     let r = f(m);
@@ -800,10 +829,10 @@ impl PendingOps {
         end
     }
 
-    fn extend(&mut self, ops: impl IntoIterator<Item = Op>, upgrade: bool) {
+    fn extend(&mut self, ops: impl IntoIterator<Item = Op>, required: bool) {
         let start = self.ops.len();
         self.ops.extend(ops);
-        if !upgrade {
+        if required {
             self.required.extend(start..self.ops.len());
         }
     }
@@ -863,8 +892,8 @@ static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 static OPS: OpQueue = OpQueue::new();
 
-fn queue(ops: impl IntoIterator<Item = Op>, upgrade: bool) {
-    OPS.publish(|queued| queued.extend(ops, upgrade));
+fn queue(ops: impl IntoIterator<Item = Op>, required: bool) {
+    OPS.publish(|queued| queued.extend(ops, required));
 }
 
 fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) -> bool {
@@ -933,7 +962,7 @@ fn discard_superseded_uploads(ops: &mut [Op]) {
             let key = Arc::as_ptr(into) as usize;
             if let Some(batch) = untile {
                 later.extend(batch.copies().map(|(sub, _)| (key, sub)));
-            } else {
+            } else if !later.is_empty() {
                 copies.retain(|&(sub, _)| !later.contains(&(key, sub)));
             }
         }
@@ -1899,8 +1928,12 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows
         // (one take of the queue's lock for the buffer's ops).
-        let upgrade = optional_upgrade(r.shown.as_ref(), new.0);
-        queue(d.upload.into_iter().chain(d.gpu), upgrade);
+        if d.upload.is_some() || !d.gpu.is_empty() {
+            // With pacing disabled every drain sends everything. Avoid
+            // visibility probes and a parallel vector of required indices.
+            let required = pace_budget() != 0 && !optional_upgrade(r.shown.as_ref(), new.0);
+            queue(d.upload.into_iter().chain(d.gpu), required);
+        }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -3131,7 +3164,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
             queued.loaded_show(handle, &hosted);
         }
         crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-        queued.extend(ops, optional_upgrade(r.shown.as_ref(), first));
+        queued.extend(ops, pace_budget() != 0 && !optional_upgrade(r.shown.as_ref(), first));
     });
 }
 
@@ -3231,8 +3264,8 @@ struct Store {
     /// Bytes dropped that the system may still count.
     going: PendingDrops,
     guard: crate::keptagain::Guard,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// Frame, shared card sample id and RAM gate at the last completed trim.
+    looked: Option<(u64, u64, bool)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
     cold_frame: Option<u64>,
@@ -3350,34 +3383,52 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// is kept. Reuse the ceiling until the frame, shared sample or RAM
+    /// tier changes. Enforce it on every keep, even within a long frame.
     fn trim(&mut self) {
         self.trim_slice(usize::MAX);
     }
 
     // Bound submission work by actual evictions across both limits. If a
     // slice runs out, leave the pressure check open for the worker.
-    fn trim_slice(&mut self, mut remaining: usize) -> bool {
+    fn trim_slice(&mut self, remaining: usize) -> bool {
         if self.kept.is_empty() {
             return true;
         }
-        let frame = crate::frame::current();
-        let refresh = self.looked != Some(frame);
-        let figures = if refresh {
+        self.trim_at(
+            remaining,
+            crate::frame::current(),
+            crate::cardmem::sample_id(),
+            KEPT_RAM_LIMITED.load(Acquire),
+            crate::cardmem::shared_sample,
+        )
+    }
+
+    fn trim_at(
+        &mut self,
+        mut remaining: usize,
+        frame: u64,
+        sample: u64,
+        ram_limited: bool,
+        read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
+    ) -> bool {
+        let refresh = self.looked != Some((frame, sample, ram_limited));
+        let (sample, figures) = if refresh {
             self.going.expire(crate::host::finished(), frame);
-            let figures = crate::cardmem::figures();
-            self.limit = kept_cap().limit(figures, self.kept_bytes, self.limit);
+            // Reading the shared sample can itself advance its id.
+            let (id, figures) = read();
+            let figures = crate::cardmem::pressure_figures(figures);
+            self.limit = kept_cap().gated_limit(figures, self.kept_bytes, self.limit, ram_limited);
             KEPT_LIMIT.store(self.limit, Relaxed);
-            figures
+            (id, figures)
         } else {
-            None
+            (sample, None)
         };
         while !self.kept.is_empty() && (self.limit == 0 || self.kept_bytes > self.limit) {
             if remaining == 0 {
                 return false;
             }
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest_with_guard(frame, self.limit != 0).is_none() {
                 break;
             }
             remaining -= 1;
@@ -3385,12 +3436,12 @@ impl Store {
         if !refresh {
             return true;
         }
-        self.looked = Some(frame);
+        self.looked = Some((frame, sample, ram_limited));
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             return true;
         };
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = asked_free(f);
         if self.kept.is_empty() || self.going.bytes >= asked {
             return true;
         }
@@ -3453,7 +3504,11 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let now = self.guard.active().then(crate::keptagain::now_ms);
+        self.drop_oldest_with_guard(frame, true)
+    }
+
+    fn drop_oldest_with_guard(&mut self, frame: u64, protect: bool) -> Option<u64> {
+        let now = (protect && self.guard.active()).then(crate::keptagain::now_ms);
         // Rotate protected entries directly to the back. Visit each at
         // most once even if every remaining name has a second chance.
         for _ in 0..self.kept.len() {
@@ -3497,6 +3552,15 @@ fn credits_holes(dedicated: u64) -> bool {
 /// out count). Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
 fn free_block_bytes(holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>) -> Option<u64> {
     if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(0) }
+}
+
+/// What the budget asks free in the host textures' heaps (module comment,
+/// "The limit"). With the reserve on top, the kept textures of a card of 12 GB
+/// or more still go before the use reaches the room for frame generation,
+/// unless its holes ([`credits_holes`]) make up for it.
+/// Adapted from VODKA v0.9.0 (efeaa2a53), GPL-3.0-or-later.
+fn asked_free(f: crate::cardmem::Figures) -> u64 {
+    f.used.saturating_add(f.reserve()).saturating_sub(f.base_target())
 }
 
 /// The bytes still to drop when `asked` are over budget, `going` are on
@@ -3546,11 +3610,61 @@ impl Stored {
     }
 }
 
+// LMB v0.8.0 (GPL-3.0-or-later) gates large-card caching on available
+// RAM and commit. Leave Tequila's smaller-card defaults and overrides alone.
+static KEPT_RAM_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static KEPT_RAM_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn kept_ram_gate_enabled() -> bool {
+    static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&GATE, "LARP_KEPT_RAM_GATE", "gate the large kept mip cache on RAM and commit")
+}
+
+fn kept_ram_hysteresis(was_healthy: bool, physical: u64, available: u64, commit: u64) -> bool {
+    let (ram_floor, commit_floor) = if was_healthy { (6 << 30, 256 << 20) } else { (8 << 30, 512 << 20) };
+    physical > 30 << 30 && available >= ram_floor && commit >= commit_floor
+}
+
+/// Samples outside MIPS. One caller owns the sample until publication.
+fn sample_kept_ram() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || !matches!(kept_cap(), KeptCap::Default) || !kept_ram_gate_enabled()
+        || NEXT.compare_exchange(next, u64::MAX, Acquire, Relaxed).is_err()
+    {
+        return;
+    }
+    if crate::cardmem::dedicated_bytes() < 19_968 << 20 {
+        NEXT.store(now + 250, Release);
+        return;
+    }
+    // SAFETY: zeroed status with the structure's length, filled by Windows.
+    let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let before = KEPT_RAM_OK.load(Relaxed);
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0
+        && kept_ram_hysteresis(before, memory.ullTotalPhys, memory.ullAvailPhys, memory.ullAvailPageFile);
+    KEPT_RAM_OK.store(ok, Release);
+    KEPT_RAM_LIMITED.store(!ok, Release);
+    NEXT.store(now + 250, Release);
+    if before != ok {
+        tracing::info!(
+            large_kept_limit = ok, physical_mib = memory.ullTotalPhys >> 20,
+            available_mib = memory.ullAvailPhys >> 20, commit_mib = memory.ullAvailPageFile >> 20,
+            "kept mip levels: host memory tier changed"
+        );
+    }
+}
+
 /// Preserve cache headroom on small cards without churning evictions on
 /// larger cards. Explicit launch limits take precedence in `KeptCap`.
 fn kept_limit(f: crate::cardmem::Figures) -> u64 {
     if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
-        (f.target() / 48).clamp(128 << 20, 256 << 20)
+        (f.base_target() / 48).clamp(128 << 20, 256 << 20)
     } else {
         512 << 20
     }
@@ -3577,11 +3691,11 @@ const KEPT_ROOMY_STEP: u64 = 128 << 20;
 /// two steps keeps `previous`.
 fn roomy_kept_limit(f: crate::cardmem::Figures, kept: u64, previous: u64, reserve: u64) -> u64 {
     let base = kept_limit(f);
-    if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
+    if f.budget == 0 || crate::texheap::compact_budget(f.budget) {
         return base;
     }
     let room = f
-        .target()
+        .base_target()
         .saturating_sub(f.used)
         .saturating_add(kept)
         .saturating_sub(f.reserve())
@@ -3618,6 +3732,13 @@ impl KeptCap {
         }
     }
 
+    fn gated_limit(self, figures: Option<crate::cardmem::Figures>, kept: u64, previous: u64, ram_limited: bool) -> u64 {
+        if ram_limited && matches!(self, Self::Default) {
+            return crate::cardmem::pressure_figures(figures).map_or(0, kept_limit);
+        }
+        self.limit(figures, kept, previous)
+    }
+
     fn limit(self, figures: Option<crate::cardmem::Figures>, kept: u64, previous: u64) -> u64 {
         self.limit_with_reserve(figures, kept, previous, crate::cardmem::FG_RESERVE.load(Relaxed))
     }
@@ -3629,20 +3750,18 @@ impl KeptCap {
         previous: u64,
         reserve: u64,
     ) -> u64 {
-        let Some(f) = figures else { return 0 };
+        let Some(f) = crate::cardmem::pressure_figures(figures) else { return 0 };
         let base = kept_limit(f);
         let max = match self {
             Self::Default => return roomy_kept_limit(f, kept, previous, reserve),
             Self::Manual(bytes) => return bytes,
-            Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
-            Self::Vram if f.budget == 0 => return 0,
             Self::Vram => crate::texture_policy::kept_ceiling(f.budget, base),
         };
         // The card already counts kept textures. Limit growth to half the spare
         // space and let trim account for reusable heap space under pressure.
         let spare = f
-            .target()
+            .base_target()
             .saturating_sub(f.used)
             .saturating_sub(f.reserve())
             .saturating_sub(reserve);
@@ -3735,9 +3854,26 @@ pub(crate) fn cold_dropped_bytes() -> u64 {
     COLD_DROPPED.load(Relaxed)
 }
 
+/// Force a fresh pressure check without waiting on a thread that may be
+/// allocating inside MIPS. The independent query must not reset placement
+/// accounting or be cached under the shared sample's id.
+pub(crate) fn trim_emergency(figures: Option<crate::cardmem::Figures>) -> u64 {
+    if let Ok(mut guard) = MIPS.try_write()
+        && let Some(m) = guard.as_mut()
+        && !m.store.kept.is_empty()
+    {
+        m.store.looked = None;
+        m.store.trim_at(usize::MAX, crate::frame::current(), 0, KEPT_RAM_LIMITED.load(Acquire), || (0, figures));
+        m.store.looked = None;
+        sync_kept_bytes(m);
+    }
+    trim_read_pool(true)
+}
+
 /// Called only by the VRAM trim worker. Leave recent zooms and traversal
 /// reversals cached, as well as the user's explicit retention policy.
 pub(crate) fn trim_cold(f: crate::cardmem::Figures) {
+    sample_kept_ram();
     let warm = if f.used >= f.target() / 10 * 9 { 128 << 20 } else { 256 << 20 };
     let floor = warm.max(kept_floor());
     if kept_bytes() <= floor || !matches!(kept_cap(), KeptCap::Default) {
@@ -3765,6 +3901,7 @@ pub(crate) fn trim_cold(f: crate::cardmem::Figures) {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    sample_kept_ram();
     // Also service a pending prefix before maintenance if a background
     // worker could not be started, even on a submission without uploads.
     if SENT.load(Acquire) != APPLIED.load(Relaxed) {
@@ -3980,8 +4117,10 @@ impl QuietScan {
     }
 }
 
-fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64) -> bool {
-    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget)
+fn movable_pools(
+    pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64, spare: u64,
+) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget, spare)
 }
 
 // Start preventive work earlier only on the worker. Preserve tighter
@@ -4027,7 +4166,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let card_over = compaction_pressure(figures, always || recovery)?;
     let level = crate::cardmem::pressure_level();
     let cutoff = sparse_cutoff(mode, budget, card_over || level > 0, recovery, crate::frame::current());
-    let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS)?;
+    let idle = mode == CompactionMode::Worker && budget >= 10 << 30 && budget <= 16 << 30
+        && !card_over && level == 0 && !recovery && crate::cardmem::idle_rollback();
+    let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS, idle)?;
     if ids.is_empty() || free == 0 {
         return None;
     }
@@ -4037,7 +4178,8 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     // its own capacity before copying one revision per returned id.
     let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
     // Use the same budget sample for the scan and the slack gate.
-    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget) {
+    let spare = figures.map_or(0, |(f, _)| f.spare());
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget, spare) {
         return None;
     }
     let pressure = Pressure {
@@ -4443,7 +4585,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 OPS.publish(|queued| {
                     queued.loaded_show(handle, &hosted);
                     crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                    queued.extend([upload, Op::Shows { handle, hosted }], false);
+                    queued.extend([upload, Op::Shows { handle, hosted }], pace_budget() != 0);
                 });
             }
         }
@@ -4561,7 +4703,7 @@ fn publish_loaded_detile(
             if let Some(upload) = upload {
                 OPS.publish(|queued| {
                     queued.loaded_show(handle, hosted);
-                    queued.extend([upload, Op::Shows { handle, hosted: hosted.clone() }], false);
+                    queued.extend([upload, Op::Shows { handle, hosted: hosted.clone() }], pace_budget() != 0);
                 });
             } else {
                 // No copy will initialize the heap. Future objects and
@@ -5189,25 +5331,39 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         ranges.push((at, at + len));
     }
+    let shared = whole_pages(&mut ranges, SMALL);
+    add(SHARED_BYTES, shared as u64);
+    ranges
+}
+
+fn whole_pages(ranges: &mut Vec<(usize, usize)>, page: usize) -> usize {
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    // Merge before rounding so adjacent notes can cover a page together.
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
         }
-    }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    add(SHARED_BYTES, (noted - given) as u64);
-    pages
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    let mut shared = 0;
+    ranges.retain_mut(|(a, b)| {
+        shared += *b - *a;
+        *a = a.next_multiple_of(page);
+        *b = *b / page * page;
+        shared -= b.saturating_sub(*a);
+        *a < *b
+    });
+    shared
+}
+
+#[test]
+fn whole_pages_merges_touching_notes_but_preserves_holes() {
+    let mut ranges = vec![(12, 22), (2, 10), (10, 14), (4, 6), (23, 24), (24, 32), (35, 37)];
+    let ptr = ranges.as_ptr();
+    assert_eq!(whole_pages(&mut ranges, 8), 15);
+    assert_eq!(ranges, [(8, 16), (24, 32)]);
+    assert_eq!(ranges.as_ptr(), ptr);
 }
 
 /// Bytes of loaded textures' pages given up since the start ([`given_up`]),
@@ -5487,13 +5643,13 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        asked_free(f) >> 20
                     )
                 });
                 format!(
                     "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
                     f.used >> 20,
-                    f.target() >> 20,
+                    f.base_target() >> 20,
                     f.budget >> 20,
                     f.reserve() >> 20
                 )
@@ -5568,9 +5724,9 @@ fn streamed_sw4kb_mixed_upload_roundtrip() {
             // dispatch when both land before the same drain.
             let older = vec![0x8d; bytes.len()];
             let prior = detile(&shape, &hosted, (0, 3), 0, &older, false, None, DETILED_BYTES, false, false);
-            queue(prior.upload, false);
+            queue(prior.upload, pace_budget() != 0);
         }
-        queue(d.upload.into_iter().chain(d.gpu), false);
+        queue(d.upload.into_iter().chain(d.gpu), pace_budget() != 0);
         let list = host.new_list().unwrap();
         list.note_gpu_work();
         list.close();
@@ -5610,6 +5766,16 @@ mod pace_tests {
     fn must(mut p: Paced) -> Paced {
         p.must = true;
         p
+    }
+
+    #[test]
+    fn unpaced_publication_preserves_order_without_required_indices() {
+        let mut pending = PendingOps::new();
+        let changes = [7, 8].map(|handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(0) });
+        pending.extend(changes, false);
+        assert_eq!(pending.required.capacity(), 0);
+        assert!(matches!(drain(&mut pending, 0).as_slice(), [Op::Shows { handle: 7, .. }, Op::Shows { handle: 8, .. }]));
+        assert!(pending.held.is_empty());
     }
 
     #[test]
@@ -5773,8 +5939,8 @@ mod pace_tests {
 
         let mut pending = PendingOps::new();
         let change = |handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(handle) };
-        pending.extend([change(1)], optional_upgrade(Some(&shown), 1));
-        pending.extend([change(2)], optional_upgrade(None, 0));
+        pending.extend([change(1)], !optional_upgrade(Some(&shown), 1));
+        pending.extend([change(2)], !optional_upgrade(None, 0));
         // Simulate one previously held op and a fresh first upload that
         // landed before its handle could publish Shows.
         let mut ops = [upload(3, MB), upload(1, MB), upload(2, 64 * MB)];
@@ -6480,9 +6646,77 @@ mod kept_limit_tests {
     }
 
     #[test]
+    fn large_kept_limit_requires_ram_and_commit_with_hysteresis() {
+        use super::kept_ram_hysteresis as healthy;
+        let ram = 32 << 30;
+        let enter = (8 << 30, 512 << 20);
+        let stay = (6 << 30, 256 << 20);
+        assert!(!healthy(false, 30 << 30, enter.0, enter.1));
+        assert!(!healthy(false, ram, enter.0 - 1, enter.1));
+        assert!(!healthy(false, ram, enter.0, enter.1 - 1));
+        assert!(healthy(false, ram, enter.0, enter.1));
+        assert!(!healthy(false, ram, stay.0, stay.1));
+        assert!(healthy(true, ram, stay.0, stay.1));
+        assert!(!healthy(true, ram, stay.0 - 1, stay.1));
+        assert!(!healthy(true, ram, stay.0, stay.1 - 1));
+        let high = card(24 * GIB, 0);
+        assert_eq!(KeptCap::Default.gated_limit(high, 0, 0, false), 2 * GIB);
+        assert_eq!(KeptCap::Default.gated_limit(high, 0, 0, true), 512 << 20);
+        assert_eq!(KeptCap::Manual(GIB).gated_limit(high, 0, 0, true), GIB);
+    }
+
+    #[test]
+    fn a_long_frame_tracks_the_sample_returned_by_the_read_and_the_ram_gate() {
+        let mut m = kept_mips(1);
+        let store = &mut m.store;
+        let high = card(24 * GIB, 0);
+        assert!(store.trim_at(32, 10, 1, false, || (2, high)));
+        assert_eq!(store.looked, Some((10, 2, false)));
+        assert!(store.trim_at(32, 10, 2, false, || panic!("sample unchanged")));
+        assert!(store.trim_at(32, 10, 2, true, || (2, high)));
+        assert_eq!(store.looked, Some((10, 2, true)));
+        assert!(store.trim_at(32, 10, 3, true, || (3, card(6 * GIB, 0))));
+        assert_eq!(store.looked, Some((10, 3, true)));
+        assert!(store.trim_at(32, 11, 3, true, || (4, high)));
+        assert_eq!(store.looked, Some((11, 4, true)));
+    }
+
+    #[test]
+    fn lost_budget_evicts_within_a_frame_even_with_a_manual_cap() {
+        for lost in [None, card(0, GIB)] {
+            for cap in [KeptCap::Default, KeptCap::Manual(GIB), KeptCap::Auto(GIB), KeptCap::Vram] {
+                assert_eq!(cap.limit(lost, GIB, GIB), 0);
+            }
+            let mut m = kept_mips(2);
+            let store = &mut m.store;
+            store.limit = GIB;
+            store.looked = Some((10, 1, false));
+            assert!(store.trim_at(1, 10, 1, false, || panic!("sample unchanged")));
+            assert!(!store.trim_at(1, 10, 2, false, || (2, lost)));
+            assert_eq!(store.limit, 0);
+            assert!(store.trim_at(1, 10, 2, false, || (2, lost)));
+            assert!(store.kept.is_empty() && store.by_name.is_empty());
+            assert_eq!(store.going.bytes, 2);
+            assert!(store.trim_at(1, 10, 3, false, || (3, card(16 * GIB, 0))));
+            assert_eq!(store.looked, Some((10, 3, false)));
+        }
+    }
+
+    #[test]
+    fn overflowing_mib_overrides_fall_back_without_wrapping() {
+        let max = u64::MAX >> 20;
+        let parse = |mb: u64| KeptCap::parse(Some(&mb.to_string()), None);
+        assert!(matches!(parse(max), KeptCap::Manual(bytes) if bytes == max << 20));
+        for mb in [max + 1, max + 2, u64::MAX] {
+            assert!(matches!(parse(mb), KeptCap::Default));
+            assert!(matches!(KeptCap::parse(Some(&mb.to_string()), Some("2")), KeptCap::Auto(_)));
+        }
+    }
+
+    #[test]
     fn empty_cache_invalidates_the_previous_scene_budget() {
         let mut m = kept_mips(0);
-        m.store.looked = Some(crate::frame::current());
+        m.store.looked = Some((crate::frame::current(), crate::cardmem::sample_id(), false));
         m.store.limit = 256 << 20;
         super::sync_kept_bytes(&mut m);
         assert_eq!((m.store.looked, m.store.limit), (None, 0));
@@ -6494,7 +6728,7 @@ mod kept_limit_tests {
         let count = SYNC_TRIM_EVICTIONS + 3;
         let mut m = kept_mips(count);
         let frame = crate::frame::current();
-        m.store.looked = Some(frame);
+        m.store.looked = Some((frame, crate::cardmem::sample_id(), false));
         let mips = RwLock::new(Some(m));
         let last = AtomicU64::new(u64::MAX);
         assert!(try_trim(&mips, &last, frame));
@@ -6550,14 +6784,14 @@ mod kept_limit_tests {
     fn compaction_needs_both_movable_slack_and_compatible_destinations() {
         use super::movable_pools;
         const B: u64 = 32 << 20;
-        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, 16 * GIB));
-        assert!(!movable_pools(8 * B, 7 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 6 * B, B, B, true, 8 * GIB));
-        assert!(!movable_pools(8 * B, 6 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 5 * B, B, B, true, 16 * GIB));
-        assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB));
-        assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB));
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, 16 * GIB, 0));
+        assert!(!movable_pools(8 * B, 7 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 6 * B, B, B, true, 8 * GIB, 0));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 5 * B, B, B, true, 16 * GIB, 0));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB, 0));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB, 0));
     }
 
     #[test]
@@ -6620,14 +6854,14 @@ mod kept_limit_tests {
             assert_eq!(scan(cap, upscaler), None);
             let over = scan(cap + 1, upscaler).unwrap();
             assert!(!over);
-            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
-            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over, budget));
+            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget, 0));
+            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over, budget, 0));
         }
         assert_eq!(scan(compaction_threshold_for(f, true) + 1, false), None);
         assert_eq!(scan(f.target(), false), Some(false));
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
-        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
+        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget, 0));
     }
 
     #[test]
@@ -6678,9 +6912,46 @@ mod kept_limit_tests {
         assert_eq!(roomy_kept_limit(rise, 0, previous, 0), previous);
         let fall = at(3 * GIB + reserve - KEPT_ROOMY_STEP, 0);
         assert_eq!(roomy_kept_limit(fall, 0, previous, 0), previous - KEPT_ROOMY_STEP);
-        // Tight budgets keep their own small limit.
+        // Tight and compact (<= 12 GiB) budgets stay at their fixed base limit.
         let small = card(6 * GIB, 0).unwrap();
         assert_eq!(roomy_kept_limit(small, 0, 0, 0), super::kept_limit(small));
+        let mid12 = card(11 * GIB, 0).unwrap();
+        assert_eq!(roomy_kept_limit(mid12, 0, 0, 0), 512 << 20);
+    }
+
+    // Adapted from VODKA v0.9.0 (efeaa2a53), GPL-3.0-or-later.
+    #[test]
+    fn the_room_for_fg_does_not_empty_the_kept_mips() {
+        use super::{asked_free, kept_deficit, kept_limit};
+        let mb = |budget: u64, used: u64| card(budget << 20, used << 20).unwrap();
+        crate::cardmem::with_fg(2, true, || {
+            // An 8 GB card with 3x generation, under both targets (#4993).
+            let f = mb(7190, 6398);
+            assert_eq!((f.target() >> 20, f.base_target() >> 20), (6517, 6965));
+            assert_eq!(asked_free(f), 0);
+            // Inside the margin and past the budget the store still drains.
+            for used in [f.base_target(), f.base_target() + 1, f.budget, f.budget + (64 << 20)] {
+                assert_eq!(asked_free(Figures { used, ..f }), f.reserve() + used - f.base_target());
+            }
+            // The fixed limit of a small card does not follow the rate.
+            assert_eq!(kept_limit(f), f.base_target() / 48);
+        });
+        // A 16 GB card of a played session: heaps with 281 MB of holes.
+        let f = mb(14_663, 13_300);
+        crate::cardmem::with_fg(1, false, || assert!(kept_deficit(asked_free(f), 0, 281 << 20) > 100 << 20));
+        crate::cardmem::with_fg(1, true, || {
+            assert_eq!(kept_deficit(asked_free(f), 0, 281 << 20), 0);
+            // The store is asked for all it may hold there before the use
+            // reaches the room for frame generation.
+            let full = Figures { used: f.target(), ..f };
+            assert!(kept_deficit(asked_free(full), 0, 0) >= kept_limit(f));
+        });
+        // Without generation nothing changes.
+        crate::cardmem::with_fg(0, true, || {
+            let f = mb(14_663, 14_000);
+            assert_eq!(f.base_target(), f.target());
+            assert_eq!(asked_free(f), f.used + f.reserve() - f.target());
+        });
     }
 
     #[test]
@@ -6765,6 +7036,42 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn emergency_reclaim_releases_only_returned_blocks_including_the_warm_reserve() {
+        let mut pool = Pool::new();
+        let (class, cap) = class_of(4096).unwrap();
+        for at in 1..=super::TRIM_BLOCKS + 2 {
+            assert!(pool.give(class, cap, at));
+        }
+        let held = pool.take(class, cap).unwrap();
+        assert!(pool.trim_idle(u64::MAX).is_empty());
+        let first = pool.detach_above(0);
+        assert_eq!(first.len(), super::TRIM_BLOCKS);
+        assert!(first.iter().all(|&(_, at)| at != held));
+        assert_eq!(pool.bytes, cap);
+        assert_eq!(pool.detach_above(0).as_slice(), [(cap, 1)]);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn idle_sweep_chunks_small_blocks_and_stops_on_reuse() {
+        let mut pool = Pool::new();
+        let (class, cap) = class_of(4096).unwrap();
+        let warm = super::POOL_WARM_BYTES / cap;
+        let batch = super::TRIM_BLOCKS;
+        for at in 1..=warm + batch + 1 {
+            assert!(pool.give(class, cap, at));
+        }
+        assert!(pool.trim_idle(0).is_empty());
+        assert_eq!(pool.trim_idle(super::POOL_IDLE_MS).len(), batch);
+        assert_eq!(pool.bytes, (warm + 1) * cap);
+        assert_eq!(pool.take(class, cap), Some(warm + 1));
+        assert!(pool.give(class, cap, warm + 1));
+        assert!(pool.trim_idle(super::POOL_IDLE_MS).is_empty());
+        assert_eq!(pool.trim_idle(2 * super::POOL_IDLE_MS).as_slice(), [(cap, warm + 1)]);
+        assert_eq!(pool.bytes, super::POOL_WARM_BYTES);
+    }
+
+    #[test]
     fn idle_sweep_releases_largest_classes_first_and_restarts_on_activity() {
         let mut pool = Pool::new();
         let (small, cap) = class_of(8 << 20).unwrap();
@@ -6780,7 +7087,7 @@ mod read_pool_tests {
         assert!(pool.give(small, cap, 4));
         assert!(pool.trim_idle(20_100).is_empty());
         assert!(pool.trim_idle(30_099).is_empty());
-        assert_eq!(pool.trim_idle(30_100), [(big, vec![5])]);
+        assert_eq!(pool.trim_idle(30_100).as_slice(), [(big, 5)]);
         assert_eq!(pool.bytes, 32 << 20);
         assert!(pool.bytes <= crate::mips::POOL_WARM_BYTES);
         assert!(pool.trim_idle(u64::MAX).is_empty());
@@ -6791,7 +7098,7 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, 0);
         assert!(pool.give(large, big, 6));
         assert!(pool.trim_idle(40_000).is_empty());
-        assert_eq!(pool.trim_idle(50_000), [(big, vec![6])]);
+        assert_eq!(pool.trim_idle(50_000).as_slice(), [(big, 6)]);
         assert_eq!(pool.bytes, 0);
     }
 

@@ -35,7 +35,7 @@ SamplerState pointClamp  : register(s2);
 float ramp(float x, float span)
 {
     float inv = rcp(span);
-    return saturate(select(x == 0, 0.0, x * select(isinf(inv), abs(inv), inv)));
+    return saturate(select(x == 0, 0.0, x * select(isinf(inv), asfloat(0x7f800000u), inv)));
 }
 
 // The translation uses the first three lanes of each quad for both
@@ -85,18 +85,19 @@ float2 sphericalUV(float2 uv)
     return float2(azimuth(v.x, v.y), polar * TURNS);
 }
 
-float2 noisePair(float2 uv, float4 a, float4 b)
+float2 noisePair(float2 uv, uint index)
 {
+    float4 a = layer[index];
     float2 first = noiseTap(mad(a.xy, uv, a.zw));
+    float4 b = layer[index + 1];
     float2 second = noiseTap(mad(b.xy, uv, b.zw));
     return (first - 1) + second;
 }
 
 float max3(float3 v) { return max(max(v.x, v.y), v.z); }
 
-float distort(uint2 pixel, float4 size, float z, uint bias, float2 dx, float2 dy, inout float2 uv, inout float blend)
+float distort(uint2 pixel, float4 size, float z, uint bias, float4 taps, inout float2 uv, inout float blend)
 {
-    float4 taps = weights.SampleGrad(linearClamp, uv, dx, dy);
     float4 gated = float4(layer[0] < z) * taps;
     float4 lo = float4(layer[1].x, layer[4].x, layer[7].x, layer[10].x);
     float4 hi = float4(layer[1].y, layer[4].y, layer[7].y, layer[10].y);
@@ -112,11 +113,12 @@ float distort(uint2 pixel, float4 size, float z, uint bias, float2 dx, float2 dy
         float2 pos = sphericalUV(uv);
         // The first pair is a product, the next two accumulate with FMad.
         offset = -0.0;
-        [loop]
+        // Fixed CBV indices let each scale die after its pair.
+        [unroll]
         for (uint i = 0; i < 3; ++i)
         {
             float2 scale = i == 0 ? a : (i == 1 ? b : c);
-            float2 pair = noisePair(pos, layer[3 * i + 2], layer[3 * i + 3]);
+            float2 pair = noisePair(pos, 3 * i + 2);
             offset = mad(pair, scale, offset);
         }
     }
@@ -126,8 +128,9 @@ float distort(uint2 pixel, float4 size, float z, uint bias, float2 dx, float2 dy
     {
         uv += offset;
         float4 old = motion[pixel];
+        float motionScale = scene.Load<float>(1556 + bias);
         float2 delta = mad(size.xy, mad(size.zw, old.xy, -offset), -old.xy);
-        float scale = scene.Load<float>(1556 + bias) * mad(layer[12].w, fade, -0.0);
+        float scale = motionScale * mad(layer[12].w, fade, -0.0);
         motion[pixel] = float4(mad(scale, delta, old.xy), old.zw);
         float3 w = layer[11].xyz;
         blend = max(blend, saturate(mad(strength.z, w.z, mad(w.x, strength.x, w.y * strength.y))));
@@ -192,47 +195,55 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint dispatch = group.x + ud[1].z;
     uint tile = asuint(tiles[min(grid.x * grid.y + (dispatch >> 2), 134217727u)].x);
-    uint quadrant = dispatch & 3;
-    // The two waves own disjoint rows. The original LDS atomic just
-    // assigned them in arrival order and did not communicate pixel data.
-    uint2 pixel = uint2((tile & 65535) * 2, (tile >> 16) * 2)
-                + uint2((quadrant == 1 || quadrant == 2) ? 8 : 0, (dispatch << 2) & 8)
-                + uint2(lane & 7, lane >> 3);
-
     uint sceneBias = (ud[1].w & 3) << 2;
     uint screenBias = ud[1].w & 12;
     uint2 limit = scene.Load2(900 + sceneBias) - 1;
+    uint slice = scene.Load(1520 + sceneBias) & 7;
+    float4 size = screen.Load<float4>(68 + screenBias);
+
+    // U traversal places quadrants 1 and 2 on the right (bit 0 XOR bit 1).
+    uint quadrantX = ((dispatch << 3) ^ (dispatch << 2)) & 8;
+    // The two waves own disjoint rows. The original LDS atomic just
+    // assigned them in arrival order and did not communicate pixel data.
+    uint2 pixel = uint2((tile & 65535) * 2, (tile >> 16) * 2)
+                + uint2(quadrantX, (dispatch << 2) & 8)
+                + uint2(lane & 7, lane >> 3);
+
+    float blend = coverage.Load(int3(pixel, 0)).x;
     uint bits = mask.Load(int3(min(limit, uint2(pixel.x, pixel.y >> 4)), 0)).x;
     bool visible = (bits & (1u << (pixel.y & 15))) == 0;
-    float4 size = screen.Load<float4>(68 + screenBias);
     float2 uv = size.zw * (float2(pixel) + 0.5);
-    float blend = coverage.Load(int3(pixel, 0)).x;
     float fade = 0;
 
     // Eight 128x128 slices, two jitter bytes per pixel.
-    uint slice = scene.Load(1520 + sceneBias) & 7;
     uint index = (slice << 14) | ((pixel.y & 127) << 7) | (pixel.x & 127);
     uint seed = asuint(jitter[index].x);
-    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255) + 0.5, -0.5);
 
-    // Read the full quad before the mask can disable any of its lanes.
-    float2 origin = QuadReadLaneAt(uv, 0);
-    float2 dx = QuadReadLaneAt(uv, 1) - origin;
-    float2 dy = QuadReadLaneAt(uv, 2) - origin;
+    // Consecutive four-lane quads fit in one eight-pixel row, so UV.y
+    // is identical across the quad. Read X before masking any lanes.
+    float originX = QuadReadLaneAt(uv.x, 0);
+    float2 dx = float2(QuadReadLaneAt(uv.x, 1) - originX, 0);
+    float2 dy = float2(QuadReadLaneAt(uv.x, 2) - originX, 0);
     float z = 0;
     if (visible)
     {
+        float4 taps = weights.SampleGrad(linearClamp, uv, dx, dy);
         if (frame[26].z != 0)
             z = frame[26].z * rcp(mad(-1, depth.Load(int3(pixel, 0)).x, frame[26].w + 1));
-        fade = distort(pixel, size, z, sceneBias, dx, dy, uv, blend);
+        fade = distort(pixel, size, z, sceneBias, taps, uv, blend);
     }
 
+    // Keep the seed packed through distortion. (byte + 0.5) / 256 - 0.5
+    // is exactly (byte - 127.5) / 256 for every byte.
+    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255), -127.5 / 256);
     float2 tap = mad(frame[156].w, size.zw * rnd, uv);
     float3 farLayer = farColor.SampleLevel(linearClamp, tap, 0).rgb;
     float4 old = color[pixel];
     float3 mid = middle.SampleLevel(linearClamp, tap, 0).rgb;
     if (visible)
     {
+        float2 proj = screen.Load<float2>(8 + screenBias);
+        float nearZ = nearDepth.SampleLevel(linearClamp, uv, 0).x;
         float2 p = tap - size.zw;
         float2 q = mad(4, size.zw, p);
         float d = 0;
@@ -242,8 +253,6 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             float2 coord = float2((corner & 1) ? q.x : p.x, (corner & 2) ? q.y : p.y);
             d = max(d, maxDepth(coord));
         }
-        float nearZ = nearDepth.SampleLevel(linearClamp, uv, 0).x;
-        float2 proj = screen.Load<float2>(8 + screenBias);
         float delta = mad(proj.x, rcp(mad(-1, d, proj.y + 1)), -nearZ);
         blend *= saturate(0.5 * min(z - nearZ, delta));
     }
@@ -264,11 +273,11 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if ((lane & 9) == 0)
     {
         uint2 dst = pixel >> 1;
-        float3 low = composite(halfColor.Load(int3(dst, 0)).rgb, mid, farLayer, a, b);
-        low = select(fade > 0, mad(filtered - low, fade, low), low);
         bool packed = (asuint(frame[150].w) & 32) != 0;
         // Table 1 entries 13 and 10 hold the packed and float output views.
         uint descriptor = tables.Load(((ud[1].y >> 5) << 2) + (packed ? 52 : 40));
+        float3 low = composite(halfColor.Load(int3(dst, 0)).rgb, mid, farLayer, a, b);
+        low = select(fade > 0, mad(filtered - low, fade, low), low);
         RWTexture2D<float4> output = ResourceDescriptorHeap[min(descriptor & 0x0fffffffu, 999999u)];
         output[dst] = packed ? float4(asfloat(packRGB9E5(low)), 0, 0, 0) : float4(low, 0);
     }

@@ -544,11 +544,13 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    crate::cutlog::made("heaps for buffers", bytes);
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    crate::cutlog::gone("heaps for buffers", bytes);
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
@@ -572,6 +574,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    crate::cutlog::made(pool.name(), bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -635,6 +638,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            crate::cutlog::gone(tag.pool.name(), tag.bytes);
         }
         left
     }
@@ -677,8 +681,11 @@ pub(crate) fn now() -> Account {
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-    let streamed_free = heaps.saturating_sub(taken);
+    // With those made ahead: the system's count has them too.
+    let streamed_free = heaps.saturating_sub(taken) + crate::texheap::ready();
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
+    let textures = &mut pools[Pool::Textures as usize][Place::Card as usize];
+    *textures = textures.saturating_sub(crate::coldtargets::away_bytes());
     free[Place::Card as usize] += streamed_free;
     Account { pools, free, streamed_free }
 }

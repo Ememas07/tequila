@@ -47,6 +47,9 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # release and diag builds.
 tracy = ["larp-tracy/tracy"]
+# The same zones without a profiler: the slow ones as lines in the file
+# `LARP_SLOW_ZONES` names. Off in the release and diag builds.
+slow-zones = ["larp-tracy/slow"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]

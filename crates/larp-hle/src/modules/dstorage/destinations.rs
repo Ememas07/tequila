@@ -18,6 +18,10 @@ use std::collections::btree_map::Entry;
 pub(super) struct Destinations {
     // Source ABI: a destination has a u32 byte length, so 32 classes.
     ranges: [BTreeMap<(usize, usize), usize>; 32],
+    // Conservative half-open bounds since each class last became active.
+    // Removal can leave slack, never a false negative. Avoid walking the
+    // tree to tighten them while the scheduler lock is held.
+    bounds: [(usize, usize); 32],
     /// Bit `c`: class `c` holds a range.
     nonempty: u32,
     /// Destinations indexed, duplicates included.
@@ -34,6 +38,12 @@ impl Destinations {
     pub(super) fn add(&mut self, dest: Option<(usize, usize)>) {
         let Some(dest) = dest else { return };
         let (class, key) = Self::key(dest);
+        let (lo, hi) = self.bounds[class];
+        self.bounds[class] = if self.ranges[class].is_empty() {
+            key
+        } else {
+            (lo.min(key.0), hi.max(key.1))
+        };
         *self.ranges[class].entry(key).or_default() += 1;
         self.nonempty |= 1 << class;
         self.count += 1;
@@ -69,6 +79,10 @@ impl Destinations {
         while active != 0 {
             let class = active.trailing_zeros() as usize;
             active &= active - 1;
+            let (lo, hi) = self.bounds[class];
+            if end <= lo || at >= hi {
+                continue;
+            }
             // Lengths in this class are under 2^(class + 1).
             let max_len = (1usize << (class + 1)) - 1;
             let first = at.saturating_sub(max_len - 1);

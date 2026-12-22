@@ -117,26 +117,86 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
     total > MIN_EXPANDED_BAR_BYTES
 }
 
-/// Total bytes of NVAPI CPU-visible video memory reported for `device`, cached once per process.
-/// The host has one device for the lifetime of the process.
+// Placement check adapted from larp-more-better v0.8.0 (GPL-3.0-or-later).
+const CVV_VERIFY_PROBE_BYTES: u64 = 4 << 20;
+const MIN_BAR1_RESERVE_BYTES: u64 = 32 << 20;
+
+fn query_cvv(device: &ID3D12Device) -> Option<(u64, u64)> {
+    let api = api()?;
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: live device and two writable u64 out-parameters.
+    let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
+    (status == 0 && total != 0).then_some((total, free))
+}
+
+/// Pure predicate verifying that an NVAPI CVV heap allocation of `alloc_bytes` genuinely landed in
+/// local VRAM rather than being silently demoted to system memory (`NON_LOCAL`) by the driver.
+pub(crate) fn verify_cvv_local_placement(
+    alloc_bytes: u64,
+    cvv_free_delta: Option<u64>,
+    local_usage_delta: Option<i64>,
+    nonlocal_usage_delta: Option<i64>,
+) -> bool {
+    let threshold = (alloc_bytes / 2).max(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+    let threshold_i64 = i64::try_from(threshold).unwrap_or(i64::MAX);
+    let sysmem_spill = nonlocal_usage_delta.is_some_and(|nl| nl >= threshold_i64)
+        && local_usage_delta.unwrap_or(0) < threshold_i64;
+    let proven_local = cvv_free_delta.is_some_and(|d| d >= threshold)
+        || local_usage_delta.is_some_and(|d| d >= threshold_i64);
+    proven_local && !sysmem_spill
+}
+
+/// Confirm placement while the mapped UAV still owns its heap. A successful
+/// custom L0 allocation alone does not establish that it landed in VRAM.
+fn verify_cvv_heap_local_vram(device: &ID3D12Device, free: u64) -> Option<()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    if free < MIN_BAR1_RESERVE_BYTES + CVV_VERIFY_PROBE_BYTES {
+        return None;
+    }
+    let usage = || crate::host::host().filter(|h| h.device == *device).and_then(|h| h.video_memory());
+    let before = usage();
+    let heap = create_cpu_visible_heap(device, CVV_VERIFY_PROBE_BYTES).ok()?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: CVV_VERIFY_PROBE_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut placed: Option<ID3D12Resource> = None;
+    let mut mapped = std::ptr::null_mut();
+    let empty = D3D12_RANGE::default();
+    // SAFETY: aligned placement within the probe heap, no CPU reads or writes.
+    unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed) }.ok()?;
+    let buffer = placed?;
+    // SAFETY: subresource zero of a live placed buffer, paired with Unmap below.
+    unsafe { buffer.Map(0, Some(&empty), Some(&mut mapped)) }.ok()?;
+    let bar = query_cvv(device).map(|(_, after)| free.saturating_sub(after));
+    let after = usage();
+    // SAFETY: the probe performed no writes.
+    unsafe { buffer.Unmap(0, Some(&empty)) };
+    let delta = |i: usize| Some(i64::try_from(after?[i]).ok()? - i64::try_from(before?[i]).ok()?);
+    let (local, nonlocal) = (delta(1), delta(3));
+    tracing::info!(?bar, ?local, ?nonlocal, "NVAPI CVV placement probe (bytes)");
+    (!mapped.is_null() && verify_cvv_local_placement(CVV_VERIFY_PROBE_BYTES, bar, local, nonlocal)).then_some(())
+}
+
+/// One host device per process. Cache failures too, so a rejected probe
+/// takes the staged upload path without allocating another heap each frame.
 pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
-        let api = api()?;
-        let mut total = 0u64;
-        let mut free = 0u64;
-        // SAFETY: `device.as_raw()` is a live `ID3D12Device` pointer and `total`/`free` are valid
-        // writable out-parameters matching `NvAPI_D3D12_QueryCpuVisibleVidmem`.
-        let status = unsafe { (api.query_cvv)(device.as_raw(), &raw mut total, &raw mut free) };
-        if status != 0 || total == 0 {
-            tracing::warn!(status, total, "NvAPI_D3D12_QueryCpuVisibleVidmem unavailable");
+        let (total, free) = query_cvv(device)?;
+        if has_expanded_bar(total) && verify_cvv_heap_local_vram(device, free).is_none() {
+            tracing::warn!("NVAPI CVV local VRAM placement unconfirmed, using staged uploads");
             return None;
         }
-        tracing::info!(
-            total_mib = total >> 20,
-            free_mib = free >> 20,
-            "NVAPI CPU-visible vidmem"
-        );
+        tracing::info!(total_mib = total >> 20, free_mib = free >> 20, "NVAPI CPU-visible vidmem");
         Some(total)
     })
 }
@@ -188,6 +248,9 @@ pub(crate) fn create_cpu_visible_heap(device: &ID3D12Device, size: u64) -> windo
 /// GPU reference. The caller fills the write-combined mapping sequentially.
 pub(crate) fn mapped_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, *mut u8)> {
     const HEAP_KEY: GUID = GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
+    if !has_expanded_bar(cpu_visible_vidmem(device)?) {
+        return None;
+    }
     let heap = create_cpu_visible_heap(device, desc.Width).ok()?;
     let mut buffer: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
@@ -250,5 +313,16 @@ mod tests {
         assert_eq!(parse_env_bool("0"), Some(false));
         assert_eq!(parse_env_bool("off"), Some(false));
         assert_eq!(parse_env_bool(""), None);
+    }
+
+    #[test]
+    fn cvv_probe_requires_local_evidence_and_rejects_spill() {
+        let verify = |bar, local, shared| verify_cvv_local_placement(CVV_VERIFY_PROBE_BYTES, bar, local, shared);
+        assert_eq!(CVV_VERIFY_PROBE_BYTES, 4 << 20);
+        assert!(verify(Some(2 << 20), None, None));
+        assert!(verify(None, Some(4 << 20), Some(0)));
+        assert!(!verify(None, None, None));
+        assert!(!verify(Some(1 << 20), Some(-1), None));
+        assert!(!verify(Some(4 << 20), Some(0), Some(4 << 20)));
     }
 }

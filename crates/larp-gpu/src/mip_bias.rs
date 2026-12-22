@@ -244,7 +244,8 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust_with(mode(), crate::sampler::console(words), crate::sampler::secondary(words))
+    let desc = adjust_with(mode(), crate::sampler::console(words), crate::sampler::secondary(words));
+    crate::sampler::one_tap(words, desc)
 }
 
 /// Native sampler descriptions have no secondary bias. Anisotropy is

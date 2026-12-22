@@ -183,7 +183,7 @@ uint raw_u(Raw r, uint off)
 {
     uint a = off + r.shift;
     ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
-    return b.Load((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u);
+    return b.Load((min(max(off, a), MAX_BYTE) >> 2u) << 2u);
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 
@@ -211,6 +211,9 @@ uint2 raw_pair(Raw r, uint off)
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
+// Both signs of zero square to +0. All other inputs, including NaNs,
+// take the same precise product as lmul(x, x).
+float square_precise(float x) { P float r = x * x; return r; }
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
 float fmin_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = min(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(o) : r; }
 float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(asuint(a) & asuint(b)) : r; }
@@ -242,13 +245,13 @@ uint f16_bits(float f)
     if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
     if (a >= 0x477ff000u) return s | 0x7c00u;
     if (a < 0x38800000u) {
-        uint e = a >> 23u;
-        uint sh = min(126u - e, 31u);
-        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
-        uint r = m >> sh;
-        uint rem = m & ((1u << sh) - 1u);
-        uint half_ = 1u << (sh - 1u);
-        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
+        // Round to nearest even by adding half a step minus one
+        // plus the retained low bit. At shift 31 even the largest
+        // significand rounds to zero, including float subnormals.
+        uint sh = min(126u - (a >> 23u), 31u);
+        uint m = (a & 0x7fffffu) | 0x800000u;
+        uint bias = (1u << (sh - 1u)) - 1u + ((m >> sh) & 1u);
+        uint r = (m + bias) >> sh;
         return s | r;
     }
     uint b = a - 0x38000000u;
@@ -353,8 +356,9 @@ void march_views()
     uint3 a80Slots = table_lists.Load3(table_a() + (0x80u >> 3u));
     rA_80 = raw(a80Slots.x);
     sA_c0 = min(a80Slots.z, NULL_SLOT);
-    rA_120 = raw(table_lists.Load(table_a() + (0x120u >> 3u)));
-    rA_180 = raw(table_lists.Load(table_a() + (0x180u >> 3u)));
+    uint4 a120Slots = table_lists.Load4(table_a() + (0x120u >> 3u));
+    rA_120 = raw(a120Slots.x);
+    rA_180 = raw(a120Slots.w);
     uint4 aSlots1e0 = table_lists.Load4(table_a() + (0x1e0u >> 3u));
     rA_1e0 = raw(aSlots1e0.x);
     rA_200 = raw(aSlots1e0.y);
@@ -374,8 +378,9 @@ void march_views()
     uint2 aSlots2c0 = table_lists.Load2(table_a() + (0x2c0u >> 3u));
     sA_2c0 = min(aSlots2c0.x, NULL_SLOT);
     sA_2e0 = min(aSlots2c0.y, NULL_SLOT);
-    sA_3e0 = min(table_lists.Load(table_a() + (0x3e0u >> 3u)), NULL_SLOT);
-    sA_440 = min(table_lists.Load(table_a() + (0x440u >> 3u)), NULL_SLOT);
+    uint4 a3e0Slots = table_lists.Load4(table_a() + (0x3e0u >> 3u));
+    sA_3e0 = min(a3e0Slots.x, NULL_SLOT);
+    sA_440 = min(a3e0Slots.w, NULL_SLOT);
     uint3 a4a0Slots = table_lists.Load3(table_a() + (0x4a0u >> 3u));
     sA_4a0 = min(a4a0Slots.x, NULL_SLOT);
     sA_4e0 = min(a4a0Slots.z, NULL_SLOT);
@@ -604,7 +609,7 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
     ry = mad(b1c, ndcx, ry);                                      // 0x3dc
     rx = mad(b10, ndcx, rx);                                      // 0x3e4
     P float rz = mad(ndcy, b28.y, b28.z);                         // 0x3ec v32
-    P float l2 = lmul(ry, ry);                                    // 0x3f4
+    P float l2 = square_precise(ry);                                    // 0x3f4
     rz = mad(b28.x, ndcx, rz);                                    // 0x414
     l2 = mad(rx, rx, l2);                                         // 0x418
     P float fr = float(frame & 0xffu);                            // 0x41c
@@ -642,12 +647,12 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
     P float mv = 0.0f;                                            // v33
     if ((m & 64u) == 0u) {                                        // 0x7d4
         mv = sat(lmul(asfloat(0x3c820821u), float((m & 63u) & 0xffu)));   // 0x7d8, 0x7e0
-        mv = lmul(mv, mv);                                        // 0x7ec
+        mv = square_precise(mv);                                        // 0x7ec
     } else {
         idx49 = int(m & 63u);                                     // 0x7cc
     }
     k.mskv = mv;
-    P float v2 = lmul(ny, ny);                                    // 0x810
+    P float v2 = square_precise(ny);                                    // 0x810
     v2 = mad(nx, nx, v2);                                         // 0x820
     v2 = mad(nzz, nzz, v2);                                       // 0x82c
     P float vl = rsqrt(v2);                                       // 0x838
@@ -672,13 +677,13 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
     d37 = mad(k.posx, -a0a.x, -d37);                              // 0x90c
     P float vz = lmul(vl, nzz);                                   // 0x914 v36
     k.view = float3(vx, vy, vz);
-    P float omg2 = lmul(omg, omg);                                // 0x918
+    P float omg2 = square_precise(omg);                                // 0x918
     fogt = exp2(fogt);                                            // 0x91c
     cs = mad(k.sun_dir.x, vx, cs);                                // 0x920
     P float g98 = lmul(asfloat(0x3f7ae148u), omg);                // 0x924
     d37 = mad(-k.posz, a0a.z, d37);                               // 0x92c
     k.d37 = d37;
-    P float omg4 = lmul(omg2, omg2);                              // 0x934
+    P float omg4 = square_precise(omg2);                              // 0x934
     cs = mad(k.sun_dir.z, vz, cs) * 2.0f;                         // 0x948 mul:2
     Texture1D<float4> t880 = ResourceDescriptorHeap[sA_880];
     float3 sunc = t880.SampleLevel(samp_b, fogt, 0.0f).xyz;       // 0x950
@@ -742,7 +747,7 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
             int qyi = int(lmul(b48, k.v)) & 63;
             float n2 = noise.Load(int4(qxi, qyi, 2, 0)).x;        // 0xbec
             float n1 = noise.Load(int4(qxi, qyi, 1, 0)).x;        // 0xbf8
-            P float pl = lmul(k.posy, k.posy);                    // 0xc18
+            P float pl = square_precise(k.posy);                    // 0xc18
             pl = mad(k.posx, k.posx, pl);
             pl = mad(k.posz, k.posz, pl);
             pl = sqrt(pl);                                        // 0xc24
@@ -796,7 +801,7 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
             P float t = fmax_c(ux, uy);                           // 0xdac
             t = t + asfloat(0xbf4ccccdu);                         // 0xdb0
             t = sat(lmul(asfloat(0x40a00001u), t));               // 0xdb8
-            P float t2 = lmul(t, t);                              // 0xdc4
+            P float t2 = square_precise(t);                              // 0xdc4
             t = mad(-2.0f, t, 3.0f);                              // 0xdc8
             t = lmul(t2, t);                                      // 0xdd0
             P float4 a = float4(mad(t, x440.x - x660.x, x660.x), mad(t, x440.y - x660.y, x660.y),
@@ -1161,7 +1166,7 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
         uint my = uint(lmul(b48, k.v)) >> sh;
         Texture2D<float4> t8a0 = ResourceDescriptorHeap[sA_8a0];
         P float b = lmul(asfloat(0x3b808081u), ubyte(asuint(t8a0.Load(int3(mx, my, 0)).x), 0u));   // 0x1b3c-0x1b50
-        lim = lmul(b, b);                                         // 0x1b58
+        lim = square_precise(b);                                         // 0x1b58
     }
     k.lim = lim;
 
@@ -1176,7 +1181,7 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
     P float sr = lmul(sb0.x, sunk);                               // 0x1ba0
     P float sbb = lmul(sb0.z, sunk);                              // 0x1ba4
     sg = lmul(a220_54, sg);                                       // 0x1ba8
-    P float pl2 = lmul(k.posy, k.posy);                           // 0x1bac
+    P float pl2 = square_precise(k.posy);                           // 0x1bac
     sr = lmul(a220_54, sr);                                       // 0x1bb4
     sbb = lmul(a220_54, sbb);                                     // 0x1bb8
     j67 = mad(-k.s46, cy, j67);                                   // 0x1bbc
@@ -1309,7 +1314,7 @@ void light_one(uint L)
                 o = mad(-dx, pl.x, o);
                 o = mad(-dz, pl.z, o);
                 o = sat(o + pl.w);
-                o = lmul(o, o);
+                o = square_precise(o);
                 occ = lmul(o, occ);
             } while (kk < n && occ != 0.0f); // lmul keeps a zero product zero
         }
@@ -1359,7 +1364,7 @@ void light_one(uint L)
         b = mad(m24, pz, b);
         c = mad(m30, pz, c);
         if ((w0 & 3u) == 3u) {
-            P float pp = lmul(py, py);
+            P float pp = square_precise(py);
             pp = mad(px, px, pp);
             pp = mad(pz, pz, pp);
             P float rw = rcp_c(c);
@@ -1373,7 +1378,7 @@ void light_one(uint L)
             shd = st.SampleCmpLevelZero(samp_f, float2(u, v), dref);
         } else {
             // A cube of faces in a 2D array.
-            P float l2 = lmul(a, a);
+            P float l2 = square_precise(a);
             l2 = mad(b, b, l2);
             l2 = mad(c, c, l2);
             P float rl = rsqrt(l2);
@@ -1404,7 +1409,7 @@ void light_one(uint L)
     P float qa = mad(h_hi(r20), h_hi(r20), 0.0f);                 // 0x2fe8
     qb = mad(h_lo(r14), h_lo(r14), qb);
     qa = mad(h_lo(r20), h_lo(r20), qa);
-    P float d2 = lmul(dy, dy);                                    // 0x300c
+    P float d2 = square_precise(dy);                                    // 0x300c
     qb = mad(h_lo(r18), h_lo(r18), qb);
     qa = mad(h_lo(r24), h_lo(r24), qa);
     d2 = mad(dx, dx, d2);
@@ -1466,7 +1471,7 @@ void light_one(uint L)
         P float t106 = lmul(By, Ly);
         P float x92 = mad(Bx, dB, -dx);
         P float k100 = lmul(asfloat(0x3b808081u), b107);
-        y93 = lmul(y93, y93);
+        y93 = square_precise(y93);
         P float c102 = fmax_c(0.0f, n99);
         P float z91 = mad(Bz, dB, -dz);
         P float a108 = mad(h_lo(w44), 1.0f, -h_hi(w44));
@@ -1479,15 +1484,15 @@ void light_one(uint L)
         P float f101 = mad(h_hi(w7c), d2, 0.0f);
         float a80w = raw_f(a80, L << 3u);
         P float p100 = p103 - rp.x;
-        P float q103 = lmul(p99, p99);
+        P float q103 = square_precise(p99);
         c102 = sat(mad(c102, h_lo(w5c), 0.0f));
         y93 = mad(z91, z91, y93);
         f101 = sat(mad(-f101, f101, 1.0f));
         c92 = sat(mad(-Bz, Lz, c92));
         p105 = p105 - rp.z;
-        P float c91 = lmul(c102, c102);
+        P float c91 = square_precise(c102);
         q103 = mad(p100, p100, q103);
-        f101 = lmul(f101, f101);
+        f101 = square_precise(f101);
         y93 = sqrt(y93);
         c102 = mad(c102, -2.0f, 3.0f);
         c91 = lmul(c91, a108);
@@ -1506,12 +1511,12 @@ void light_one(uint L)
         P float s98 = lmul(on, str);
         e108 = mad(-c92, c92, e108);
         s98 = lmul(f101, s98);
-        P float e101 = lmul(c92, c92);
+        P float e101 = square_precise(c92);
         P float a90 = lmul(hh, rq);
         s98 = lmul(s98, r104);
-        e101 = lmul(e101, e101);
+        e101 = square_precise(e101);
         P float e104 = mad(c91, -2.0f, 3.0f);
-        c91 = lmul(c91, c91);
+        c91 = square_precise(c91);
         a90 = lmul(w58, a90);
         P float s92 = lmul(s98, c92);
         e102 = mad(e101, e108, e102);
@@ -1578,7 +1583,7 @@ void light_one(uint L)
         P float qz = rp.z - Sz;
         qy = lmul(qy, Dy);
         qy = mad(qx, Dx, qy);
-        P float dd = lmul(Dy, Dy);
+        P float dd = square_precise(Dy);
         qy = mad(qz, Dz, qy);
         dd = mad(Dx, Dx, dd);
         dd = mad(Dz, Dz, dd);
@@ -1592,7 +1597,7 @@ void light_one(uint L)
         P float tz = Sz - rp.z;
         P float uy = lpy - Sy;
         P float ux = lpx - Sx;
-        P float c2 = lmul(ty, ty);
+        P float c2 = square_precise(ty);
         P float uz = lpz - Sz;
         c2 = mad(tx, tx, c2);
         c2 = mad(tz, tz, c2);
@@ -1602,7 +1607,7 @@ void light_one(uint L)
         P float f101 = sat(mad(h3c, c2, w38));
         f100 = sat(mad(-f100, f100, 1.0f));
         P float rq = rsqrt(c2);
-        f100 = lmul(f100, f100);
+        f100 = square_precise(f100);
         P float a90 = lmul(hh, r99);
         P float s98 = lmul(f100, str);
         a90 = lmul(w58, a90);
@@ -1640,7 +1645,7 @@ void light_one(uint L)
         P float bl = lmul(By, Ly);
         f91 = sat(mad(-f91, f91, 1.0f));
         bl = mad(Bx, Lx, bl);
-        f91 = lmul(f91, f91);
+        f91 = square_precise(f91);
         bl = mad(Bz, Lz, bl);
         f91 = lmul(f91, str);
         f91 = lmul(f91, f92);
@@ -1684,7 +1689,7 @@ void light_one(uint L)
             q112 = mad(-sl, Ay, q112);
             q114 = mad(-sl, Ax, q114);
             q115 = mad(-sl, Az, q115);
-            P float l116 = lmul(q112, q112);
+            P float l116 = square_precise(q112);
             l116 = mad(q114, q114, l116);
             l116 = mad(q115, q115, l116);
             l116 = rsqrt(l116);
@@ -1702,7 +1707,7 @@ void light_one(uint L)
             q118 = mad(-sh_, Cy, q118);
             P float q124 = mad(-n99, Az, -dz);
             q122 = mad(-sh_, Cx, q122);
-            P float l125 = lmul(q118, q118);
+            P float l125 = square_precise(q118);
             q124 = mad(-sh_, Cz, q124);
             l125 = mad(q122, q122, l125);
             l125 = mad(q124, q124, l125);
@@ -1721,7 +1726,7 @@ void light_one(uint L)
             p107 = mad(-Cy, hs_hi, p107);
             p106 = mad(-Cx, hs_hi, p106);
             p108 = mad(-Cz, hs_hi, p108);
-            P float l121 = lmul(p107, p107);
+            P float l121 = square_precise(p107);
             l121 = mad(p106, p106, l121);
             l121 = mad(p108, p108, l121);
             P float r114 = rsqrt(l121);
@@ -1735,7 +1740,7 @@ void light_one(uint L)
             p110 = mad(Cy, hs_hi, p110);
             p109 = mad(Cx, hs_hi, p109);
             p111 = mad(Cz, hs_hi, p111);
-            P float l123 = lmul(p110, p110);
+            P float l123 = square_precise(p110);
             l123 = mad(p109, p109, l123);
             l123 = mad(p111, p111, l123);
             P float r115 = rsqrt(l123);
@@ -1751,7 +1756,7 @@ void light_one(uint L)
             e105 = mad(Az, hs_lo, -e105);
             P float p117 = e103 + dy;
             P float p113 = e90 + dx;
-            P float l126 = lmul(p117, p117);
+            P float l126 = square_precise(p117);
             P float p120 = e105 + dz;
             l126 = mad(p113, p113, l126);
             l126 = mad(p120, p120, l126);
@@ -1762,7 +1767,7 @@ void light_one(uint L)
 
             P float p93 = dy - e103;
             P float p90 = dx - e90;
-            P float l119 = lmul(p93, p93);
+            P float l119 = square_precise(p93);
             P float p91 = dz - e105;
             l119 = mad(p90, p90, l119);
             P float f101 = mad(h_hi(w7c), d2, 0.0f);
@@ -1780,9 +1785,9 @@ void light_one(uint L)
             P float x118 = mad(n109, n118, -x119);
             x120 = mad(n117, n105, -x120);
             P float x119b = mad(n111, n117, -x122);
-            P float l121b = lmul(x113, x113);
+            P float l121b = square_precise(x113);
             P float x117 = lmul(n109, n117);
-            P float l122 = lmul(x118, x118);
+            P float l122 = square_precise(x118);
             P float n91 = lmul(r115b, p91);
             l121b = mad(x114, x114, l121b);
             P float x92 = mad(n110, n92, -x117);
@@ -1798,7 +1803,7 @@ void light_one(uint L)
             P float r106 = rsqrt(l121b);
             c103 = sat(mad(c103, h_lo(r1c), h_hi(r1c)));
             x116 = mad(n91, n110, -x116);
-            P float l121c = lmul(x111, x111);
+            P float l121c = square_precise(x111);
             P float x110 = lmul(n90, n110);
             P float r115c = rsqrt(l122);
             P float x122b = lmul(n91, n107);
@@ -1808,7 +1813,7 @@ void light_one(uint L)
             x113 = lmul(r106, x113);
             P float x108 = mad(n93, n108, -x122b);
             P float x93 = lmul(n93, n105);
-            P float l105 = lmul(x91, x91);
+            P float l105 = square_precise(x91);
             l121c = mad(x109, x109, l121c);
             P float y110 = lmul(r115c, x118);
             x114 = lmul(r106, x114);
@@ -1987,12 +1992,12 @@ void light_one(uint L)
         P float c = lmul(sg, Lz);
         c = fmax_c(0.0f, c);
         if (b18) {
-            P float c2 = lmul(c, c);
+            P float c2 = square_precise(c);
             c = lmul(c2, c);
         } else {
             c = 1.0f - c;
-            P float c2 = lmul(c, c);
-            c2 = lmul(c2, c2);
+            P float c2 = square_precise(c);
+            c2 = square_precise(c2);
             c = lmul(c2, c);
             c = mad(c, asfloat(0xbf7ae148u), asfloat(0x3f7ae148u));          // 0x4700
         }
@@ -2228,7 +2233,7 @@ void run_copy(bool inc, uint lx, uint ly)
             P float mx3 = fmax_c(fmax_c(sc.x, sc.y), sc.z);       // 0x207c v94
             ext.x = mad(bl, ex_, ext.x);
             P float h = sat(lmul(K.s48, mx3));                    // 0x2088
-            h = lmul(h, h);
+            h = square_precise(h);
             P float phx = mad(h, K.ph_da, K.ph_a);                // v98
             P float phy = mad(h, K.ph_db, K.ph_b);                // v97
             P float phz = mad(h, K.ph_dc, K.ph_c);                // v96
@@ -2342,7 +2347,7 @@ void run_copy(bool inc, uint lx, uint ly)
                     P float m3 = min(m, cr[3]);
                     m = sel ? m : m3;
                     m = sat(mad(m, asfloat(0x41855556u), asfloat(0xc0e00000u)));
-                    fade = lmul(m, m);
+                    fade = square_precise(m);
                 }
                 P float shv = 1.0f;                               // v99
                 if (1.0f > fade) {
@@ -2454,7 +2459,7 @@ void run_copy(bool inc, uint lx, uint ly)
             P float x105 = exp2(a105);
             P float pb2 = lmul(pb, cau.z);
             P float s102 = mad(s99, -2.0f, 3.0f);
-            s99 = lmul(s99, s99);
+            s99 = square_precise(s99);
             sun.x = lmul(pr, x104);
             sun.z = lmul(pb2, x107);
             P float sm = lmul(s99, s102);                         // 0x293c v99
@@ -2609,13 +2614,13 @@ void run_copy(bool inc, uint lx, uint ly)
             ly_ = lmul(ly_, o96);
             P float r89 = rcp_c(m89);
             lx_ = lmul(lx_, r93);
-            P float t2 = lmul(Tn.x, Tn.x);
+            P float t2 = square_precise(Tn.x);
             Fn.z = i == 0u ? accI.z : F.z;                        // 0x4954
             ly_ = lmul(ly_, r88);
             Tn.z = lmul(x84, T.z);
             lz_ = lmul(lz_, r89);
             Sn.x = mad(lx_, T.x, S.x);
-            P float t4 = lmul(t2, t2);
+            P float t4 = square_precise(t2);
             Sn.y = mad(ly_, T.y, S.y);
             Tn.y = lmul(x95, T.y);
             Sn.z = mad(lz_, T.z, S.z);

@@ -167,14 +167,16 @@ pub(crate) struct Noted {
     zone: larp_tracy::Zone,
 }
 
-/// The profiler's zone of `what`.
+/// The profiler's zone of `what`, or the slow zones' file's: whoever stands
+/// there is told from a thread at work. That file has no idle threads.
 fn zone(what: Doing) -> larp_tracy::Zone {
     use larp_tracy::location as at;
-    if !larp_tracy::connected() {
+    if !larp_tracy::recording() {
         return larp_tracy::Zone::off();
     }
     larp_tracy::Zone::at(match what {
         Doing::Nothing => return larp_tracy::Zone::off(),
+        Doing::Idle if !larp_tracy::connected() => return larp_tracy::Zone::off(),
         Doing::Idle => at!("idle"),
         Doing::GuardsLock => at!("wait: the guards' lock"),
         Doing::JournalLock => at!("wait: the write-watch journal's lock"),
@@ -288,6 +290,12 @@ pub(crate) fn start() {
         // (`LARP_STALL_S=0`).
         let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
         let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
+        if let Some((ms, most, after)) = std::env::var("LARP_HITCH_STACKS").ok().as_deref().and_then(hitch_stacks) {
+            let _ = std::thread::Builder::new().name("larp-hitch-stacks".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(after));
+                watch_hitches(ms, most);
+            });
+        }
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -351,6 +359,51 @@ fn stacks(why: &str) {
     dump();
 }
 
+/// `LARP_HITCH_STACKS=<ms>[,<most>[,<after>]]` (diagnostics): the
+/// milliseconds, the most reports (6 unless said) and the seconds to wait
+/// before the first (loading takes them all otherwise).
+fn hitch_stacks(value: &str) -> Option<(u64, u32, u64)> {
+    let mut parts = value.trim().split(',');
+    let ms = parts.next()?.parse().ok().filter(|&ms| ms > 0)?;
+    let most = parts.next().map_or(Some(6), |v| v.parse().ok())?;
+    let after = parts.next().map_or(Some(0), |v| v.parse().ok())?;
+    Some((ms, most, after))
+}
+
+/// Diagnostics: every thread's stack while a frame that has begun is
+/// `ms` old, after two seconds of frames that came in time: who holds what
+/// the others wait for in a hitch. Printing them is a hitch of its own.
+fn watch_hitches(ms: u64, most: u32) {
+    let (mut frame, mut since) = (crate::frame::current(), std::time::Instant::now());
+    let mut steady = since;
+    let mut told = 0;
+    while told < most {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = crate::frame::current();
+        if now != frame {
+            if since.elapsed().as_millis() as u64 >= ms {
+                steady = std::time::Instant::now();
+            }
+            (frame, since) = (now, std::time::Instant::now());
+        } else if since.elapsed().as_millis() as u64 >= ms && steady.elapsed().as_secs() >= 2 {
+            let Some(dump) = STACKS.get() else { return };
+            dump();
+            tracing::warn!(frame, ms, "hitch: every thread's stack taken while the frame was that old");
+            told += 1;
+            steady = std::time::Instant::now();
+        }
+    }
+}
+
+#[test]
+fn hitch_stacks_reads_a_time_and_a_count() {
+    assert_eq!(hitch_stacks("45"), Some((45, 6, 0)));
+    assert_eq!(hitch_stacks(" 60,2 "), Some((60, 2, 0)));
+    assert_eq!(hitch_stacks("60,20,75"), Some((60, 20, 75)));
+    assert_eq!(hitch_stacks("0"), None);
+    assert_eq!(hitch_stacks("soon"), None);
+}
+
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -378,9 +431,7 @@ fn name_of(thread: u32) -> String {
     }
 }
 
-/// Says what every thread with a slot is waiting for, and the locks'
-/// state, under `why`.
-pub(crate) fn say(why: &str) {
+fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -413,7 +464,7 @@ pub(crate) fn say(why: &str) {
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; probing_driver_cache={probing_driver_cache}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },
@@ -422,6 +473,14 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
+    lines.extend(queues);
+    (head, lines)
+}
+
+/// Says what every thread with a slot is waiting for, and the locks'
+/// state, under `why`.
+pub(crate) fn say(why: &str) {
+    let (head, lines) = report(why, crate::drivercache::is_probing());
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -431,15 +490,23 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
+            for line in &lines {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
-    for line in lines.iter().chain(&queues) {
+    for line in &lines {
         tracing::warn!("  stall: {line}");
     }
+}
+
+#[test]
+fn stall_report_identifies_a_live_driver_cache_probe() {
+    let (head, _) = report("no frames", true);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=true;"));
+    let (head, _) = report("no frames", false);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=false;"));
 }
 
 // Submission stall lease, ported from LMB v0.6.3 (GPL-3.0-or-later).

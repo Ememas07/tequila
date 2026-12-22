@@ -18,11 +18,15 @@
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod again;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod texslab;
+mod coldtargets;
 mod barriers;
 #[allow(dead_code)]
 mod bubbles;
@@ -71,6 +75,7 @@ pub mod cardmem;
 #[allow(dead_code)]
 pub(crate) mod cache_space;
 mod hostmem;
+mod depthahead;
 mod poolheap;
 mod ownedslab;
 #[allow(dead_code)]
@@ -130,6 +135,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod host;
 mod indirect;
@@ -153,8 +159,10 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod rtmiss;
 mod sampler;
 pub mod shader_cache;
+pub mod shader_links;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -175,6 +183,10 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+pub mod cutlog;
+mod kernelcalls;
+mod depthmem;
+mod tickhold;
 mod stall;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
@@ -205,7 +217,8 @@ mod writers;
 
 pub use draw::world_drawn_for;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    DeviceAhead, alt_enter, ask_display_mode, closes_game_window, display_mode_status, make_device_ahead,
+    mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };
@@ -288,4 +301,20 @@ fn enabled_by_default(name: &str) -> bool {
 /// or `no`. Callers cache it at their call site.
 pub(crate) fn optimization(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Counts one more failure of a kind in `times`. Its number when it is one
+/// to say, the 1st, 2nd, 4th, 8th ...: a log then tells how often it
+/// happened with a few lines.
+pub(crate) fn nth_said(times: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let nth = times.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    nth.is_power_of_two().then_some(nth)
+}
+
+#[cfg(test)]
+#[test]
+fn a_failure_is_said_at_each_doubling_of_its_count() {
+    let times = std::sync::atomic::AtomicU64::new(0);
+    let said: Vec<u64> = (0..20).filter_map(|_| nth_said(&times)).collect();
+    assert_eq!(said, [1, 2, 4, 8, 16]);
 }

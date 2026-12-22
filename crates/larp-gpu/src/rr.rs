@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod water;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -23,7 +24,9 @@ const GIVE_UP_AFTER: u64 = 30;
 
 // Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
 // caches hold title addresses, not resource identities. Allow a tighter
-// window but never extend the existing four-frame lifetime.
+// window but never extend the existing four-frame lifetime. Presents without
+// the upscaler are left out of it only under `gbuffer::over_cuts`, which asks
+// first whether the textures are the same ones.
 const MAX_FRESH_FRAMES: u64 = 4;
 
 fn guide_age_limit(value: &str) -> u64 {
@@ -48,6 +51,12 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static TARGETS_LIVE: AtomicBool = AtomicBool::new(false);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
+
+/// For `crate::cutlog`: frames by Ray Reconstruction, frames without its
+/// guides, and changes between it and DLSS.
+pub(crate) fn cut_counts() -> [u64; 3] {
+    [&USED, &FELL_BACK, &SWITCHES].map(|n| n.load(Relaxed))
+}
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -489,7 +498,7 @@ fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &m
     if hit_off() || !crate::rrhit::wanted() {
         return None;
     }
-    if let Some(snap) = crate::rrhit::newest() {
+    if let Some(snap) = crate::rrhit::newest(list) {
         return Some(snap);
     }
     let (resource, frame) = (*HIT.lock().unwrap_or_else(|e| e.into_inner()))?;
@@ -500,7 +509,7 @@ fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &m
     let this = pinned.get();
     held.push(pinned);
     crate::rrhit::snapshot(list, this as usize, None, crate::rrhit::current_frame());
-    crate::rrhit::newest()
+    crate::rrhit::newest(list)
 }
 
 pub(crate) fn note_hit_distance(resource: usize) {
@@ -628,7 +637,8 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
-// The dispatch reset arrives after this frame's bindings. Keep them on
+// The dispatch reset arrives after this frame's bindings, unless the
+// upscaler is recorded ahead of them (`gbuffer::over_cuts`). Keep them on
 // a camera cut, but discard every address before a target rebuild, and
 // let the guide targets go there: the title is about to make its own
 // targets again, and the card need not hold the old size's guides beside
@@ -647,6 +657,7 @@ pub(crate) fn release_guides() {
     reset_guides(None);
     TARGETS_LIVE.store(false, Relaxed);
     convert::release_targets();
+    crate::rrhit::release_kept();
 }
 
 /// Lets the converted guide targets go while no Ray Reconstruction feature
@@ -754,6 +765,22 @@ const IDLE_GUIDES_AFTER: u64 = 90;
 /// guide targets go: once a run.
 const fn idle_guides_due(run: u64) -> bool {
     run == IDLE_GUIDES_AFTER
+}
+
+/// Starts making the pass that converts the title's G-buffer, where Ray
+/// Reconstruction is asked for and needs one: at the title's upscaler
+/// context, some 20 s before its first frame. Asked for first by that frame
+/// (some 0.3 s to make), the frames until it was ready took DLSS SR, whose
+/// feature was made for them (50 ms on a recording thread) and stood in the
+/// card's memory (some 800 MB at 4K) until it counted as idle.
+pub(crate) fn make_ahead() {
+    if asked()
+        && crate::dlss::rr_available()
+        && let Some(Ok(map)) = map()
+        && map.converts()
+    {
+        convert::make_ahead(convert::Kinds::of(map));
+    }
 }
 
 /// The guides for this dispatch, or `None` where it takes DLSS SR; a long

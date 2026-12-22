@@ -75,7 +75,9 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics. Bit 7, with
+    // bit 2: a host group runs two of the title's, so the records hold half
+    // as many (the budget and the diagnostics still count the title's).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -337,9 +339,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
+            uint host_x = (has_count & 128u) != 0 ? (groups.x + 1u) / 2u : groups.x;
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * PART;
-                uint x = groups.x > before ? min(groups.x - before, PART) : 0u;
+                uint x = host_x > before ? min(host_x - before, PART) : 0u;
                 uint at = dst_at + part * PART_WORDS;
                 dst_args[at] = x;
                 dst_args[at + 1u] = groups.y;
@@ -378,6 +381,18 @@ fn clamp() -> Option<&'static Clamp> {
             }
         })
         .as_ref()
+}
+
+/// Compiles the clamp before the title runs, on a thread of its own. Made at
+/// the first indirect execution, it held every recording thread that came to
+/// one for 40 to 150 ms. One that comes meanwhile waits for the rest.
+pub(crate) fn prewarm() {
+    let spawned = std::thread::Builder::new().name("larp-clamp".into()).spawn(|| {
+        clamp();
+    });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "argument clamp: made at its first use");
+    }
 }
 
 /// The clamp's pipeline: one of our own that any run can make, for what
@@ -475,7 +490,7 @@ fn min_stride(kind: u32) -> Option<u32> {
 /// Check both the title's resource-relative offsets and the host offsets
 /// after resolving aliases. Their buffer starts need not coincide.
 pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
-    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+    (src | count.unwrap_or(0)).is_multiple_of(4)
 }
 
 /// Shared by ordinary indirect execution and the scratch passes.
@@ -485,7 +500,7 @@ fn record_bytes(
     count_offset: Option<u64>,
 ) -> Option<u64> {
     let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !aligned_offsets(src_offset, count_offset) {
+    if stride < min || !aligned_offsets(src_offset | u64::from(stride), count_offset) {
         return None;
     }
     Some(u64::from(stride) * u64::from(records))
@@ -515,13 +530,15 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    #[inline]
     fn address(self, len: u64) -> Option<u64> {
-        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+        let end = self.offset.checked_add(len)?;
+        if self.base == 0 || end > self.width {
             return None;
         }
-        let at = self.base.checked_add(self.offset)?;
-        at.checked_add(len)?;
-        Some(at)
+        // The checked end also bounds the start, including empty records.
+        self.base.checked_add(end)?;
+        Some(self.base + self.offset)
     }
 }
 
@@ -534,20 +551,39 @@ pub(crate) struct Records {
 
 /// The GPU count may be written later. Validate the full maximum now,
 /// even when a counter will limit execution to fewer records.
+#[inline]
 pub(crate) fn records(
     spec: (u32, u32, u32),
     arguments: Buffer,
     count: Option<Buffer>,
 ) -> Option<Records> {
-    let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    let Some(b) = count else {
+        let bytes = record_bytes(spec, arguments.offset, None)?;
+        return Some(Records {
+            buffer_start: arguments.base,
+            address: arguments.address(bytes)?,
+            bytes,
+            counter: None,
+        });
+    };
+    let bytes = record_bytes(spec, arguments.offset, Some(b.offset))?;
+    // For a shared range, checking the farther end proves both addresses
+    // fit. Equal bases alone aren't enough: aliases may have different widths.
+    if b.base == arguments.base && b.width == arguments.width {
+        let end = arguments.offset.checked_add(bytes)?.max(b.offset.checked_add(4)?);
+        Buffer { offset: 0, ..arguments }.address(end)?;
+        return Some(Records {
+            buffer_start: arguments.base,
+            address: arguments.base + arguments.offset,
+            bytes,
+            counter: Some(b.base + b.offset),
+        });
+    }
     Some(Records {
         buffer_start: arguments.base,
         address: arguments.address(bytes)?,
         bytes,
-        counter: match count {
-            Some(b) => Some(b.address(4)?),
-            None => None,
-        },
+        counter: Some(b.address(4)?),
     })
 }
 
@@ -617,6 +653,21 @@ pub(crate) fn adaptive_split_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
 }
 
+/// `LARP_CLAMP_REUSE=1` (opt-in): dispatches of one list that read the same
+/// record run from the parts [`bound_split`] made for the first of them, as
+/// long as nothing recorded in between can have changed the record
+/// (`HostList::split_record`): no second clamp, and no second wait for all
+/// compute work before it. The list's budget is charged once for them. Not
+/// for the final gathers, whose split is their own ([`split_flags`]).
+pub(crate) fn reuses_split(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_CLAMP_REUSE"))
+        && !matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4")
+}
+
+/// Dispatches run from the parts of an earlier one ([`reuses_split`]).
+pub(crate) static SPLITS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Only one-dimensional lists with a known entry layout. A texture by
 /// itself says nothing about how many times the writer can append a tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,21 +720,37 @@ pub(crate) fn active_parts(
     inspect(layout).map_or(SPLIT, parts_for_groups)
 }
 
+/// The bit of the group base that tells a program of
+/// `crate::shader_replace::paired_groups` that a host group runs two of the
+/// title's groups; the base then counts host groups.
+pub(crate) const PAIRED_BASE: u32 = 1 << 31;
+
+/// How many of the records of [`bound_split`] to execute for `active` parts
+/// of the title's groups, and what to set in the group base of each.
+pub(crate) fn parts_to_run(active: u32, paired: bool) -> (u32, u32) {
+    if paired { (active.div_ceil(2), PAIRED_BASE) } else { (active, 0) }
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
 /// redirected full-resolution water resolve, into a
 /// device-local scratch buffer ([`ClampInput::record`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
-/// records set to zero groups. Returns the buffer and its starting offset.
+/// records set to zero groups. With `paired` they hold one group for every
+/// two of the title's ([`parts_to_run`]). An odd count would run one group
+/// past its last, of the same tile: the lists of such a program have four or
+/// eight groups a tile. Returns the buffer and its starting offset.
 pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     hash: &str,
+    paired: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
-    let input = ClampInput::new(src, None, spec, split_flags(hash))?;
-    clamp_into(list, input)
+    let how = split_flags(hash) | if paired { PAIRED } else { 0 };
+    let input = ClampInput::new(src, None, spec, how)?;
+    clamp_into(list, input, None)
 }
 
 /// Bits of the clamp's `has_count`.
@@ -698,6 +765,9 @@ fn split_flags(hash: &str) -> u32 {
         IN_PARTS
     }
 }
+
+/// Bit 7: the split's records count host groups of two title groups each.
+const PAIRED: u32 = 128;
 
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
@@ -721,6 +791,7 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// buffer, byte offset, and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
+    state: &mut crate::draw::State,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     kind: u32,
@@ -738,7 +809,7 @@ pub(crate) fn expand_rect_draw(
         return Some((src.0.clone(), src.1, dst_stride));
     }
     let input = ClampInput::new(src, count, spec, how)?;
-    let (dst, at) = clamp_into(list, input)?;
+    let (dst, at) = clamp_into(list, input, Some(state))?;
     Some((dst, at, dst_stride))
 }
 
@@ -979,7 +1050,7 @@ pub(crate) fn bound_guarded(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, stride, records);
     let input = ClampInput::new(src, count, spec, 0)?;
-    clamp_into(list, input)
+    clamp_into(list, input, None)
 }
 
 // One immutable lookup for both tables. Hash a prefix to choose a bucket,
@@ -1045,16 +1116,16 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let Some((src_gpu, args_offset)) = clamp_address(base, src_offset, bytes) else { return false };
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     if !valid_root(budget) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
-    list.note_gpu_work();
+    list.note_gpu_commands(|| true);
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1105,8 +1176,13 @@ fn take_range(free: &mut std::ops::Range<u64>, bytes: u64) -> Option<u64> {
 }
 
 fn reserve<T>(bytes: u64, batch: bool, mut allocate: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
-    if batch && bytes <= SPLIT_BYTES && let Some(slot) = allocate(BATCH_BYTES) {
-        return Some((slot, BATCH_BYTES));
+    // Include multi-record draws and guarded dispatches when at least
+    // four requests fit. Avoid stranding a partial record on each refill.
+    if batch && bytes != 0 && bytes <= BATCH_BYTES / 4 {
+        let size = if bytes <= SPLIT_BYTES { BATCH_BYTES } else { BATCH_BYTES / bytes * bytes };
+        if let Some(slot) = allocate(size) {
+            return Some((slot, size));
+        }
     }
     // If growth failed, the exact request may still fit the old buffer.
     Some((allocate(bytes)?, bytes))
@@ -1118,7 +1194,8 @@ fn reserve<T>(bytes: u64, batch: bool, mut allocate: impl FnMut(u64) -> Option<T
 // through execution. A reset/release gives the list a fresh id.
 struct Recording {
     id: u64,
-    budget: u64,
+    // Rectangles can reserve scratch without ever using a budget.
+    budget: Option<u64>,
     batch: bool,
     scratch: Option<Scratch>,
 }
@@ -1132,7 +1209,18 @@ impl Recording {
         LAST.take().filter(|r| r.id == id)
     }
 
+    /// First charging dispatch on this worker, independent of scratch refills.
+    fn charge(&mut self, get: impl FnOnce() -> Option<u64>) -> Option<(u64, bool)> {
+        if let Some(gpu) = self.budget {
+            return Some((gpu, false));
+        }
+        let gpu = get().filter(|&gpu| valid_root(gpu))?;
+        self.budget = Some(gpu);
+        Some((gpu, true))
+    }
+
     fn slot(&mut self, list: &HostList, bytes: u64, first: bool) -> Option<(ID3D12Resource, u64, u64)> {
+        use windows::core::Interface;
         if let Some(s) = &mut self.scratch
             && let Some(at) = take_range(&mut s.free, bytes)
         {
@@ -1142,11 +1230,27 @@ impl Recording {
         let _zone = larp_tracy::zone_fine!("indirect: reserve scratch");
         // Don't spend a batch on a one-off clamp or on every worker handoff.
         let ((buffer, at), reserved) = reserve(bytes, !first && self.batch, |n| list.indirect_slot(n))?;
+        let end = at.checked_add(reserved)?;
+        if !at.is_multiple_of(4) {
+            return None;
+        }
+        // On refill the old reference proves identity, base address and
+        // hot-buffer eligibility. Keep it and return the new reference
+        // from indirect_slot, avoiding both driver queries and a COM clone.
+        if let Some(s) = &mut self.scratch
+            && buffer.as_raw() == s.buffer.as_raw()
+        {
+            s.gpu.checked_add(end)?;
+            if reserved > bytes {
+                s.free = at + bytes..end;
+            }
+            self.batch &= end <= HOT_BYTES - BATCH_BYTES;
+            return Some((buffer, at, s.gpu + at));
+        }
         // SAFETY: the list owns the whole reservation in this live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let end = at.checked_add(reserved)?;
         gpu.checked_add(end)?;
-        if !valid_root(gpu) || !at.is_multiple_of(4) {
+        if !valid_root(gpu) {
             return None;
         }
         if reserved > bytes {
@@ -1163,9 +1267,13 @@ impl Recording {
     }
 }
 
-/// Only reuse addresses and unspent space. Never reuse a previous clamp's
-/// contents, pipeline bindings or UAV-to-indirect dependency.
-fn clamp_into(list: &HostList, input: ClampInput) -> Option<(ID3D12Resource, u64)> {
+/// Every new output needs its own UAV-to-indirect dependency. Only the
+/// graphics recorder can retain compute bindings between rectangle draws.
+fn clamp_into(
+    list: &HostList,
+    input: ClampInput,
+    rect: Option<&mut crate::draw::State>,
+) -> Option<(ID3D12Resource, u64)> {
     let _zone = larp_tracy::zone_fine!("indirect: clamp");
     let c = clamp()?;
     let id = list.id();
@@ -1173,25 +1281,32 @@ fn clamp_into(list: &HostList, input: ClampInput) -> Option<(ID3D12Resource, u64
     // discards the cache, never publishing an uncharged budget as charged.
     let cached = Recording::take(id);
     let first = cached.is_none();
-    let mut recording = match cached {
-        Some(r) => r,
-        None => {
-            let _zone = larp_tracy::zone_fine!("indirect: list budget");
-            let budget = list.budget()?;
-            if !valid_root(budget) {
-                return None;
-            }
-            Recording { id, budget, batch: true, scratch: None }
-        }
-    };
+    let mut recording = cached.unwrap_or(Recording { id, budget: None, batch: true, scratch: None });
     let (dst, at, gpu) = recording.slot(list, input.output_bytes(), first)?;
-    // note_gpu_work flushes pending title barriers before the dispatch.
-    list.note_gpu_work();
-    input.record(c, &list.list, gpu, recording.budget);
-    if first {
-        // Promotion from COMMON to UAV lasts until close. The shader
-        // still charges the same budget with atomics on every dispatch.
-        list.budget_charged();
+    // Both paths read buffers and write only private buffers, never depth
+    // textures or their twins. Flush pending title barriers in either case.
+    if let Some(state) = rect {
+        // The uniform rectangle branch returns before all budget accesses.
+        // Do not even acquire the budget: that can emit a clear, transitions
+        // and a close-time copy for a list consisting solely of these draws.
+        assert!(matches!(input.constants[4] & !1, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED));
+        list.note_gpu_commands(|| true);
+        state.bind_rect_expansion(list, &c.root, &c.pso, &input.constants, [input.src_gpu, input.count_gpu], gpu);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        // SAFETY: the expansion's sources and reserved output are live
+        // through execution; its validated record count fits one row.
+        unsafe { list.list.Dispatch(input.constants[2].div_ceil(RECORDS_PER_GROUP), 1, 1) };
+    } else {
+        let (budget, charge) = recording.charge(|| {
+            let _zone = larp_tracy::zone_fine!("indirect: list budget");
+            list.budget()
+        })?;
+        list.note_gpu_commands(|| true);
+        input.record(c, &list.list, gpu, budget);
+        if charge {
+            list.budget_charged();
+        }
     }
     crate::barriers::clamp_after(list, &dst);
     LAST.set(Some(recording));
@@ -1309,6 +1424,7 @@ mod guarded_tests {
             bytes: validate_layout((kind, stride, records), 0, Some(0)).unwrap(),
         };
         assert_eq!(input(2, 12, 1, IN_PARTS | FINAL_GATHER).output_bytes(), SPLIT_BYTES);
+        assert_eq!(input(2, 12, 1, IN_PARTS | PAIRED).output_bytes(), SPLIT_BYTES);
         for count in [0, 1] {
             for n in [1, 63, 64, 65, PART * RECORDS_PER_GROUP] {
                 let records = u64::from(n);
@@ -1345,6 +1461,33 @@ mod guarded_tests {
     }
 
     #[test]
+    fn medium_clamps_share_whole_reservations_with_exact_fallback() {
+        for bytes in [80, 96, 128, 160, BATCH_BYTES / 4] {
+            let mut requests = Vec::new();
+            let mut free = 0..0;
+            let mut cursor = 0;
+            for i in 0..32 {
+                let at = take_range(&mut free, bytes).unwrap_or_else(|| {
+                    let (at, len) = reserve(bytes, true, |n| {
+                        requests.push(n);
+                        let at = cursor;
+                        cursor += n;
+                        Some(at)
+                    }).unwrap();
+                    free = at..at + len;
+                    take_range(&mut free, bytes).unwrap()
+                });
+                assert_eq!(at, i * bytes);
+            }
+            assert!(requests.len() <= 8);
+            assert!(requests.iter().all(|n| *n <= BATCH_BYTES && n % bytes == 0));
+            assert_eq!(reserve(bytes, true, |n| (n == bytes).then_some(0)), Some((0, bytes)));
+        }
+        let large = BATCH_BYTES / 4 + 4;
+        assert_eq!(reserve(large, true, Some), Some((large, large)));
+    }
+
+    #[test]
     fn failed_or_large_reservations_never_shorten_a_clamp() {
         let mut requests = Vec::new();
         let mut limited = |bytes| {
@@ -1365,13 +1508,24 @@ mod guarded_tests {
     }
 
     #[test]
+    fn scratch_only_recording_still_charges_the_first_real_clamp_once() {
+        let mut rec = Recording { id: crate::host::fresh_id(), budget: None, batch: true, scratch: None };
+        for bad in [None, Some(0), Some(3)] {
+            assert_eq!(rec.charge(|| bad), None);
+            assert_eq!(rec.budget, None);
+        }
+        assert_eq!(rec.charge(|| Some(0x4000)), Some((0x4000, true)));
+        assert_eq!(rec.charge(|| unreachable!()), Some((0x4000, false)));
+    }
+
+    #[test]
     fn charged_budget_is_private_to_the_worker_and_recording() {
         let id = crate::host::fresh_id();
         let next = crate::host::fresh_id();
-        LAST.set(Some(Recording { id, budget: 0x4000, batch: true, scratch: None }));
+        LAST.set(Some(Recording { id, budget: Some(0x4000), batch: true, scratch: None }));
         std::thread::spawn(move || assert!(Recording::take(id).is_none())).join().unwrap();
         let hit = Recording::take(id).unwrap();
-        assert_eq!(hit.budget, 0x4000);
+        assert_eq!(hit.budget, Some(0x4000));
         // A failed setup would leave the cache empty here.
         assert!(Recording::take(id).is_none());
         LAST.set(Some(hit));
@@ -1422,6 +1576,19 @@ mod guarded_tests {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn indirect_shared_range_checks_the_farther_end_and_narrow_aliases() {
+        let spec = (0, 16, 1);
+        let args = Buffer { base: 0x1000, width: 20, offset: 0 };
+        let count = Buffer { offset: 16, ..args };
+        assert_eq!(records(spec, args, Some(count)).unwrap().counter, Some(0x1010));
+        assert!(records(spec, args, Some(Buffer { width: 19, ..count })).is_none());
+        assert!(records(spec, args, Some(Buffer { offset: u64::MAX - 3, ..count })).is_none());
+        let high = Buffer { base: u64::MAX - 19, ..args };
+        assert!(records(spec, high, Some(Buffer { offset: 16, ..high })).is_none());
+        assert!(records(spec, high, Some(Buffer { offset: 12, ..high })).is_some());
     }
 
     #[test]
@@ -1578,6 +1745,21 @@ mod tests {
         for hash in ["9a33a94e28209a2f", "unknown"] {
             assert_eq!(active_parts(true, hash, Some([8, 4, 1]), |_| unreachable!()), SPLIT);
         }
+    }
+
+    #[test]
+    fn paired_parts_hold_every_group_in_half_the_records() {
+        assert_eq!(parts_to_run(SPLIT, false), (SPLIT, 0));
+        assert_eq!(parts_to_run(SPLIT, true), (SPLIT / 2, PAIRED_BASE));
+        for active in 1..=SPLIT {
+            let (records, bit) = parts_to_run(active, true);
+            assert!((active * PART).div_ceil(2) <= records * PART, "{active}");
+            // The group numbers of the last record leave the bit alone.
+            assert_eq!((records * PART) & bit, 0);
+        }
+        // The bit the clamp's source reads, and no other mode's.
+        assert!(SOURCE.contains(&format!("(has_count & {PAIRED}u) != 0 ? (groups.x + 1u) / 2u")));
+        assert_eq!(PAIRED & (1 | IN_PARTS | FINAL_GATHER | 8 | RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED), 0);
     }
 
     #[test]
@@ -1875,6 +2057,10 @@ mod tests {
     }
 
     fn split_on_card_for(hash: &str, given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
+        split_on_card_as(hash, given, false)
+    }
+
+    fn split_on_card_as(hash: &str, given: [u32; 3], paired: bool) -> [[u32; 3]; SPLIT as usize] {
         use crate::hostmem::Pool;
 
         let host = host().expect("D3D12 host");
@@ -1882,7 +2068,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), hash, paired).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 
@@ -1907,6 +2093,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires D3D12 to read back budget-free rectangle expansions"]
+    fn rectangle_roots_survive_repeated_expansions_and_a_late_charging_clamp() {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let records = [[3u32, 2, 6, 77, 8], [9, 1, 12, 66, 7], [6, 3, 0, 55, 9]];
+        let (src, data) = host.upload_buffer(Pool::Upload, 60).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, 48).unwrap();
+        // SAFETY: three complete indexed records in the mapped upload.
+        unsafe { data.cast::<[[u32; 5]; 3]>().write_unaligned(records) };
+        let list = host.new_list().unwrap();
+        let mut state = crate::draw::State::default();
+        state.reset(std::ptr::null());
+        let mut slots = Vec::new();
+        for i in 0..3 {
+            let (dst, at, stride) = expand_rect_draw(&list, &mut state, (&src, i * 20), None, 1, 20, 1).unwrap();
+            assert_eq!(stride, 16);
+            slots.push((dst, at));
+            let rec = Recording::take(list.id()).unwrap();
+            assert_eq!(rec.budget.is_some(), i == 2);
+            LAST.set(Some(rec));
+            if i == 1 {
+                bound_split(&list, (&src, 0), "test", false).unwrap();
+                state.host_compute_lost();
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        let copy = host.new_list().unwrap();
+        for (i, (dst, at)) in slots.iter().enumerate() {
+            // SAFETY: distinct output records from the completed submission.
+            unsafe { copy.list.CopyBufferRegion(&back, i as u64 * 16, dst, *at, 16) };
+        }
+        copy.note_gpu_work();
+        copy.close();
+        host.execute(&[&copy]);
+        // SAFETY: all 48 bytes were copied and the fence has completed.
+        let actual = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let data = mapped.cast::<[[u32; 4]; 3]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            data
+        };
+        copy.release();
+        list.release();
+        assert_eq!(actual, [[6, 2, 12, 8], [18, 1, 24, 7], [12, 3, 0, 9]]);
+    }
+
+    #[test]
     #[ignore = "requires D3D12 to read back consecutive clamped records"]
     fn batched_clamps_preserve_records_across_refill_and_reset() {
         use crate::hostmem::Pool;
@@ -1925,7 +2161,7 @@ mod tests {
                 let groups = PART + 1 + i as u32 + round;
                 // SAFETY: one distinct mapped record, previous submission complete.
                 unsafe { data.cast::<[u32; 3]>().add(i).write_unaligned([groups, 1, 1]) };
-                let slot = bound_split(&list, (&src, i as u64 * PART_BYTES), "test").unwrap();
+                let slot = bound_split(&list, (&src, i as u64 * PART_BYTES), "test", false).unwrap();
                 assert_eq!(slot.1, i as u64 * SPLIT_BYTES);
                 slots.push(slot);
             }
@@ -1966,6 +2202,25 @@ mod tests {
         ] {
             let records = split_on_card_for("9a33a94e28209a2f", [4 * tiles, 1, 1]);
             assert_eq!(records, expected.map(|x| [x, 1, 1]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn the_card_writes_half_the_groups_for_pairs() {
+        for (given, expected) in [
+            (0, [0, 0, 0, 0, 0, 0]),
+            (8, [4, 0, 0, 0, 0, 0]),
+            (9, [5, 0, 0, 0, 0, 0]),
+            (115_200, [57_600, 0, 0, 0, 0, 0]),
+            (2 * PART + 2, [PART, 1, 0, 0, 0, 0]),
+            (259_200, [PART, 64_065, 0, 0, 0, 0]),
+            (393_210, [PART, PART, PART, 0, 0, 0]),
+            // Beyond capacity: half of the one dispatch left.
+            (u32::MAX, [32_768, 0, 0, 0, 0, 0]),
+        ] {
+            let records = split_on_card_as("2dc364df5d3278b8", [given, 1, 1], true);
+            assert_eq!(records, expected.map(|x| [x, 1, 1]), "{given}");
         }
     }
 

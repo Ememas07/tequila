@@ -315,6 +315,7 @@ impl OwnedTable {
 
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
+    seq: u64,
     pool_count: usize,
     pool_min: usize,
     pool_max: usize,
@@ -356,6 +357,10 @@ impl OwnedSnapshot {
     }
 }
 
+// Bound writer work for highly fragmented tables. Small tables can
+// answer even occupied-bucket probes without touching the shared RwLock.
+const INLINE_TAKEN: usize = 32;
+
 /// Cache-line-isolated seqlock summary of [`OwnedTable`].
 ///
 /// Writers hold `OwnedIndex::table.write()`, so publishers are strictly
@@ -363,7 +368,7 @@ impl OwnedSnapshot {
 /// cases (single alias pool, zero/single taken buffer, any query outside
 /// the live pool/taken bounding boxes, or any query landing in an empty
 /// bucket of the 64-bit taken occupancy bitmap). An address inside an
-/// occupied multi-entry bucket, an overlapping table, or a concurrent
+/// occupied bucket of a large table, an overlapping table, or a concurrent
 /// publish falls back to `table.read()` (binary search over sorted flat
 /// slices when disjoint).
 #[repr(align(64))]
@@ -379,6 +384,7 @@ struct OwnedFast {
     taken_bucket_base: AtomicUsize,
     taken_bucket_shift: AtomicUsize,
     taken_bucket_bits: AtomicU64,
+    taken: [(AtomicUsize, AtomicUsize); INLINE_TAKEN],
 }
 
 impl OwnedFast {
@@ -395,6 +401,7 @@ impl OwnedFast {
             taken_bucket_base: AtomicUsize::new(0),
             taken_bucket_shift: AtomicUsize::new(12),
             taken_bucket_bits: AtomicU64::new(0),
+            taken: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE_TAKEN],
         }
     }
 
@@ -413,7 +420,30 @@ impl OwnedFast {
         self.taken_bucket_base.store(table.taken_bucket_base, Relaxed);
         self.taken_bucket_shift.store(table.taken_bucket_shift, Relaxed);
         self.taken_bucket_bits.store(table.taken_bucket_bits, Relaxed);
+        if table.disjoint && table.taken_count <= INLINE_TAKEN {
+            for (slot, &(base, limit)) in self.taken.iter().zip(&table.taken_sorted) {
+                slot.0.store(base, Relaxed);
+                slot.1.store(limit, Relaxed);
+            }
+        }
         self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    // Same predecessor queries as sorted_contains / sorted_overlaps.
+    // The snapshot bounds the slice even if a writer starts mid-search.
+    #[inline]
+    fn probe_taken(&self, snap: OwnedSnapshot, at: usize, end: usize, overlap: bool) -> Option<bool> {
+        let slots = self.taken.get(..snap.taken_count)?;
+        let i = slots.partition_point(|slot| {
+            let start = slot.0.load(Relaxed);
+            if overlap { start < end } else { start <= at }
+        });
+        let hit = i != 0 && {
+            let limit = slots[i - 1].1.load(Relaxed);
+            if overlap { limit > at } else { end <= limit }
+        };
+        fence(Acquire);
+        (self.seq.load(Acquire) == snap.seq).then_some(hit)
     }
 
     #[inline]
@@ -426,6 +456,7 @@ impl OwnedFast {
             return None;
         }
         let snap = OwnedSnapshot {
+            seq: s1,
             pool_count: self.pool_count.load(Relaxed),
             pool_min: self.pool_min.load(Relaxed),
             pool_max: self.pool_max.load(Relaxed),
@@ -486,6 +517,9 @@ impl OwnedIndex {
             if !maybe_pool && !maybe_taken {
                 return false;
             }
+            if !maybe_pool && let Some(hit) = self.fast.probe_taken(snap, at, end, false) {
+                return hit;
+            }
         }
         let table = self.read();
         if table.disjoint {
@@ -514,6 +548,9 @@ impl OwnedIndex {
             if !maybe_pool && !maybe_taken {
                 return false;
             }
+            if !maybe_pool && let Some(hit) = self.fast.probe_taken(snap, at, end, true) {
+                return hit;
+            }
         }
         let table = self.read();
         if table.disjoint {
@@ -537,6 +574,9 @@ impl OwnedIndex {
             if !snap.taken_bucket_may_hit(at, end) {
                 return false;
             }
+            if let Some(hit) = self.fast.probe_taken(snap, at, end, true) {
+                return hit;
+            }
         }
         let table = self.read();
         if table.disjoint {
@@ -558,6 +598,9 @@ impl OwnedIndex {
             }
             if !snap.taken_bucket_may_contain(at, end) {
                 return false;
+            }
+            if let Some(hit) = self.fast.probe_taken(snap, at, end, false) {
+                return hit;
             }
         }
         let table = self.read();
@@ -1113,8 +1156,7 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     let fast_n = count.min(COMMITTED_FAST_CAP);
     for slot in &COMMITTED_FAST[..fast_n] {
         let base = slot.0.load(Relaxed);
-        let n = slot.1.load(Relaxed);
-        if base <= at && end <= base.saturating_add(n) {
+        if base <= at && end <= slot.1.load(Relaxed) {
             return true;
         }
     }
@@ -1147,7 +1189,7 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
     all.push((base, len));
     if idx < COMMITTED_FAST_CAP {
         COMMITTED_FAST[idx].0.store(base, Relaxed);
-        COMMITTED_FAST[idx].1.store(len, Relaxed);
+        COMMITTED_FAST[idx].1.store(base.saturating_add(len), Relaxed);
     }
     COMMITTED_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
 }
@@ -1875,7 +1917,7 @@ pub(crate) fn into(to: usize, len: usize) {
 
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
-/// where nothing else can be. Counted in every build, said once each.
+/// where nothing else can be. Counted in every build, each said at 1, 2, 4, 8 ....
 pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 const REFUSED_WORDS: [&str; 9] = [
@@ -1885,7 +1927,7 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
+    "asks for title memory outside buffers that reach into a taken buffer (no copy: a view there reads zeros)",
     "windows of title memory already over a buffer when it was taken (retired for new asks; held copies age out)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
@@ -1899,7 +1941,9 @@ pub(crate) enum Refused {
     Constants,
     Copy,
     Window,
-    /// A window outside buffers made partly over a taken buffer.
+    /// An ask for memory outside buffers that reaches into a taken buffer:
+    /// it gets no copy. (Or a window made partly over one,
+    /// [`window_over_taken`].)
     WindowPart,
     /// A window outside buffers that lay over a buffer when it was taken.
     WindowBefore,
@@ -1908,23 +1952,26 @@ pub(crate) enum Refused {
 }
 
 /// Something of kind `kind` at `[at, at + len)` went through title memory
-/// that the GPU owns ([`REFUSED`]); said once per kind.
+/// that the GPU owns ([`REFUSED`]); of each kind the 1st, 2nd, 4th, 8th ...
+/// is said.
 /// `Refused::WindowBefore` logs at `debug!` because `shadow.rs` immediately
 /// retires overlapping non-owned loose windows when a buffer is taken (issue #266).
 pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
-    if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
+    if let Some(n) = crate::nth_said(&REFUSED[kind as usize]) {
         if matches!(kind, Refused::WindowBefore) {
             tracing::debug!(
+                n,
                 at = format_args!("{at:#x}"),
                 len,
-                "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
                 REFUSED_WORDS[kind as usize]
             );
         } else {
             tracing::warn!(
+                n,
                 at = format_args!("{at:#x}"),
                 len,
-                "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
                 REFUSED_WORDS[kind as usize]
             );
         }
@@ -2188,6 +2235,34 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_taken_matches_sorted_ranges_and_rejects_stale_snapshots() {
+        let idx = OwnedIndex::new();
+        let mut t = idx.write();
+        for n in 1..=INLINE_TAKEN + 1 {
+            let base = n * 32;
+            let old = idx.fast.snapshot().unwrap();
+            assert!(t.insert_taken(base, base + 17));
+            idx.fast.publish(&t);
+            assert_eq!(idx.fast.probe_taken(old, base, base + 1, false), None);
+            let snap = idx.fast.snapshot().unwrap();
+            for at in [base - 1, base, base + 16, base + 17, 32, 49, 64] {
+                for end in [at + 1, at + 17, at + 33, usize::MAX] {
+                    let inline = n <= INLINE_TAKEN;
+                    assert_eq!(idx.fast.probe_taken(snap, at, end, false),
+                        inline.then(|| sorted_contains(&t.taken_sorted, at, end)));
+                    assert_eq!(idx.fast.probe_taken(snap, at, end, true),
+                        inline.then(|| sorted_overlaps(&t.taken_sorted, at, end)));
+                }
+            }
+        }
+        assert!(t.remove_taken(32).is_some());
+        idx.fast.publish(&t);
+        let snap = idx.fast.snapshot().unwrap();
+        assert_eq!(idx.fast.probe_taken(snap, 32, 49, true), Some(false));
+        assert_eq!(idx.fast.probe_taken(snap, 64, 81, false), Some(true));
+    }
 
     #[test]
     fn owned_index_pool_taken_and_bounds_exactness() {

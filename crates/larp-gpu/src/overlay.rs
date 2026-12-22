@@ -14,7 +14,8 @@
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads. The performance panel is rasterized and
-//! uploaded by its own worker, so a present only records the copy.
+//! uploaded by its own worker, so a present only records the copy. So is
+//! the settings menu ([`menu_paint_off_present`]).
 
 pub mod advisor;
 mod canvas;
@@ -162,7 +163,21 @@ pub fn show(panel: Panel) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HIDES.fetch_add(1, Ordering::Release);
     take_away(Place::Middle);
+}
+
+/// One more at each [`hide`]: a menu opened after it must not show a
+/// picture of the one before.
+static HIDES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the settings menu is painted on a thread of its own, its last
+/// picture showing meanwhile (`LARP_MENU_PAINT_OFF_PRESENT`, default on). At
+/// 3840x2160 the present painted for about 40 ms at every key press, and for
+/// 220 ms as the menu opened.
+fn menu_paint_off_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_MENU_PAINT_OFF_PRESENT"))
 }
 
 /// Cached Tequila F10 layout for exact pointer / FOV slider hit-testing.
@@ -709,7 +724,7 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
     (*number != drawn).then(|| (*number, panel.clone()))
 }
 
-pub(crate) use copy::{record, unsubmitted};
+pub(crate) use copy::{record, record_cover, unsubmitted};
 use copy::{Output as CornerOutput, Prepared, prepare_corner, prepare_corner_tequila};
 
 /// Hardware alpha-blending pass for translucent Tequila glassmorphism panels:
@@ -758,6 +773,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (pq == 2) {
+        return float4(1.0, 1.0, 1.0, c.a);
+    }
     if (c.a > 0.0) {
         c.rgb = saturate(c.rgb / c.a);
     }
@@ -858,7 +876,12 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         p
     }
 
+    /// `linear_light` and `pq` of the shader. Into a target of one channel
+    /// (pq 2) goes how much the panel hides of what is under it, no colour.
     pub(super) fn hdr_blend_modes(format: DXGI_FORMAT, hdr_active: bool) -> (u32, u32) {
+        if format == DXGI_FORMAT_R8_UNORM {
+            return (0, 2);
+        }
         let linear = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             if hdr_active { 2 } else { 1 }
         } else {
@@ -874,6 +897,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R8_UNORM,
         ]
         .contains(&format)
     }
@@ -954,8 +978,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Arc, Mutex, OnceLock};
 
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -970,10 +996,19 @@ mod copy {
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
-    struct Drawn {
+    struct Drawn<P = Prepared> {
         output: Output,
-        panel: Option<Prepared>,
+        panel: Option<P>,
         number: u64,
+        /// The settings menu painted off the present
+        /// ([`super::menu_paint_off_present`]): [`super::HIDES`] as it
+        /// opened. `None` for every other panel.
+        menu: Option<u64>,
+        /// The number `menu` opened with.
+        since: u64,
+        /// The number of the panel last painted for `menu` (0: none yet):
+        /// behind `number` while the changed one is painted.
+        painted: u64,
         /// The panel of `number`, kept to fit it again when the room
         /// around it changes (the advisor's, [`Place::Alert`]).
         source: Panel,
@@ -1026,27 +1061,179 @@ mod copy {
         }
     }
 
-    /// Off-present telemetry refresh slot for the Tequila F10 menu so periodic
-    /// FPS/VRAM refreshes never block the present thread.
-    struct PendingTequila {
+    impl<P> Drawn<P> {
+        /// Whether a picture is to be painted off the present now: the live
+        /// figures in the one shown are old, or `menu` has changed.
+        fn due(&self, tick: u64) -> bool {
+            if self.menu.is_some() {
+                self.look.is_some() && (self.painted != self.number || self.telemetry_epoch != tick)
+            } else {
+                self.panel.is_some() && self.telemetry_epoch != tick
+            }
+        }
+
+        /// Takes a picture painted off the present if it is of what shows
+        /// now, and returns its layout. For `menu` one of an earlier panel
+        /// since it opened does too, so that it keeps up while changes come
+        /// faster than they are painted. A paint that failed is tried again
+        /// at the next refresh.
+        fn take(&mut self, ready: PendingTequila<P>, output: Output) -> Option<tequila_ui::MenuLayout> {
+            let oldest = if self.menu.is_some() { self.since } else { self.number };
+            // (The blend pass applies the paper white as it draws.)
+            let fits = ready.output == output || ready.output.only_white_changed(output);
+            if !fits || ready.number < oldest {
+                return None;
+            }
+            self.painted = ready.number;
+            self.telemetry_epoch = ready.telemetry_tick;
+            let (panel, layout) = ready.picture?;
+            self.panel = Some(panel);
+            Some(layout)
+        }
+    }
+
+    /// A picture of the Tequila F10 menu painted off the present: neither its
+    /// periodic FPS/VRAM refreshes nor its changes block the present thread.
+    struct PendingTequila<P = Prepared> {
         number: u64,
         output: Output,
         telemetry_tick: u64,
-        pw: u32,
-        ph: u32,
-        rgba: Vec<[u8; 4]>,
-        layout: tequila_ui::MenuLayout,
+        /// `None` if it could not be painted or uploaded.
+        picture: Option<(P, tequila_ui::MenuLayout)>,
+    }
+
+    /// The one paint under way: [`TEQUILA_PAINTING`] is let go of however it
+    /// ends.
+    struct Painting;
+
+    impl Drop for Painting {
+        fn drop(&mut self) {
+            TEQUILA_PAINTING.store(false, Ordering::Release);
+        }
     }
 
     static PENDING_TEQUILA: Mutex<Option<PendingTequila>> = Mutex::new(None);
     static TEQUILA_PAINTING: AtomicBool = AtomicBool::new(false);
+
+    /// What the settings menu's painter is asked for.
+    struct Asked {
+        source: Panel,
+        number: u64,
+        output: Output,
+        telemetry_tick: u64,
+        painting: Painting,
+    }
+
+    /// The settings menu's painter, started when first asked for; `None`
+    /// without a thread. The same one for every picture: fonts and drawn
+    /// texts are kept per thread, and a new thread would draw them all again
+    /// at each key press.
+    fn painter() -> Option<&'static Sender<Asked>> {
+        static PAINTER: OnceLock<Option<Sender<Asked>>> = OnceLock::new();
+        PAINTER
+            .get_or_init(|| {
+                let (painter, asked) = channel();
+                match std::thread::Builder::new()
+                    .name("tequila-menu-paint".to_owned())
+                    .spawn(move || asked.into_iter().for_each(paint_menu))
+                {
+                    Ok(_) => Some(painter),
+                    Err(error) => {
+                        tracing::warn!(%error, "settings menu: falling back to drawing on present");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn paint_menu(asked: Asked) {
+        let Asked { source, number, output, telemetry_tick, painting: _painting } = asked;
+        let _zone = larp_tracy::zone!("settings menu: paint");
+        let picture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (pw, ph, rgba, layout) =
+                tequila_ui::paint_settings_panel_premul(&source, output.width, output.height)?;
+            Some((prepare_blended_rgba(crate::host::host()?, pw, ph, &rgba, 0)?, layout))
+        }))
+        .unwrap_or_else(|_| {
+            tracing::warn!("settings menu: drawing panicked");
+            None
+        });
+        *PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(PendingTequila { number, output, telemetry_tick, picture });
+    }
+
     /// VRAM copies recorded into the last list, undone if the list is never submitted.
     static RECORDED_UPLOADS: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());
+
+    /// A panel as the last present drew it: the pixels it was blended from
+    /// with their row pitch (none: a solid one), and where it went: x, y,
+    /// width and height.
+    #[derive(Clone)]
+    struct Laid {
+        pixels: Option<(ID3D12Resource, u32)>,
+        at: [u32; 4],
+    }
+
+    /// The panels of the last present that drew any.
+    static LAID: Mutex<Vec<Laid>> = Mutex::new(Vec::new());
 
     pub(crate) fn unsubmitted() {
         for flag in RECORDED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             flag.store(false, Ordering::Release);
         }
+        // (Their pixels may never have reached the card's memory.)
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Records into `list` how much the panels hide of each pixel under
+    /// them, over what `cover` holds: a texture of one channel and of the
+    /// picture's size, in the copy-destination state. They are taken as the
+    /// last present drew them, since frame generation is told of the
+    /// interface before this one draws them. Returns the buffers read, which
+    /// the caller keeps until the list has run.
+    pub(crate) fn record_cover(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        cover: &ID3D12Resource,
+        [width, height]: [u32; 2],
+    ) -> Vec<ID3D12Resource> {
+        let mut read = Vec::new();
+        if !super::shown() {
+            return read;
+        }
+        let laid = LAID.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for Laid { pixels, at: [x, y, w, h] } in laid {
+            if let Some((pixels, pitch)) = pixels {
+                if blend::draw(host, list, cover, DXGI_FORMAT_R8_UNORM, (width, height), &pixels, pitch, (x, y), (w, h)) {
+                    read.push(pixels);
+                }
+            } else if let Some(whole) = rect_within([x, y, w, h], [width, height]) {
+                let view = host.rtv(0, Some(cover), None);
+                // SAFETY: the caller's open list and texture, and a view of that one.
+                unsafe {
+                    list.ResourceBarrier(&[transition(
+                        cover,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    list.ClearRenderTargetView(view, &[1.0; 4], Some(&[whole]));
+                    list.ResourceBarrier(&[transition(
+                        cover,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
+        }
+        read
+    }
+
+    /// The part of a picture of `size` that x, y, width and height lie in.
+    fn rect_within([x, y, w, h]: [u32; 4], size: [u32; 2]) -> Option<RECT> {
+        let (right, bottom) = (x.saturating_add(w).min(size[0]), y.saturating_add(h).min(size[1]));
+        (x < right && y < bottom)
+            .then_some(RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 })
     }
 
     #[derive(Clone)]
@@ -1350,6 +1537,7 @@ mod copy {
         let menu = shown(Place::Middle);
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
         let mut buffers = Vec::new();
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         // In `PLACES`' order: the advisor's panel after those it avoids.
@@ -1392,57 +1580,43 @@ mod copy {
             return record_prepared(host, list, back, output.format, width, height, place, room, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
+        let menu = (place == Place::Middle
+            && super::menu_paint_off_present()
+            && !legacy_menu_forced()
+            && blend::ready(host, output.format)
+            && painter().is_some())
+        .then(|| super::HIDES.load(Ordering::Acquire));
+        let d = fit_panel(&mut drawn, place, output, room, menu, |number| changed_panel(place, number))?;
         let use_tequila = place == Place::Middle && !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source);
         let use_tequila_top =
             place == Place::Top && !legacy_menu_forced() && tequila_perf::is_pipeline_progress_panel(&d.source);
         let use_tequila_alert = place == Place::Alert && !legacy_menu_forced();
         if use_tequila {
             // Apply any finished off-present background repaint without blocking present.
-            if let Some(ready) = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                if ready.number == d.number && ready.output == output && blend::ready(host, output.format) {
-                    if let Some(prep) = prepare_blended_rgba(host, ready.pw, ready.ph, &ready.rgba, 0) {
-                        *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), ready.layout));
-                        d.panel = Some(prep);
-                        d.telemetry_epoch = ready.telemetry_tick;
-                    }
-                }
-            }
-            // Refresh live telemetry pills at 1 Hz on a background thread so present never stalls.
-            let tick = advisor::telemetry_epoch() / 2;
-            if d.panel.is_some()
-                && d.telemetry_epoch != tick
+            if let Some(ready) = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take()
                 && blend::ready(host, output.format)
+                && let Some(layout) = d.take(ready, output)
+            {
+                *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+            }
+            // Refresh live telemetry pills at 1 Hz, and paint a changed menu,
+            // on a background thread so present never stalls.
+            let tick = advisor::telemetry_epoch() / 2;
+            if d.due(tick)
+                && blend::ready(host, output.format)
+                && let Some(painter) = painter()
                 && TEQUILA_PAINTING
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             {
-                let src = d.source.clone();
-                let num = d.number;
-                let out = output;
-                std::thread::Builder::new()
-                    .name("tequila-menu-paint".to_owned())
-                    .spawn(move || {
-                        if let Some((pw, ph, rgba, layout)) =
-                            tequila_ui::paint_settings_panel_premul(&src, out.width, out.height)
-                        {
-                            *PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingTequila {
-                                number: num,
-                                output: out,
-                                telemetry_tick: tick,
-                                pw,
-                                ph,
-                                rgba,
-                                layout,
-                            });
-                        }
-                        TEQUILA_PAINTING.store(false, Ordering::Release);
-                    })
-                    .ok()
-                    .or_else(|| {
-                        TEQUILA_PAINTING.store(false, Ordering::Release);
-                        None
-                    });
+                let asked = Asked {
+                    source: d.source.clone(),
+                    number: d.number,
+                    output,
+                    telemetry_tick: tick,
+                    painting: Painting,
+                };
+                painter.send(asked).ok();
             }
         }
         if d.panel.is_none() {
@@ -1450,6 +1624,10 @@ mod copy {
             // or its room changes. A failed upload is tried again at the
             // next present.
             let look = d.look?;
+            if d.menu.is_some() {
+                // The menu's first picture is still being painted.
+                return None;
+            }
             if use_tequila {
                 d.panel = Some(if blend::ready(host, output.format) {
                     let (pw, ph, rgba, layout) = tequila_ui::paint_settings_panel_premul(&d.source, width, height)?;
@@ -1515,25 +1693,35 @@ mod copy {
 
     /// Cache the generation even when it cannot fit. Changing output or
     /// available space refits the retained source without cloning it again.
-    fn fit_panel(
-        drawn: &mut Option<Drawn>,
+    /// `menu`: [`super::HIDES`], where a settings menu is painted off the
+    /// present. An open one shows its last picture until the next is ready.
+    fn fit_panel<P>(
+        drawn: &mut Option<Drawn<P>>,
         place: Place,
         output: Output,
         room: Room,
+        menu: Option<u64>,
         changed: impl FnOnce(u64) -> Option<(u64, Panel)>,
-    ) -> Option<&mut Drawn> {
+    ) -> Option<&mut Drawn<P>> {
         let room = if place == Place::Alert { room } else { Room::default() };
         let number = drawn.as_ref().map_or(0, |d| d.number);
         if let Some((number, source)) = changed(number) {
-            // Even an unrenderable replacement invalidates the old upload.
-            *drawn = Some(Drawn {
-                output,
-                panel: None,
-                number,
-                source,
-                room,
-                look: None,
-                telemetry_epoch: advisor::telemetry_epoch() / 2,
+            let menu = menu.filter(|_| tequila_ui::is_f10(&source));
+            *drawn = Some(match drawn.take() {
+                Some(open) if menu.is_some() && open.menu == menu => Drawn { number, source, ..open },
+                // Even an unrenderable replacement invalidates the old upload.
+                _ => Drawn {
+                    output,
+                    panel: None,
+                    number,
+                    menu,
+                    since: number,
+                    painted: 0,
+                    source,
+                    room,
+                    look: None,
+                    telemetry_epoch: advisor::telemetry_epoch() / 2,
+                },
             });
         } else if drawn.as_ref().is_some_and(|d| d.output == output && d.room == room) {
             return drawn.as_mut();
@@ -1561,9 +1749,15 @@ mod copy {
                 fit_alert(&d.source, output, room, dpi, client_height)
             }
         };
-        // Moving an unchanged picture does not require another upload.
-        if d.output != output || d.look != look {
+        if menu.is_none() {
+            d.menu = None;
+        }
+        // Moving an unchanged picture does not require another upload, nor
+        // does another paper white for the menu's: the blend pass applies it.
+        let same = d.output == output || d.menu.is_some() && d.output.only_white_changed(output);
+        if !same || d.look != look {
             d.panel = None;
+            d.painted = 0;
         }
         d.output = output;
         d.room = room;
@@ -1620,8 +1814,13 @@ mod copy {
                 kept.push(buffer.clone());
                 buffer
             };
-            return blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height))
-                .then_some((kept, [x, y, f.Width, f.Height]));
+            let at = [x, y, f.Width, f.Height];
+            let drawn = blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height));
+            if drawn {
+                let pixels = Some((src.clone(), f.RowPitch));
+                LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels, at });
+            }
+            return drawn.then_some((kept, at));
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1639,7 +1838,9 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((vec![buffer.clone()], [x, y, f.Width, f.Height]))
+        let at = [x, y, f.Width, f.Height];
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels: None, at });
+        Some((vec![buffer.clone()], at))
     }
 
     #[test]
@@ -1676,6 +1877,16 @@ mod copy {
             query_heap(&query, 2);
             assert_eq!(accounting_tags(&query), [false, true]);
         }
+    }
+
+    #[test]
+    fn a_solid_panel_covers_no_more_than_the_picture() {
+        let rect = |at, size| rect_within(at, size).map(|r| [r.left, r.top, r.right, r.bottom]);
+        assert_eq!(rect([20, 20, 300, 200], [1920, 1080]), Some([20, 20, 320, 220]));
+        assert_eq!(rect([1800, 1000, 300, 200], [1920, 1080]), Some([1800, 1000, 1920, 1080]), "made smaller since");
+        assert_eq!(rect([1920, 0, 10, 10], [1920, 1080]), None, "outside");
+        assert_eq!(rect([5, 5, 0, 10], [1920, 1080]), None, "empty");
+        assert_eq!(rect([u32::MAX, 0, 2, 2], [u32::MAX, 1]), None, "no overflow");
     }
 
     #[cfg(test)]
@@ -1884,10 +2095,10 @@ mod copy {
             use super::super::advisor::{Cause, alert_panel};
             let tiny = Output { width: 320, height: 200, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent: None, pq_white: None };
             let normal = Output { width: 1280, height: 720, ..tiny };
-            let mut drawn = None;
+            let mut drawn: Option<Drawn> = None;
             let mut snapshots = 0;
             let mut fit = |generation, output, room| {
-                let d = fit_panel(&mut drawn, Place::Alert, output, room, |seen| {
+                let d = fit_panel(&mut drawn, Place::Alert, output, room, None, |seen| {
                     (seen != generation).then(|| {
                         snapshots += 1;
                         (generation, alert_panel(Cause::Shaders { left: 20 }))
@@ -1929,6 +2140,131 @@ mod copy {
             // Too small an output fits it nowhere.
             let tiny = Output { width: 320, height: 200, ..output };
             assert_eq!(fit_alert(&alert, tiny, Room::default(), 96, 200), None);
+        }
+    }
+
+    /// The settings menu painted off the present, with a name for a picture.
+    #[cfg(test)]
+    mod menu_paint_tests {
+        use super::super::{Band, Row, Span, Tone};
+        use super::*;
+
+        const TV: Output = Output {
+            width: 3840,
+            height: 2160,
+            format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            panel_percent: None,
+            pq_white: Some(200),
+        };
+
+        fn panel(title: &str) -> Panel {
+            let span = |text: &str| Span { column: 0, text: text.into(), tone: Tone::Heading };
+            let rule = || Row { band: Band::Rule, spans: Vec::new() };
+            let title = Row { band: Band::Title, spans: vec![span(title), span("Picture")] };
+            Panel { columns: 76, rows: vec![title, rule(), rule()] }
+        }
+
+        type Shown = Option<Drawn<&'static str>>;
+
+        /// The present that finds panel `number` in the middle.
+        fn present<'a>(
+            shown: &'a mut Shown,
+            number: u64,
+            title: &str,
+            output: Output,
+            menu: Option<u64>,
+        ) -> &'a mut Drawn<&'static str> {
+            let changed = |seen| (seen != number).then(|| (number, panel(title)));
+            fit_panel(shown, Place::Middle, output, Room::default(), menu, changed).unwrap()
+        }
+
+        fn paint(number: u64, telemetry_tick: u64, picture: Option<&'static str>) -> PendingTequila<&'static str> {
+            let picture = picture.map(|p| (p, tequila_ui::MenuLayout::default()));
+            PendingTequila { number, output: TV, telemetry_tick, picture }
+        }
+
+        #[test]
+        fn a_changed_menu_shows_its_last_picture_until_the_next_is_painted() {
+            let mut shown = None;
+            let d = present(&mut shown, 1, "Settings", TV, Some(0));
+            assert!(d.panel.is_none() && d.due(7));
+            assert!(d.take(paint(1, 7, Some("one")), TV).is_some());
+            assert_eq!((d.panel, d.due(7), d.due(8)), (Some("one"), false, true));
+            let d = present(&mut shown, 2, "Settings", TV, Some(0));
+            assert_eq!((d.panel, d.due(7)), (Some("one"), true));
+            // The next key press before that one is painted: it still shows,
+            // and the last is painted after it.
+            let d = present(&mut shown, 3, "Settings", TV, Some(0));
+            assert!(d.take(paint(2, 7, Some("two")), TV).is_some());
+            assert_eq!((d.panel, d.due(7)), (Some("two"), true));
+            // One that fails leaves the picture, and waits for the next refresh.
+            assert!(d.take(paint(3, 7, None), TV).is_none());
+            assert_eq!((d.panel, d.due(7), d.due(8)), (Some("two"), false, true));
+        }
+
+        #[test]
+        fn a_menu_opened_anew_shows_no_picture_of_the_last() {
+            let mut shown = None;
+            present(&mut shown, 1, "Settings", TV, Some(0)).take(paint(1, 7, Some("one")), TV);
+            present(&mut shown, 2, "Settings", TV, Some(0));
+            // Closed and opened while panel 2 is painted.
+            let d = present(&mut shown, 3, "Settings", TV, Some(1));
+            assert!(d.panel.is_none());
+            assert!(d.take(paint(2, 7, Some("two")), TV).is_none());
+            assert!(d.panel.is_none() && d.due(7));
+            // Another panel in the middle is never kept, nor keeps one.
+            assert!(present(&mut shown, 4, "Unlocked", TV, Some(1)).menu.is_none());
+            let d = present(&mut shown, 5, "Settings", TV, Some(1));
+            assert!(d.take(paint(4, 7, Some("toast")), TV).is_none());
+            assert!(d.panel.is_none());
+        }
+
+        #[test]
+        fn another_size_needs_another_picture_but_another_paper_white_does_not() {
+            let mut shown = None;
+            present(&mut shown, 1, "Settings", TV, Some(0)).take(paint(1, 7, Some("one")), TV);
+            let brighter = Output { pq_white: Some(300), ..TV };
+            let d = present(&mut shown, 1, "Settings", brighter, Some(0));
+            assert_eq!((d.panel, d.due(7)), (Some("one"), false));
+            let small = Output { width: 1920, height: 1080, ..brighter };
+            let d = present(&mut shown, 1, "Settings", small, Some(0));
+            assert!(d.panel.is_none() && d.due(7));
+            assert!(d.take(paint(1, 7, Some("one")), small).is_none());
+            // Too small for the menu: nothing to paint.
+            let tiny = Output { width: 320, height: 200, ..small };
+            assert!(!present(&mut shown, 1, "Settings", tiny, Some(0)).due(7));
+        }
+
+        #[test]
+        fn one_painter_paints_every_picture() {
+            // (Too small for the menu: nothing is uploaded, so no card is needed.)
+            let tiny = Output { width: 320, height: 200, ..TV };
+            for number in [1, 2] {
+                TEQUILA_PAINTING.store(true, Ordering::Release);
+                let source = panel("Settings");
+                let asked = Asked { source, number, output: tiny, telemetry_tick: 7, painting: Painting };
+                painter().unwrap().send(asked).unwrap();
+                while TEQUILA_PAINTING.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let ready = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap();
+                assert_eq!((ready.number, ready.telemetry_tick), (number, 7));
+                assert!(ready.output == tiny && ready.picture.is_none());
+            }
+        }
+
+        #[test]
+        fn painted_on_the_present_a_change_drops_the_picture() {
+            let mut shown = None;
+            let d = present(&mut shown, 1, "Settings", TV, None);
+            assert!(!d.due(7));
+            d.panel = Some("one");
+            d.telemetry_epoch = 7;
+            assert_eq!((d.due(7), d.due(8)), (false, true));
+            let d = present(&mut shown, 2, "Settings", TV, None);
+            assert!(d.panel.is_none());
+            assert!(d.take(paint(1, 8, Some("one, refreshed")), TV).is_none());
+            assert!(d.take(paint(2, 8, Some("two, refreshed")), TV).is_some());
         }
     }
 }
@@ -2012,7 +2348,7 @@ mod theme_tests {
     #[test]
     fn blend_shader_selects_exact_sdr_scrgb_and_hdr10_pq_modes() {
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
         };
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R8G8B8A8_UNORM, false), (0, 0));
@@ -2021,5 +2357,8 @@ mod theme_tests {
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R10G10B10A2_UNORM, true), (0, 1));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (1, 0));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (2, 0));
+        for hdr in [false, true] {
+            assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R8_UNORM, hdr), (0, 2), "a cover is no colour");
+        }
     }
 }

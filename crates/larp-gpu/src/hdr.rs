@@ -7,7 +7,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -94,12 +94,50 @@ pub fn status() -> String {
 /// `DARNER_HDR_PAPER_WHITE`, else 150. Read at every use, so a change from
 /// the F10 menu shows from the next frame.
 pub fn paper_white() -> f32 {
+    paper_white_asked().unwrap_or(150.0)
+}
+
+fn paper_white_asked() -> Option<f32> {
     let (larp, darner) = paper_white_env();
     let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
         0 => None,
         bits => Some(f32::from_bits(bits)),
     };
-    larp.or(asked).or(darner).unwrap_or(150.0)
+    larp.or(asked).or(darner)
+}
+
+/// Where the title keeps how bright it draws white in its interface on an
+/// HDR output, in nits (0: not known for this build).
+static TITLE_WHITE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// `at` is where the title's image holds that brightness.
+///
+/// # Safety
+/// `at` must be an aligned `u32` that stays mapped as long as the process runs.
+pub unsafe fn title_white_at(at: usize) {
+    TITLE_WHITE_AT.store(at, Ordering::Release);
+}
+
+/// The title's own, which follows the peak brightness, the brightness and the
+/// black level set for it; within what it takes itself (70 to 1200).
+fn title_white() -> Option<f32> {
+    let at = TITLE_WHITE_AT.load(Ordering::Acquire);
+    // SAFETY: an aligned `u32` mapped for good ([`title_white_at`]).
+    let nits = if at == 0 { 0 } else { unsafe { (at as *const u32).read_volatile() } };
+    (70..=1200).contains(&nits).then_some(nits as f32)
+}
+
+/// How bright white in the title's interface is where its plane is laid over
+/// the picture as the title does it itself (`crate::planes::in_light`): what
+/// is asked for ([`paper_white`]), else the title's own, else 150.
+pub(crate) fn interface_white() -> f32 {
+    let (asked, title) = (paper_white_asked(), title_white());
+    let white = asked.or(title).unwrap_or(150.0);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.swap(white.to_bits(), Ordering::Relaxed) != white.to_bits() {
+        tracing::info!(white, ?asked, ?title, "present planes: nits of the interface's white, laid over the HDR10 picture in light");
+    }
+    white
 }
 
 fn paper_white_env() -> (Option<f32>, Option<f32>) {
@@ -145,7 +183,7 @@ const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
 /// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b).
-const P709_TO_P2020: [[f64; 3]; 3] = [
+pub(crate) const P709_TO_P2020: [[f64; 3]; 3] = [
     [0.6274039, 0.3292830, 0.0433131],
     [0.0690973, 0.9195404, 0.0113623],
     [0.0163914, 0.0880133, 0.8955953],
@@ -433,5 +471,26 @@ mod tests {
             assert_eq!(paper_white(), nits, "{asked:?}");
             assert_eq!(scene_paper_white(), 150.0);
         }
+        // The interface alone: what is asked for, else the title's own.
+        static TITLE: AtomicU32 = AtomicU32::new(0);
+        assert_eq!(interface_white(), 150.0, "a build whose own is not known");
+        // SAFETY: a static.
+        unsafe { title_white_at(TITLE.as_ptr() as usize) };
+        for (title, asked, nits) in [
+            (465, None, 465.0),
+            (465, Some(203.0), 203.0),
+            (69, None, 150.0),
+            (1201, None, 150.0),
+            (1200, None, 1200.0),
+            (0, None, 150.0),
+        ] {
+            TITLE.store(title, Ordering::Relaxed);
+            ask_paper_white(asked);
+            assert_eq!(interface_white(), nits, "{title} {asked:?}");
+            assert_eq!(paper_white(), asked.unwrap_or(150.0), "the panels stay as they are");
+        }
+        ask_paper_white(None);
+        // SAFETY: 0 is none.
+        unsafe { title_white_at(0) };
     }
 }

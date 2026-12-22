@@ -374,10 +374,28 @@ pub fn active() -> bool {
     MODE.load(Ordering::Relaxed) != Mode::Off as u8
 }
 
-/// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
+/// Presents without an interface plane before Frame Warp's inputs are let go.
+const PLANE_KEPT: u32 = 600;
+/// How many of them are left; 0 until the title presents such a plane.
+static PLANE_LEFT: AtomicU32 = AtomicU32::new(0);
+
+fn planes_left(left: u32, has_ui_plane: bool) -> u32 {
+    if has_ui_plane { PLANE_KEPT } else { left.saturating_sub(1) }
+}
+
+/// The title presents a frame, its interface in a plane of its own or not.
+pub(crate) fn note_plane(has_ui_plane: bool) {
+    PLANE_LEFT.store(planes_left(PLANE_LEFT.load(Ordering::Relaxed), has_ui_plane), Ordering::Relaxed);
+}
+
+/// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame
+/// Warp. A picture with the interface in it is never warped ([`direct_inputs`],
+/// [`WarpPath::for_generation`]), so without a plane of its own they would be
+/// copied each frame for nothing (44 MB a frame at 2560x1440, into two pairs of
+/// textures).
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active()
+    active() && PLANE_LEFT.load(Ordering::Relaxed) != 0
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -396,7 +414,10 @@ pub(crate) enum WarpPath {
 }
 
 impl WarpPath {
-    pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+    pub(crate) fn for_generation(has_ui_plane: bool, field: bool, refused: bool) -> Option<Self> {
+        if !has_ui_plane {
+            return None;
+        }
         match (field, refused) {
             (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
@@ -409,12 +430,22 @@ impl WarpPath {
     }
 }
 
-pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
+/// Drain inputs even on a single-plane present. Warping a baked HUD
+/// would move it with the camera. Leave an earlier FG pause reason intact.
+pub(crate) fn direct_inputs<T>(has_ui_plane: bool, inputs: Option<T>) -> Option<T> {
+    if !has_ui_plane && inputs.is_some() {
+        note(WarpState::Ready);
+        return None;
+    }
+    inputs
+}
+
+pub(crate) fn generation_path(has_ui_plane: bool, refused: bool) -> Option<WarpPath> {
     mfg::on_dlss_present();
     if !with_fg_active() {
         return None;
     }
-    WarpPath::for_generation(fg_field(), refused)
+    WarpPath::for_generation(has_ui_plane, fg_field(), refused)
 }
 
 /// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
@@ -3250,6 +3281,18 @@ mod tests {
     }
 
     #[test]
+    fn inputs_are_kept_for_a_while_after_the_last_interface_plane() {
+        assert_eq!(planes_left(0, false), 0, "no plane yet: nothing to warp");
+        let mut left = planes_left(0, true);
+        for _ in 1..PLANE_KEPT {
+            left = planes_left(left, false);
+            assert_ne!(left, 0);
+        }
+        assert_eq!(planes_left(left, true), PLANE_KEPT);
+        assert_eq!(planes_left(left, false), 0);
+    }
+
+    #[test]
     fn off_does_not_request_capture_or_a_latewarp_search_path() {
         assert_eq!(mode(), Mode::Off);
         assert!(!wants_inputs());
@@ -3383,10 +3426,19 @@ mod tests {
     }
 
     #[test]
+    fn direct_warp_drains_single_plane_inputs() {
+        assert_eq!(direct_inputs(false, Some(1)), None);
+        assert_eq!(direct_inputs(true, Some(1)), Some(1));
+        assert_eq!(direct_inputs(false, None::<u32>), None);
+    }
+
+    #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
-        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
-        assert_eq!(WarpPath::for_generation(true, true), None);
+        assert_eq!(WarpPath::for_generation(true, false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, true, false), Some(WarpPath::RotationField));
+        assert_eq!(WarpPath::for_generation(true, true, true), None);
+        assert_eq!(WarpPath::for_generation(false, false, false), None);
+        assert_eq!(WarpPath::for_generation(false, true, false), None);
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
         assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
         assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);

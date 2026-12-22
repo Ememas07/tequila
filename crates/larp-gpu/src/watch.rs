@@ -58,6 +58,10 @@ fn bump_region_epochs(start: usize, end: usize) {
     let shift = region_shift();
     let first = start >> shift;
     let last = (end - 1) >> shift;
+    if first == last {
+        REGION_EPOCHS[first & (REGION_BUCKETS - 1)].fetch_add(1, Ordering::Release);
+        return;
+    }
     let count = last - first + 1;
     if count >= REGION_BUCKETS {
         for slot in &REGION_EPOCHS {
@@ -79,6 +83,10 @@ pub(crate) fn region_epoch(start: usize, end: usize) -> u64 {
     let shift = region_shift();
     let first = start >> shift;
     let last = (end - 1) >> shift;
+    if first == last {
+        // The first hash step multiplies zero, leaving just this epoch.
+        return REGION_EPOCHS[first & (REGION_BUCKETS - 1)].load(Ordering::Acquire);
+    }
     let count = last - first + 1;
     let mut hash = 0u64;
     if count >= REGION_BUCKETS {
@@ -466,23 +474,53 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     AHEAD_ACTIVE.store(!ahead.ranges.is_empty(), Ordering::Release);
 }
 
+// Physical views fall back to guarded reads. Filter them before allocating
+// page intervals, retaining duplicates for the batch and retry logic.
+fn watchable_pages(
+    ranges: &[(usize, usize)],
+    mut is_view: impl FnMut(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut pieces = Vec::new();
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        let first = start / PAGE;
+        if is_view(first * PAGE) {
+            crate::vmcalls::spared();
+        } else {
+            pieces.push((first, end.div_ceil(PAGE)));
+        }
+    }
+    pieces
+}
+
+fn sort_requests(pieces: &mut Vec<(usize, usize)>, allow_singletons: bool) {
+    // A successful wider singleton covers shorter asks with the same
+    // start. Keep shorter asks for retries across reservation boundaries.
+    pieces.sort_unstable_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+    if allow_singletons {
+        pieces.dedup();
+    }
+}
+
+#[cfg(test)]
+fn page_requests(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+    let mut pieces = watchable_pages(ranges, |_| false);
+    sort_requests(&mut pieces, allow_singletons);
+    pieces
+}
+
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
-    // Known views would fail the asking of every run they are in: left to
-    // `writes`, which guards them.
-    {
-        let before = pieces.len();
-        // Amortize the guard read lock across a bounded chunk. Never hold
-        // it into sorting, worker dispatch, or the kernel queries below.
+    // Filter before allocation, sharing a bounded GUARDS read across
+    // consecutive suballocations. Drop it before sorting or dispatching.
+    let mut pieces = {
         let light = light_refresh();
         let mut guards = None;
         let mut left = 0;
         let mut previous = None;
-        pieces.retain(|&(block, _)| {
+        watchable_pages(ranges, |at| {
+            let block = at / PAGE;
             if left == 0 {
                 guards = None;
                 left = 32;
@@ -490,31 +528,19 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
             }
             left -= 1;
             if light && PUBLISHED.all(block, block + 1) {
-                return false;
+                return true;
             }
-            // Consecutive suballocations often start in the same block.
-            // Reuse the answer only while holding the same GUARDS read lock.
-            if let Some((last, keep)) = previous && last == block {
-                return keep;
+            if let Some((last, view)) = previous && last == block {
+                return view;
             }
-            let keep = !known_view_locked(guards.get_or_insert_with(guards_read), block);
-            previous = Some((block, keep));
-            keep
-        });
-        drop(guards);
-        for _ in pieces.len()..before {
-            crate::vmcalls::spared();
-        }
-    }
+            let view = known_view_locked(guards.get_or_insert_with(guards_read), block);
+            previous = Some((block, view));
+            view
+        })
+    };
+    sort_requests(&mut pieces, allow_singletons);
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
-    }
-    pieces.sort_unstable();
-    // A submission asks singletons too. Keep one copy of each exact
-    // request, even if the kernel refuses it. Nested or adjacent ranges
-    // must remain separable on failure (e.g. across reservations).
-    if allow_singletons {
-        pieces.dedup();
     }
     let mut runs = Vec::new();
     let mut i = 0;
@@ -726,6 +752,11 @@ fn ask_run(pieces: &[(usize, usize)], last: usize, covered: &mut Vec<(usize, usi
         return;
     }
     let first = pieces[0].0;
+    // A successful left half can span nested ranges in the right half.
+    // Never reset the same pages again for an already covered run.
+    if covered.last().is_some_and(|&(a, b)| a <= first && b >= last) {
+        return;
+    }
     if ask_kernel(first, last) {
         covered.push((first, last));
         return;
@@ -959,6 +990,64 @@ pub(crate) fn writes_marked_into(
         None if guarded => writes_guarded_into(start, end, snapshot),
         None => None,
     }
+}
+
+/// The number of the newest asking. An asking gets its number after the
+/// kernel's answer, so bytes read after this call hold every write noted up
+/// to it.
+pub(crate) fn asking() -> u64 {
+    ASKED.load(Ordering::Acquire)
+}
+
+/// The parts of `[start, end)` written since the asking `since`, in order,
+/// as offsets from `start`, into `out`: 4 KiB pages where the journal knows
+/// them, else all of a 64 KiB page. Returns this asking's number, `None`
+/// where the memory is not write-watched. The kernel is asked each time: an
+/// asking that stands ([`ask_ahead`]) may be older than what a list handed in
+/// since then reads. After larp-more-better v0.8.0 (`dirty_4k_spans`).
+pub(crate) fn written_since(start: usize, end: usize, since: u64, out: &mut Vec<(usize, usize)>) -> Option<u64> {
+    type Notes = (Vec<(usize, u64)>, Vec<Subpage>);
+    thread_local! {
+        static NOTES: std::cell::RefCell<Notes> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    out.clear();
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    NOTES.with(|cell| {
+        let (written, subs) = &mut *cell.borrow_mut();
+        let mut snapshot =
+            Snapshot { written: &mut *written, marks: None, subs: dirty4k().then_some(&mut *subs), cache: false };
+        snapshot.clear();
+        let ww = lock_write_watch(first * PAGE, last * PAGE);
+        let now = query_write_watch_locked(first, last, 1, |pages| {
+            let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            journal_record_and_read_marked(pages, now, true, Some((first, last, &mut snapshot)));
+            now
+        })?;
+        drop(ww);
+        if !crate::shadow::cold_skip::kept(since, now) {
+            out.push((0, end - start));
+            return Some(now);
+        }
+        for &(page, asking) in written.iter().filter(|w| w.1 > since) {
+            // The bits are the last asking's alone.
+            let bits = match subs.binary_search_by_key(&page, |s| s.0) {
+                Ok(i) if subs[i].1 == asking && subs[i].2 <= since && subs[i].3 != 0 => subs[i].3,
+                _ => u16::MAX,
+            };
+            for sub in (0..u16::BITS as usize).filter(|sub| bits >> sub & 1 != 0) {
+                let at = page * PAGE + sub * KERNEL_PAGE;
+                let (a, b) = (at.max(start), (at + KERNEL_PAGE).min(end));
+                if a >= b {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(run) if run.1 == a - start => run.1 = b - start,
+                    _ => out.push((a - start, b - start)),
+                }
+            }
+        }
+        Some(now)
+    })
 }
 
 /// Zero-allocation fast check for clean guarded spans: returns
@@ -1441,7 +1530,8 @@ fn hot() -> Option<std::time::Duration> {
     })
 }
 
-static GUARDS: RwLock<Guards> = RwLock::new(Guards {
+static GUARDS: RwLock<Guards> = RwLock::new(EMPTY_GUARDS);
+const EMPTY_GUARDS: Guards = Guards {
     protected: PageBits::new(),
     clean: PageBits::new(),
     absent: PageBits::new(),
@@ -1453,7 +1543,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     views: PageBits::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
-});
+};
 
 const BITS_WORDS: usize = 1 << 10;
 const BITS_PIECES: usize = 1 << 15;
@@ -1760,8 +1850,9 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
     match SPANS.try_lock() {
         Ok(s) => {
             text += &format!(
-                "reads in place {} (first {:x?}), changes of mapping {:x?}, threads waiting {}",
+                "reads in place {} (+{} in threads' slots; first {:x?}), changes of mapping {:x?}, threads waiting {}",
                 s.reads.len(),
+                own_reads_count(),
                 s.reads.iter().take(6).collect::<Vec<_>>(),
                 s.changes.iter().take(6).collect::<Vec<_>>(),
                 s.waiting
@@ -2216,11 +2307,9 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
 /// Not if the guards' lock is held (by this thread, or another): the
 /// caller reads through the kernel.
 ///
-/// 0 if it is; else why not: 1 the guards'
-/// lock is held, 2 some block is view memory the guards know but not
-/// read-only by us now (open for writing, absent, an alias), 3 some block
-/// is memory the guards do not keep (write-watched heaps, windows outside
-/// title memory, anything else).
+/// 0 for protected blocks, 1 for a busy lock, 2 for a known range
+/// containing absent blocks, 3 for unknown memory, 4 for known present
+/// blocks including writable views and aliases.
 pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if len == 0 {
         return 3;
@@ -2231,33 +2320,49 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if g.protected.all(first, last) {
-        return 0;
-    }
-    // Check if every block is known non-absent title memory (e.g. open for writing
-    // PAGE_READWRITE or covered view): safe for in-place VEH-guarded read (never
-    // a thread stack PAGE_GUARD). Returns 4 so safecopy can avoid ReadProcessMemory.
-    let mut all_known = true;
-    let mut any_absent = false;
-    for b in first..last {
-        if g.absent.contains(&b) {
-            any_absent = true;
-            continue;
+    g.read_reason(first, last)
+}
+
+impl Guards {
+    fn read_reason(&self, first: usize, last: usize) -> u8 {
+        if last == first + 1 {
+            return if self.protected.contains(&first) {
+                0
+            } else if self.absent.contains(&first) {
+                2
+            } else if self.views.contains(&first) || self.covered.contains(&first)
+                || self.alias.contains_key(&first) || self.alias_of.contains_key(&first)
+            {
+                4
+            } else {
+                3
+            };
         }
-        let known_present = g.protected.contains(&b)
-            || g.views.contains(&b)
-            || g.is_covered(b, b + 1)
-            || g.alias.contains_key(&b)
-            || g.alias_of.contains_key(&b);
-        if !known_present {
-            all_known = false;
-            break;
+        if self.protected.all(first, last) {
+            return 0;
         }
-    }
-    if all_known {
+        if last > PAGE_LIMIT {
+            return 3;
+        }
+        // Combine up to 64 blocks per word. Only the bits missing from all
+        // four maps need a tree lookup. Unknown still outranks absent.
+        let mut any_absent = false;
+        for (lo, hi) in PageBits::spans(first, last, LEAF_PAGES) {
+            let maps = [&self.absent, &self.views, &self.covered, &self.protected].map(|bits| bits.leaf(lo));
+            for (i, mask) in PageBits::words(lo, hi) {
+                let [absent, views, covered, protected] = maps.map(|leaf| leaf.map_or(0, |words| words[i]));
+                any_absent |= absent & mask != 0;
+                let mut missing = mask & !(absent | views | covered | protected);
+                while missing != 0 {
+                    let block = lo / LEAF_PAGES * LEAF_PAGES + i * 64 + missing.trailing_zeros() as usize;
+                    if !self.alias.contains_key(&block) && !self.alias_of.contains_key(&block) {
+                        return 3;
+                    }
+                    missing &= missing - 1;
+                }
+            }
+        }
         if any_absent { 2 } else { 4 }
-    } else {
-        3
     }
 }
 
@@ -2656,8 +2761,8 @@ pub(crate) fn storage_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
-    reads: Vec<(u64, usize, usize)>,
+    /// Reads under way: number, start, end and thread.
+    reads: Vec<(u64, usize, usize, u32)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
     /// so that one read after another cannot keep a change waiting).
@@ -2678,6 +2783,184 @@ static SPANS_LEFT: std::sync::Condvar = std::sync::Condvar::new();
 
 fn spans() -> std::sync::MutexGuard<'static, Spans> {
     SPANS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Reads in place without the spans' lock.
+//
+// Every read in place took the lock to push itself on `reads` and took it
+// again to find and remove itself. With the submitting thread, the title's
+// threads and the recording threads all reading in place, the lock's word
+// and the list's last entries moved from core to core on every read: in a
+// profile of the standing scene the removal alone (one load of the list's
+// last entry) was 8% of the submitting thread's time in the layer.
+//
+// So a thread reads in place in a slot of its own while no change of the
+// mapping is registered ([`CHANGES_LIVE`] is 0). It stores its bytes in
+// its slot, then looks at the count; a change counts itself, then looks
+// at the slots. Both with sequentially consistent ordering: of the two,
+// at least one sees the other (a store then a load each, as in Dekker's
+// lock), so a read either sees the change and takes the lock as before,
+// or the change sees the read and waits for it. A read that finds the
+// count above 0, or no slot free, takes the lock as before, so a change
+// waiting keeps new reads off its bytes as it did.
+const OWN_SLOTS: usize = 64;
+
+/// A thread's read in place: `[at, end)`, or none while `end` is 0. A line
+/// of its own so that no two threads' reads share one.
+#[repr(align(128))]
+struct OwnSlot {
+    at: AtomicUsize,
+    end: AtomicUsize,
+    taken: AtomicBool,
+    /// Its thread ended during a read (a [`Reading`] dropped later by one
+    /// of the thread's own destructors): the read frees the slot.
+    orphan: AtomicBool,
+    /// Reads begun in this slot (tests: both ways were taken). Per slot,
+    /// so that counting adds no line shared between readers.
+    #[cfg(test)]
+    reads: AtomicU64,
+}
+
+static OWN: [OwnSlot; OWN_SLOTS] = [const {
+    OwnSlot {
+        at: AtomicUsize::new(0),
+        end: AtomicUsize::new(0),
+        taken: AtomicBool::new(false),
+        orphan: AtomicBool::new(false),
+        #[cfg(test)]
+        reads: AtomicU64::new(0),
+    }
+}; OWN_SLOTS];
+
+/// Changes of the mapping registered in [`SPANS`], waiting or under way.
+static CHANGES_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// This thread's slot in [`OWN`], freed when the thread ends, or, if a
+/// read in it is still live then, when that read ends ([`Held`]).
+struct SlotOwner(Option<&'static OwnSlot>);
+
+impl Drop for SlotOwner {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            free_or_orphan(slot);
+        }
+    }
+}
+
+/// At the end of the slot's thread: frees it, unless a read in it is live,
+/// which then frees it when it ends. Only its own thread drops a read in
+/// a slot ([`Reading`] is not `Send`), so the two never race.
+fn free_or_orphan(slot: &OwnSlot) {
+    if slot.end.load(Ordering::SeqCst) != 0 {
+        slot.orphan.store(true, Ordering::Relaxed);
+    } else {
+        slot.taken.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static MY_SLOT: std::cell::OnceCell<SlotOwner> = const { std::cell::OnceCell::new() };
+}
+
+fn take_own_slot() -> Option<&'static OwnSlot> {
+    OWN.iter().find(|s| {
+        // The orphan test observes a slot after release. No other test
+        // may acquire that slot between the release and its assertions.
+        #[cfg(test)]
+        if std::ptr::eq(*s, &OWN[OWN_SLOTS - 1]) {
+            return false;
+        }
+        !s.taken.load(Ordering::Relaxed)
+            && s.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    })
+}
+
+/// This thread's slot (`None` while the thread is ending). Kept once
+/// taken; a thread that found all of them taken tries again at its next
+/// read in place, so a moment with none free does not shut it out for good.
+fn own_slot() -> Option<&'static OwnSlot> {
+    MY_SLOT
+        .try_with(|m| match m.get() {
+            Some(owner) => owner.0,
+            None => {
+                let slot = take_own_slot()?;
+                let _ = m.set(SlotOwner(Some(slot)));
+                Some(slot)
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Begins a read of `[at, end)` in this thread's slot: `None` if a change
+/// is registered (or the slot is busy, or the read is empty), for the
+/// caller to take the lock.
+fn read_own(at: usize, end: usize) -> Option<&'static OwnSlot> {
+    if end <= at {
+        return None;
+    }
+    // A change already registered: the list at once. Published in the slot
+    // first, the read would only back out of it again, taking the lock once
+    // more to tell the change ([`end_own`]). Only a first look: a change
+    // counted after it is seen by the check after publishing.
+    if CHANGES_LIVE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let slot = own_slot()?;
+    if slot.end.load(Ordering::Relaxed) != 0 {
+        // Taken twice by one thread: the list keeps the second.
+        return None;
+    }
+    publish_own(slot, at, end)
+}
+
+/// Publishes a read of `[at, end)` in `slot` (this thread's, empty), then
+/// looks at the count: `None`, the slot emptied again, if a change is
+/// registered.
+fn publish_own(slot: &'static OwnSlot, at: usize, end: usize) -> Option<&'static OwnSlot> {
+    slot.at.store(at, Ordering::Release);
+    slot.end.store(end, Ordering::SeqCst);
+    if CHANGES_LIVE.load(Ordering::SeqCst) == 0 {
+        #[cfg(test)]
+        slot.reads.fetch_add(1, Ordering::Relaxed);
+        return Some(slot);
+    }
+    end_own(slot);
+    None
+}
+
+/// Reads begun in threads' own slots (tests: both ways were taken).
+#[cfg(test)]
+fn own_taken() -> u64 {
+    OWN.iter().map(|s| s.reads.load(Ordering::Relaxed)).sum()
+}
+
+/// Ends a read in a thread's slot; a change waiting for it is told.
+fn end_own(slot: &OwnSlot) {
+    slot.end.store(0, Ordering::SeqCst);
+    if CHANGES_LIVE.load(Ordering::SeqCst) != 0 {
+        // Under the lock: the change looked at the slots under it before
+        // it waited, or looks after this and sees the slot empty.
+        let s = spans();
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
+/// Whether a read in a slot meets `[at, end)`. After a change counted
+/// itself ([`CHANGES_LIVE`]): any read begun since is in the list.
+fn own_reads_meet(at: usize, end: usize) -> bool {
+    OWN.iter().any(|s| {
+        let e = s.end.load(Ordering::SeqCst);
+        // The start was stored before the end: read after it, it is this
+        // read's start or a later read's (when this one has ended).
+        e != 0 && meet(s.at.load(Ordering::Acquire), e, at, end)
+    })
+}
+
+fn own_reads_count() -> usize {
+    OWN.iter().filter(|s| s.end.load(Ordering::Relaxed) != 0).count()
 }
 
 /// Waits until a read or a change ends (`what`: a read waiting, or a
@@ -2702,9 +2985,40 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
-        self.reads.push((self.next, at, end));
+        self.reads.push((self.next, at, end, thread_id()));
         Span(self.next, false)
     }
+
+    /// Whether this thread reads title memory in place now.
+    fn read_here(&self) -> bool {
+        let own = MY_SLOT.try_with(|m| {
+            m.get().and_then(|o| o.0).is_some_and(|slot| slot.end.load(Ordering::Relaxed) != 0)
+        });
+        own.unwrap_or(false) || self.reads.iter().any(|r| r.3 == thread_id())
+    }
+
+    /// Whether this thread, which faulted at `at`, waits for a change
+    /// ([`install_gap`]). One under way waits for nobody, so it ends. One
+    /// that still waits for reads has taken nothing away yet: where the byte
+    /// is mapped (`mapped`), the fault is not its doing, and if it waits for
+    /// a read of this very thread, neither of the two would ever end.
+    fn holds_up_fault(&self, at: usize, mapped: impl FnOnce() -> bool) -> bool {
+        let over = |under_way| self.changes.iter().any(|c| c.3 == under_way && c.1 <= at && at < c.2);
+        over(true) || (over(false) && (gap_wait_all() || !(mapped() || self.read_here())))
+    }
+}
+
+/// `LARP_GAP_WAIT_ALL=1`: a fault waits for every change over its address,
+/// as before, even for one that waits for the faulting thread's own read.
+/// Read before the handler is there: a handler should not allocate.
+fn gap_wait_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_GAP_WAIT_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
@@ -2716,6 +3030,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            CHANGES_LIVE.fetch_sub(1, Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -2831,7 +3146,7 @@ fn install_gap() {
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let held = |s: &Spans| s.holds_up_fault(at, || accessible(at, false));
         let mut s = spans();
         if held(&s) {
             while held(&s) {
@@ -2854,6 +3169,7 @@ fn install_gap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only reads the spans and waits on them.
     ONCE.call_once(|| unsafe {
+        gap_wait_all();
         AddVectoredExceptionHandler(1, Some(on_gap));
     });
 }
@@ -2896,7 +3212,13 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        // Counted before the slots are looked at ([`read_own`]). Held from
+        // here: if the wait unwinds, dropping it takes the change out of
+        // the list and the count, so the fast path is not lost for good.
+        CHANGES_LIVE.fetch_add(1, Ordering::SeqCst);
+        let held = Span(id, true);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+            || own_reads_meet(at, end)
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -2904,7 +3226,8 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         if let Some(c) = s.changes.iter_mut().find(|c| c.0 == id) {
             c.3 = true;
         }
-        Span(id, true)
+        drop(s);
+        held
     };
     REMAPS[0].fetch_add(1, Relaxed);
     REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -2915,7 +3238,26 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// Not `Send`: a read in a thread's slot ends on that thread, so that the
+/// thread's end cannot free the slot under it.
+pub struct Reading(#[allow(dead_code)] Held, std::marker::PhantomData<*const ()>);
+
+/// In the spans' list, or in the reading thread's own slot ([`read_own`]).
+enum Held {
+    Listed(#[allow(dead_code)] Span),
+    Own(&'static OwnSlot),
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Held::Own(slot) = self {
+            end_own(slot);
+            if slot.orphan.swap(false, Ordering::Relaxed) {
+                slot.taken.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -2923,11 +3265,14 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if let Some(slot) = read_own(at, end) {
+        return Reading(Held::Own(slot), std::marker::PhantomData);
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -2935,11 +3280,19 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if let Some(slot) = read_own(at, end) {
+        return Some(Reading(Held::Own(slot), std::marker::PhantomData));
+    }
+    read_listed_now(at, end)
+}
+
+/// [`title_memory_reading_now`] in the spans' list (under their lock).
+fn read_listed_now(at: usize, end: usize) -> Option<Reading> {
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3396,12 +3749,51 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod watch_tests {
+    #[test]
+    fn watchable_pages_filters_before_allocating_and_preserves_retries() {
+        let views = [(1, PAGE + 1); 256];
+        assert_eq!(watchable_pages(&views, |_| true).capacity(), 0);
+        let ranges = [(0, 0), (3, 1), (1, PAGE), (PAGE + 1, 2 * PAGE + 1), (2, PAGE)];
+        let mut queries = Vec::new();
+        let pages = watchable_pages(&ranges, |at| {
+            queries.push(at);
+            at == PAGE
+        });
+        assert_eq!(queries, [0, PAGE, 0]);
+        assert_eq!(pages, [(0, 1), (0, 1)]);
+        assert_eq!(watchable_pages(&ranges, |_| false), [(0, 1), (1, 3), (0, 1)]);
+    }
+
+
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
+
+    #[test]
+    fn read_reasons_cover_mixed_words_aliases_and_holes() {
+        let mut g = EMPTY_GUARDS;
+        for edge in [64, LEAF_PAGES, DIR_PAGES] {
+            let (start, end) = (edge - 33, edge + 69);
+            g.views.insert_range(start, edge);
+            g.covered.insert_range(edge + 2, end);
+            g.alias.entry(edge).or_default().insert(start);
+            g.alias_of.entry(edge + 1).or_default().insert(start);
+            assert_eq!(g.read_reason(start, end), 4);
+            assert_eq!(g.read_reason(start - 1, end), 3);
+            g.absent.insert(edge - 1);
+            assert_eq!(g.read_reason(edge - 1, edge), 2);
+            assert_eq!(g.read_reason(edge, edge + 1), 4);
+            assert_eq!(g.read_reason(end, end + 1), 3);
+            assert_eq!(g.read_reason(start, end), 2);
+            assert_eq!(g.read_reason(start, end + 1), 3);
+            g.protected.insert_range(start, end);
+            assert_eq!(g.read_reason(start, end), 0);
+        }
+        assert_eq!(g.read_reason(PAGE_LIMIT - 1, PAGE_LIMIT + 1), 3);
+    }
 
     #[test]
     fn page_bits_sparse_addresses_and_boundaries() {
@@ -3876,6 +4268,24 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn page_requests_share_guard_lookups_and_keep_fallbacks() {
+        let ranges = [(3 * PAGE, 4 * PAGE), (1, PAGE), (2, PAGE - 1), (0, 2 * PAGE), (5, 5)];
+        let requests = page_requests(&ranges, true);
+        assert_eq!(requests, [(0, 2), (0, 1), (3, 4)]);
+        assert_eq!(page_requests(&ranges, false), [(0, 2), (0, 1), (0, 1), (3, 4)]);
+        for success in [true, false] {
+            let mut calls = Vec::new();
+            let mut covered = Vec::new();
+            ask_singletons(&requests, &mut covered, |a, b| {
+                calls.push((a, b));
+                success || b != 2
+            });
+            assert_eq!(calls.len(), if success { 2 } else { 3 });
+            assert_eq!(covered, [(0, if success { 2 } else { 1 }), (3, 4)]);
+        }
     }
 
     #[test]
@@ -4468,5 +4878,326 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+}
+
+#[cfg(test)]
+mod own_read_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    // Addresses far from any other test's (nothing is read at them: the
+    // spans only compare numbers).
+    const BASE: usize = 0x7a5a_0000_0000;
+
+    // A read in a slot ends on the thread that began it: `Reading` must not
+    // be `Send` (this is ambiguous, and fails to build, if it is).
+    const _: fn() = || {
+        trait AmbiguousIfSend<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        let _ = <Reading as AmbiguousIfSend<_>>::some_item;
+    };
+
+    #[test]
+    fn a_slot_outlives_its_thread_while_a_read_in_it_is_live() {
+        // As when a thread's own destructor holds a read past the one that
+        // frees its slot.
+        let at = BASE + 0x600_0000;
+        let slot = &OWN[OWN_SLOTS - 1];
+        assert!(!slot.taken.swap(true, SeqCst));
+        slot.at.store(at, SeqCst);
+        slot.end.store(at + 64, SeqCst);
+        let held = Held::Own(slot);
+        free_or_orphan(slot);
+        assert!(slot.taken.load(SeqCst), "the slot was freed under a live read");
+        assert!(own_reads_meet(at, at + 8), "a change would not see the read");
+        drop(held);
+        assert!(!own_reads_meet(at, at + 8));
+        assert!(!slot.taken.load(SeqCst), "the read did not free its orphaned slot");
+        assert!(!slot.orphan.load(SeqCst));
+    }
+
+    #[test]
+    fn a_read_in_its_own_slot_holds_off_a_change_over_its_bytes() {
+        let at = BASE;
+        let held = title_memory_reading_now(at, 4096).expect("no change registered over these bytes");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let _c = title_memory_remapping(at + 1024, 4096);
+                done.store(true, SeqCst);
+            });
+            // A change elsewhere does not wait for the read.
+            drop(title_memory_remapping(at + 0x10_0000, 4096));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!done.load(SeqCst), "the change began under a read over its bytes");
+            drop(held);
+            change.join().unwrap();
+        });
+        assert!(done.load(SeqCst));
+    }
+
+    #[test]
+    fn no_read_begins_over_a_change_and_others_still_begin() {
+        let at = BASE + 0x100_0000;
+        let change = title_memory_remapping(at, 8192);
+        assert!(title_memory_reading_now(at + 4096, 16).is_none());
+        // Bytes the change does not touch (taken through the list: a
+        // change is registered).
+        let other = title_memory_reading_now(at + 0x10_0000, 16);
+        assert!(other.is_some());
+        drop(other);
+        drop(change);
+        assert!(title_memory_reading_now(at + 4096, 16).is_some());
+    }
+
+    /// The check after publishing: a change counted after the first look
+    /// (here: before publishing, on bytes the read does not touch) still
+    /// sends the read to the list, its slot emptied again.
+    #[test]
+    fn a_change_counted_after_the_first_look_still_sends_the_read_to_the_list() {
+        let at = BASE + 0x500_0000;
+        let slot = own_slot().expect("a free slot");
+        let change = title_memory_remapping(at + 0x10_0000, 4096);
+        assert!(publish_own(slot, at, at + 64).is_none(), "a read stayed in its slot with a change registered");
+        assert_eq!(slot.end.load(SeqCst), 0, "the slot was not emptied");
+        drop(change);
+    }
+
+    #[test]
+    fn slots_of_ended_threads_are_taken_again() {
+        // More threads than slots, one after another: each ends before the
+        // next begins, so each finds a slot.
+        for _ in 0..OWN_SLOTS * 2 {
+            std::thread::spawn(|| {
+                assert!(own_slot().is_some(), "a slot was not freed when its thread ended");
+                let r = title_memory_reading_now(BASE + 0x200_0000, 64);
+                assert!(r.is_some());
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_thread_reading_twice_keeps_the_second_in_the_list() {
+        let at = BASE + 0x300_0000;
+        let a = title_memory_reading_now(at, 64).unwrap();
+        let b = title_memory_reading_now(at + 4096, 64).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let _c = title_memory_remapping(at + 4096, 64);
+                done.store(true, SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            drop(a);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!done.load(SeqCst), "the change began under the second read");
+            drop(b);
+            change.join().unwrap();
+        });
+    }
+
+    /// A thread that faults inside its own read does not wait for a change
+    /// that waits for that read. Any other thread does, unless the byte is
+    /// there. A change under way is always waited for.
+    #[test]
+    fn a_fault_never_waits_for_a_change_that_waits_for_its_own_read() {
+        let at = BASE + 0x900_0000;
+        // Whether a fault waits: with nothing at the byte, and with it mapped.
+        let waits = || [false, true].map(|mapped| spans().holds_up_fault(at + 8, || mapped));
+        let elsewhere = || std::thread::scope(|s| s.spawn(waits).join().unwrap());
+        for listed in [false, true] {
+            // In the thread's own slot, or in the list, where reads go while
+            // any change is registered.
+            let other = listed.then(|| title_memory_remapping(at + 0x10_0000, 4096));
+            let read = title_memory_reading(at, 4096);
+            assert!(!listed || spans().reads.iter().any(|r| r.1 == at));
+            let (under_way, end) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (before, during) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _c = title_memory_remapping(at, 4096);
+                    under_way.store(true, SeqCst);
+                    while !end.load(SeqCst) {
+                        std::thread::yield_now();
+                    }
+                });
+                while !spans().changes.iter().any(|c| c.1 == at) {
+                    std::thread::yield_now();
+                }
+                let before = (waits(), elsewhere());
+                drop(read);
+                while !under_way.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                let during = (waits(), elsewhere());
+                end.store(true, SeqCst);
+                (before, during)
+            });
+            drop(other);
+            assert_eq!(before, ([false, false], [true, false]));
+            assert_eq!(during, ([true, true], [true, true]));
+            assert_eq!(waits(), [false, false]);
+        }
+    }
+
+    /// A change that unwinds while it waits for a read leaves the list and
+    /// the count with it (dropping its span does both).
+    #[test]
+    fn a_change_that_unwinds_while_waiting_leaves_no_trace() {
+        let at = BASE + 0x700_0000;
+        let id = {
+            let mut s = spans();
+            s.next += 1;
+            let id = s.next;
+            s.changes.push((id, at, at + 4096, false));
+            CHANGES_LIVE.fetch_add(1, SeqCst);
+            id
+        };
+        // What `title_memory_remapping` holds from the count on, dropped
+        // as an unwind would drop it.
+        let unwound = std::panic::catch_unwind(|| {
+            let _held = Span(id, true);
+            panic!("the wait unwinds");
+        });
+        assert!(unwound.is_err());
+        assert!(!spans().changes.iter().any(|c| c.0 == id));
+    }
+
+    /// Readers and changers over the same few blocks, many times over: a
+    /// block is never read while a change of it is under way. Each side
+    /// marks the block while it holds it and checks the other's mark.
+    #[test]
+    fn reads_and_changes_never_overlap_under_contention() {
+        const BLOCKS: usize = 4;
+        const BLOCK: usize = 4096;
+        let at = BASE + 0x400_0000;
+        let readers: [AtomicUsize; BLOCKS] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let changing: [AtomicBool; BLOCKS] = std::array::from_fn(|_| AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (reads, refused, changes) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let own_before = own_taken();
+        std::thread::scope(|scope| {
+            for t in 0..6 {
+                let (readers, changing, stop, reads, refused) = (&readers, &changing, &stop, &reads, &refused);
+                scope.spawn(move || {
+                    let mut i = t;
+                    while !stop.load(SeqCst) {
+                        i = (i * 7 + 3) % BLOCKS;
+                        let Some(_r) = (if i % 2 == 0 {
+                            title_memory_reading_now(at + i * BLOCK + 8, 64)
+                        } else {
+                            Some(title_memory_reading(at + i * BLOCK + 8, 64))
+                        }) else {
+                            refused.fetch_add(1, SeqCst);
+                            continue;
+                        };
+                        readers[i].fetch_add(1, SeqCst);
+                        assert!(!changing[i].load(SeqCst), "read in place during a change of its block");
+                        std::hint::spin_loop();
+                        readers[i].fetch_sub(1, SeqCst);
+                        reads.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            for t in 0..2 {
+                let (readers, changing, stop, changes) = (&readers, &changing, &stop, &changes);
+                scope.spawn(move || {
+                    let mut i = t;
+                    while !stop.load(SeqCst) {
+                        i = (i + 1) % BLOCKS;
+                        // Some time with no change registered, for reads to
+                        // take their own slots and changes to meet them there.
+                        for _ in 0..(i + 1) * 200 {
+                            std::hint::spin_loop();
+                        }
+                        let _c = title_memory_remapping(at + i * BLOCK, BLOCK);
+                        changing[i].store(true, SeqCst);
+                        assert_eq!(readers[i].load(SeqCst), 0, "change under way during a read of its block");
+                        std::hint::spin_loop();
+                        changing[i].store(false, SeqCst);
+                        changes.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            // Until there is enough of both to tell, not a fixed time.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let (r, own) = (reads.load(SeqCst), own_taken() - own_before);
+                if r > 20_000 && changes.load(SeqCst) > 1_000 && own > 1_000 && own < r {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, SeqCst);
+        });
+        let (r, c, own) = (reads.load(SeqCst), changes.load(SeqCst), own_taken() - own_before);
+        assert!(r > 1000 && c > 100, "too little contention to tell: {r} reads, {c} changes");
+        assert!(own > 100 && own < r, "both ways should be taken: {own} of {r} reads in own slots");
+        // This test's changes all left the list (the count is shared with
+        // other tests running at the same time, so not that).
+        let end = at + BLOCKS * BLOCK;
+        assert!(!spans().changes.iter().any(|c| meet(c.1, c.2, at, end)), "a change was left in the list");
+    }
+
+    /// Micro-benchmark (run by hand with `--ignored --nocapture`): reads
+    /// in place begun and ended per second by 8 threads at once, in their
+    /// own slots against the spans' list.
+    #[test]
+    #[ignore]
+    fn bench_reads_in_place_own_slots_against_the_list() {
+        /// `remap`: a change of bytes no reader reads is held on another
+        /// thread for the whole run.
+        fn run(own: bool, remap: bool) -> f64 {
+            const THREADS: usize = 8;
+            const EACH: usize = 400_000;
+            let (held, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|outer| {
+                if remap {
+                    let (held, done) = (&held, &done);
+                    outer.spawn(move || {
+                        let _c = title_memory_remapping(BASE + 0x1800_0000, 0x1000);
+                        held.store(true, SeqCst);
+                        while !done.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                    while !held.load(SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let rate = run_readers(own, THREADS, EACH);
+                done.store(true, SeqCst);
+                rate
+            })
+        }
+        fn run_readers(own: bool, threads: usize, each: usize) -> f64 {
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                for t in 0..threads {
+                    scope.spawn(move || {
+                        let at = BASE + 0x800_0000 + t * 0x10_0000;
+                        for k in 0..each {
+                            let end = at + 64 + (k & 63);
+                            let r = if own { title_memory_reading_now(at, 64 + (k & 63)) } else { read_listed_now(at, end) };
+                            std::hint::black_box(&r);
+                        }
+                    });
+                }
+            });
+            (threads * each) as f64 / start.elapsed().as_secs_f64()
+        }
+        for remap in [false, true] {
+            for round in 0..3 {
+                let (list, own) = (run(false, remap), run(true, remap));
+                let with = if remap { "an unrelated change held" } else { "no change" };
+                println!("{with}, round {round}: list {:.1} M reads/s, own slots {:.1} M reads/s ({:.2}x)", list / 1e6, own / 1e6, own / list);
+            }
+        }
     }
 }

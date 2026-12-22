@@ -6,6 +6,10 @@
 //!
 //! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
 //! shader hashes at runtime (leaving their translation in place).
+//! `LARP_STEADY_SHADOW_EDGES=0` skips those that steady the edge of the sun's shadow.
+//!
+//! Ordered, consecutive `.tsrvs` registers starting at t0 can share one root
+//! table when opted in via `LARP_REPLACE_TSRV_BUNDLE=1` (default off).
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
@@ -199,6 +203,7 @@ const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("ab5455fc6abb804f.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
@@ -339,6 +344,26 @@ impl File {
         self.tuavs.iter().any(|u| u.3 & 0x7f == 11)
     }
 
+    /// HostShader counts bundled entries from the end and derives the range
+    /// from its endpoints. Only take a whole, ordered t0..tN sidecar. Keep
+    /// the registers intact for PSV0 checks and register-indexed raw biases.
+    fn tsrv_bundle(&self, enabled: bool) -> u8 {
+        if enabled && self.tsrvs.len() >= 2
+            && self.tsrvs.iter().enumerate().all(|(i, t)| usize::from(t.0) == i)
+        {
+            u8::try_from(self.tsrvs.len()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn install_tables(&self, host: &mut HostShader, bundle: bool) {
+        host.promoted_table_srvs.clone_from(&self.tsrvs);
+        host.promoted_bundle = self.tsrv_bundle(bundle);
+        // Both host root builders already group all table UAVs into one range.
+        host.promoted_table_uavs.clone_from(&self.tuavs);
+    }
+
     fn validate_contract(&self) -> Result<(), String> {
         let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
@@ -405,6 +430,10 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// The same shadow for tiles with coloured casters, as long a program. The drivers
+// above have not compiled it yet, so its translation runs on those hosts.
+const SHADOW_ALPHA: ReplacementKey = (ReplacementHash(0xab54_55fc_6abb_804f), "compute");
+
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
@@ -457,6 +486,7 @@ const WAVE32_ONLY: [u64; 85] = [
     0x534b_3645_dd34_4ab2,
     0x559d_9f01_84e1_5fe3,
     0x5772_4872_8544_d74b,
+    0x5e19_7ce9_5da2_d6ad,
     0x5f13_c955_0dc4_ab39,
     0x645f_9200_02a6_a43f,
     0x693d_1d78_7d4a_22eb,
@@ -501,7 +531,6 @@ const WAVE32_ONLY: [u64; 85] = [
     0xe8c9_6235_8d86_2e3f,
     0xe9c3_9e7e_fe3c_508d,
     0xeae3_498e_6553_afa8,
-    0xf0c9_1b4d_2578_f5bf,
     0xf22a_76fc_b967_ee59,
     0xf607_780a_a8e5_02d0,
     0xf656_e96a_62bb_116b,
@@ -519,6 +548,43 @@ fn host_allows(hash: u64, nvidia: bool, max_wave: u32) -> bool {
     !(WAVE32_ONLY.contains(&hash) && max_wave < 32)
 }
 
+/// Replacements whose host group does the work of several console groups, and
+/// of how many along x, y and z ([`merged_groups`]). Only for programs that are
+/// dispatched directly and take their place from `SV_DispatchThreadID` alone.
+const MERGED: [(u64, [u32; 3]); 1] = [(0x34fb_51b8_a031_2e82, [1, 2, 1])];
+
+/// How many console groups along x, y and z one host group of compute program
+/// `hash` runs, for the host to dispatch that many times fewer: with the
+/// console's count the card also starts the groups past them, which only leave
+/// at the program's bounds test. `threads` is the console's group and `dxil`
+/// the code in use. 1 each for a program not in [`MERGED`], and where that code
+/// has another group than the list says (its translation, another pack's file).
+///
+/// `LARP_MERGED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn merged_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> [u32; 3] {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_MERGED_GROUPS"));
+    let host = || group_size(&Container::parse(dxil).ok()?);
+    on.then(|| merged_as_listed(hash, threads?, host)).flatten().unwrap_or([1; 3])
+}
+
+/// What [`MERGED`] says of `hash`, if a `host` group is that many of the
+/// console's `threads`.
+fn merged_as_listed(hash: &str, threads: [u32; 3], host: impl FnOnce() -> Option<[u32; 3]>) -> Option<[u32; 3]> {
+    let hash = ReplacementHash::parse(hash)?.0;
+    let &(_, times) = MERGED.iter().find(|(listed, _)| *listed == hash)?;
+    let host = host()?;
+    (0..3).all(|d| threads[d].checked_mul(times[d]) == Some(host[d])).then_some(times)
+}
+
+/// The `numthreads` of a compute container: in `PSV0`'s runtime info from its
+/// version 2 (48 bytes, after the word with that size) on.
+fn group_size(c: &Container) -> Option<[u32; 3]> {
+    let psv = c.part(FourCC::PSV0)?.data;
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+    (word(0)? >= 48).then_some([word(40)?, word(44)?, word(48)?])
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the `(nvidia, max_wave)` host [`host`] reports.
@@ -532,6 +598,34 @@ fn host() -> (bool, u32) {
     return TEST_HOST.get().unwrap_or((true, 32));
     #[cfg(not(test))]
     (larp_shader::emit::host_nvidia(), larp_shader::emit::host_max_wave())
+}
+
+/// Replacements that take a group base and whose host group can do two of the
+/// console's one-wave groups, 2g and 2g + 1, each in a wave of its own: when the
+/// base has the bit `crate::indirect::PAIRED_BASE`. Without it a host group is
+/// one of the console's, and its second wave leaves at once.
+const PAIRED: [u64; 1] = [0x2dc3_64df_5d32_78b8];
+
+/// Whether compute program `hash` runs its indirect dispatches in parts as such
+/// pairs, half as many groups (`crate::indirect::bound_split`): an Ada SM keeps
+/// at most 24 thread groups, so with one wave each half of its 48 warps stay
+/// empty. `threads` is the console's group and `dxil` the code in use; false for
+/// a program not in [`PAIRED`], and where that code has another group than the
+/// pair's (its translation, another pack's file).
+///
+/// `LARP_PAIRED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn paired_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_PAIRED_GROUPS"))
+        && paired_as_listed(hash, threads, || group_size(&Container::parse(dxil).ok()?))
+}
+
+/// Whether [`PAIRED`] has `hash`, and its `host` group is two of the console's
+/// one-wave groups.
+fn paired_as_listed(hash: &str, threads: Option<[u32; 3]>, host: impl FnOnce() -> Option<[u32; 3]>) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|h| PAIRED.contains(&h.0))
+        && threads == Some([8, 4, 1])
+        && host() == Some([8, 8, 1])
 }
 
 /// Whether `LARP_SHADER_REPLACE` turns the replacements off: `0` or `off`
@@ -582,6 +676,22 @@ fn parse_skip_list(value: Option<&std::ffi::OsStr>) -> Vec<u64> {
     out
 }
 
+/// The replacements that average the sun shadow's edge over two or four angles in each frame
+/// (`edge_pair` in their sources). The title takes one angle a frame and leaves the rest to its
+/// temporal filter, so the edge flickers under a moving car. `LARP_STEADY_SHADOW_EDGES=0` runs
+/// the translations of these programs, the title's own edge, instead.
+const STEADY_SHADOW_EDGES: [u64; 4] = [
+    0x191e_caed_66ee_a3b1,
+    0x922e_1d0e_e1e1_9a85,
+    0xab54_55fc_6abb_804f,
+    0xbe6c_e5d8_49d5_1127,
+];
+
+/// Whether `LARP_STEADY_SHADOW_EDGES` asks for the title's own edge.
+fn title_shadow_edges(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -629,6 +739,17 @@ struct Replacements {
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+
+fn parse_bundle_tsrvs(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+}
+
+fn bundle_tsrvs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref()))
+}
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -684,6 +805,11 @@ pub fn open() -> Result<(), String> {
         if !skipped.is_empty() {
             let names: Vec<String> = skipped.iter().map(|h| format!("{h:016x}")).collect();
             tracing::info!(count = names.len(), hashes = %names.join(","), "LARP_SHADER_REPLACE_SKIP: skipping replacement shaders");
+        }
+        if title_shadow_edges(std::env::var_os("LARP_STEADY_SHADOW_EDGES").as_deref()) {
+            tracing::info!("LARP_STEADY_SHADOW_EDGES=0: the edge of the sun's shadow is sampled once a frame, as the title does");
+            skipped.extend(STEADY_SHADOW_EDGES);
+            skipped.sort_unstable();
         }
         let dir = folder()?;
         read_with_skip(&dir, bundled_dir(&dir), skipped)
@@ -744,6 +870,9 @@ impl Replacements {
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         ) {
+            return None;
+        }
+        if key == SHADOW_ALPHA && use_od {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -819,6 +948,10 @@ impl Replacements {
             for &(t_reg, slot, entry, shape) in &file.tsrvs {
                 hash.update(&[t_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
+            }
+            // Only change the pipeline warm manifest when the root layout changes.
+            if file.tsrv_bundle(bundle_tsrvs()) != 0 {
+                hash.update(b"tsrv bundle");
             }
             hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
             hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
@@ -1869,11 +2002,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
         }
         with.promoted_srvs.clear();
-        with.promoted_table_srvs.clear();
     }
-    with.promoted_bundle = 0;
     with.promoted_samplers.clear();
-    with.promoted_table_uavs.clear();
     if had_abi_opt {
         with.packed_shifts = false;
         if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
@@ -1939,10 +2069,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_srvs.push((t_reg, table_slot, entry, max_bytes));
     }
-    for &(t_reg, table_slot, entry, shape) in &file.tsrvs {
-        with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
-    }
-    with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    file.install_tables(&mut with, bundle_tsrvs());
     if let Some(b) = undeclared(&with, &file.bindings) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -2002,6 +2129,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
+}
+
+/// Whether that replacement brings an interface of its own ([`without_translation`]): the
+/// program is known not to translate.
+pub(crate) fn has_interface(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some_and(|f| f.interface.is_some())
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -2278,6 +2411,62 @@ mod tests {
     }
 
     #[test]
+    fn merged_groups_are_those_of_the_code_in_use() {
+        use super::{MERGED, group_size, merged_as_listed};
+        const GI: &str = "34fb51b8a0312e82";
+        let console = [8, 4, 1];
+        assert_eq!(merged_as_listed(GI, console, || Some([8, 8, 1])), Some([1, 2, 1]));
+        // Its translation, and code whose group has the size but not the shape.
+        assert_eq!(merged_as_listed(GI, console, || Some(console)), None);
+        assert_eq!(merged_as_listed(GI, console, || Some([16, 4, 1])), None);
+        assert_eq!(merged_as_listed(GI, console, || None), None);
+        // A program not listed is not even read.
+        assert_eq!(merged_as_listed("577248728544d74b", [64, 1, 1], || panic!("read")), None);
+
+        // The size as a container has it, and one of a version without it.
+        let container = |info: u32| {
+            let mut psv = info.to_le_bytes().to_vec();
+            psv.resize(4 + info as usize, 0);
+            if info >= 48 {
+                for (d, n) in [8u32, 8, 1].into_iter().enumerate() {
+                    psv[40 + 4 * d..44 + 4 * d].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            psv.extend(0u32.to_le_bytes());
+            let mut c = b"DXBC".to_vec();
+            c.extend([0; 16]);
+            for word in [1, 44 + psv.len() as u32, 1, 36] {
+                c.extend(u32::to_le_bytes(word));
+            }
+            c.extend(b"PSV0");
+            c.extend((psv.len() as u32).to_le_bytes());
+            c.extend(psv);
+            c
+        };
+        let size = |info| group_size(&larp_shader::Container::parse(&container(info)).expect("a container"));
+        assert_eq!(size(52), Some([8, 8, 1]));
+        assert_eq!(size(48), Some([8, 8, 1]));
+        assert_eq!(size(36), None);
+
+        // Each source declares a group the listed factors divide, and takes its place
+        // from the thread's number alone: neither from the group's nor from the host's group base.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for (hash, times) in MERGED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            let threads = code.split("[numthreads(").nth(1).and_then(|r| r.split(')').next()).expect("numthreads");
+            let threads: Vec<u32> = threads.split(',').map(|n| n.trim().parse().expect("a number")).collect();
+            assert!((0..3).all(|d| threads[d] % times[d] == 0), "{hash:016x}: {threads:?} by {times:?}");
+            assert!(code.contains("SV_DispatchThreadID"), "{hash:016x}");
+            for other in ["SV_GroupID", "SV_GroupThreadID", "SV_GroupIndex", "groupshared"] {
+                assert!(!code.contains(other), "{hash:016x} reads {other}");
+            }
+        }
+    }
+
+    #[test]
     fn active_drops_replacements_the_host_cannot_run() {
         use super::{TEST_HOST, WAVE32_ONLY, WAVE7_NVIDIA};
         struct Restore(Option<(bool, u32)>);
@@ -2324,6 +2513,33 @@ mod tests {
     }
 
     #[test]
+    fn paired_groups_are_two_waves_of_the_code_in_use() {
+        use super::{PAIRED, paired_as_listed};
+        const GATHER: &str = "2dc364df5d3278b8";
+        let console = Some([8, 4, 1]);
+        assert!(paired_as_listed(GATHER, console, || Some([8, 8, 1])));
+        // Its translation or an older file, and a container that does not say.
+        assert!(!paired_as_listed(GATHER, console, || console));
+        assert!(!paired_as_listed(GATHER, console, || None));
+        assert!(!paired_as_listed(GATHER, Some([8, 8, 1]), || panic!("read")));
+        // A program not listed is not even read.
+        assert!(!paired_as_listed("940c2635dc1312f4", console, || panic!("read")));
+
+        // Each source declares the group of a pair and looks for it in the bit the host sets.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let bit = crate::indirect::PAIRED_BASE.trailing_zeros();
+        for hash in PAIRED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            assert!(code.contains("[WaveSize(32)]\n[numthreads(8, 8, 1)]"), "{hash:016x}");
+            assert!(code.contains(&format!("PAIRED_SHIFT = {bit}u;")), "{hash:016x}");
+            assert!(!code.contains("groupshared"), "{hash:016x}");
+        }
+    }
+
+    #[test]
     fn kill_switch_is_zero_or_off_unless_such_a_folder_exists() {
         use super::kill_switch;
         use std::ffi::OsStr;
@@ -2343,6 +2559,29 @@ mod tests {
         let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() };
         assert_eq!(folder.identity(false), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
         assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+    }
+
+    // The switch must name every program with the steady edge and no other.
+    #[test]
+    fn steady_shadow_edges_name_the_sources() {
+        use super::{STEADY_SHADOW_EDGES, title_shadow_edges};
+        use std::ffi::OsStr;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut sources: Vec<u64> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "hlsl"))
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|text| text.contains("bool edge_pair(")))
+            .map(|p| {
+                let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+                u64::from_str_radix(name.strip_suffix(".compute.hlsl").unwrap(), 16).unwrap()
+            })
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(sources, STEADY_SHADOW_EDGES);
+        for (value, off) in [(None, false), (Some("1"), false), (Some(""), false), (Some("0"), true), (Some("OFF"), true)] {
+            assert_eq!(title_shadow_edges(value.map(OsStr::new)), off, "{value:?}");
+        }
     }
 
     #[test]
@@ -2553,6 +2792,16 @@ mod tests {
                 assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 check_rejected_shadow_variants(&normal.bytes, name);
             }
+            // The steadied edge: the drivers above have not compiled its -O3 build
+            // yet, so it is no known build and they get the -Od one.
+            37_668 => {
+                assert_eq!(normal.bytes[4..20], 0x7c238accad5303d284711735eb6c25a8u128.to_be_bytes());
+                let guarded = guarded.expect("load the -Od build");
+                assert_eq!(guarded.path, dir.join("nvidia-od").join(name));
+                assert_eq!(guarded.bytes.len(), 102_428);
+                assert_eq!(guarded.bytes[4..20], 0xa046dc28d86df555d17b3eab0603661au128.to_be_bytes());
+                assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+            }
             size => panic!("unexpected shadow fixture ({size} bytes), verify compiler version"),
         }
     }
@@ -2596,6 +2845,76 @@ mod tests {
             tuavs: Vec::new(),
             tuav_shift_dword: None,
             interface: None,
+        }
+    }
+
+    #[test]
+    fn replacement_tsrvs_share_one_root_parameter_on_compute_and_graphics() {
+        let mut file = test_file(1);
+        let text = (0..27).map(|t| format!("{t} 1 {} tex2d\n", 30 - t)).collect::<String>();
+        file.tsrvs = super::tsrvs_of(&text).unwrap().1;
+        for stage in [larp_shader::HwStage::Cs, larp_shader::HwStage::Ps] {
+            let mut host = crate::pipeline::cs_canon::shader(stage, 0);
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(Some("1")));
+            assert_eq!(host.table_srv_split(), (&[][..], file.tsrvs.as_slice()));
+            assert_eq!(host.bundle_range(), Some((0, 27)));
+            assert_eq!(host.root_dwords(), 1);
+
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(None));
+            assert_eq!(host.table_srv_split(), (file.tsrvs.as_slice(), &[][..]));
+            assert_eq!(host.bundle_range(), None);
+            assert_eq!(host.root_dwords(), 27);
+        }
+    }
+
+    #[test]
+    fn replacement_tsrv_bundle_switch_matches_the_process_setting() {
+        let mut file = test_file(1);
+        file.tsrvs = super::tsrvs_of("0 0 5 tex2d\n1 2 3 bufu").unwrap().1;
+        let enabled = super::parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref());
+        assert_eq!(file.tsrv_bundle(super::bundle_tsrvs()), if enabled { 2 } else { 0 });
+    }
+
+    #[test]
+    fn replacement_tsrvs_require_a_complete_ordered_range() {
+        let mut file = test_file(1);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        for regs in [vec![], vec![0], vec![1, 2], vec![0, 2], vec![0, 2, 1, 3], (0..=255).collect()] {
+            file.tsrvs = regs.iter().map(|&t| (t, 0, u32::from(t), 2)).collect();
+            host.promoted_bundle = 2; // Discard the translation's layout even with no sidecar.
+            file.install_tables(&mut host, true);
+            assert_eq!(host.promoted_bundle, 0);
+            assert_eq!(host.table_srv_split().0, file.tsrvs);
+            assert_eq!(host.root_dwords(), regs.len() as u32);
+        }
+    }
+
+    #[test]
+    fn replacement_bundle_preserves_raw_bias_fields_and_psv_bindings() {
+        use crate::pipeline::host::BundlePlan;
+        let mut file = test_file(1);
+        (file.tsrv_shift_dword, file.tsrvs) =
+            super::tsrvs_of("shift 7\n0 1 5 raw\n1 0 9 tex2du\n2 2 6 raw").unwrap();
+        file.tuavs = super::tuavs_of("0 2 8 rawu\n1 0 7 buf").unwrap().1;
+        file.validate_shifts().unwrap();
+        assert_eq!(file.raw_uav_shift_base(), 3);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        file.install_tables(&mut host, true);
+        assert_eq!(host.root_dwords(), 2); // One SRV and one UAV table.
+        assert_eq!(host.promoted_table_uavs, file.tuavs);
+        let (first, count) = host.bundle_range().unwrap();
+        let plan = BundlePlan::srvs(4, first, count, host.table_srv_split().1);
+        assert_eq!((plan.param, plan.count), (4, 3));
+        assert_eq!(plan.entries, [(0, 15, 1, 5, 11), (1, 0xff, 0, 9, 0x82), (2, 13, 2, 6, 11)]);
+
+        let binding = |kind, reg, shape| super::Binding {
+            kind, space: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            lower: reg, upper: reg, resource_kind: Some(shape),
+        };
+        let valid = [binding(4, 0, 11), binding(3, 1, 2), binding(4, 2, 11), binding(7, 0, 11), binding(6, 1, 10)];
+        assert!(super::undeclared(&host, &valid).is_none());
+        for wrong in [binding(4, 1, 11), binding(3, 1, 10), binding(4, 3, 11)] {
+            assert!(super::undeclared(&host, &[wrong]).is_some());
         }
     }
 
@@ -2669,6 +2988,18 @@ mod tests {
         }
     }
 
+    // Over 64 root DWORDs the pipeline would fall back to a slow layout.
+    #[test]
+    fn coloured_shadow_fits_the_root_signature() {
+        let (_, [cbvs, srvs, tsrvs, tuavs]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "ab5455fc6abb804f.compute").unwrap();
+        let views = super::cbvs_of(cbvs).unwrap().len() + super::srvs_of(srvs).unwrap().1.len();
+        assert!(!super::tuavs_of(tuavs).unwrap().1.is_empty());
+        // Twelve of user data, the list of table 1's views, one table for the UAVs.
+        let dwords = 12 + 1 + 1 + 2 * views + super::tsrvs_of(tsrvs).unwrap().1.len();
+        assert!(dwords <= larp_shader::emit::ROOT_SIGNATURE_DWORDS as usize, "{dwords}");
+    }
+
     #[test]
     fn bundled_sidecars_must_match_in_both_directions() {
         let mut file = test_file(1);
@@ -2704,6 +3035,10 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
+        let mut alpha = folder(1, None);
+        alpha.files.insert(super::SHADOW_ALPHA, file(5));
+        assert_eq!(alpha.active(super::SHADOW_ALPHA, false).unwrap().bytes, [5]);
+        assert!(alpha.active(super::SHADOW_ALPHA, true).is_none());
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);

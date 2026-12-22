@@ -70,7 +70,15 @@ uint cbv_u(Cbv c, uint off)
     ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
     return b.Load((min(c.base + off, MAX_BYTE) >> 2u) << 2u);
 }
-float cbv_f(Cbv c, uint off) { return asfloat(cbv_u(c, off)); }
+// Both pairs fit inside a 16-byte row. With a 16-byte placed base,
+// neither wrap nor the MAX_BYTE clamp can split a pair.
+uint2 cbv_pair(Cbv c, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
+    uint addr = min(c.base + off, MAX_BYTE);
+    uint2 pair = b.Load2(addr);
+    return addr == MAX_BYTE ? pair.xx : pair;
+}
 
 // A buffer view read or written by scalar accesses: a constant view where the word is placed (bit 31), else a
 // raw view at the console's byte offset plus the view's shift (t253).
@@ -86,7 +94,9 @@ Raw raw(uint e)
 uint raw_at(Raw r, uint off)
 {
     uint a = off + r.shift;
-    return (min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u;
+    // On unsigned wrap the sum is below both operands. All offsets
+    // and shifts are dword aligned.
+    return min(max(off, a), MAX_BYTE);
 }
 uint raw_u(Raw r, uint off)
 {
@@ -173,32 +183,50 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint y = (gid.y << 3u) + ((idx >> 3u) & 7u);
 
     Cbv frame = cbv(tbl_b(0xc0u));
-    uint wide = cbv_u(frame, 0x90u) << 3u;   // 0x4c
-    uint high = cbv_u(frame, 0x94u) << 2u;   // 0x50
+    uint2 bounds = cbv_pair(frame, 0x90u);
+    uint wide = bounds.x << 3u;   // 0x4c
+    uint high = bounds.y << 2u;   // 0x50
     if (wide <= x || high <= y) return;      // 0x54-0x6c
 
-    uint bit = 1u << (((y << 3u) & 24u) | (x & 7u));   // 0x78-0x90
+    uint bit = 1u << (idx & 31u);   // 0x78-0x90
     Texture2D<float4> in_mask = ResourceDescriptorHeap[min(tbl_b(0x20u), NULL_SLOT)];
     if ((asuint(in_mask.Load(int3(int(x >> 3u), int(y >> 2u), 0)).x) & bit) == 0u) return;   // 0x9c-0xb0
 
     Raw scale = raw(tbl_b(0x0u));
     Raw grid = raw(tbl_a(0x1e0u));
-    uint rows = raw_u(grid, 0x510u);     // s16, 0x144
-    uint slices = raw_u(grid, 0x514u);   // s17, 0x144
-    uint cell = max(1u, raw_u(grid, 0x518u));     // the divisor, 0x144
+    // Placed shifts are multiples of 16, so each span wraps or clamps
+    // as a unit. Ordinary raw shifts (0..12) are far from either bound.
+    ByteAddressBuffer gridData = ResourceDescriptorHeap[grid.slot];
+    uint gridAddr = raw_at(grid, 0x510u);
+    uint3 dims = gridData.Load3(gridAddr);
+    if (gridAddr == MAX_BYTE) dims = dims.xxx;
+    uint rows = dims.x;     // s16, 0x144
+    uint slices = dims.y;   // s17, 0x144
+    uint cell = max(1u, dims.z);     // the divisor, 0x144
 
     // 0x118-0x1fc: the cell of the tile's pixel.
     P float fx = float(x << 3u) + 0.5f;
     P float fy = float(y << 3u) + 0.5f;
-    uint cx = udiv_c(uint(lmul(raw_f(scale, 0x44u), lmul(cbv_f(frame, 0x18u), fx))), cell);
-    uint cy = udiv_c(uint(lmul(raw_f(scale, 0x48u), lmul(cbv_f(frame, 0x1cu), fy))), cell);
+    ByteAddressBuffer scaleData = ResourceDescriptorHeap[scale.slot];
+    uint scaleAddr = raw_at(scale, 0x44u);
+    float2 factors = asfloat(scaleData.Load2(scaleAddr));
+    if (scaleAddr == MAX_BYTE) factors = factors.xx;
+    float scaleDepth = raw_f(scale, 0x34u);
+    float2 pixelScale = asfloat(cbv_pair(frame, 0x18u));
+    // Both pixel centers are finite and positive. Keep the legacy zero test on the scale.
+    P float px = pixelScale.x * fx;
+    P float py = pixelScale.y * fy;
+    uint nx = uint(lmul(factors.x, pixelScale.x == 0.0f ? 0.0f : px));
+    uint ny = uint(lmul(factors.y, pixelScale.y == 0.0f ? 0.0f : py));
+    uint cx = udiv_c(nx, cell);
+    uint cy = udiv_c(ny, cell);
 
     // 0x228-0x27c: the last slice to visit.
     Texture2D<float4> cell_depth = ResourceDescriptorHeap[min(tbl_a(0x5a0u), NULL_SLOT)];
     Buffer<float4> limits = ResourceDescriptorHeap[min(tbl_a(0xc0u), NULL_SLOT)];
     Texture2D<float4> tile_depth = ResourceDescriptorHeap[min(tbl_b(0x40u), NULL_SLOT)];
     float deep = f16tof32(asuint(limits.Load(1024).x) & 0xffffu);
-    float range = med3(cell_depth.Load(int3(int(cx), int(cy), 0)).y, raw_f(scale, 0x34u), deep);
+    float range = med3(cell_depth.Load(int3(int(cx), int(cy), 0)).y, scaleDepth, deep);
     float depth = tile_depth.Load(int3(int(x & 0x1fffffffu), int(y & 0x1fffffffu), 0)).x;
     // Preserve the saturated result for either sign of zero range,
     // including the console's zero product when depth is zero.

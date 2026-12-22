@@ -7,39 +7,53 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
-// Match title_opt's opt-ins (including the legacy CAS alias). Verification
-// alone does not enable the cache. Skip even the installer's log and stores
-// when no optimization was requested.
+// Match title_opt's defaults and explicit switches. Verification alone does not
+// enable the cache, and turning off all four bit-exact defaults skips install.
 fn title_opt_requested(mut get: impl FnMut(&str) -> Option<String>) -> bool {
     let mut flag = |key: &str| match get(key)?.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     };
-    flag("LARP_CAS_TO_LOCK_ADD").or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH")) == Some(true)
-        || [
-            "LARP_PSO_CACHE",
-            "LARP_DIV4_PATCH",
-            "LARP_FAST_TANF",
-            "LARP_FAST_SCAN_4DA9EC0",
-            "LARP_RT_COLLECTOR_PREFETCH",
-            "LARP_FAST_SCAN_4D9D9F0",
-        ]
-        .iter()
-        .any(|key| flag(key) == Some(true))
+    let cas_on = flag("LARP_CAS_TO_LOCK_ADD")
+        .or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH"))
+        .unwrap_or(true);
+    let default_on = [
+        "LARP_PSO_CACHE",
+        "LARP_DIV4_PATCH",
+        "LARP_FAST_SCAN_4DA9EC0",
+    ]
+    .iter()
+    .any(|key| flag(key).unwrap_or(true));
+    let opt_in = [
+        "LARP_FAST_TANF",
+        "LARP_RT_COLLECTOR_PREFETCH",
+        "LARP_FAST_SCAN_4D9D9F0",
+    ]
+    .iter()
+    .any(|key| flag(key) == Some(true));
+    cas_on || default_on || opt_in
 }
 
 #[test]
-fn title_optimizations_require_an_explicit_switch() {
+fn title_optimizations_default_on_for_bit_exact_levers_and_respect_opt_outs() {
     let requested = |vars: &[(&str, &str)]| {
         title_opt_requested(|key| vars.iter().find(|(name, _)| *name == key).map(|(_, v)| v.to_string()))
     };
-    assert!(!requested(&[]));
-    assert!(!requested(&[("LARP_PSO_CACHE_VERIFY", "1"), ("LARP_PSO_CACHE", "auto")]));
-    assert!(!requested(&[("LARP_CAS_TO_LOCK_ADD", "off"), ("LARP_RAGE_REFCOUNT_PATCH", "1")]));
-    assert!(requested(&[("LARP_RAGE_REFCOUNT_PATCH", "1")]));
-    assert!(requested(&[("LARP_PSO_CACHE", "1")]));
-    assert!(requested(&[("LARP_FAST_SCAN_4D9D9F0", " YES ")]));
+    let all_defaults_off = [
+        ("LARP_CAS_TO_LOCK_ADD", "0"),
+        ("LARP_PSO_CACHE", "0"),
+        ("LARP_DIV4_PATCH", "0"),
+        ("LARP_FAST_SCAN_4DA9EC0", "0"),
+    ];
+    assert!(requested(&[]));
+    assert!(!requested(&all_defaults_off));
+    let mut with_verify_only = all_defaults_off.to_vec();
+    with_verify_only.push(("LARP_PSO_CACHE_VERIFY", "1"));
+    assert!(!requested(&with_verify_only));
+    let mut with_opt_in = all_defaults_off.to_vec();
+    with_opt_in.push(("LARP_FAST_SCAN_4D9D9F0", " YES "));
+    assert!(requested(&with_opt_in));
 }
 
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
@@ -129,7 +143,39 @@ pub fn run(
         Ok(dir) => larp_hle::modules::dstorage::use_cache(dir),
         Err(error) => tracing::warn!(%error, "dstorage store: cache unavailable, decoding directly"),
     }
-    let image = larp_loader::load(&prepared, &images)?;
+    // The image takes its place first: the libraries that come with the
+    // device would take addresses and TLS indices before it.
+    let mapped = larp_loader::map(&prepared, &images)?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        title.id,
+        storage.display(),
+        title.storage_bytes >> 20
+    );
+    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    larp_hle::modules::files::mount_at('G', title_dir);
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    larp_hle::modules::files::mount_at('T', &temp);
+    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    larp_hle::console::set(match console {
+        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        Console::SeriesS => larp_hle::console::Console::SeriesS,
+    });
+    println!("console        {}", larp_hle::console::current().name());
+    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    // Made on its own thread while this one readies the title's code and
+    // hooks; the upscalers' set-up below waits for it.
+    let _device = execute.then(|| {
+        before_the_device(&temp);
+        larp_gpu::make_device_ahead()
+    });
+    let image = mapped.finish()?;
     if execute {
         // SAFETY: load finished TLS redirection and clzero patching. This
         // thread exclusively owns the mapped image until the hooks below.
@@ -161,29 +207,6 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
-        storage.display(),
-        title.storage_bytes >> 20
-    );
-    // The console's fixed drives: the package as `G:`, temporary files `T:`.
-    larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
-    larp_hle::modules::files::mount_at('T', &temp);
-    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
-        Console::SeriesS => larp_hle::console::Console::SeriesS,
-    });
-    println!("console        {}", larp_hle::console::current().name());
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -218,34 +241,6 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
-    }
-    larp_core::thread_policy::init();
-    // Register before placement::start's legacy background callback. Priority
-    // only and disabled modes preserve the existing worker placement.
-    if larp_core::thread_policy::soft_background_enabled() {
-        larp_gpu::on_background_thread(background_worker);
-    }
-    #[cfg(feature = "pgo-flush")]
-    start_pgo_flusher();
-    // Host device creation (including upscaler setup) can map driver caches
-    // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
-    #[cfg(windows)]
-    {
-        // mimalloc reads its Windows page-size options before main. Supply
-        // a dedicated arena after the low-address guest reservation instead.
-        unsafe extern "C" {
-            fn mi_manage_os_memory(
-                start: *mut std::ffi::c_void,
-                size: usize,
-                committed: bool,
-                pinned: bool,
-                zero: bool,
-                numa_node: i32,
-            ) -> bool;
-        }
-        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
-        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
     }
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
@@ -367,11 +362,6 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
-    // Which processors title threads run on, before anything starts one.
-    larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
             tracing::info!("parachute mission guard enabled");
@@ -379,10 +369,7 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
-    larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
-    larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -413,11 +400,15 @@ pub fn run(
     crate::vehlock::install();
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::repairguard::install(&hash, image.base()) };
     // Record-set overflow guard (larp-more-better v0.6.3): only acts on the
     // retail build whose bytes it verifies; `LARP_RECSET_GUARD=0` disables it.
     let known_build = larp_game::hooks::hooks(&hash).is_some();
     // SAFETY: the mapped title image of that size; no title thread runs yet.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::viewwatch::install(&hash, image.base()) };
     // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
     // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
@@ -425,6 +416,7 @@ pub fn run(
         larp_hle::rtultra::install(image.base());
         let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
             larp_hle::rtultra::frame();
+            crate::jobpool::say_waits();
             std::thread::sleep(std::time::Duration::from_millis(250));
         });
         if let Err(error) = started {
@@ -512,6 +504,48 @@ pub fn run(
     larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// What must be in place before the device is made: the settings, the
+/// placement of threads, the reports of a crash inside the driver, the low
+/// addresses the driver could take, and the timers.
+fn before_the_device(temp: &Path) {
+    larp_core::thread_policy::init();
+    // Register before placement::start's legacy background callback. Priority
+    // only and disabled modes preserve the existing worker placement.
+    if larp_core::thread_policy::soft_background_enabled() {
+        larp_gpu::on_background_thread(background_worker);
+    }
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
+    // Host device creation (including upscaler setup) can map driver caches
+    // before the title has a chance to reserve its 32-bit graphics heap.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
+    #[cfg(windows)]
+    {
+        // mimalloc reads its Windows page-size options before main. Supply
+        // a dedicated arena after the low-address guest reservation instead.
+        unsafe extern "C" {
+            fn mi_manage_os_memory(
+                start: *mut std::ffi::c_void,
+                size: usize,
+                committed: bool,
+                pinned: bool,
+                zero: bool,
+                numa_node: i32,
+            ) -> bool;
+        }
+        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
+        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
+    }
+    // Which processors title threads run on, before anything starts one.
+    larp_hle::modules::placement::start();
+    // The settings file before the hooks that read it.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    larp_loader::report_crashes();
+    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::runtime::use_console_timers();
 }
 
 /// The title's calls into the console's ray-tracing structure builder

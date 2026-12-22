@@ -669,6 +669,463 @@ pub(crate) fn boot_said() -> bool {
     BOOT_SAID.load(Relaxed)
 }
 
+/// Evaluates `LARP_FRAME_CAP` against the current exact/estimated display
+/// refresh rate and updates Reflex's frame limit when Reflex owns pacing.
+/// Zero-cost no-op when `LARP_FRAME_CAP` is off.
+pub(crate) fn update_frame_cap(generated_each: u32, vendor_pacer: bool, title_interval_ns: u64) {
+    let req = request();
+    if req == CapRequest::Off {
+        return;
+    }
+    let names = ("larp", "reflex");
+    let seen = Observed {
+        refresh: refresh(),
+        requested_generated: generated_each,
+        confirmed_generated: generated_each,
+        vendor_pacer,
+        dynamic_target: false,
+        reflex_can_limit: true,
+        title_interval_ns,
+    };
+    let (plan, changed) = refresh_plan(req, seen, names);
+    if changed {
+        say_plan(req, names, &plan);
+        if let (Owner::Reflex, Ok(r)) = (plan.owner, plan.resolved) {
+            crate::reflex::frame_limit(Duration::from_micros(u64::from(r.interval_us)));
+        }
+    }
+}
+
+/// Display refresh rate detection for `LARP_FRAME_CAP` and whole-refresh VSync.
+/// Adapted from larp-more-better v0.8.0 (GPL-3.0-or-later).
+pub(crate) mod outputrate {
+    use super::Refresh;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, PoisonError};
+
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline(never)]
+    pub(crate) fn note_window(hwnd: usize) {
+        if super::active() {
+            WINDOW.store(hwnd, Relaxed);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Reading {
+        Exact(Refresh),
+        Estimated(Refresh),
+        Failed,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Keep,
+        Publish(Refresh, bool),
+        Clear,
+    }
+
+    const FIRST_RETRY_TICKS: u64 = 30;
+    const MOST_RETRY_TICKS: u64 = 1800;
+
+    #[derive(Debug, Default)]
+    struct Tracker {
+        output: Option<(usize, u64)>,
+        settled: bool,
+        tick: u64,
+        retry_at: u64,
+        backoff: u64,
+        stale: bool,
+    }
+
+    impl Tracker {
+        const fn new() -> Self {
+            Self { output: None, settled: false, tick: 0, retry_at: 0, backoff: 0, stale: false }
+        }
+
+        fn on_tick(&mut self, output: (usize, u64), resolve: &mut dyn FnMut(usize) -> Reading) -> Step {
+            self.tick += 1;
+            if output.0 == 0 {
+                return Step::Keep;
+            }
+            if self.output != Some(output) {
+                self.output = Some(output);
+                self.settled = false;
+                self.backoff = 0;
+                self.retry_at = 0;
+                self.stale = true;
+            }
+            if self.settled || self.tick < self.retry_at {
+                return Step::Keep;
+            }
+            let reading = resolve(output.0);
+            self.settled = matches!(reading, Reading::Exact(_));
+            if !self.settled {
+                self.backoff = (self.backoff * 2).clamp(FIRST_RETRY_TICKS, MOST_RETRY_TICKS);
+                self.retry_at = self.tick + self.backoff;
+            }
+            let stale = std::mem::replace(&mut self.stale, false);
+            match reading {
+                Reading::Exact(r) => Step::Publish(r, true),
+                Reading::Estimated(r) => Step::Publish(r, false),
+                Reading::Failed if stale => Step::Clear,
+                Reading::Failed => Step::Keep,
+            }
+        }
+    }
+
+    static TRACKER: Mutex<Tracker> = Mutex::new(Tracker::new());
+
+    pub(crate) fn on_tick() {
+        if !super::active() {
+            return;
+        }
+        let output = (WINDOW.load(Relaxed), crate::host::display_revision());
+        let mut tracker = TRACKER.lock().unwrap_or_else(PoisonError::into_inner);
+        step(&mut tracker, output, &mut resolve);
+    }
+
+    fn step(tracker: &mut Tracker, output: (usize, u64), resolve: &mut dyn FnMut(usize) -> Reading) {
+        let before = super::refresh().zip(Some(super::refresh_exact()));
+        match tracker.on_tick(output, resolve) {
+            Step::Publish(refresh, exact) if before != Some((refresh, exact)) => {
+                super::observe_refresh(Some(refresh), exact);
+                tracing::info!(
+                    num = refresh.num,
+                    den = refresh.den,
+                    source = if exact { "display_config" } else { "display_settings_estimate" },
+                    "fg_cap: output refresh"
+                );
+            }
+            Step::Clear if before.is_some() => {
+                super::observe_refresh(None, true);
+                tracing::warn!("fg_cap: the output changed and its refresh could not be read; the cap waits for a reading");
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn exact_refresh(hwnd: usize) -> Option<Refresh> {
+        static READ: Mutex<Option<((usize, u64), Option<Refresh>)>> = Mutex::new(None);
+        let output = (hwnd, crate::host::display_revision());
+        let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
+        match *read {
+            Some((seen, refresh)) if seen == output => refresh,
+            _ => {
+                let refresh = monitor_device(hwnd).and_then(|device| display_config_refresh(&device));
+                *read = Some((output, refresh));
+                refresh
+            }
+        }
+    }
+
+    fn resolve(hwnd: usize) -> Reading {
+        let Some(device) = monitor_device(hwnd) else { return Reading::Failed };
+        if let Some(r) = display_config_refresh(&device) {
+            return Reading::Exact(r);
+        }
+        display_settings_refresh(&device).map_or(Reading::Failed, Reading::Estimated)
+    }
+
+    fn monitor_device(hwnd: usize) -> Option<[u16; 32]> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: plain GDI monitor query; `info.monitorInfo.cbSize` is set.
+        let known = unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST),
+                std::ptr::from_mut(&mut info).cast::<MONITORINFO>(),
+            )
+        };
+        known.as_bool().then_some(info.szDevice)
+    }
+
+    fn same_device(a: &[u16; 32], b: &[u16; 32]) -> bool {
+        let end = |n: &[u16; 32]| n.iter().position(|&c| c == 0).unwrap_or(n.len());
+        let (a, b) = (&a[..end(a)], &b[..end(b)]);
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                char::from_u32(u32::from(*x)).map(|c| c.to_ascii_lowercase())
+                    == char::from_u32(u32::from(*y)).map(|c| c.to_ascii_lowercase())
+            })
+    }
+
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigRational {
+        numerator: u32,
+        denominator: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigPathSourceInfo {
+        adapter_id: [u32; 2],
+        id: u32,
+        mode_info_idx: u32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigPathTargetInfo {
+        adapter_id: [u32; 2],
+        id: u32,
+        mode_info_idx: u32,
+        output_technology: i32,
+        rotation: i32,
+        scaling: i32,
+        refresh_rate: DisplayConfigRational,
+        scan_line_ordering: i32,
+        target_available: i32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigPathInfo {
+        source_info: DisplayConfigPathSourceInfo,
+        target_info: DisplayConfigPathTargetInfo,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigModeInfo {
+        info_type: i32,
+        id: u32,
+        adapter_id: [u32; 2],
+        payload: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigDeviceInfoHeader {
+        kind: i32,
+        size: u32,
+        adapter_id: [u32; 2],
+        id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DisplayConfigSourceDeviceName {
+        header: DisplayConfigDeviceInfoHeader,
+        view_gdi_device_name: [u16; 32],
+    }
+
+    impl Default for DisplayConfigSourceDeviceName {
+        fn default() -> Self {
+            Self {
+                header: DisplayConfigDeviceInfoHeader::default(),
+                view_gdi_device_name: [0; 32],
+            }
+        }
+    }
+
+    // Exact Win32 ABI sizes verified against windows-0.61.3 Win32::Devices::Display.
+    const _: () = {
+        assert!(size_of::<DisplayConfigPathInfo>() == 72);
+        assert!(size_of::<DisplayConfigModeInfo>() == 64);
+        assert!(size_of::<DisplayConfigDeviceInfoHeader>() == 20);
+        assert!(size_of::<DisplayConfigSourceDeviceName>() == 84);
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDisplayConfigBufferSizes(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            num_mode_info_array_elements: *mut u32,
+        ) -> i32;
+        fn QueryDisplayConfig(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            path_array: *mut DisplayConfigPathInfo,
+            num_mode_info_array_elements: *mut u32,
+            mode_info_array: *mut DisplayConfigModeInfo,
+            current_topology_id: *mut i32,
+        ) -> i32;
+        fn DisplayConfigGetDeviceInfo(request_packet: *mut DisplayConfigDeviceInfoHeader) -> i32;
+    }
+
+    fn display_config_refresh(device: &[u16; 32]) -> Option<Refresh> {
+        let (mut paths_len, mut modes_len) = (0u32, 0u32);
+        // SAFETY: standard two-call user32 QueryDisplayConfig sequence using
+        // ABI-verified repr(C) structs matching Win32::Devices::Display.
+        unsafe {
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len) != 0 {
+                return None;
+            }
+            let mut paths = vec![DisplayConfigPathInfo::default(); paths_len as usize];
+            let mut modes = vec![DisplayConfigModeInfo::default(); modes_len as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths_len,
+                paths.as_mut_ptr(),
+                &mut modes_len,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return None;
+            }
+            paths.truncate(paths_len as usize);
+            paths.iter().find_map(|path| {
+                let mut name = DisplayConfigSourceDeviceName {
+                    header: DisplayConfigDeviceInfoHeader {
+                        kind: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: size_of::<DisplayConfigSourceDeviceName>() as u32,
+                        adapter_id: path.source_info.adapter_id,
+                        id: path.source_info.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo((&raw mut name).cast()) != 0
+                    || !same_device(&name.view_gdi_device_name, device)
+                {
+                    return None;
+                }
+                let rate = path.target_info.refresh_rate;
+                rational(rate.numerator, rate.denominator)
+            })
+        }
+    }
+
+    fn display_settings_refresh(device: &[u16; 32]) -> Option<Refresh> {
+        use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+        use windows::core::PCWSTR;
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        // SAFETY: `device` is null-terminated by `GetMonitorInfoW`.
+        let read = unsafe { EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) };
+        (read.as_bool() && mode.dmDisplayFrequency > 1).then(|| Refresh::hz(mode.dmDisplayFrequency))
+    }
+
+    fn rational(num: u32, den: u32) -> Option<Refresh> {
+        (num != 0 && den != 0 && num / den > 1).then_some(Refresh { num, den })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn script(readings: Vec<Reading>) -> (impl FnMut(usize) -> Reading, std::rc::Rc<std::cell::Cell<usize>>) {
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = calls.clone();
+            (
+                move |_| {
+                    let i = seen.get();
+                    seen.set(i + 1);
+                    readings.get(i).copied().unwrap_or(Reading::Failed)
+                },
+                calls,
+            )
+        }
+
+        const NTSC: Refresh = Refresh { num: 144_000, den: 1001 };
+
+        #[test]
+        fn an_exact_rate_is_read_once_per_window_and_display_change() {
+            let (mut resolve, calls) = script(vec![Reading::Exact(NTSC), Reading::Exact(Refresh::hz(120))]);
+            let mut t = Tracker::new();
+            assert_eq!(t.on_tick((0, 0), &mut resolve), Step::Keep);
+            assert_eq!(t.on_tick((7, 0), &mut resolve), Step::Publish(NTSC, true));
+            for _ in 0..500 {
+                assert_eq!(t.on_tick((7, 0), &mut resolve), Step::Keep);
+            }
+            assert_eq!(calls.get(), 1);
+            assert_eq!(t.on_tick((7, 1), &mut resolve), Step::Publish(Refresh::hz(120), true));
+            assert_eq!(calls.get(), 2);
+        }
+
+        #[test]
+        fn a_transient_failure_is_retried_and_an_estimate_is_labeled_until_the_exact_rate_arrives() {
+            let (mut resolve, calls) =
+                script(vec![Reading::Failed, Reading::Estimated(Refresh::hz(144)), Reading::Exact(NTSC)]);
+            let mut t = Tracker::new();
+            assert_eq!(t.on_tick((7, 0), &mut resolve), Step::Clear);
+            let mut got = Vec::new();
+            for _ in 0..(FIRST_RETRY_TICKS * 4) {
+                match t.on_tick((7, 0), &mut resolve) {
+                    Step::Keep => {}
+                    step => got.push(step),
+                }
+            }
+            assert_eq!(got, [Step::Publish(Refresh::hz(144), false), Step::Publish(NTSC, true)]);
+            assert_eq!(calls.get(), 3);
+        }
+
+        #[test]
+        fn a_changed_output_that_cannot_be_read_clears_the_published_rate_until_a_reading_returns() {
+            let _one = super::super::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            super::super::testing::reset();
+            let (mut resolve, calls) = script(vec![
+                Reading::Exact(Refresh::hz(240)),
+                Reading::Failed,
+                Reading::Failed,
+                Reading::Exact(Refresh::hz(60)),
+            ]);
+            let mut t = Tracker::new();
+            step(&mut t, (7, 0), &mut resolve);
+            assert_eq!((super::super::refresh(), super::super::refresh_exact()), (Some(Refresh::hz(240)), true));
+            step(&mut t, (7, 1), &mut resolve);
+            assert_eq!(super::super::refresh(), None);
+            let mut seen = Vec::new();
+            for _ in 0..(FIRST_RETRY_TICKS * 3) {
+                step(&mut t, (7, 1), &mut resolve);
+                seen.push(super::super::refresh());
+            }
+            assert_eq!(calls.get(), 4);
+            assert!(seen.iter().take_while(|r| r.is_none()).count() >= usize::try_from(FIRST_RETRY_TICKS).unwrap());
+            assert_eq!(seen.last().copied().flatten(), Some(Refresh::hz(60)));
+            assert!(super::super::refresh_exact());
+            super::super::testing::reset();
+        }
+
+        #[test]
+        fn retries_back_off_but_never_stop() {
+            let (mut resolve, calls) = script(Vec::new());
+            let mut t = Tracker::new();
+            for _ in 0..(MOST_RETRY_TICKS * 4) {
+                t.on_tick((7, 0), &mut resolve);
+            }
+            let early = calls.get();
+            assert!(early > 3 && early < 16, "{early} reads");
+            for _ in 0..(MOST_RETRY_TICKS * 4) {
+                t.on_tick((7, 0), &mut resolve);
+            }
+            assert_eq!(calls.get(), early + 4);
+        }
+
+        #[test]
+        fn device_names_match_without_case_and_rates_need_a_real_ratio() {
+            let mut a = [0u16; 32];
+            let mut b = [0u16; 32];
+            for (i, c) in r"\\.\DISPLAY1".encode_utf16().enumerate() {
+                a[i] = c;
+            }
+            for (i, c) in r"\\.\display1".encode_utf16().enumerate() {
+                b[i] = c;
+            }
+            assert!(same_device(&a, &b));
+            b[11] = u16::from(b'2');
+            assert!(!same_device(&a, &b));
+            assert_eq!(rational(144_000, 1001), Some(NTSC));
+            assert_eq!(rational(0, 1), None);
+            assert_eq!(rational(60, 0), None);
+            assert_eq!(rational(1, 1), None);
+        }
+    }
+}
+
 pub(crate) mod transitions {
     use std::sync::atomic::{
         AtomicU64,

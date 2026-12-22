@@ -161,7 +161,6 @@ PSOutput main(PSInput i)
     const uint sh128  = (shifts & 3u) << 2u;
     const uint sh129  = shifts & 12u;
     const uint sh130  = (shifts >> 2u) & 12u;
-    const uint sh131  = (shifts >> 4u) & 12u;
     const uint sh_ids = (shifts >> 28u) & 12u;
 
     // Previous-frame position: the reciprocal and its mul_legacy zero guards are not `fast`, as
@@ -221,8 +220,6 @@ PSOutput main(PSInput i)
     const uint id_spec = tex_ids.Load(min(mat + 4u, ids_lim) + sh_ids);
     const uint id_nrm  = tex_ids.Load(min(mat + 8u, ids_lim) + sh_ids);
 
-    const float2 jit = asfloat(jit_buf.Load2(68u + sh131));
-
     // The material is draw-uniform. Keep heap reads uniform across surviving
     // quads on RDNA 2 and keep malformed IDs out of the host's reserved slots.
     Texture2D<float4> tex_alb  = ResourceDescriptorHeap[min(WaveReadLaneFirst(id_alb & TITLE_INDEX_MASK), TITLE_LIMIT)];
@@ -274,7 +271,7 @@ PSOutput main(PSInput i)
     const float vy = vofs.y + i.view.y;
     const float vx = vofs.x + i.view.x;
 
-    const float blend = asfloat(ge_zero_bits(blend_ovr) ? asuint(blend_ovr) : mat_cb[11].x);
+    const float blend = asfloat(select(ge_zero_bits(blend_ovr), asuint(blend_ovr), mat_cb[11].x));
     const float bw = saturate(i.tan_u.w + blend);
 
     // Blend the mapped normal toward the vertex normal, renormalize.
@@ -324,6 +321,10 @@ PSOutput main(PSInput i)
         col.x = mad(mad(k, tint_lo_r, -alb.x), ta, alb.x);
         col.z = mad(mad(k, tint_lo_b, -alb.z), ta, alb.z);
     }
+
+    // Only motion output consumes jitter. Keep it out of the material samples.
+    const uint sh131 = (shifts >> 4u) & 12u;
+    const float2 jit = asfloat(jit_buf.Load2(68u + sh131));
 
     // Final alpha test: dithered (2x) when magnified, plain cutoff otherwise.
     const float alpha = saturate((asfloat(mat_cb[11].z) * alb.w) * asfloat(cut_buf.Load(628u + sh129)));

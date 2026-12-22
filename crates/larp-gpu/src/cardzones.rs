@@ -83,6 +83,13 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! `LARP_CARD_TIMES=1/n` takes timestamps only in what is recorded during
+//! one frame in `n` ([`EVERY`]), for a session that is played: the marks end
+//! runs of barriers and cost the card about a thirtieth of the frame.
+//!
+//! `LARP_CARD_TIMES_KINDS=<n>` lists the heaviest `n` kinds and not forty
+//! ([`kinds_listed`]), for a program too light to be among those.
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -116,8 +123,42 @@ pub(crate) fn times() -> bool {
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| {
+        let value = std::env::var("LARP_CARD_TIMES").unwrap_or_default();
+        EVERY.store(one_in(&value), Ordering::Relaxed);
+        !value.is_empty() && value != "0"
+    })
 }
+
+/// Of how many frames one takes timestamps (`LARP_CARD_TIMES=1/n`).
+static EVERY: AtomicU64 = AtomicU64::new(1);
+
+/// The `n` of `1/n`, at least 1; 1 for every other value.
+fn one_in(value: &str) -> u64 {
+    value.trim().strip_prefix("1/").and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1)
+}
+
+/// How many kinds of work the report lists (`LARP_CARD_TIMES_KINDS`).
+fn kinds_listed() -> usize {
+    listed(&std::env::var("LARP_CARD_TIMES_KINDS").unwrap_or_default())
+}
+
+/// The number given, 40 for every other value.
+fn listed(value: &str) -> usize {
+    value.trim().parse().unwrap_or(40)
+}
+
+/// The frame being recorded, and whether it takes timestamps.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn taken() -> bool {
+    let every = EVERY.load(Ordering::Relaxed);
+    every == 1 || FRAME.load(Ordering::Relaxed).is_multiple_of(every)
+}
+
+/// [`OnList::key`] of a list that takes no timestamps this time.
+const NOT_TAKEN: u64 = u64::MAX;
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
@@ -144,12 +185,16 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones that took timestamps ([`EVERY`]).
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        TAKEN.fetch_add(u64::from(taken()), Ordering::Relaxed);
+        FRAME.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -274,9 +319,17 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    let had = list.zones.key.load(Ordering::Relaxed);
+    if had == NOT_TAKEN {
+        return;
+    }
+    if had == 0 && !taken() {
+        list.zones.key.store(NOT_TAKEN, Ordering::Relaxed);
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
+    if had != key {
         list.flush_pending_barriers();
         marked(&list.list, &list.zones, key, scope, name());
     }
@@ -407,7 +460,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(times() || larp_tracy::connected()) || !taken() {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -823,8 +876,10 @@ fn between(queue: usize, late: u64) -> Gaps {
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
+    // Between the frames that take timestamps are those that take none.
+    let longest = if EVERY.load(Ordering::Relaxed) == 1 { u64::MAX } else { 5 * late };
     for s in landed {
-        if spans.reach != 0 && s.start > spans.reach {
+        if spans.reach != 0 && s.start > spans.reach && s.start - spans.reach < longest {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
@@ -863,7 +918,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
-/// heaviest forty kinds of both queues with their milliseconds a frame,
+/// heaviest forty kinds ([`kinds_listed`]) of both queues with their milliseconds a frame,
 /// stretches a frame and longest stretch, the time between lists
 /// ([`between`]) among them but not in the queue's sum (all of it, its
 /// parts, what the lists' read-backs took by those measured, and on the
@@ -875,7 +930,8 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
-    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let every_frame = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let frames = TAKEN.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -952,7 +1008,7 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(kinds_listed()).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -970,9 +1026,9 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
+    crate::framewaits::report(every_frame);
+    crate::tablefill::report(every_frame);
+    crate::descriptor::stage::ways::report(every_frame);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -1022,5 +1078,24 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_frame_in_so_many() {
+        for (value, n) in [("", 1), ("1", 1), ("1/16", 16), (" 1/ 8 ", 8), ("1/0", 1), ("1/x", 1), ("2/3", 1)] {
+            assert_eq!(one_in(value), n, "{value}");
+        }
+    }
+
+    #[test]
+    fn forty_kinds_unless_a_number_is_given() {
+        for (value, n) in [("", 40), ("400", 400), (" 60 ", 60), ("all", 40)] {
+            assert_eq!(listed(value), n, "{value}");
+        }
     }
 }

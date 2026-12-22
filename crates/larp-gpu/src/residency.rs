@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -136,6 +136,7 @@ fn set_pageables(device: &ID3D12Device, objects: &[Option<ID3D12Pageable>], prio
     for (out, priority) in raw.iter_mut().zip(priorities) {
         *out = priority.raw();
     }
+    let _driver = larp_tracy::zone!("driver: residency priorities set");
     // SAFETY: one initialized priority per live pageable, bounded above.
     match unsafe { device1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), raw.as_ptr()) } {
         Ok(()) => {
@@ -181,10 +182,39 @@ static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
 /// none known ([`note_room`]). Lock-free: [`enqueue`] runs on title threads.
 static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+// LMB v0.8.0. A burst can need many private paging fences, but the
+// free pool need not keep that high-water mark for the rest of the run.
+const MAX_FREE_FENCES: usize = 64;
+
+struct PagingEvent(Option<HANDLE>);
+
+impl Drop for PagingEvent {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: thread-owned event handle; closing it removes our handle
+            // table entry while the kernel keeps the KEVENT alive if any fence
+            // wait still references it.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn push_capped<T>(pool: &mut Vec<T>, item: T, cap: usize) -> Option<T> {
+    if pool.len() < cap {
+        pool.push(item);
+        None
+    } else {
+        Some(item)
+    }
+}
+
 thread_local! {
-    // An auto-reset event per waiting thread, kept open for late signals.
-    // SAFETY: an unnamed event.
-    static PAGING_EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+    static PAGING_EVENT: PagingEvent = PagingEvent(
+        // SAFETY: unnamed auto-reset event closed on thread exit by `PagingEvent::drop`.
+        unsafe { CreateEventW(None, false, false, None) }.ok(),
+    );
 }
 
 /// The card's room under its target (`crate::cardmem::Figures::target`);
@@ -221,6 +251,7 @@ struct PagingFence {
 }
 
 type Pageables = SmallVec<[Option<ID3D12Pageable>; 1]>;
+type Retired = SmallVec<[(Pageables, Option<PagingFence>); 4]>;
 type WaitedQueues = SmallVec<[usize; 2]>;
 
 /// Keep the entire enqueue alive until its single fence signals. Record a wait only
@@ -260,6 +291,30 @@ static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Unsignalled fences from refused enqueues are immediately reusable.
+/// Drop any overflow only after unlocking the publication table.
+fn recycle_fence(fence: PagingFence) {
+    let excess = push_capped(&mut paging().free, fence, MAX_FREE_FENCES);
+    drop(excess);
+}
+
+// LMB skips relief on large adapters (20 GB class and above). The local
+// spill trim never waits for the driver or holds the paging lock.
+const LARGE_CARD_VRAM: u64 = 19_968 << 20;
+
+fn enqueue_with_retry<T, E>(
+    mut enqueue: impl FnMut(D3D12_RESIDENCY_FLAGS) -> Result<T, E>,
+    dedicated: impl FnOnce() -> u64,
+    relieve: impl FnOnce(),
+) -> Result<T, E> {
+    let first = enqueue(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+    if first.is_ok() || dedicated() >= LARGE_CARD_VRAM {
+        return first;
+    }
+    relieve();
+    enqueue(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET)
 }
 
 /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
@@ -319,18 +374,16 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     let objects: Pageables = smallvec::smallvec![Some(pageable)];
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
-    // Over the budget the runtime refuses at once instead of evicting the
-    // frame's targets; the caller then creates the texture resident.
-    let asked = unsafe {
-        paging_device.EnqueueMakeResident(
-            D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
-            &objects,
-            &f.fence,
-            value,
-        )
-    };
+    // Both attempts deny overbudget paging. Never evict active targets to
+    // admit a new texture. A second refusal keeps the resident fallback.
+    let _driver = larp_tracy::zone!("driver: a texture made resident");
+    let asked = enqueue_with_retry(
+        |flags| unsafe { paging_device.EnqueueMakeResident(flags, &objects, &f.fence, value) },
+        crate::cardmem::dedicated_bytes,
+        || { let _ = crate::cardmem::trim_spill_now(); },
+    );
     if let Err(e) = asked {
-        paging().free.push(f);
+        recycle_fence(f);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -348,12 +401,43 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     })
 }
 
+// Negative membership test for descriptor lookups. Collisions only cause
+// an extra locked lookup. Writers are serialized by PAGING and publish
+// the counts before exposing a resource, just like PENDING.
+struct PendingKeys([AtomicU64; 256]);
+
+static PENDING_KEYS: PendingKeys = PendingKeys::new();
+
+impl PendingKeys {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 256])
+    }
+
+    fn bucket(&self, key: usize) -> &AtomicU64 {
+        &self.0[(key.wrapping_mul(0x9e37_79b9) >> 24) & 255]
+    }
+
+    fn insert(&self, key: usize) {
+        self.bucket(key).fetch_add(1, Ordering::Release);
+    }
+
+    fn remove(&self, key: usize) {
+        self.bucket(key).fetch_sub(1, Ordering::Release);
+    }
+
+    fn may_contain(&self, key: usize) -> bool {
+        self.bucket(key).load(Ordering::Acquire) != 0
+    }
+}
+
 impl Pending {
+    fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let objects = if self.resource.is_none() { self.objects.as_slice() } else { &[] };
+        self.resource.into_iter().chain(objects.iter().flatten().map(|p| p.as_raw() as usize))
+    }
+
     fn contains(&self, key: usize) -> bool {
-        match self.resource {
-            Some(resource) => resource == key,
-            None => self.objects.iter().flatten().any(|p| p.as_raw() as usize == key),
-        }
+        self.keys().any(|k| k == key)
     }
 
     /// Membership in the gate is the publication marker. Every committed
@@ -361,6 +445,9 @@ impl Pending {
     /// texheap (resident heaps), so it never adds speculative waits here.
     pub(crate) fn publish(self) {
         let mut p = paging();
+        for key in self.keys() {
+            PENDING_KEYS.insert(key);
+        }
         p.pending.push(self);
         PENDING.store(p.pending.len() as u64, Ordering::Release);
     }
@@ -368,15 +455,18 @@ impl Pending {
 
 // Move the references out so their last Release cannot enter the driver
 // while another worker needs the paging lock.
-fn retire(p: &mut Paging, index: usize) -> Pageables {
+fn retire(p: &mut Paging, index: usize) -> (Pageables, Option<PagingFence>) {
     let done = p.pending.swap_remove(index);
-    p.free.push(PagingFence { fence: done.fence, value: done.value });
-    done.objects
+    for key in done.keys() {
+        PENDING_KEYS.remove(key);
+    }
+    let fence = PagingFence { fence: done.fence, value: done.value };
+    (done.objects, push_capped(&mut p.free, fence, MAX_FREE_FENCES))
 }
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<Pageables>) {
+fn prune(p: &mut Paging, retired: &mut Retired) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
@@ -429,6 +519,20 @@ fn wait_once<E>(waited: &mut WaitedQueues, key: usize, wait: impl FnOnce() -> Re
 }
 
 #[test]
+fn colliding_pending_resources_remain_visible_until_both_retire() {
+    let keys = PendingKeys::new();
+    let a = 0x1000usize;
+    keys.insert(a);
+    let b = (2..=4096).map(|i| i * 4096).find(|&key| keys.may_contain(key)).unwrap();
+    assert!(!keys.may_contain(a + 4096));
+    keys.insert(b);
+    keys.remove(a);
+    assert!(keys.may_contain(b));
+    keys.remove(b);
+    assert!(!keys.may_contain(a));
+}
+
+#[test]
 fn host_paging_waits_once_per_queue_and_retries_failures() {
     let mut queues = WaitedQueues::new();
     assert_eq!(wait_once(&mut queues, 7, || Err(())), Err(()));
@@ -443,7 +547,7 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue, index: Option<usize>) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut retired = Retired::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
     prune(&mut p, &mut retired);
@@ -532,12 +636,16 @@ pub(crate) fn settle(resource: &ID3D12Resource, title_slot: bool) -> Result<(), 
     if PENDING.load(Ordering::Acquire) == 0 {
         return Ok(());
     }
+    // During backoff even an unrelated lookup helps drain completed work.
+    if !PAGING_BACKOFF.load(Ordering::Acquire) && !PENDING_KEYS.may_contain(resource.as_raw() as usize) {
+        return Ok(());
+    }
     settle_pending(resource, title_slot)
 }
 
 #[inline(never)]
 fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Option<PublicationFence>> {
-    let mut retired = Vec::new(); // Released after the paging lock.
+    let mut retired = Retired::new(); // Released after the paging lock.
     let key = resource.as_raw() as usize;
     let wait = {
         let mut p = paging();
@@ -613,7 +721,7 @@ fn wait_until(
 ) -> windows::core::Result<()> {
     let mut done = completed();
     if done < value && Instant::now() < deadline {
-        let mut event = PAGING_EVENT.with(|event| *event).filter(|&event| register(event).is_ok());
+        let mut event = PAGING_EVENT.with(|event| event.0).filter(|&event| register(event).is_ok());
         let mut spins = 32;
         while done < value {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -649,6 +757,64 @@ fn wait_until(
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Lets the memory of committed texture `resource` go, for a texture at rest
+/// (`crate::coldtargets`): its views and its address stay good, and no list
+/// that uses it may run before [`bring_back`]. The caller knows that the card
+/// runs none now.
+pub(crate) fn evict(resource: &ID3D12Resource) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return false };
+    let _driver = larp_tracy::zone!("driver: a texture at rest evicted");
+    // SAFETY: a live committed texture nothing the card runs uses (above).
+    let gone = unsafe { host.device.Evict(&[Some(pageable)]) };
+    if let Err(e) = &gone {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "residency: a texture at rest could not be evicted (said once)");
+        }
+    }
+    gone.is_ok()
+}
+
+/// Asks the memory of a texture [`evict`] let go of back, ahead of the lists
+/// that use it: the queues wait for it ([`gate`]). Past the budget too, for
+/// the frame cannot do without it; on this thread where the paging queue does
+/// not take it. `false`: it has none.
+pub(crate) fn bring_back(resource: &ID3D12Resource) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return false };
+    let objects: Pageables = smallvec::smallvec![Some(pageable)];
+    let _driver = larp_tracy::zone!("driver: a texture at rest asked back");
+    if let Some(Some(paging_device)) = DEVICE.get() {
+        let free = paging().free.pop();
+        let fence = free.or_else(|| {
+            // SAFETY: a plain creation.
+            let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(PagingFence { fence, value: 0 })
+        });
+        if let Some(f) = fence {
+            let value = f.value + 1;
+            // SAFETY: a live pageable and a fence this request alone signals.
+            match unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objects, &f.fence, value) } {
+                Ok(()) => {
+                    // No resource is named: a view made of it meanwhile need
+                    // not wait ([`settle`]), as what reads it is sent later,
+                    // behind the gate.
+                    Pending { resource: Some(0), objects, fence: f.fence, value, waited: WaitedQueues::new() }.publish();
+                    return true;
+                }
+                Err(_) => recycle_fence(f),
+            }
+        }
+    }
+    // SAFETY: as above; it is there when the call returns.
+    let back = unsafe { host.device.MakeResident(&objects) };
+    if let Err(e) = &back {
+        tracing::error!(error = %e, "residency: a texture at rest did not get its memory back");
+    }
+    back.is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +1051,9 @@ pub(crate) struct ReclaimHandle(Arc<ReclaimSlot>);
 
 impl Drop for ReclaimHandle {
     fn drop(&mut self) {
-        *self.0.pageable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Release the COM reference after unlocking the slot.
+        let pageable = self.0.pageable.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(pageable);
     }
 }
 
@@ -1007,6 +1175,7 @@ fn reclaim_batch(
         },
     };
     let value = pf.value + 1;
+    let _driver = larp_tracy::zone!("driver: textures evicted and asked back");
     let outcome = evict_then_make_resident(
         || set_pageables(device, &objects, priorities),
         // SAFETY: idle proof from reclaim_spilled, distinct live pageables.
@@ -1034,18 +1203,18 @@ fn reclaim_batch(
             (count, true)
         }
         EvictReclaimResult::SyncFallback => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[3].fetch_add(count as u64, Ordering::Relaxed);
             (count, true)
         }
         EvictReclaimResult::EvictFailed(e) => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
             tracing::debug!(error = %e, bytes, "residency reclaim: Evict failed");
             (0, false)
         }
         EvictReclaimResult::FailedAfterEvict(e) => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
             tracing::error!(error = %e, bytes, "residency reclaim: MakeResident fallback failed after Evict");
             (0, false)
@@ -1089,7 +1258,7 @@ pub(crate) fn reclaim_spilled(
     // sort. Take COM references only for the bounded batch, never under
     // the registry lock.
     let mut candidates = {
-        let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut slots) = RECLAIM_SLOTS.try_lock() else { return ReclaimOutcome::default() };
         let mut out = Vec::with_capacity(slots.len());
         slots.retain(|weak| {
             let Some(slot) = weak.upgrade() else { return false };
@@ -1112,7 +1281,8 @@ pub(crate) fn reclaim_spilled(
         if !objects.is_empty() && reclaimed_bytes.saturating_add(slot.bytes) > max_bytes {
             continue;
         }
-        let guard = slot.pageable.lock().unwrap_or_else(|e| e.into_inner());
+        // A handle being retired is no longer a useful reclaim candidate.
+        let Ok(guard) = slot.pageable.try_lock() else { continue };
         let Some(pageable) = guard.as_ref() else { continue };
         if objects.iter().flatten().any(|p| p.as_raw() == pageable.as_raw()) {
             continue;
@@ -1243,6 +1413,36 @@ mod tests {
     fn waits_are_bounded_short_for_title_slots_and_longer_for_submissions() {
         assert_eq!(SETTLE_WAIT, Duration::from_millis(50));
         assert_eq!(GATE_WAIT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn free_paging_fences_return_overflow_for_off_lock_release() {
+        let mut pool = Vec::new();
+        for i in 0..super::MAX_FREE_FENCES {
+            assert_eq!(super::push_capped(&mut pool, i, super::MAX_FREE_FENCES), None);
+        }
+        assert_eq!(super::push_capped(&mut pool, 99, super::MAX_FREE_FENCES), Some(99));
+        assert_eq!(pool.len(), 64);
+    }
+
+    #[test]
+    fn texture_admission_retries_once_after_relief_without_allowing_overbudget() {
+        use std::cell::Cell;
+        for (size, succeeds_on, calls) in [
+            (8 << 30, 1, 1), (8 << 30, 2, 2), (8 << 30, 3, 2), (super::LARGE_CARD_VRAM, 2, 1),
+        ] {
+            let mut attempts = 0;
+            let relieved = Cell::new(false);
+            let result = super::enqueue_with_retry(|flags| {
+                assert_eq!(flags, super::D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+                assert_eq!(relieved.get(), attempts == 1);
+                attempts += 1;
+                if attempts == succeeds_on { Ok(()) } else { Err(attempts) }
+            }, || size, || assert!(!relieved.replace(true)));
+            assert_eq!(attempts, calls);
+            assert_eq!(relieved.get(), calls == 2);
+            assert_eq!(result.is_ok(), succeeds_on <= calls);
+        }
     }
 
     #[test]

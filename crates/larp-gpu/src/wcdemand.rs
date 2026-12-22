@@ -130,7 +130,7 @@ fn live() -> std::sync::MutexGuard<'static, Live> {
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
-/// are committed before the caller has the address.
+/// are committed before the caller has the address if the host allows it.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
@@ -182,6 +182,8 @@ fn allocate(
         Some(state)
     };
     if !commit(from, bytes) {
+        // Keep the uncredited range live. A first touch may commit a shared
+        // page later, and a neighbour's free must still protect it.
         return;
     }
     let mut state = held.unwrap_or_else(lock);
@@ -551,6 +553,30 @@ mod keep_tests {
         assert!(!state.lock().unwrap().kept.all(0x10000, 0x11000));
         allocate(&state, 0x10000, PAGE, true, &counters, |_, _| true);
         assert_eq!(counters[0].load(Relaxed), PAGE as u64);
+    }
+
+    #[test]
+    fn failed_commit_protects_shared_page_in_either_free_order() {
+        for fast in [false, true] {
+            for failed in [0x10000, 0x10000 + PAGE / 2] {
+                let neighbour = failed ^ (PAGE / 2);
+                for first in [failed, neighbour] {
+                    let counters = [const { AtomicU64::new(0) }; 8];
+                    let state = Mutex::new(Live { ranges: BTreeMap::new(), next: 0, kept: Kept::new() });
+                    allocate(&state, failed, PAGE / 2, fast, &counters, |_, _| false);
+                    assert_eq!(counters[0].load(Relaxed), 0);
+                    allocate(&state, neighbour, PAGE / 2, fast, &counters, |_, _| true);
+                    assert_eq!(counters[1].load(Relaxed), PAGE as u64);
+                    let mut live = state.lock().unwrap();
+                    release(&mut live, first, 0, &counters, |_, _| panic!("page still shared"));
+                    assert_eq!(counters[0].load(Relaxed), if first == failed { PAGE as u64 } else { 0 });
+                    let mut freed = Vec::new();
+                    release(&mut live, first ^ (PAGE / 2), 0, &counters, |s, e| freed.push((s, e)));
+                    assert_eq!(freed, [(0x10000, 0x10000 + PAGE)]);
+                    assert_eq!(counters[0].load(Relaxed), 0);
+                }
+            }
+        }
     }
 
     #[test]

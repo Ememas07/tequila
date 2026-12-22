@@ -840,6 +840,18 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     prepare_target(output, hdr, strength(), mode())
 }
 
+/// Makes the filter asked for ahead of the first dispatch (`crate::dlss`);
+/// its scratch target waits for that dispatch's output.
+pub(crate) fn make_ahead(device: &ID3D12Device, hdr: bool) {
+    let mode = mode();
+    if strength() > 0.0
+        && GIVEN_UP[mode as usize].get().is_none()
+        && let Some(pass) = pass(device)
+    {
+        _ = pass.pipeline(device, mode, hdr);
+    }
+}
+
 // Coordinator: FSR may redirect to prepare_target for NIS only, disabling native RCAS on success.
 /// Validate the pass before redirecting an upscaler away from its real output.
 /// Keep the captured settings paired with the texture through dispatch.

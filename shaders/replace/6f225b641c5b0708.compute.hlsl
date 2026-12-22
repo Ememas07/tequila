@@ -90,10 +90,8 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     Buffer<float4> tiles = ResourceDescriptorHeap[min(table_lists.Load(bBase + (0x40u >> 3)), NULL_SLOT)];
     uint slot = cbv_u(frame, 0xbcu) - 1u - (gid.x + ud[2].x);
     uint origin = WaveReadLaneFirst(asuint(tiles.Load(int(min(slot, MAX_ELEMENT))).x));
-    // Both offsets occupy the low three bits of their own half. Split
-    // after insertion to avoid carrying both tile coordinates through the march.
-    uint packed = (origin & 0xfff8fff8u) | lx | (ly << 16u);
-    uint2 p = uint2(packed & 0xffffu, packed >> 16u);
+    // The local coordinates replace the bottom three bits of each half.
+    uint2 p = uint2((origin & 0xfff8u) | lx, ((origin >> 16u) & 0xfff8u) | ly);
 
     float4 dimensions = cbv_row(frame, 0x10u);
     bool live = p.x < uint(dimensions.x) && p.y < uint(dimensions.y);

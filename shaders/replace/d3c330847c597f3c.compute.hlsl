@@ -106,7 +106,9 @@ static const uint RECORD_BYTES = 44u;
 
 uint table_entry(uint b) { return table_lists.Load(((ud[1].y + b) >> 5u) << 2u); }
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
-uint shifted(uint off, uint shift) { uint a = off + shift; return (min(a < shift ? off : a, MAX_BYTE) >> 2u) << 2u; }
+// Record offsets and raw view shifts (0, 4, 8, 12) are dword aligned. If off + shift
+// would wrap, off already exceeds MAX_BYTE, so the original fallback also clamps to MAX_BYTE.
+uint shifted(uint off, uint2 window) { return min(off, window.y) + window.x; }
 
 // A constant view of the table: its view and the byte of its first row.
 uint cbv_slot(uint e) { return min((e >> 31u) != 0u ? HEAP_VIEW_SLOT : e, NULL_SLOT); }
@@ -115,11 +117,11 @@ uint cbv_byte(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 // v_mul_legacy_f32: 0 times anything is +0.
 float legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 // v_min_f32 / v_max_f32 with -0 below +0.
-float min0(float a, float b) { uint o = asuint(a) | asuint(b); return (o & 0x7FFFFFFFu) == 0u ? asfloat(o) : min(a, b); }
+float min0(float a, float b) { uint o = asuint(a) | asuint(b); return select((o & 0x7FFFFFFFu) == 0u, asfloat(o), min(a, b)); }
 float max0(float a, float b)
 {
     uint o = asuint(a) | asuint(b);
-    return (o & 0x7FFFFFFFu) == 0u ? asfloat(asuint(a) & asuint(b)) : max(a, b);
+    return select((o & 0x7FFFFFFFu) == 0u, asfloat(asuint(a) & asuint(b)), max(a, b));
 }
 
 // A clip-space point through table +0x80's rows (0x1a8-0x2cc).
@@ -131,14 +133,14 @@ float3 to_world(float nx, float ny, float3 r0, float3 r1, float3 r2, float4 r3)
     return float3(mad(r3.w, x, r3.x), mad(r3.w, y, r3.y), mad(r3.w, z, r3.z));
 }
 
-float lo16(uint w) { return f16tof32(w & 0xFFFFu); }
+float lo16(uint w) { return f16tof32(w); }
 float hi16(uint w) { return f16tof32(w >> 16u); }
 
-// Keep the per-word shift, wrap and clamp for the unbounded record index.
-float3 load_plane(ByteAddressBuffer records, uint shift, uint off)
+// Keep the per-word shift and clamp for the unbounded record index.
+float3 load_plane(ByteAddressBuffer records, uint2 window, uint off)
 {
-    uint w = records.Load(shifted(off, shift));
-    return float3(hi16(w), lo16(w), asfloat(records.Load(shifted(off + 4u, shift))));
+    uint w = records.Load(shifted(off, window));
+    return float3(hi16(w), lo16(w), asfloat(records.Load(shifted(off + 4u, window))));
 }
 
 // A plane in x and y at (x, y): fma(a, x, legacy(b, y)) + c (0x5a8-0x638, 0xc18-0xcac).
@@ -152,15 +154,27 @@ uint inside_xy(float3 a, float3 b, float3 c, float x, float y)
     return (asuint(plane2(a, x, y)) & asuint(plane2(b, x, y)) & asuint(plane2(c, x, y))) >> 31u;
 }
 
-uint xy_corners(ByteAddressBuffer records, uint shift, uint base, float2 x, float2 y)
+uint xy_corners(ByteAddressBuffer records, uint2 window, uint base, float2 x, float2 y)
 {
-    float3 a = load_plane(records, shift, base + 20u);
-    float3 b = load_plane(records, shift, base + 28u);
-    float3 c = load_plane(records, shift, base + 36u);
+    float3 a = load_plane(records, window, base + 20u);
+    float3 b = load_plane(records, window, base + 28u);
+    float3 c = load_plane(records, window, base + 36u);
     return inside_xy(a, b, c, x.x, y.x)
          | (inside_xy(a, b, c, x.y, y.x) << 1u)
          | (inside_xy(a, b, c, x.x, y.y) << 2u)
          | (inside_xy(a, b, c, x.y, y.y) << 3u);
+}
+
+// Encode the five bands from highest to lowest as 0, 2, 1, 6, 4.
+// The low two bits give the class. Bit 2 distinguishes bands sharing a class.
+uint lower_band(float z, float h0, float h1)
+{
+    return select(z <= h0, select(z > h1, 6u, 4u), 1u);
+}
+
+uint height_band(float z, float h0, float h1, float h2, float h3)
+{
+    return select(z <= h2, select(z <= h3, lower_band(z, h0, h1), 2u), 0u);
 }
 
 [numthreads(32, 1, 1)]
@@ -182,8 +196,9 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint px = tx << 4u, py = ty << 4u;
     float fx0 = float(px), fy0 = float(py);
     float fx1 = float(px | 15u), fy1 = float(py | 15u);
-    float xl = mad(legacy(fx0, rw), 2.0f, -1.0f);
-    float yt = mad(legacy(fy0, rh), -2.0f, 1.0f);
+    // The reciprocal of a uint dimension is nonzero (even for zero); keep legacy +0 at the origin.
+    float xl = mad(px == 0u ? 0.0f : fx0 * rw, 2.0f, -1.0f);
+    float yt = mad(py == 0u ? 0.0f : fy0 * rh, -2.0f, 1.0f);
     float sx1 = fx1 * rw, sy1 = fy1 * rh;               // 0x184, 0x188: legacy multiplies, see the header
     float xr = mad(sx1, 2.0f, -1.0f);
     float yb = mad(sy1, -2.0f, 1.0f);
@@ -212,6 +227,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint re = table_entry(0x0u);                                 // 0x28
     ByteAddressBuffer records = ResourceDescriptorHeap[min(re, NULL_SLOT)];
     uint rs = view_shift(re);
+    uint2 window = uint2(rs, MAX_BYTE - rs);
 
     // 0x3c-0x48: the header's heights.
     float3 heights = asfloat(records.Load3(8u + rs));
@@ -235,7 +251,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 for (uint rec = 0u;;)
                 {
                     ++rec;                                      // 0xac0, 0xbe4
-                    covered |= xy_corners(records, rs, rec * RECORD_BYTES, float2(minx, maxx), float2(miny, maxy));
+                    covered |= xy_corners(records, window, rec * RECORD_BYTES, float2(minx, maxx), float2(miny, maxy));
                     if (rec == count) break;                    // 0xd00
                     if (WaveActiveAllTrue(covered == 0xfu)) break;
                 }
@@ -245,55 +261,21 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             cls = none ? 0u : 2u;                               // 0xe88
             if (all)                                            // 0xe90
             {
-                // 0xe98-0xf0c: max z's band.
-                uint c = 0u, bm = 1u;
-                if (maxz <= H2)
-                {
-                    c = 2u; bm = 2u;
-                    if (maxz <= H3)
-                    {
-                        bool g1 = maxz > H1, g0 = maxz > H0;
-                        c = g0 ? 1u : (g1 ? 2u : 0u);
-                        bm = g0 ? 4u : (g1 ? 8u : 16u);
-                    }
-                }
-                // 0xf10-0xf54: min z's band (min z <= H2 here).
-                uint bn = 2u;
-                if (minz <= H3) bn = (minz <= H0) ? ((minz > H1) ? 8u : 16u) : 4u;
-                cls = (bm == bn) ? c : 2u;                      // 0xf58-0xf5c
+                // 0xe98-0xf5c. Keep the distinct ordered comparisons for NaNs.
+                uint low = select(maxz > H0, 1u, select(maxz > H1, 6u, 4u));
+                uint bm = select(maxz <= H2, select(maxz <= H3, low, 2u), 0u);
+                uint bn = select(minz <= H3, lower_band(minz, H0, H1), 2u);
+                cls = select(bm == bn, bm & 3u, 2u);
             }
         }
     }
     else
     {
-        // Mode c7 == 1 (0x308-0xa28, 0xd40-0xdd0). 0x308-0x394: max z's band.
-        uint c = 0u, bm = 1u;
-        if (maxz <= H2)
-        {
-            c = 2u; bm = 2u;
-            if (maxz <= H3)
-            {
-                c = 1u; bm = 4u;
-                if (maxz <= H0)
-                {
-                    bool g = maxz > H1;
-                    c = g ? 2u : 0u; bm = g ? 8u : 16u;
-                }
-            }
-        }
-        // 0x398-0x404: min z's band.
-        uint bn = 1u;
-        if (minz <= H2)
-        {
-            bn = 2u;
-            if (minz <= H3)
-            {
-                bn = 4u;
-                if (minz <= H0) bn = (minz > H1) ? 8u : 16u;
-            }
-        }
-        cls = c;
-        if (c == 2u || bm != bn)                                // 0x408-0x41c
+        // Mode c7 == 1 (0x308-0xa28, 0xd40-0xdd0).
+        uint bm = height_band(maxz, H0, H1, H2, H3);
+        uint bn = height_band(minz, H0, H1, H2, H3);
+        cls = bm & 3u;
+        if (cls == 2u || bm != bn)                              // 0x408-0x41c
         {
             float dz = maxz - minz;                     // 0x30c
             uint count = records.Load(rs);                      // 0x420
@@ -303,15 +285,15 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 for (uint rec = 0u;;)
                 {
                     uint base = (rec + 1u) * RECORD_BYTES;
-                    uint mask = xy_corners(records, rs, base, float2(minx, maxx), float2(miny, maxy));
+                    uint mask = xy_corners(records, window, base, float2(minx, maxx), float2(miny, maxy));
                     // D and E can only reject more corners. Avoid both planes on an xy miss.
                     [branch] if (mask != 0u)
                     {
-                        uint w0 = records.Load(shifted(base, rs));
-                        uint w1 = records.Load(shifted(base + 4u, rs));
-                        uint w2 = records.Load(shifted(base + 8u, rs));
-                        float4 d = float4(hi16(w0), hi16(w1), hi16(w2), asfloat(records.Load(shifted(base + 12u, rs))));
-                        float4 e = float4(lo16(w0), lo16(w1), lo16(w2), asfloat(records.Load(shifted(base + 16u, rs))));
+                        uint w0 = records.Load(shifted(base, window));
+                        uint w1 = records.Load(shifted(base + 4u, window));
+                        uint w2 = records.Load(shifted(base + 8u, window));
+                        float4 d = float4(hi16(w0), hi16(w1), hi16(w2), asfloat(records.Load(shifted(base + 12u, window))));
+                        float4 e = float4(lo16(w0), lo16(w1), lo16(w2), asfloat(records.Load(shifted(base + 16u, window))));
                         uint volumeMask = 0u;
                         [unroll] for (uint k = 0u; k < 4u; ++k)
                         {

@@ -50,13 +50,13 @@ fn add(i: usize, n: u64) {
 type Fill = (usize, usize, usize);
 
 // Adapted from SnakeD's larpcity/larp #5409 (07309a08, GPL-3.0-or-later).
-// Constant buffers can leave padding up to the next 256-byte boundary.
-// Only bridge such padding within one 4 KiB page. Prove the entire span
-// readable, but never copy padding or reorder overlapping destinations.
+// Unrelated views and alignment padding can separate fills on the same
+// page. Bridge gaps only when both bordering bytes share a 4 KiB page:
+// the proof covers no extra pages. Never copy the gap or reorder writes.
 #[cfg(any(not(feature = "diagnostics"), test))]
 #[inline]
 fn separated(end: usize, next: usize) -> bool {
-    next > end && (next & 255 != 0 || next - end >= 256 || next & 4095 == 0)
+    next > end && (end - 1) >> 12 != next >> 12
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
@@ -67,6 +67,10 @@ fn copy_fills<G>(
     mut mapped: impl FnMut(Fill),
 ) {
     while let Some(&(_, mut start, len)) = fills.first() {
+        if fills.len() == 1 {
+            mapped(fills[0]);
+            return;
+        }
         let mut n = 1;
         let mut copied = 0;
         if len != 0 && let Some(mut end) = start.checked_add(len) {
@@ -80,8 +84,24 @@ fn copy_fills<G>(
                 n += 1;
             }
             if n > 1 && let Some(_held) = readable(start, end - start) {
-                while copied < n && direct(fills[copied]) {
-                    copied += 1;
+                while copied < n {
+                    let (dst, src, mut bytes) = fills[copied];
+                    let mut next = copied + 1;
+                    // Only combine exact forward adjacency on both sides.
+                    // A failed read can have written a partial prefix, so
+                    // commit progress only after the entire copy succeeds.
+                    while next < n {
+                        let (to, from, len) = fills[next];
+                        if src + bytes != from || dst.checked_add(bytes) != Some(to) {
+                            break;
+                        }
+                        bytes += len;
+                        next += 1;
+                    }
+                    if !direct((dst, src, bytes)) {
+                        break;
+                    }
+                    copied = next;
                 }
             }
         }
@@ -316,6 +336,14 @@ mod tests {
     }
 
     #[test]
+    fn lone_fill_uses_one_mapped_read_without_a_range_proof() {
+        let fill = (32, 128, 16);
+        let mut copied = Vec::new();
+        copy_fills::<()>(&[fill], |_, _| unreachable!(), |_| unreachable!(), |f| copied.push(f));
+        assert_eq!(copied, [fill]);
+    }
+
+    #[test]
     fn aligned_padding_shares_a_check_but_never_crosses_a_page_gap() {
         let fills = [(0, 512, 48), (1, 256, 80), (2, 768, 32), (3, 3840, 80), (4, 4096, 32)];
         for allow in [true, false] {
@@ -329,11 +357,33 @@ mod tests {
                 copied.push(fill);
                 true
             }, |fill| mapped.push(fill));
-            assert_eq!(checks, [(256, 544)]);
-            let n = if allow { 3 } else { 0 };
+            // Include the distant fourth view on this page, but the
+            // padding before 4096 must still terminate the run.
+            assert_eq!(checks, [(256, 3664)]);
+            let n = if allow { 4 } else { 0 };
             assert_eq!(copied, fills[..n]);
             assert_eq!(mapped, fills[n..]);
         }
+    }
+
+    #[test]
+    fn sparse_page_shares_one_proof_without_copying_holes() {
+        let fills = [(1, 4031, 17), (2, 1, 4), (3, 1883, 20), (4, 4097, 4)];
+        let mut checks = Vec::new();
+        let mut copied = Vec::new();
+        let mut mapped = Vec::new();
+        copy_fills(&fills, |at, n| {
+            checks.push((at, n));
+            Some(())
+        }, |fill| {
+            copied.push(fill);
+            true
+        }, |fill| mapped.push(fill));
+        assert_eq!(checks, [(1, 4047)]);
+        assert_eq!(copied, fills[..3]);
+        assert_eq!(mapped, fills[3..]);
+        assert!(super::separated(4096, 4097));
+        assert!(!super::separated(4096, 4096));
     }
 
     #[test]
@@ -347,8 +397,8 @@ mod tests {
 
         // Touching sources in reverse order, an overlap, a gap and a single
         // fill. Overlapping destinations make out-of-order retries observable.
-        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 20, 3), (10, 22, 4), (13, 37, 1)];
-        let src: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 4100, 3), (10, 4102, 4), (13, 8193, 1)];
+        let src: [u8; 8194] = std::array::from_fn(|i| i as u8);
         let mut expected = [0; 16];
         for (dst, at, n) in fills {
             expected[dst..dst + n].copy_from_slice(&src[at..at + n]);
@@ -381,7 +431,7 @@ mod tests {
                         out.borrow_mut()[dst..dst + n].copy_from_slice(&src[at..at + n]);
                     },
                 );
-                assert_eq!(checks, [(4, 12), (20, 6)]);
+                assert_eq!(checks, [(4, 12), (4100, 6)]);
                 assert_eq!(out.into_inner(), expected);
                 assert!(!held.get());
                 if !allow {
@@ -390,6 +440,41 @@ mod tests {
                     assert_eq!(fallback, [13]);
                 } else {
                     assert_eq!(fallback.first().copied(), fault);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_runs_merge_only_after_proof_and_retry_from_the_first_failed_fill() {
+        let fills = [(100, 10, 4), (104, 14, 4), (108, 18, 2), (112, 20, 2), (114, 24, 2)];
+        for allow in [false, true] {
+            for fail in [false, true] {
+                let mut direct = Vec::new();
+                let mut mapped = Vec::new();
+                copy_fills(
+                    &fills,
+                    |start, bytes| {
+                        assert_eq!((start, bytes), (10, 16));
+                        allow.then_some(())
+                    },
+                    |fill| {
+                        direct.push(fill);
+                        !fail
+                    },
+                    |fill| mapped.push(fill),
+                );
+                if !allow {
+                    assert!(direct.is_empty());
+                } else if fail {
+                    assert_eq!(direct, [(100, 10, 10)]);
+                } else {
+                    assert_eq!(direct, [(100, 10, 10), fills[3], fills[4]]);
+                }
+                if fail || !allow {
+                    assert_eq!(mapped, fills);
+                } else {
+                    assert!(mapped.is_empty());
                 }
             }
         }

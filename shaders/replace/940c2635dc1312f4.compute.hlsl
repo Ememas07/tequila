@@ -23,7 +23,7 @@
 //   tangent basis, tile coordinates, and atlas metadata.
 // - Coalesces tab1/tab0 descriptor table loads and buffer loads (camBuf, giBuf, envBuf, cbMain, probeBuf).
 //
-// Rebuild the view ray from uniform rows after SH. Defer translation, environment and specular AO until use.
+// Reuse the surface ray after SH. Defer translation, environment and specular AO until use.
 // The layer loop loads one record per iteration. Fallback neighbors are computed on demand.
 // Decode SH in coefficient order, with the last two loads close to their first use.
 //
@@ -116,8 +116,9 @@ uint tsrv_bias(uint idx, uint packed)
 
 uint raw_off(uint base_off, uint off)
 {
-    // A wrapped sum is smaller than either addend.
-    return min(max(off, base_off + off), RAW_MAX_OFFSET);
+    // Bias is 0..12. Clamp the wrapped record offset before adding it,
+    // so even an overflowing biased address lands on RAW_MAX_OFFSET.
+    return min(off, RAW_MAX_OFFSET - base_off) + base_off;
 }
 
 float3 decode_oct24(float3 rgb)
@@ -187,9 +188,9 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
 {
     uint elemOff = asuint(probeIdx) * 56u;
     uint4 u0 = shBuf.Load4(raw_off(shBase, elemOff));
+    uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
 
     float3 acc = float3(f16tof32(u0.x), f16tof32(u0.x >> 16u), f16tof32(u0.y)) * b.b0;
-    uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
     acc.x = mad(f16tof32(u0.y >> 16u), b.b1, acc.x);
     acc.y = mad(f16tof32(u0.w >> 16u), b.b1, acc.y);
     acc.z = mad(f16tof32(u1.y >> 16u), b.b1, acc.z);
@@ -251,7 +252,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint groupId = gid.x + ud[1].z;
 
     // 1. Load main CBV, full-res viewport dimensions, and resolve tile list 1 pixel coordinate.
-    const uint camBias = srv_bias(0u, ud[1].w);
+    const uint viewBias = ud[1].w;
+    const uint camBias = srv_bias(0u, viewBias);
     const float4 cam68 = asfloat(camBuf.Load4(camBias + 68u));
 
     uint4 cbMain496 = cbMain_d[31];
@@ -316,6 +318,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float2 fullPixF = cam.cam68.xy * uv;
     uint2  fullPix  = uint2(fullPixF);
+    float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
+    uint gbufMatY = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
     float2 fullNdc  = float2(
         mad(cam.cam68.z + cam.cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam.cam68.w + cam.cam68.w), (float)fullPix.y + 0.5f, 1.0f));
@@ -339,14 +343,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float invLinearZ = 1.0f / linearZ;
     float3 posRel    = rayDir * linearZ;
 
-    float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
     float3 N = decode_oct24(normRough.xyz);
     float negPlaneD = -dot(posRel, N);
 
     // 4. Resolve material while fullPix is live. The 13-bit word crossing the walk holds
     // hasTrans, isSub3, material 19, profile +1504 (else +1508), foliage, packed output,
     // then the original seven roughness bits. Keep thickness in full precision.
-    uint  gbufMatY  = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
     uint  roughBits = (uint)(255.0f * normRough.w) & 127u;
     uint  transBits = ((gbufMatY & 8u) << 1u) | select(packDiffuse, 32u, 0u) | (roughBits << 6u);
     float sssThick  = 0.0f;
@@ -398,13 +400,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         // 128x128x8 blue noise volume.
         uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
         uint noiseWord = asuint(noiseBuf[noiseIdx].x);
+        // Load GI grid dimensions.
+        const uint giBias = srv_bias(1u, viewBias);
+        const uint probeBase = tsrv_bias(0u, viewBias);
+        uint3 gridRaw = giBuf.Load3(giBias + 1796u); // gridW, gridH, cellSize
+
         float2 bnXY = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
         uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
 
-        // Load GI grid dimensions.
-        const uint giBias = srv_bias(1u, ud[1].w);
-        const uint probeBase = tsrv_bias(0u, ud[1].w);
-        uint3  gridMeta = WaveReadLaneFirst(giBuf.Load3(giBias + 1796u)); // gridW, gridH, cellSize
+        uint3 gridMeta = WaveReadLaneFirst(gridRaw);
         const uint  gridW = gridMeta.x;
         const uint  gridH = gridMeta.y;
         const float cellSizeF = (float)gridMeta.z;
@@ -443,7 +447,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         for (;; ++state)
         {
             uint pass = state & 7u;
-            if (pass >= 4u && (risWeightSum != 0.0f || pass == 6u))
+            // Recheck after each fallback so a hit on pass 4 skips pass 5.
+            if (pass >= select(risWeightSum != 0.0f, 4u, 6u))
             {
                 break;
             }
@@ -541,15 +546,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint probeMetaIdx  = min(asuint(selectedProbe), BUF_MAX_INDEX);
     const uint ageByte       = asuint(probeAgeBuf[probeMetaIdx].y);
 
-    const bool hasTrans = (transBits & 1u) != 0u;
-    const bool isFoliage = (transBits & 16u) != 0u;
-
     // 6. 5-tap bent-normal cross filter and cone-clamped L2 SH basis.
-    float3 bnR = mad(bentNormTex.Load(int3(pix, 0), int2( 1,  0)).xyz, 2.0f, -1.0f);
-    float3 bnL = mad(bentNormTex.Load(int3(pix, 0), int2(-1,  0)).xyz, 2.0f, -1.0f);
-    float3 bnD = mad(bentNormTex.Load(int3(pix, 0), int2( 0,  1)).xyz, 2.0f, -1.0f);
-    float3 bnU = mad(bentNormTex.Load(int3(pix, 0), int2( 0, -1)).xyz, 2.0f, -1.0f);
-    float3 bnC = mad(bentNormTex.Load(int3(pix, 0)).xyz, 2.0f, -1.0f);
+    float3 bnR = bentNormTex.Load(int3(pix, 0), int2( 1,  0)).xyz;
+    float3 bnL = bentNormTex.Load(int3(pix, 0), int2(-1,  0)).xyz;
+    float3 bnD = bentNormTex.Load(int3(pix, 0), int2( 0,  1)).xyz;
+    float3 bnU = bentNormTex.Load(int3(pix, 0), int2( 0, -1)).xyz;
+    float3 bnC = bentNormTex.Load(int3(pix, 0)).xyz;
+    bnR = mad(bnR, 2.0f, -1.0f);
+    bnL = mad(bnL, 2.0f, -1.0f);
+    bnD = mad(bnD, 2.0f, -1.0f);
+    bnU = mad(bnU, 2.0f, -1.0f);
+    bnC = mad(bnC, 2.0f, -1.0f);
 
     float wR = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
     float wL = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
@@ -562,7 +569,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 bentVec = safe_normalize(bnAvg, 0.0f) * bnLenAvg;
     float  bentLen = length(bentVec);
 
-    const uint viewBias = ud[1].w;
+    const bool hasTrans = (transBits & 1u) != 0u;
+    const bool isFoliage = (transBits & 16u) != 0u;
+
     float3 shDir   = N;
     float  aoFinal = bentLen;
     float  coneCos = -1.0f;
@@ -731,18 +740,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint envBias = srv_bias(2u, viewBias);
     const uint tailGiBias = srv_bias(1u, viewBias);
     const uint tailProbeBase = tsrv_bias(0u, viewBias);
-    // Rebuild the ray after SH instead of keeping rayDir and posRel alive.
-    // A 16-bit tile origin plus at most 15 fits exactly even doubled. Form
-    // (2*p)*0.5 + 0.5 before multiplying by the viewport reciprocal, so the
-    // pixel center is exact and the scale multiply retains its original order.
-    const CamBasis tail = load_cam(camBias, cam68);
-    float2 tailUV = saturate(mad(float2(pix * 2u), 0.5f, 0.5f) * asfloat(cbMain_d[1].zw));
-    uint2 tailPix = uint2(tail.cam68.xy * tailUV);
-    float2 tailNdc = float2(
-        mad(tail.cam68.z + tail.cam68.z, (float)tailPix.x + 0.5f, -1.0f),
-        mad(-(tail.cam68.w + tail.cam68.w), (float)tailPix.y + 0.5f, 1.0f));
-    float3 tailRay = reconstruct_ray(tailNdc, tail.cam8.zw, tail.cam24, tail.cam40);
-    float3 tailPos = tailRay * linearZ;
+
+    // The surface ray already uses the same full-resolution pixel center and camera rows.
+    // Rematerialize the product here so posRel dies at the surface plane.
+    float3 tailPos = mad(rayDir, linearZ, -0.0f);
     float3 worldPos = tailPos - asfloat(cbCam_d[12].xyz);
 
     // Heightfield tint (sampled here rather than carried; its waits overlap the sky step).
@@ -843,7 +844,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if ((giFlags & 12u) != 0u)
     {
-        float3 viewDir      = normalize(tailRay);
+        float3 viewDir      = normalize(rayDir);
         float2 invAtlasSize = asfloat(giBuf.Load2(tailGiBias + 1812u));
         float  mipScale     = asfloat(cbMain_d[16].y); // +256 .y
         float3 pN           = decode_norm8x3(selProbeRaw.z);
@@ -907,14 +908,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = mip0 + 1.0f;
             float mipFrac = frac(mipF);
 
-            // Clamped coordinates are in [0.5, 7.5]. Moving the exact power-of-two
-            // scale to the reciprocal preserves the product at both mip levels.
-            float res0 = (float)(8u >> (uint)mip0);
-            float2 uv0 = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), 8.0f / res0, tileXY) * invAtlasSize;
-            float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
+            // Scale both clamps into the 8-texel tile. Powers of two
+            // are exact throughout the unclamped interval. Outside it,
+            // even a flushed tiny product lands on the same endpoint.
+            float2 tileUV = octUV * 8.0f;
+            float inset0 = asfloat(0x3f000000u + ((uint)mip0 << 23u));
+            float2 uv0 = (clamp(tileUV, inset0, 8.0f - inset0) + tileXY) * invAtlasSize;
 
-            float res1 = res0 * 0.5f;
-            float2 uv1 = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), 8.0f / res1, tileXY) * invAtlasSize;
+            float inset1 = inset0 * 2.0f;
+            float2 uv1 = (clamp(tileUV, inset1, 8.0f - inset1) + tileXY) * invAtlasSize;
+            float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
@@ -948,11 +951,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // 12. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
     if (isEvenPix)
     {
-        float2 invSize = tail.cam68.zw;
-        float3 camZ = tail.cam40;
-        float2 pNdc = float2(
-            mad(invSize.x + invSize.x, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
-            mad(-(invSize.y + invSize.y), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
+        float3 camZ = cam.cam40;
+        float2 invSize = cam68.zw;
+        // Twice the 13-bit pixel center is an exact odd integer. Move the
+        // factor of two here so doubled reciprocals need not span both loops.
+        uint2 center2 = uint2((selProbeRaw.x << 1u) & 16382u, (selProbeRaw.x >> 12u) & 16382u) | 1u;
+        float2 pNdc = mad(float2(invSize.x, -invSize.y), float2(center2), float2(-1.0f, 1.0f));
         float pRayZ = mad(camZ.x, pNdc.x, mad(camZ.y, pNdc.y, camZ.z));
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), tailPos.z);
 

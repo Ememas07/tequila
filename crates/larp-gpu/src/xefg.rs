@@ -568,8 +568,6 @@ struct Running {
     interpolated: u32,
     /// The most it offers on this card.
     supported: u32,
-    /// Presents in a row that showed one picture while generation was on ([`next_shown`]).
-    singles: u32,
     /// The frame id last begun: given to `xellSleep`, then marked `XELL_SIMULATION_START` ([`begin`]).
     begun: Option<u32>,
     /// The title's frame time, told to Intel's swap chain with each frame ([`FrameConstants::frame_render_time`]).
@@ -580,7 +578,7 @@ struct Running {
 impl Running {
     fn new(fg: Handle, xell: Handle, flags: u32, interpolated: u32, supported: u32) -> Running {
         Running {
-            fg, xell, id: 0, flags, enabled: false, tagged: false, interpolated, supported, singles: 0, begun: None,
+            fg, xell, id: 0, flags, enabled: false, tagged: false, interpolated, supported, begun: None,
             frame_time: crate::pacing::FrameTime::default(), meter: Meter::new(),
         }
     }
@@ -1031,7 +1029,7 @@ fn presenting(api: &Api, r: &Running) {
 }
 
 /// Right after the present: it ends, what it showed is read, and the next frame begins ([`begin`]).
-fn presented(api: &Api, r: &mut Running) -> PresentStatus {
+fn presented(api: &Api, r: &mut Running) -> (i32, PresentStatus) {
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
     let code = unsafe {
@@ -1046,7 +1044,7 @@ fn presented(api: &Api, r: &mut Running) -> PresentStatus {
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread.
     begin(api, r);
-    status
+    (code, status)
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -1056,29 +1054,22 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
-            r.singles = 0;
             SHOWN_EACH.store(0, Relaxed);
         }
     }
 }
 
-/// Presents in a row with one picture, generation on, before the overlay stops saying it generates.
-const SINGLES_TO_IDLE: u32 = 30;
-
-/// The pictures to each of the title's to report after a present that showed `presented` with generation
-/// `enabled`, from `before`: a one-off single picture (a history reset) keeps the rate, a lasting run of them
-/// clears it, so the overlay never says "2x" while each frame is shown once.
-fn next_shown(before: u32, singles: &mut u32, enabled: bool, presented: u32) -> u32 {
-    if !enabled {
-        *singles = 0;
-        return 0;
-    }
-    if presented > 1 {
-        *singles = 0;
-        return presented;
-    }
-    *singles = singles.saturating_add(1);
-    if *singles >= SINGLES_TO_IDLE { 0 } else { before }
+// F9 and the advisor need the latest multiplier, not the last successful
+// one. A plain present can leave the proxy enabled for the following frame.
+// Return true only for the first generated present, for the one-time log.
+fn record_present(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, code: i32, status: &PresentStatus) -> bool {
+    let each = if enabled && code == SUCCESS && status.frame_gen_result >= 0 && status.frames_presented > 1 {
+        status.frames_presented
+    } else {
+        0
+    };
+    shown.store(each, Relaxed);
+    each > 1 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
 }
 
 /// Right before the present call: the frame's id handed to the swap chain.
@@ -1095,7 +1086,7 @@ pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let status = presented(api, r);
+    let (code, status) = presented(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -1107,14 +1098,9 @@ pub(crate) fn after_present() {
         pause(Pause::Generating);
         return;
     }
-    if r.enabled
-        && status.frames_presented > 1
-        && GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0
-    {
+    if record_present(&SHOWN_EACH, &GENERATED, r.enabled, code, &status) {
         tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
     }
-    let shown = next_shown(SHOWN_EACH.load(Relaxed), &mut r.singles, r.enabled, status.frames_presented);
-    SHOWN_EACH.store(shown, Relaxed);
 }
 
 #[cfg(test)]
@@ -1199,7 +1185,7 @@ mod tests {
         presenting(&api, &r);
         assert_eq!(calls(), [Marker(0, XELL_RENDERSUBMIT_END), PresentId(0), Marker(0, XELL_PRESENT_START)]);
         // After the present the next frame begins at once, its simulation timed from here (not from its tagging).
-        assert_eq!(presented(&api, &mut r).frames_presented, 2);
+        assert_eq!(presented(&api, &mut r).1.frames_presented, 2);
         assert_eq!(calls(), [Marker(0, XELL_PRESENT_END), Status, Sleep(1), Marker(1, XELL_SIMULATION_START)]);
         // Its tagging neither waits nor starts it again.
         submitting(&api, &mut r);
@@ -1365,23 +1351,29 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_never_says_generating_while_each_frame_is_shown_once() {
-        let mut singles = 0;
-        assert_eq!(next_shown(0, &mut singles, true, 2), 2);
-        // A one-off single picture (a history reset) keeps the rate ...
-        assert_eq!(next_shown(2, &mut singles, true, 1), 2);
-        assert_eq!(next_shown(2, &mut singles, true, 2), 2);
-        assert_eq!(singles, 0);
-        // ... a lasting run of them clears it.
-        let mut shown = 2;
-        for _ in 0..SINGLES_TO_IDLE {
-            shown = next_shown(shown, &mut singles, true, 1);
+    fn last_multiplier_clears_on_plain_disabled_and_failed_presents_then_recovers() {
+        for (enabled, code, result, frames) in [
+            (true, SUCCESS, 0, 1),
+            (true, SUCCESS, 0, 0),
+            (true, -1, 0, 2),
+            (true, SUCCESS, -1, 2),
+            (false, SUCCESS, 0, 2),
+        ] {
+            let shown = AtomicU32::new(0);
+            let generated = AtomicU64::new(0);
+            let first = PresentStatus { frames_presented: 2, ..Default::default() };
+            assert!(record_present(&shown, &generated, true, SUCCESS, &first));
+            assert_eq!(shown.load(Relaxed), 2);
+            assert_eq!(generated.load(Relaxed), 1);
+            let next = PresentStatus { frames_presented: frames, frame_gen_result: result, ..Default::default() };
+            assert!(!record_present(&shown, &generated, enabled, code, &next));
+            assert_eq!(shown.load(Relaxed), 0);
+            assert_eq!(generated.load(Relaxed), 1);
+            let resumed = PresentStatus { frames_presented: 4, ..Default::default() };
+            assert!(!record_present(&shown, &generated, true, SUCCESS, &resumed));
+            assert_eq!(shown.load(Relaxed), 4);
+            assert_eq!(generated.load(Relaxed), 4);
         }
-        assert_eq!(shown, 0);
-        assert_eq!(next_shown(0, &mut singles, true, 3), 3);
-        // Generation off: nothing generated, whatever the present said.
-        assert_eq!(next_shown(3, &mut singles, false, 2), 0);
-        assert_eq!(singles, 0);
     }
 
     fn running(shown: u32, pause: Pause) -> Facts {

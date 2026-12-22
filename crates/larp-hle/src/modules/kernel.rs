@@ -26,18 +26,17 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    with_narrow(name, |path| find_module(path, false)).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
 /// A NUL-terminated string from the title.
-fn narrow(text: *const u8) -> String {
+fn with_narrow<T>(text: *const u8, use_text: impl FnOnce(&str) -> T) -> T {
     // SAFETY: the title passes a NUL-terminated string.
-    unsafe { CStr::from_ptr(text.cast()) }
-        .to_string_lossy()
-        .into_owned()
+    let text = unsafe { CStr::from_ptr(text.cast()) }.to_string_lossy();
+    use_text(&text)
 }
 
-/// See [`narrow`].
+/// See [`with_narrow`].
 fn wide(text: *const u16) -> String {
     // SAFETY: the title passes a NUL-terminated string.
     unsafe {
@@ -108,7 +107,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = with_narrow(name, |path| find_module(path, runs_code(flags)))
     {
         return handle;
     }
@@ -210,6 +209,23 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if !has_override_name(&symbol) || runtime::image_path(module as usize).is_some() {
         return None;
     }
+    // Only these process-lifetime host DLLs have stable handles. Cache the
+    // registry's actual bindings (including disabled hooks) so repeated
+    // dynamic wait lookups avoid querying and decoding a module path.
+    const WAIT_NAMES: [&str; 3] = ["Sleep", "WaitForSingleObject", "WaitForSingleObjectEx"];
+    if let Some(index) = WAIT_NAMES.iter().position(|&name| name == symbol) {
+        static SYNC: std::sync::LazyLock<[(usize, [Option<usize>; 3]); 2]> =
+            std::sync::LazyLock::new(|| {
+                [c"kernel32.dll", c"kernelbase.dll"].map(|dll| {
+                    let handle = host::get_module_handle_a(dll.as_ptr().cast());
+                    let bindings = WAIT_NAMES.map(|name| crate::registry::lookup(dll.to_str().unwrap(), name));
+                    (handle as usize, bindings)
+                })
+            });
+        if let Some((_, bindings)) = SYNC.iter().find(|(base, _)| *base == module as usize) {
+            return bindings[index].map(|address| address as *mut c_void);
+        }
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -241,15 +257,17 @@ fn title_log_lines(text: &str) -> impl Iterator<Item = &str> {
 fn log_title_output(text: &str) {
     // Keep one crash record, but give each line its own title prefix in the log.
     host::note_title_output(text.trim());
-    for line in title_log_lines(text) {
-        tracing::info!(target: "title", "{line}");
+    if tracing::enabled!(target: "title", tracing::Level::INFO) {
+        for line in title_log_lines(text) {
+            tracing::info!(target: "title", "{line}");
+        }
     }
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
-        log_title_output(&narrow(text));
+        with_narrow(text, log_title_output);
     }
 }
 
@@ -388,15 +406,17 @@ fn handle(m: &HleModule) -> *mut c_void {
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
+    let extended;
     let file = if file.contains('.') {
-        file.to_owned()
+        file
     } else {
-        format!("{file}.dll")
+        extended = format!("{file}.dll");
+        extended.as_str()
     };
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
-        match runtime::load_title_dll(&file) {
+        match runtime::load_title_dll(file) {
             Ok(Some(base)) => return Some(base as *mut c_void),
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
@@ -407,12 +427,12 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
             }
         }
     }
-    if let Some(base) = runtime::image_named(&file) {
+    if let Some(base) = runtime::image_named(file) {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
-    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+    let host_dll = HostPolicy::default().allows(file);
+    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(file)) {
         if load {
             tracing::debug!(dll = file, "pseudo module: loaded");
         }
@@ -423,7 +443,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
-    refuse(&file);
+    refuse(file);
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }
@@ -755,6 +775,18 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::{parse_game_language, title_log_lines, write_locale_wide};
+
+    #[test]
+    fn kernelbase_wait_lookups_follow_the_same_registry_as_imports() {
+        let base = super::host::get_module_handle_a(c"kernelbase.dll".as_ptr().cast());
+        assert!(!base.is_null());
+        for name in [c"Sleep", c"WaitForSingleObject", c"WaitForSingleObjectEx"] {
+            let ptr = name.as_ptr().cast();
+            let expected = crate::registry::lookup("kernelbase.dll", name.to_str().unwrap())
+                .unwrap_or_else(|| super::host::get_proc_address(base, ptr) as usize);
+            assert_eq!(super::GetProcAddress(base, ptr) as usize, expected);
+        }
+    }
 
     #[test]
     fn dynamic_sync_lookups_match_import_overrides_or_native_addresses() {

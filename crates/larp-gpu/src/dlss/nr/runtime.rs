@@ -31,7 +31,22 @@ const MIN_DRIVER: u32 = 61088;
 
 #[path = "../../vendor.rs"]
 mod vendor;
-use vendor::{Card, card};
+use vendor::Card;
+
+/// Capacity-qualified PRO 5000 adapters retain the regular workstation
+/// branding and suffix checks, including the vendor and Wine gates.
+fn card(vendor: u32, wine: bool, name: &str) -> Option<Card> {
+    vendor::card(vendor, wine, name).or_else(|| {
+        let name = name.trim_end_matches('\0').to_ascii_uppercase();
+        let mut parts: Vec<_> = name.split_ascii_whitespace().collect();
+        let start = usize::from(parts.first() == Some(&"NVIDIA"));
+        if !matches!(&parts[start..], ["RTX", "PRO", "5000", "48GB" | "72GB", "BLACKWELL", ..]) {
+            return None;
+        }
+        parts.remove(start + 3);
+        vendor::card(vendor, wine, &parts.join(" "))
+    })
+}
 
 fn drive_letter(path: &Path) -> Option<u8> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -875,6 +890,9 @@ mod tests {
             "RTX PRO 60000 Blackwell",
             "RTX PRO 7000 Blackwell",
             "RTX 5000 Blackwell",
+            "RTX PRO 5000 72 GB Blackwell",
+            "RTX PRO 5000 96GB Blackwell",
+            "RTX PRO 4000 72GB Blackwell",
             "",
         ] {
             assert_eq!(card(0x10de, false, name), None, "{name}");
@@ -913,6 +931,8 @@ mod tests {
             "RTX PRO 4000 Blackwell SFF Edition",
             "RTX PRO 4500 Blackwell",
             " nvidia RTX pro  5000 Blackwell Generation Laptop GPU ",
+            "NVIDIA RTX PRO 5000 48GB Blackwell",
+            "NVIDIA RTX PRO 5000 72GB Blackwell",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
             "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ];

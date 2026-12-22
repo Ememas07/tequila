@@ -47,36 +47,177 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
-/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
-/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
-/// commit page memory on demand, part of the lower commit charge of
-/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
-/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
-/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
-/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
-/// Recheck both when bumping `libmimalloc-sys` (v2 has no
-/// `page_commit_on_demand`; its option list ends at 38).
+/// mimalloc tuning:
+/// - `mi_option_purge_delay` (`15`): RAM-tiered — keep v3's 1000 ms on hosts
+///   with >16 GiB RAM (avoiding re-fault/commit churn) and lower to 10 ms on
+///   <=16 GiB hosts when `MIMALLOC_PURGE_DELAY` / `MIMALLOC_RESET_DELAY` are
+///   unset.
+/// - `mi_option_page_commit_on_demand` (`40`): commit page memory on demand
+///   (retained from DarlingLucia / MiniXS tuning).
+///
+/// Enum ids checked against `libmimalloc-sys` 0.1.49 mimalloc v3
+/// `c_src/mimalloc/v3/include/mimalloc.h`; recheck both when bumping it.
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_DEFAULT_PURGE_DELAY_MS: std::ffi::c_long = 1000;
+const LOW_RAM_PURGE_DELAY_MS: std::ffi::c_long = 10;
+const LOW_RAM_MOST_GIB: u64 = 16;
 #[cfg(windows)]
-const MI_OPTION_PURGE_DELAY: i32 = 15;
-#[cfg(windows)]
-const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
 
-#[cfg(windows)]
 unsafe extern "C" {
-    // Exported by the mimalloc library the `mimalloc` crate links (without
-    // its `extended` feature the binding is not re-exported).
-    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    #[cfg(windows)]
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+fn explicit_purge_delay() -> Option<String> {
+    ["MIMALLOC_PURGE_DELAY", "MIMALLOC_RESET_DELAY"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+}
+
+fn wants_low_ram_purge_delay(explicit: Option<&str>, ram_gib: Option<u64>) -> bool {
+    explicit.is_none() && ram_gib.is_some_and(|gib| (1..=LOW_RAM_MOST_GIB).contains(&gib))
+}
+
 #[cfg(windows)]
-fn tune_allocator() {
-    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
+fn total_ram_gib() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is initialized with its exact struct size.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ull_total_phys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+enum PurgeDelay {
+    Lowered { ram_gib: u64 },
+    Kept,
+    Unexpected { found: std::ffi::c_long },
+}
+
+fn tune_mimalloc_purge_delay() -> PurgeDelay {
+    #[cfg(windows)]
+    // SAFETY: writes mimalloc's default option table for a valid v3 option id.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+    let ram_gib = total_ram_gib();
+    if !wants_low_ram_purge_delay(explicit_purge_delay().as_deref(), ram_gib) {
+        return PurgeDelay::Kept;
+    }
+    // SAFETY: reads mimalloc's option table for a valid v3 option id.
+    let found = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+    if found != MI_DEFAULT_PURGE_DELAY_MS {
+        return PurgeDelay::Unexpected { found };
+    }
+    // SAFETY: valid v3 option id; explicit env vars were already checked above.
+    unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, LOW_RAM_PURGE_DELAY_MS) };
+    PurgeDelay::Lowered { ram_gib: ram_gib.unwrap_or_default() }
+}
+
+fn report_mimalloc_purge_delay(tuned: &PurgeDelay) {
+    match *tuned {
+        PurgeDelay::Lowered { ram_gib } => {
+            tracing::info!(ram_gib, "mimalloc: purge_delay=10 ms (<=16 GiB host, MIMALLOC_PURGE_DELAY unset)")
+        }
+        PurgeDelay::Unexpected { found } => tracing::warn!(
+            found,
+            expected = MI_DEFAULT_PURGE_DELAY_MS,
+            "mimalloc: purge_delay option did not read its default; left unchanged"
+        ),
+        PurgeDelay::Kept => {}
+    }
+}
+
+type WorkingSetSample = (&'static str, u64);
+
+#[cfg(windows)]
+fn private_working_set() -> Option<WorkingSetSample> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        _page_faults: u32,
+        _sizes: [usize; 6],
+        pagefile: usize,
+        _peak_pagefile: usize,
+        _private_usage: usize,
+        private_working_set: usize,
+        _shared_commit: u64,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<Counters>() == 96);
+    const SHORT_FORM: u32 = 72;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: valid current-process pseudo-handle and matching `cb`.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    if filled && c.private_working_set != 0 {
+        return Some(("private_ws", c.private_working_set as u64));
+    }
+    c = Counters { cb: SHORT_FORM, ..Default::default() };
+    // SAFETY: valid current-process pseudo-handle and short-form `cb`.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, SHORT_FORM) } != 0;
+    filled.then_some(("pagefile", c.pagefile as u64))
+}
+
+#[cfg(not(windows))]
+fn private_working_set() -> Option<WorkingSetSample> {
+    None
+}
+
+fn comparable_samples(
+    before: Option<WorkingSetSample>,
+    after: Option<WorkingSetSample>,
+) -> Option<(&'static str, u64, u64)> {
+    let ((counter, before), (after_counter, after)) = (before?, after?);
+    (counter == after_counter).then_some((counter, before, after))
+}
+
+fn post_warmup_mimalloc_collect() {
+    let before = private_working_set();
+    // SAFETY: mimalloc's forced collection has no preconditions.
+    unsafe { mi_collect(true) };
+    match comparable_samples(before, private_working_set()) {
+        Some((counter, before, after)) => tracing::info!(
+            counter,
+            ws_before_mb = before >> 20,
+            ws_after_mb = after >> 20,
+            freed_mb = before.saturating_sub(after) >> 20,
+            "mimalloc: post-warmup mi_collect(true)"
+        ),
+        None => tracing::info!("mimalloc: post-warmup mi_collect(true); working-set samples not comparable"),
     }
 }
 
@@ -259,10 +400,14 @@ enum Console {
 include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
 
 fn main() -> Result<()> {
-    #[cfg(windows)]
-    tune_allocator();
+    let purge_delay = tune_mimalloc_purge_delay();
+    larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
+    larp_gpu::pipeline::set_post_warmup(|| {
+        let _ = larp_core::ram_hooks::run_post_warmup_once();
+    });
     larp_gpu::shader_replace::set_built_in_raw(RAW_SHADOW_PROGRAMS);
     larp_core::logging::init();
+    report_mimalloc_purge_delay(&purge_delay);
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {
@@ -433,5 +578,65 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod mimalloc_option_tests {
+    use super::*;
+
+    #[test]
+    fn purge_delay_option_index_reads_its_default_and_round_trips() {
+        let original = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+        if explicit_purge_delay().is_none() {
+            assert_eq!(original, MI_DEFAULT_PURGE_DELAY_MS);
+        }
+        unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, 37) };
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, 37);
+        unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, original) };
+        assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, original);
+        drop(vec![1u8; 4 << 20]);
+        unsafe { mi_collect(true) };
+    }
+
+    #[test]
+    fn only_hosts_up_to_16_gib_without_an_explicit_delay_lower_it() {
+        for (explicit, ram, lowered) in [
+            (None, Some(8), true),
+            (None, Some(15), true),
+            (None, Some(16), true),
+            (None, Some(17), false),
+            (None, Some(23), false),
+            (None, Some(31), false),
+            (None, Some(63), false),
+            (None, Some(0), false),
+            (None, None, false),
+            (Some("1000"), Some(15), false),
+            (Some("0"), Some(8), false),
+        ] {
+            assert_eq!(wants_low_ram_purge_delay(explicit, ram), lowered, "{explicit:?} {ram:?}");
+        }
+    }
+
+    #[test]
+    fn post_warmup_collect_runs_and_reads_working_set() {
+        let held: Vec<Vec<u8>> = (0..64).map(|i| vec![i as u8; 64 << 10]).collect();
+        drop(held);
+        post_warmup_mimalloc_collect();
+        if cfg!(windows) {
+            assert!(private_working_set().is_some_and(|(_, bytes)| bytes > 0));
+        }
+    }
+
+    #[test]
+    fn working_set_samples_compare_only_when_both_read_one_counter() {
+        assert_eq!(
+            comparable_samples(Some(("private_ws", 900)), Some(("private_ws", 400))),
+            Some(("private_ws", 900, 400))
+        );
+        assert_eq!(comparable_samples(Some(("private_ws", 900)), Some(("pagefile", 400))), None);
+        assert_eq!(comparable_samples(Some(("pagefile", 900)), Some(("private_ws", 400))), None);
+        assert_eq!(comparable_samples(None, Some(("private_ws", 400))), None);
+        assert_eq!(comparable_samples(Some(("private_ws", 900)), None), None);
     }
 }

@@ -28,7 +28,7 @@
 //! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_drawn`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -91,7 +91,7 @@ const INPUT_LAYOUT: u32 = 12;
 /// One creation, taken down while the title's description is read.
 pub(crate) struct Record {
     /// Per shader: its stage's number, then its container hash.
-    shaders: Vec<u8>,
+    shaders: smallvec::SmallVec<[u8; 32]>,
     count: u8,
     /// The subobjects of a stream, each as its type, its length and its
     /// data; `None` for a description that is no stream.
@@ -100,7 +100,7 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn new(stream: bool) -> Record {
-        Record { shaders: Vec::new(), count: 0, state: stream.then(Vec::new) }
+        Record { shaders: smallvec::SmallVec::new(), count: 0, state: stream.then(Vec::new) }
     }
 
     pub(crate) fn shader(&mut self, s: &Shader) {
@@ -113,27 +113,38 @@ impl Record {
         self.count += 1;
     }
 
+    /// The stream's subobjects as taken down: all the graphics state was
+    /// read from. `None` for a description that is no stream.
+    pub(super) fn state(&self) -> Option<&[u8]> {
+        self.state.as_deref()
+    }
+
     /// Takes down a subobject the graphics state read.
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
+        let start = state.len();
+        state.extend_from_slice(&kind.to_le_bytes());
+        // Write directly into the stream and fill in the variable payload
+        // length afterwards. Offsets stay valid across reallocations.
+        state.extend_from_slice(&0u32.to_le_bytes());
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
             unsafe {
                 let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                 if layout.pInputElementDescs.is_null() {
+                    state.truncate(start);
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
-                data.extend_from_slice(&layout.NumElements.to_le_bytes());
+                state.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
-                    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    data.extend_from_slice(name);
+                    state.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    state.extend_from_slice(name);
                     for field in [
                         e.SemanticIndex,
                         e.Format.0 as u32,
@@ -142,17 +153,16 @@ impl Record {
                         e.InputSlotClass.0 as u32,
                         e.InstanceDataStepRate,
                     ] {
-                        data.extend_from_slice(&field.to_le_bytes());
+                        state.extend_from_slice(&field.to_le_bytes());
                     }
                 }
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
+            state.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
         }
-        state.extend_from_slice(&kind.to_le_bytes());
-        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        state.extend_from_slice(&data);
+        let len = (state.len() - start - 8) as u32;
+        state[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
     }
 
     fn body(&self) -> Vec<u8> {
@@ -241,8 +251,36 @@ struct Noted {
     fresh_shaders: Vec<Arc<Shader>>,
 }
 
-// A first draw need not wait for a creation to serialize its stream or
-// grow the much larger shader and creation sets.
+// Only the checkpoint side deduplicates history. Each Pending sends at
+// most once (the winning first request), even across recording workers.
+type DrawHint = (Key, Option<Key>);
+
+struct History {
+    tx: std::sync::mpsc::Sender<DrawHint>,
+    inbox: Mutex<Inbox>,
+}
+
+struct Inbox {
+    rx: std::sync::mpsc::Receiver<DrawHint>,
+    hints: Hints,
+}
+
+impl History {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { tx, inbox: Mutex::new(Inbox { rx, hints: Hints::default() }) }
+    }
+
+    fn collect(&self) -> std::sync::MutexGuard<'_, Inbox> {
+        let mut guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let Inbox { rx, hints } = &mut *guard;
+        for (key, base) in rx.try_iter() {
+            hints.record(key, base);
+        }
+        guard
+    }
+}
+
 #[derive(Default)]
 struct Hints {
     quads: crate::host::FastSet<Key>,
@@ -252,7 +290,7 @@ struct Hints {
 }
 
 static NOTED: std::sync::LazyLock<Mutex<Noted>> = std::sync::LazyLock::new(Mutex::default);
-static HINTS: std::sync::LazyLock<Mutex<Hints>> = std::sync::LazyLock::new(Mutex::default);
+static HISTORY: std::sync::LazyLock<History> = std::sync::LazyLock::new(History::new);
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -274,29 +312,58 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
 }
 
-/// A draw asked for the quad mask variant of the pipeline with `key`.
-pub(crate) fn note_quad(key: &str) {
-    if super::blobs::dir().is_none() {
-        return;
-    }
-    let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.quads.insert(key) {
-        noted.fresh_quads.push(key);
+impl Hints {
+    fn record(&mut self, key: Key, quad_base: Option<Key>) {
+        if self.drawn.insert(key) {
+            self.fresh_drawn.push(key);
+        }
+        if let Some(base) = quad_base && self.quads.insert(base) {
+            self.fresh_quads.push(base);
+        }
     }
 }
 
-/// A draw actually bound the graphics pipeline with `key`, so future runs
-/// preload its host PSO into RAM during startup.
-pub(crate) fn note_drawn(key: &str) {
+/// Publish both preload hints for a variant in one message. The drawn
+/// file uses the variant key, the quad file its base pipeline's key.
+pub(super) fn note_drawn(key: &str, quad_base: Option<&str>) {
     if super::blobs::dir().is_none() {
         return;
     }
     let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.drawn.insert(key) {
-        noted.fresh_drawn.push(key);
-    }
+    let base = quad_base.map(Key::of);
+    // The static receiver lives for the process. No checkpoint lock on a bind.
+    let _ = HISTORY.tx.send((key, base));
+}
+
+#[test]
+fn draws_during_checkpoint_are_collected_once_at_the_next_snapshot() {
+    let history = History::new();
+    let (base, variant) = (Key([1; 16]), Key([2; 16]));
+    history.tx.send((base, None)).unwrap();
+    let mut snapshot = history.collect();
+    assert_eq!(std::mem::take(&mut snapshot.hints.fresh_drawn), [base]);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| history.tx.send((variant, Some(base))).unwrap());
+        }
+    });
+    assert!(snapshot.hints.fresh_quads.is_empty());
+    drop(snapshot);
+    let next = history.collect();
+    assert_eq!(next.hints.fresh_drawn, [variant]);
+    assert_eq!(next.hints.fresh_quads, [base]);
+}
+
+#[test]
+fn quad_hint_is_independent_of_prior_draw_history() {
+    let mut hints = Hints::default();
+    let (base, variant) = (Key([1; 16]), Key([2; 16]));
+    hints.record(base, None);
+    hints.record(variant, None);
+    hints.record(variant, Some(base));
+    hints.record(variant, Some(base));
+    assert_eq!(hints.fresh_drawn, [base, variant]);
+    assert_eq!(hints.fresh_quads, [base]);
 }
 
 /// Whether anything waits for a save.
@@ -307,7 +374,7 @@ pub(crate) fn waiting() -> bool {
             return true;
         }
     }
-    let h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = &HISTORY.collect().hints;
     !h.fresh_quads.is_empty() || !h.fresh_drawn.is_empty()
 }
 
@@ -484,11 +551,16 @@ fn read_key_lines_as<K: Eq + std::hash::Hash>(mut reader: impl BufRead, of: impl
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
+    let mut first = true;
     let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
+        let at_start = std::mem::take(&mut first);
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
@@ -499,7 +571,8 @@ fn read_key_lines_as<K: Eq + std::hash::Hash>(mut reader: impl BufRead, of: impl
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             keys.insert(of(std::str::from_utf8(line).expect("ASCII hex")));
         }
@@ -526,11 +599,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    // Take one consistent snapshot. Only the saver needs both locks,
-    // and only to move four buffers, before doing any file work.
+    // Collect draws before taking the creation snapshot. A later draw
+    // stays queued for the next checkpoint, even during file writes.
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+        let hints = &mut HISTORY.collect().hints;
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
@@ -562,7 +635,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
         }
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let hints = &mut HISTORY.inbox.lock().unwrap_or_else(|e| e.into_inner()).hints;
         hints.fresh_quads.extend(new_quads);
         hints.fresh_drawn.extend(new_drawn);
     };
@@ -1072,107 +1145,140 @@ fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
     (runs, lines)
 }
 
-/// Wave 5L: host pipelines no draw has used for minutes, let go under memory
-/// pressure.
+/// Wave 5L: host pipelines no draw has used for minutes, let go while the
+/// card's memory is short, and made again in the background.
 ///
-/// Each host pipeline a draw binds holds the driver's shader code in the
-/// card's memory, in no pool: over an hour or two of open-world play 17,000
-/// drawn pipelines became 50,000 and what no pool names grew by 1.5 to 3 GB,
-/// none of it given back though the cutscene, interior and wardrobe
-/// pipelines among them had not been drawn for ten minutes and more.
+/// The driver puts a pipeline's shader code in the card's memory at its
+/// first bind, in no pool, and keeps it there for as long as the pipeline
+/// lives: over an hour or two of open-world play what no pool names grew by
+/// 1.5 to 3 GB, none of it given back. One made and never bound has nothing
+/// on the card.
 ///
-/// [`Cold`] keeps each tracked pipeline's last draw. Its sweep
+/// [`Cold`] keeps each bound pipeline's last draw. Its sweep
 /// ([`Cold::sweep`]) does nothing unless memory is short (`crate::cardmem`
 /// `cold_pipelines_wanted`: streaming pressure 1 or more, a spill recovery,
 /// or what no pool names past 30% of the budget of a card of at most
 /// 12 GiB), at most once a second, and then lets go of at most
 /// [`SWEEP_MOST`] pipelines, oldest first, none drawn within [`after_us`].
-/// Pinned pipelines (compute, lasting, the culling chain, the drawn
-/// preloads) never enter it (`make` `cold_pinned`). `make` holds each made
-/// pipeline in a replaceable slot, empties it for a pipeline let go, keeps
-/// the host pipeline past every recording that may have bound it and hands
-/// it to `crate::host::retire`, which drops it once every submission that
-/// may name it has finished. The blobs on disk stay, so a pipeline let go
-/// and drawn again is made from its blob.
+/// Compute, lasting and the culling chain's never enter it (`make`
+/// `cold_pinned`), nor does one that was never bound: it holds nothing that
+/// could be won, and what an earlier run drew and this one has not yet is
+/// the next night's. (Up to 0.5 those went first, for nothing, and distant
+/// lamps came late at dusk.) `make` holds each made pipeline in a
+/// replaceable slot, empties it for a pipeline let go, keeps the host
+/// pipeline past every recording and submission that may name it, drops it,
+/// and has a worker make it again from its blob, unbound (`make::again`), so
+/// that its next draw finds it made.
 ///
-/// `LARP_COLD_PSO_EVICT` (default off, nothing is let go, as 0.4.3;
-/// `1`/`on`: cold pipelines may be let go) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw:
-/// default [`COLD_AFTER_S`], [`TIGHT_COLD_AFTER_S`] on a card of at most
-/// [`TIGHT_CARD`]; at least [`LEAST_AFTER_S`]).
+/// `LARP_COLD_PSO_EVICT` (default [`cold::UNSET`]; `1`/`on`: while memory is
+/// short; `0`/`off`: nothing is let go; `always`: whatever the card's memory,
+/// for a test) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw: default
+/// [`cold::COLD_AFTER_S`], [`cold::OVER_COLD_AFTER_S`] past the budget; at
+/// least [`cold::LEAST_AFTER_S`]).
 pub(crate) mod cold {
-    use std::collections::HashMap;
+    use crate::host::FastMap;
     use std::sync::OnceLock;
 
     use super::Key;
 
-    /// Seconds without a draw before a pipeline may be let go (180 before
-    /// 0.4.4): at dusk the title makes hundreds of night pipelines (street
-    /// lamps, emissives, night lighting) while the day's stay held; two
-    /// minutes undrawn under pressure is the day's, not a scene's that
-    /// comes back every minute or so.
-    pub(crate) const COLD_AFTER_S: u64 = 120;
-    /// [`COLD_AFTER_S`] on a card of at most [`TIGHT_CARD`].
-    pub(crate) const TIGHT_COLD_AFTER_S: u64 = 90;
+    /// Seconds without a draw before a pipeline may be let go. The title's
+    /// day lasts 48 minutes: short of memory, but within the budget, most of
+    /// a night's are kept through the day.
+    pub(crate) const COLD_AFTER_S: u64 = 1200;
+    /// [`COLD_AFTER_S`] while the card is past its budget, where the system
+    /// moves the title's own memory out instead. Far past a scene that comes
+    /// back every minute or two: each one drawn again costs a first bind.
+    pub(crate) const OVER_COLD_AFTER_S: u64 = 300;
     /// The least `LARP_COLD_PSO_AFTER_S` honoured: below it a pipeline a
     /// scene draws every few minutes would be made again each time.
     pub(crate) const LEAST_AFTER_S: u64 = 30;
-    /// A card's budget at most this is tight (as `crate::cardmem`'s own
-    /// line for cold pipelines).
-    pub(crate) const TIGHT_CARD: u64 = 12 << 30;
-    /// The most a sweep lets go: each one drawn again costs a make from its blob.
-    pub(crate) const SWEEP_MOST: usize = 256;
+    /// The most a sweep lets go. The next one waits until these are gone and
+    /// made again, half a minute and more.
+    pub(crate) const SWEEP_MOST: usize = 512;
     /// The least time between two sweeps that look, in microseconds.
     pub(crate) const SWEEP_EVERY_US: u64 = 1_000_000;
 
-    /// Whether `budget` (bytes; 0: unknown) is a tight card's.
-    pub(crate) fn tight(budget: u64) -> bool {
-        budget != 0 && budget <= TIGHT_CARD
+    /// When cold pipelines are let go (`LARP_COLD_PSO_EVICT`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum When {
+        Never,
+        /// While the card's memory is short.
+        Short,
+        /// At every sweep, all there are: what the driver gives back can be
+        /// read off a card with room.
+        Always,
     }
 
-    /// `LARP_COLD_PSO_EVICT` as `setting`: off unless set to anything but
-    /// `0`/`off`/`false`/`no` (off by default since 0.5 test5: night
-    /// pipelines let go were made again late, distant building lights popped in).
-    pub(crate) fn enabled_from(setting: Option<&str>) -> bool {
-        setting.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    /// With `LARP_COLD_PSO_EVICT` unset: nothing is let go, as since 0.5
+    /// test5 (then those let go came back late and distant lights popped in).
+    /// [`When::Short`] is meant for the default once the new way, which makes
+    /// them again ahead of their draws, was seen in long sessions.
+    pub(crate) const UNSET: When = When::Never;
+
+    /// `LARP_COLD_PSO_EVICT` as `setting`: [`UNSET`] without one,
+    /// [`When::Never`] for `0`/`off`/`false`/`no`, [`When::Always`] for
+    /// `always`, else [`When::Short`].
+    pub(crate) fn when_from(setting: Option<&str>) -> When {
+        match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") => UNSET,
+            Some("0" | "off" | "false" | "no") => When::Never,
+            Some("always") => When::Always,
+            _ => When::Short,
+        }
     }
 
-    /// Whether cold pipelines may be let go at all (`LARP_COLD_PSO_EVICT`).
-    pub(crate) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = enabled_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
-            if !on {
-                tracing::info!("pipelines: cold host pipelines are never let go (LARP_COLD_PSO_EVICT off)");
-            }
-            on
+    /// [`when_from`] with the run's `LARP_COLD_PSO_EVICT`.
+    pub(crate) fn when() -> When {
+        // The unit tests follow what is let go, whatever the default.
+        if cfg!(test) {
+            return When::Short;
+        }
+        static WHEN: OnceLock<When> = OnceLock::new();
+        *WHEN.get_or_init(|| {
+            let when = when_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
+            tracing::info!(
+                ?when,
+                after_s = after_us(false) / 1_000_000,
+                past_the_budget_after_s = after_us(true) / 1_000_000,
+                "pipelines: those not drawn for minutes are let go while the card's memory is short, and made again \
+                 in the background (LARP_COLD_PSO_EVICT, LARP_COLD_PSO_AFTER_S)"
+            );
+            when
         })
+    }
+
+    /// Whether cold pipelines may be let go at all.
+    pub(crate) fn enabled() -> bool {
+        when() != When::Never
     }
 
     /// The microseconds without a draw after which a pipeline may be let
     /// go, by `LARP_COLD_PSO_AFTER_S` as `setting` (whole seconds, at least
-    /// [`LEAST_AFTER_S`]) or the default for a `tight` card or not.
-    pub(crate) fn after_us_from(setting: Option<&str>, tight: bool) -> u64 {
-        let default = if tight { TIGHT_COLD_AFTER_S } else { COLD_AFTER_S };
+    /// [`LEAST_AFTER_S`]) or the default, with the card past its budget
+    /// (`over`) or not.
+    pub(crate) fn after_us_from(setting: Option<&str>, over: bool) -> u64 {
+        let default = if over { OVER_COLD_AFTER_S } else { COLD_AFTER_S };
         let seconds = setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |s| s.max(LEAST_AFTER_S));
         seconds.saturating_mul(1_000_000)
     }
 
     /// [`after_us_from`] with the run's `LARP_COLD_PSO_AFTER_S`.
-    pub(crate) fn after_us(tight: bool) -> u64 {
+    pub(crate) fn after_us(over: bool) -> u64 {
         static SETTING: OnceLock<Option<String>> = OnceLock::new();
-        after_us_from(SETTING.get_or_init(|| std::env::var("LARP_COLD_PSO_AFTER_S").ok()).as_deref(), tight)
+        after_us_from(SETTING.get_or_init(|| std::env::var("LARP_COLD_PSO_AFTER_S").ok()).as_deref(), over)
     }
 
     /// The tracked pipelines by key (module comment): the handle and its
     /// last draw.
     pub(crate) struct Cold<H> {
-        entries: HashMap<Key, (H, u64)>,
+        entries: FastMap<Key, (H, u64)>,
+        candidates: Vec<(u64, Key)>,
         swept_us: Option<u64>,
     }
 
     impl<H> Default for Cold<H> {
         fn default() -> Self {
-            Self { entries: HashMap::new(), swept_us: None }
+            Self { entries: FastMap::default(), candidates: Vec::new(), swept_us: None }
         }
     }
 
@@ -1197,25 +1303,35 @@ pub(crate) mod cold {
 
         /// One sweep at `now_us` (module comment): with `wanted` false (no
         /// memory pressure) nothing is looked at; else those not drawn for
-        /// more than `after_us` go, oldest first. Each pipeline let go goes
-        /// to `retire`, which must hold it until the card is done with it.
-        pub(crate) fn sweep(&mut self, now_us: u64, after_us: u64, wanted: bool, mut retire: impl FnMut(H)) -> usize {
+        /// more than `after_us` go, oldest first, `most` of them at most.
+        /// Each pipeline let go goes to `retire`, which must hold it until
+        /// the card is done with it.
+        pub(crate) fn sweep(
+            &mut self, now_us: u64, after_us: u64, most: usize, wanted: bool, mut retire: impl FnMut(H),
+        ) -> usize {
             if !wanted || self.swept_us.is_some_and(|at| now_us.saturating_sub(at) < SWEEP_EVERY_US) {
                 return 0;
             }
             self.swept_us = Some(now_us);
-            let mut cold: Vec<(u64, Key)> = self
-                .entries
-                .iter()
-                .filter(|(_, (_, last))| now_us.saturating_sub(*last) > after_us)
-                .map(|(&key, &(_, last))| (last, key))
-                .collect();
-            // The oldest first: only their last draws order them.
-            if cold.len() > SWEEP_MOST {
-                cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
-                cold.truncate(SWEEP_MOST);
+            // Keep at most two batches of scratch even if an entire scene
+            // goes cold together. Reuse it on subsequent pressure ticks.
+            let cold = &mut self.candidates;
+            cold.clear();
+            for (&key, &(_, last)) in &self.entries {
+                if now_us.saturating_sub(last) > after_us {
+                    cold.push((last, key));
+                    if cold.len() == 2 * SWEEP_MOST {
+                        cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
+                        cold.truncate(SWEEP_MOST);
+                    }
+                }
             }
-            for &(_, key) in &cold {
+            // The oldest first: only their last draws order them.
+            if cold.len() > most {
+                cold.select_nth_unstable_by_key(most, |&(last_us, _)| last_us);
+                cold.truncate(most);
+            }
+            for &(_, key) in cold.iter() {
                 if let Some((handle, _)) = self.entries.remove(&key) {
                     retire(handle);
                 }
@@ -1338,6 +1454,11 @@ impl Listed {
             stream.decoded.replace(Arc::downgrade(&state));
         }
         Some(state)
+    }
+
+    /// The bytes [`Listed::graphics`] reads the state from.
+    pub(super) fn stream(&self) -> Option<&[u8]> {
+        self.state.as_ref().map(|stream| &*stream.bytes)
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
@@ -1484,6 +1605,34 @@ mod stream_tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn recorded_subobjects_keep_lengths_and_skip_null_layouts() {
+        let mut record = Record::new(true);
+        let mask = [9u32, 42];
+        let element = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(c"POSITION".as_ptr().cast()),
+            ..Default::default()
+        };
+        // Use a repr(C) stream header so the layout starts at byte eight.
+        #[repr(C)]
+        struct Layout(u64, D3D12_INPUT_LAYOUT_DESC);
+        let mut stream = Layout(INPUT_LAYOUT as u64, D3D12_INPUT_LAYOUT_DESC::default());
+        // SAFETY: the two complete subobjects and semantic name live through recording.
+        unsafe {
+            record.subobject(9, mask.as_ptr().cast(), std::mem::size_of_val(&mask));
+            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&stream).cast(), size_of::<Layout>());
+            stream.1.pInputElementDescs = &element;
+            stream.1.NumElements = 1;
+            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&stream).cast(), size_of::<Layout>());
+        }
+        let mut expected = subobject(9, &42u32.to_le_bytes());
+        let mut data = [1u32.to_le_bytes(), 8u32.to_le_bytes()].concat();
+        data.extend_from_slice(b"POSITION");
+        data.extend_from_slice(&[0; 24]);
+        expected.extend(subobject(INPUT_LAYOUT, &data));
+        assert_eq!(record.state.unwrap(), expected);
     }
 
     #[test]
@@ -1682,6 +1831,32 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
+    }
+
+    #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
+        }
     }
 
     #[test]
@@ -1939,12 +2114,12 @@ mod tests {
     }
 
     use super::cold::{
-        COLD_AFTER_S, Cold, LEAST_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, TIGHT_CARD, TIGHT_COLD_AFTER_S,
-        after_us_from, enabled_from, tight,
+        COLD_AFTER_S, Cold, LEAST_AFTER_S, OVER_COLD_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, When, after_us_from,
+        when_from,
     };
 
     const MINUTE_US: u64 = 60_000_000;
-    const AFTER_US: u64 = COLD_AFTER_S * 1_000_000;
+    const AFTER_US: u64 = 2 * MINUTE_US;
 
     #[test]
     fn no_cold_pipeline_is_let_go_without_memory_pressure() {
@@ -1954,7 +2129,7 @@ mod tests {
         }
         // Level 0 on a card with room: an hour later, nothing.
         let mut retired = Vec::new();
-        assert_eq!(cold.sweep(60 * MINUTE_US, AFTER_US, false, |h| retired.push(h)), 0);
+        assert_eq!(cold.sweep(60 * MINUTE_US, AFTER_US, SWEEP_MOST, false, |h| retired.push(h)), 0);
         assert!(retired.is_empty());
         assert_eq!(cold.len(), 100);
     }
@@ -1975,15 +2150,15 @@ mod tests {
         cold.drawn(&hex_key(1), 0);
         // The retire queue holds what goes until the submissions finish.
         let mut retiring = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retiring.push(h)), 2);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retiring.push(h)), 2);
         retiring.sort_unstable();
         assert_eq!(retiring, ["cutscene", "interior"]);
         assert_eq!(cold.len(), 2);
         // Drawn again, made again from its blob: tracked anew.
         assert!(cold.made(&hex_key(1), "cutscene again", now).is_none());
         assert_eq!(cold.len(), 3);
-        // A tight card's shorter age lets the street's go a second later.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, TIGHT_COLD_AFTER_S * 1_000_000, true, |h| retiring.push(h)), 1);
+        // A shorter age lets the street's go a second later.
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US - MINUTE_US / 2, SWEEP_MOST, true, |h| retiring.push(h)), 1);
         assert_eq!(retiring.last(), Some(&"street"));
     }
 
@@ -1996,18 +2171,18 @@ mod tests {
         }
         let now = AFTER_US + 10 * MINUTE_US;
         let mut retired = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retired.push(h)), SWEEP_MOST);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retired.push(h)), SWEEP_MOST);
         retired.sort_unstable();
         assert_eq!(retired, (0..SWEEP_MOST as u32).collect::<Vec<_>>(), "the oldest draws first");
         // Within a second of the last look: nothing, whatever the pressure.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US - 1, AFTER_US, true, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US, true, |h| retired.push(h)), 44);
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US - 1, AFTER_US, SWEEP_MOST, true, |_| unreachable!()), 0);
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US, SWEEP_MOST, true, |h| retired.push(h)), 44);
         assert_eq!(cold.len(), 0);
         // A sweep with no pressure does not count as a look.
         let mut cold = Cold::default();
         cold.made(&hex_key(0), 0, 0);
-        assert_eq!(cold.sweep(now, AFTER_US, false, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now, AFTER_US, true, |_| {}), 1);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, false, |_| unreachable!()), 0);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |_| {}), 1);
     }
 
     #[test]
@@ -2037,9 +2212,9 @@ mod tests {
         let mut sweeps = 0;
         loop {
             let before = retired.len();
-            let gone = cold.sweep(now, AFTER_US, true, |h| retired.push(h));
+            let gone = cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retired.push(h));
             assert!(gone <= SWEEP_MOST);
-            assert_eq!(cold.sweep(now + SWEEP_EVERY_US / 2, AFTER_US, true, |_| unreachable!()), 0);
+            assert_eq!(cold.sweep(now + SWEEP_EVERY_US / 2, AFTER_US, SWEEP_MOST, true, |_| unreachable!()), 0);
             if gone == 0 {
                 break;
             }
@@ -2059,24 +2234,23 @@ mod tests {
 
     #[test]
     fn the_cold_switches_read_their_settings() {
-        // LARP_COLD_PSO_EVICT: off unless turned on.
-        assert!(!enabled_from(None));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("on")));
-        for off in ["0", "off", " FALSE ", "no"] {
-            assert!(!enabled_from(Some(off)), "{off}");
+        // LARP_COLD_PSO_EVICT: off unless turned on, then while memory is short.
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(when_from(unset), When::Never, "{unset:?}");
         }
-        // LARP_COLD_PSO_AFTER_S: 120 s, 90 s on a tight card, at least 30 s.
-        assert_eq!(after_us_from(None, false), 120_000_000);
-        assert_eq!(after_us_from(None, true), 90_000_000);
+        for short in ["1", "on", " TRUE "] {
+            assert_eq!(when_from(Some(short)), When::Short, "{short}");
+        }
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert_eq!(when_from(Some(off)), When::Never, "{off}");
+        }
+        assert_eq!(when_from(Some(" Always")), When::Always);
+        // LARP_COLD_PSO_AFTER_S: 20 minutes, 5 past the budget, at least 30 s.
+        assert_eq!(after_us_from(None, false), COLD_AFTER_S * 1_000_000);
+        assert_eq!(after_us_from(None, true), OVER_COLD_AFTER_S * 1_000_000);
         assert_eq!(after_us_from(Some("600"), true), 600_000_000);
         assert_eq!(after_us_from(Some(" 240 "), false), 240_000_000);
         assert_eq!(after_us_from(Some("5"), false), LEAST_AFTER_S * 1_000_000);
-        assert_eq!(after_us_from(Some("soon"), false), 120_000_000);
-        // A 12 GiB card is tight; an unknown budget or a 16 GB one not.
-        assert!(tight(TIGHT_CARD));
-        assert!(tight(8 << 30));
-        assert!(!tight(TIGHT_CARD + 1));
-        assert!(!tight(0));
+        assert_eq!(after_us_from(Some("soon"), false), COLD_AFTER_S * 1_000_000);
     }
 }

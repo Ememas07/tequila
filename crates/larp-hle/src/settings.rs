@@ -1540,6 +1540,46 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// `LARP_UI_PLANE_4K` (off unless asked for): the title's UI plane at a 4K
+/// output too, as at every other; `1` always, `auto` where something asked for
+/// at the start needs it (`larp_gpu::dlssfg::takes_the_interface_along`). The
+/// interface is then no part of the picture that neural rendering works on
+/// and frame generation moves, and frame warp, which leaves a picture with
+/// the interface in it alone, works. The layer lays it over that picture
+/// instead of the title, under HDR10 as `larp_gpu` planes' `in_light` says.
+///
+/// Settled when it is first asked: the title makes its back buffers once, so
+/// what the menu switches on later finds the interface where it is then.
+pub fn ui_plane_at_4k() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_UI_PLANE_4K").ok();
+        let on = ui_plane_asked(asked.as_deref(), larp_gpu::dlssfg::takes_the_interface_along);
+        if let Some(asked) = asked {
+            tracing::info!(on, asked, "ui layout: the title's UI plane at a 4K output");
+        }
+        on
+    })
+}
+
+fn ui_plane_asked(value: Option<&str>, needed: impl FnOnce() -> bool) -> bool {
+    match value {
+        Some(v) if v.trim().eq_ignore_ascii_case("auto") => needed(),
+        _ => env_flag_on(value),
+    }
+}
+
+/// Whether the block the title's back buffers are carved from has room for
+/// its UI plane at a 4K output too ([`ui_room_at_4k`]).
+static UI_ROOM_4K: AtomicBool = AtomicBool::new(false);
+
+/// `apps/larp` hooks' `patch_backbuffer_budget` made that block for a 4K
+/// output with the UI plane. The title stops at one that is not of the size
+/// its buffers need, so without this the plane stays off.
+pub fn ui_room_at_4k() {
+    UI_ROOM_4K.store(true, Ordering::Release);
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
@@ -1550,7 +1590,8 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
 /// maps its UI from that size; at 4K it is
 /// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// another size would otherwise stay on), unless [`ui_plane_at_4k`] has it
+/// on. The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -1582,7 +1623,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !(ui_plane_at_4k() && UI_ROOM_4K.load(Ordering::Acquire)) => {
+                write(block, 0x638, Kind::Bool, 0.0);
+            }
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -2240,6 +2283,16 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_ui_plane_at_4k_is_there_if_asked_for_or_where_something_needs_it() {
+        for (value, on) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some("on"), true)] {
+            assert_eq!(ui_plane_asked(value, || panic!("not to be asked")), on, "{value:?}");
+        }
+        for needed in [false, true] {
+            assert_eq!(ui_plane_asked(Some(" Auto "), || needed), needed);
+        }
     }
 
     #[test]

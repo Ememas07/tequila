@@ -120,15 +120,16 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     ByteAddressBuffer b = srv_nu(s);
     View sv = view_of(s);
-    uint2 h0 = b.Load2(at(sv, 0u));
+    // A 21-bit base plus a 19-bit triangle times four and up to 12 shift bytes fits below MAX_BYTE.
+    uint2 h0 = b.Load2(sv.shift);
     uint records = ((h0.x << 4u) & 0x1ffff0u) | 12u;
-    uint e = b.Load(at(sv, records + (tri << 2u)));
-    uint2 h1 = b.Load2(at(sv, ((e >> 17u) & 0x7ff0u) + 12u));
+    uint e = b.Load(sv.shift + records + (tri << 2u));
+    uint2 h1 = b.Load2(sv.shift + ((e >> 17u) & 0x7ff0u) + 12u);
     uint base = records + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
     uint3 idx;
     [unroll] for (uint k = 0u; k < 3u; k++) {
-        uint w = b.Load(at(sv, off[k] & 0x7ffffffcu));
+        uint w = b.Load(min(sv.shift + (off[k] & 0x7ffffffcu), MAX_BYTE));
         idx[k] = ((off[k] >> 1u) & 1u) == 1u ? (w >> 16u) : (w & 0xffffu);
     }
     return idx;
@@ -235,14 +236,14 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     Vertices v;
     v.view = view_of(heap_slot(descriptors.y << 5u));
     ByteAddressBuffer vb = srv_nu(v.view.slot);
-    uint3 layout = vb.Load3(at(v.view, 0u));
+    uint3 layout = vb.Load3(v.view.shift);
     v.pos_word = layout.x;
     v.nrm_word = layout.z;
     v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
     if ((v.pos_word & 31u) == 2u) {
-        uint4 q = vb.Load4(at(v.view, 96u));
+        uint4 q = vb.Load4(v.view.shift + 96u);
         v.qbase = asfloat(q.xyz); v.qorder = q.w;
-        v.qscale = asfloat(vb.Load3(at(v.view, 112u)));
+        v.qscale = asfloat(vb.Load3(v.view.shift + 112u));
     }
 
     // 0x13ec-0x1490: position and normal at the pixel.
@@ -304,8 +305,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint table0 = ud[1].x, table1 = ud[1].y;
 
     // 0x1c-0x68: the tile's word, at the constants' z * w - 1 - group in the list.
-    uint4 c0 = table_cbv(table_entry(table1, 128u), 0u);
-    View tiles = view_of(table_slot(table1, 96u));
+    uint2 tileSlots = table_lists.Load2(((table1 + 96u) >> 5u) << 2u);
+    uint4 c0 = table_cbv(tileSlots.y, 0u);
+    View tiles = view_of(min(tileSlots.x, NULL_SLOT));
     uint tile = c0.w * c0.z + ~(group_id.x + ud[1].w);
     uint word = uav(tiles.slot).Load(at(tiles, tile * 4u));
     if (word == 0xffffffffu) return;
@@ -325,7 +327,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         g.views = view_of(table_slot(table0, 1280u));
         g.decals = view_of(table_slot(table0, 544u));
         g.decal_boxes = table_slot(table0, 1888u);
-        g.c1 = table_cbv(table_entry(table1, 128u), 1u);
+        g.c1 = table_cbv(tileSlots.y, 1u);
         hit = pixel_hit(g, px, py, table_slot(table1, 32u));
 
         // 0x16c0-0x16e8: the tile's mask, all ones.

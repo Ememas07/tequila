@@ -51,6 +51,7 @@ use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
+pub(crate) mod staged;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -375,15 +376,18 @@ fn unique_sources<K, T>(work: &[(K, Arc<T>)]) -> impl Iterator<Item = &Arc<T>> {
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. `ahead`: the host queue of a submission that is
+/// not waited for, whose textures' copies may go by way of the card's memory
+/// (`staged`): what comes back is then to be sent on behind its lists.
 pub(crate) fn behind<'a>(
     host: &Host,
     runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
-) {
-    let Some(&last) = runs.last() else { return };
+    ahead: Option<usize>,
+) -> Option<staged::Batch> {
+    let &last = runs.last()?;
     // One list-lock pass for both kinds of work. A texture can be owed
     // its first copy even on an otherwise empty submission. will_copy
     // checks that debt too, including retries from a failed recording.
@@ -399,14 +403,10 @@ pub(crate) fn behind<'a>(
     });
     // written() takes the deferred lock again for each list it visits.
     // A list with no keys cannot supply a source, even for an owed copy.
-    let kept = if buffers::will_copy(&textures) {
-        buffers::written(texture_writers)
-    } else {
-        Vec::new()
-    };
+    let kept = buffers::written(texture_writers, &textures);
     // readbacks::copies groups all lists by live object generation and
-    // clips before joined(). The same intervals drive GPU copies and CPU
-    // landing, so neither side can overwrite a gap between writes.
+    // clips before joined(). Only the private staging buffer may receive
+    // padding between rows. Guest landing always uses the exact intervals.
     // Diagnostics may have a pending verification without a writer.
     let buffer_copies = if writers.is_empty() && !cfg!(feature = "diagnostics") {
         Vec::new()
@@ -414,7 +414,7 @@ pub(crate) fn behind<'a>(
         readbacks::copies(host, &writers, number)
     };
     if kept.is_empty() && buffer_copies.is_empty() {
-        return;
+        return None;
     }
     if tail.is_none() {
         *tail = last.open_behind();
@@ -422,50 +422,52 @@ pub(crate) fn behind<'a>(
     let Some(tail) = tail else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
-        return;
+        return None;
     };
     TAILS[tail_kind(tail)].fetch_add(1, Relaxed);
+    let staged = ahead.and_then(|queue| staged::plan(host, queue, buffers::destinations(&kept)));
     let frame = crate::frame::current();
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
+    // One pair per submit thread. Take the vectors through recording so
+    // reentrant work cannot see borrowed pointers or replay old brackets.
+    thread_local! {
+        static BRACKETS: std::cell::Cell<[Vec<crate::barriers::Texture>; 2]> =
+            const { std::cell::Cell::new([Vec::new(), Vec::new()]) };
+    }
+    let [mut to, mut from] = BRACKETS.take();
     for copy in unique_sources(&kept) {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if there.is_empty() {
-            continue;
-        }
-        moved.push(Arc::as_ptr(copy) as usize);
-        if to.is_empty() {
-            // Reuse the first bracket directly for the common single source.
-            (to, from) = (there, back);
-        } else {
-            to.extend(there);
-            from.extend(back);
+        let before = to.len();
+        crate::barriers::append_scoped_bracket(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from);
+        if before != to.len() {
+            moved.push(Arc::as_ptr(copy) as usize);
         }
     }
-    tail.mark("layer: copies back behind the lists");
+    tail.mark(if staged.is_none() {
+        "layer: copies back behind the lists"
+    } else {
+        "layer: copies back, first into the card's memory"
+    });
     let list = tail.list();
-    // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
-    // Keep the buffer UAV dependency ahead of both sets of staging copies.
-    // This leaves CopyBufferRegion and CopyTextureRegion contiguous, with
-    // no layout restore or global UAV barrier between them. Both still
-    // complete in the original submission's final fence group.
-    // One call for the submission. record emits one UAV wait for all
-    // nonempty ranges, then one CopyBufferRegion per joined interval.
-    if !buffer_copies.is_empty() {
-        readbacks::record(list, &buffer_copies);
-    }
-    buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
+    // Publish both kinds of sources together. Finish the texture
+    // brackets before staging independent card-buffer intervals.
+    crate::barriers::record_copyback(list, &mut to, &mut from, buffer_copies.iter().map(readbacks::Back::source), || {
+        buffers::record(list, &kept, staged.as_ref());
+    });
+    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
+    if to.capacity().max(from.capacity()) <= 256 {
+        to.clear();
+        from.clear();
+        BRACKETS.set([to, from]);
+    }
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(buffer, source)| Back { buffer, _source: source, frame }).collect());
     }
+    staged
 }
 
 /// Accumulate locally so the relay updates shared counters once per batch.
@@ -603,6 +605,7 @@ pub(crate) fn report(frames: f64) {
             t[TAIL_OWN],
         );
     }
+    staged::report(frames);
     buffers::report(frames);
     readbacks::report(frames);
     tracing::debug!(

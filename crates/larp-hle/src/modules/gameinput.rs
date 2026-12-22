@@ -2332,6 +2332,7 @@ struct Slot {
 struct State {
     slots: [Slot; DEVICES],
     taps: taps::Taps,
+    pad_taps: taps::PadTaps,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -2387,6 +2388,7 @@ impl Hub {
             state: Mutex::new(State {
                 slots: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -2608,6 +2610,9 @@ impl State {
         };
         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
         let typed = self.taps.poll(typed, retain_taps, now);
+        // The pads' presses too: none fits between two of the title's reads
+        // unseen. Not while the menu or a pipeline hold has them.
+        let pad = self.pad_taps.poll(pad, !holding && !f10_open(), now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -2774,6 +2779,7 @@ extern "system" fn current_reading(
     let result = hand(out, found);
     if result == S_OK && let Some(pad) = seen {
         state.taps.read(pad);
+        state.pad_taps.read(pad);
     }
     result
 }
@@ -3293,8 +3299,9 @@ mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -3439,9 +3446,81 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
+        /// The last look at the keys, for `LARP_KEYS_ON_EVENT=1`.
+        static LAST: Mutex<Option<(KeyLook, Vec<KeyState>)>> = Mutex::new(None);
         if !focused() {
+            *lock(&LAST) = None;
             return Vec::new();
         }
+        if !keys_on_event() {
+            return held_keys();
+        }
+        let mut last = lock(&LAST);
+        // The event is read before the keys: one that comes in between
+        // changes it and gives another look.
+        let look = KeyLook { event: last_event(), at: tick() };
+        match &*last {
+            Some((seen, keys)) if !look.needed_after(*seen) => keys.clone(),
+            _ => {
+                let keys = held_keys();
+                *last = Some((look, keys.clone()));
+                keys
+            }
+        }
+    }
+
+    /// Whether the keys are asked for only after a keyboard or mouse event
+    /// (`LARP_KEYS_ON_EVENT=1`, off by default). Each look asks Windows for
+    /// 244 keys one by one, 250 times a second, also with only a pad in use,
+    /// and the pad's new state waits behind it.
+    fn keys_on_event() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_KEYS_ON_EVENT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            if on {
+                tracing::info!("input: the keys are asked for after an input event only (LARP_KEYS_ON_EVENT=1)");
+            }
+            on
+        })
+    }
+
+    /// When the keys were looked at, and the session's last keyboard or
+    /// mouse event then, both in milliseconds of the tick count.
+    #[derive(Clone, Copy)]
+    pub(super) struct KeyLook {
+        pub(super) event: u32,
+        pub(super) at: u32,
+    }
+
+    impl KeyLook {
+        /// Whether the keys can differ from those `seen` found: there was an
+        /// event since, or it looked so soon after its event that another
+        /// may carry the same tick (one lasts up to 16 ms). Looks again now
+        /// and then in any case, for events with a time of the sender's own.
+        pub(super) fn needed_after(self, seen: Self) -> bool {
+            const SETTLED: i32 = 50;
+            const AGAIN: u32 = 100;
+            self.event != seen.event
+                || (seen.at.wrapping_sub(seen.event) as i32) < SETTLED
+                || self.at.wrapping_sub(seen.at) >= AGAIN
+        }
+    }
+
+    fn tick() -> u32 {
+        // SAFETY: a plain query.
+        unsafe { GetTickCount() }
+    }
+
+    /// The tick of the last keyboard or mouse event, now if Windows does not
+    /// say: the keys are looked at then. Read from memory Windows shares
+    /// with the process, without a system call.
+    fn last_event() -> u32 {
+        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY: a structure of the size it says.
+        if unsafe { GetLastInputInfo(&mut info) } != 0 { info.dwTime } else { tick() }
+    }
+
+    fn held_keys() -> Vec<KeyState> {
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
@@ -3453,6 +3532,26 @@ mod host {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn keys_are_looked_at_again_only_when_they_can_differ() {
+            let look = |event, at| KeyLook { event, at };
+            // Settled since the last event: the answer holds.
+            assert!(!look(1000, 1064).needed_after(look(1000, 1060)));
+            assert!(!look(1000, 9099).needed_after(look(1000, 9000)));
+            // A new event, also one with an earlier time.
+            assert!(look(1064, 1064).needed_after(look(1000, 1060)));
+            assert!(look(900, 1064).needed_after(look(1000, 1060)));
+            // Too soon after the event: another may have the same tick.
+            assert!(look(1000, 1020).needed_after(look(1000, 1016)));
+            assert!(look(1000, 1064).needed_after(look(1000, 1049)));
+            // An event's time ahead of the clock never settles.
+            assert!(look(2000, 1064).needed_after(look(2000, 1060)));
+            // Again after a while without events.
+            assert!(look(1000, 9100).needed_after(look(1000, 9000)));
+            // Across the tick count's wrap.
+            assert!(!look(u32::MAX - 100, 9).needed_after(look(u32::MAX - 100, 5)));
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {

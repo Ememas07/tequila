@@ -603,6 +603,75 @@ fn invalidate_indexed(name: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CacheOnly {
+    remaining: usize,
+    idle: fn() -> bool,
+}
+
+thread_local! {
+    static CACHE_ONLY: std::cell::Cell<Option<CacheOnly>> = const { std::cell::Cell::new(None) };
+}
+
+/// Idle hydration must not compile a missing, damaged or refused blob. A
+/// racing draw can turn that same claim into ordinary demand (see on_demand).
+pub(super) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    let scope = CacheScope(CACHE_ONLY.replace(Some(CacheOnly { remaining: *limit, idle })));
+    let made = make();
+    *limit = CACHE_ONLY.get().unwrap().remaining;
+    drop(scope);
+    made
+}
+
+struct CacheScope(Option<CacheOnly>);
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        CACHE_ONLY.set(self.0);
+    }
+}
+
+pub(super) fn on_demand<T>(make: impl FnOnce() -> T) -> T {
+    let _scope = CacheScope(CACHE_ONLY.take());
+    make()
+}
+
+fn read_for_hydration(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len <= HEADER || len - HEADER > limit {
+        return None;
+    }
+    // Even if the entry changes after metadata(), cap the actual read.
+    let mut bytes = Vec::with_capacity(len);
+    file.take(len as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == len).then_some(bytes)
+}
+
+fn hydrate<T>(
+    mut pass: CacheOnly,
+    read: impl FnOnce(usize) -> Option<Vec<u8>>,
+    create: impl FnOnce(&[u8]) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let defer = || {
+        WARMING.set((false, true));
+        windows::core::Error::from(windows::Win32::Foundation::E_ABORT)
+    };
+    let left = pass.remaining.min(16 << 20);
+    if left == 0 || !(pass.idle)() {
+        return Err(defer());
+    }
+    let bytes = read(left).ok_or_else(defer)?;
+    let payload = validated_payload(&bytes).ok_or_else(defer)?;
+    if payload.len() > left || !(pass.idle)() {
+        return Err(defer());
+    }
+    pass.remaining -= payload.len();
+    CACHE_ONLY.set(Some(pass));
+    create(payload).map_err(|_| defer())
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -874,6 +943,19 @@ pub(super) fn pipeline(
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    if let Some(pass) = CACHE_ONLY.get() {
+        // Only an actual disk entry. Leave the writer queue, index, refusal
+        // counters and normal compile fallback entirely to foreground demand.
+        return hydrate(pass, |limit| read_for_hydration(&path_of(entries()?, name), limit), |payload| {
+            let started = Instant::now();
+            let _call = call("hydrate", name);
+            let pso = create(Attempt { name, cached: Some(payload) })?;
+            COUNTS.with_blob[kind].add(started.elapsed());
+            COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            Ok(pso)
+        });
+    }
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
@@ -1095,6 +1177,15 @@ fn run_writer(
     }
 }
 
+// A caller at the shutdown fence depends on every writer. Give those
+// jobs startup priority and the same EcoQoS opt-out for the bounded wait.
+static FLUSH_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn follow_writer_priority(current: &mut Option<bool>) {
+    let raised = super::make::bulk_building() || FLUSH_WAITERS.load(Acquire) != 0;
+    super::make::sync_writer_priority(raised, current);
+}
+
 static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1209,14 +1300,14 @@ fn send(job: Job) -> bool {
                 // At the compiling workers' priority while the title is held
                 // for its pipelines, so the queue they fill is written as
                 // fast; below the title's threads in play
-                // (`super::make::sync_worker_priority`).
+                // (`super::make::sync_writer_priority`).
                 let mut current_bulk = None;
-                super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                follow_writer_priority(&mut current_bulk);
                 run_writer(
                     jobs,
                     &CREATED_WANTED,
                     |name, blob, replace| {
-                        super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                        follow_writer_priority(&mut current_bulk);
                         if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
                         }
@@ -1380,6 +1471,7 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         not_kept_no_room = summary.not_kept_no_room,
         "pipelines: {checkpoint} cache reuse"
     );
+    crate::shader_links::report(checkpoint);
 }
 
 /// Checkpoint a short startup even if the next sweep or normal exit
@@ -1401,6 +1493,7 @@ fn request_save() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    FLUSH_WAITERS.fetch_add(1, Release);
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
@@ -1409,6 +1502,7 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    FLUSH_WAITERS.fetch_sub(1, Release);
     say("the end");
 }
 
@@ -1471,6 +1565,40 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_loads_never_compile_on_miss_damage_refusal_or_demand() {
+        let valid = || [header(b"blob").as_slice(), b"blob"].concat();
+        let mut left = 8;
+        for entry in [None, Some(vec![0; HEADER + 4]), Some(valid())] {
+            cached_only(&mut left, || true, || {
+                let (made, passed) = unless_on_disk(false, || {
+                    hydrate(CACHE_ONLY.get().unwrap(), |_| entry, |payload| {
+                        assert_eq!(payload, b"blob");
+                        Err::<(), _>(windows::Win32::Foundation::E_FAIL.into())
+                    })
+                });
+                assert!(passed && made.is_err());
+                on_demand(|| assert!(CACHE_ONLY.get().is_none()));
+            });
+            assert!(CACHE_ONLY.get().is_none());
+        }
+        assert_eq!(left, 4);
+        cached_only(&mut left, || false, || {
+            let (_, passed) = unless_on_disk(false, || {
+                hydrate::<()>(CACHE_ONLY.get().unwrap(), |_| panic!("busy"), |_| unreachable!())
+            });
+            assert!(passed);
+        });
+        cached_only(&mut left, || true, || {
+            let loaded = hydrate(CACHE_ONLY.get().unwrap(), |limit| {
+                assert_eq!(limit, 4);
+                Some(valid())
+            }, |payload| Ok(payload.len()));
+            assert_eq!(loaded.unwrap(), 4);
+        });
+        assert_eq!(left, 0);
+    }
 
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {
