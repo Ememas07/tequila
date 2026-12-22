@@ -1946,9 +1946,11 @@ mod tests {
             let f = crate::cardmem::Figures { budget, system: budget, used: 0 };
             let policy = |used, level, recovery| spare_idle(crate::cardmem::Figures { used, ..f }, false, level, recovery);
             assert_eq!(policy(0, 0, false), (budget <= 12 << 30).then_some((3_000, 90)));
-            assert_eq!(policy(f.target() / 5 * 4, 0, false), Some((3_000, 90)));
+            // A larger card first fills what its textures' heaps may hold free.
+            let cold = f.target() / 5 * 4 + if budget > 12 << 30 { 1 << 30 } else { 0 };
+            assert_eq!(policy(cold, 0, false), Some((3_000, 90)));
             if budget > 12 << 30 {
-                assert_eq!(policy(f.target() / 5 * 4 - 1, 0, false), None);
+                assert_eq!(policy(cold - 1, 0, false), None);
             }
             assert_eq!(policy(0, 1, false), Some((1_000, 30)));
             assert_eq!(policy(f.target(), 0, false), Some((1_000, 30)));

@@ -155,6 +155,7 @@ fn empty_limits(
     block: u64,
     kept: u64,
     reclaiming: bool,
+    recovering: bool,
 ) -> Option<(u64, u64)> {
     let least = 2 * block;
     let Some(f) = card.filter(|f| f.budget != 0) else { return Some((least, u64::MAX)) };
@@ -165,7 +166,14 @@ fn empty_limits(
     if f.used > f.budget {
         return Some((least, 1_000));
     }
-    if f.used >= f.target() || reclaiming {
+    if f.used < f.target() && !recovering && !compact_budget(f.budget) {
+        // Over 12 GiB they stay while there is room (`Figures::spare`). An idle
+        // rollback, which counts what goes back, takes them one at a time.
+        let most = (room / 2).clamp(least, 1 << 30);
+        let one_less = if reclaiming { kept.saturating_sub(block).max(least) } else { u64::MAX };
+        return Some((most.min(one_less), u64::MAX));
+    }
+    if f.used >= f.target() || reclaiming || recovering {
         return Some((least, u64::MAX));
     }
     let cap = if f.trim_cold() { least } else { 4 * block };
@@ -179,8 +187,9 @@ fn trim_empty(allocator: &Allocator) {
         return;
     }
     let large = crate::cardmem::dedicated_bytes() >= 19_968 << 20;
-    let reclaiming = crate::cardmem::idle_rollback() || crate::cardmem::recovering();
-    if let Some((most, idle_ms)) = empty_limits(crate::cardmem::figures(), large, allocator.block, kept, reclaiming)
+    let (reclaiming, recovering) = (crate::cardmem::idle_rollback(), crate::cardmem::recovering());
+    if let Some((most, idle_ms)) =
+        empty_limits(crate::cardmem::figures(), large, allocator.block, kept, reclaiming, recovering)
         && (kept > most || idle_ms != u64::MAX)
     {
         // SAFETY: serialized by the shim, which rechecks emptiness under the pool lock.
@@ -483,7 +492,14 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// v0.4.4 Wave D) the stranded space has stayed past its floor for seconds:
 /// three blocks of slack suffice, whatever the share of the pool. The
 /// rollback ends at its floor, so that much stays for the next textures.
-pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64) -> bool {
+///
+/// Up to `spare` ([`crate::cardmem::Figures::spare`]) the free space stays as it is
+/// unless the card is over, recovers or rolls back.
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64, spare: u64) -> bool {
+    let free = heaps.saturating_sub(taken);
+    if free < spare && !card_over && !crate::cardmem::recovering() && !crate::cardmem::idle_rollback() {
+        return false;
+    }
     compaction_wanted_with(
         heaps,
         taken,
@@ -552,9 +568,9 @@ mod tests {
         let b = BLOCK_COMPACT;
         let budget = 8 << 30;
         let card = |used| crate::cardmem::Figures { budget, system: budget, used };
-        let limits = |used, large, kept, reclaiming| empty_limits(Some(card(used)), large, b, kept, reclaiming);
+        let limits = |used, large, kept, reclaiming| empty_limits(Some(card(used)), large, b, kept, reclaiming, false);
         let target = card(0).target();
-        assert_eq!(empty_limits(None, false, b, 0, false), Some((2 * b, u64::MAX)));
+        assert_eq!(empty_limits(None, false, b, 0, false, false), Some((2 * b, u64::MAX)));
         // Calm below target on 8-16 GB caps warm spare cushion to 4 blocks, shrinking to 2 near target or reclaiming.
         assert_eq!(limits(target - 1, false, 0, false), Some((2 * b, u64::MAX)));
         assert_eq!(limits(target / 2, false, 8 * b, false), Some((4 * b, u64::MAX)));
@@ -566,7 +582,30 @@ mod tests {
         // 12 GB card above 80% target (trim_cold) tightens spare cushion down to 2 blocks before hitting target.
         let card12 = crate::cardmem::Figures { budget: 11 << 30, system: 11 << 30, used: 9 << 30 };
         assert!(card12.trim_cold());
-        assert_eq!(empty_limits(Some(card12), false, b, 8 * b, false), Some((2 * b, u64::MAX)));
+        assert_eq!(empty_limits(Some(card12), false, b, 8 * b, false, false), Some((2 * b, u64::MAX)));
+        assert_eq!(empty_limits(Some(card(target / 2)), false, b, 8 * b, false, true), Some((2 * b, u64::MAX)));
+    }
+
+    /// A 16 GB card keeps empty heaps for the next scene while it has room,
+    /// gives them back one by one in an idle rollback, and all but two at the
+    /// target and while it recovers from a spill.
+    #[test]
+    fn a_card_with_room_keeps_its_empty_heaps() {
+        let b = BLOCK;
+        let card = |used| crate::cardmem::Figures { budget: 15 << 30, system: 15 << 30, used };
+        let target = card(0).target();
+        let limits = |used, kept, reclaiming, recovering| {
+            empty_limits(Some(card(used)), false, b, kept, reclaiming, recovering).map(|l| l.0)
+        };
+        assert_eq!(limits(target - (3 << 30), 6 * b, false, false), Some(1 << 30));
+        // Half of what is left, their own bytes counted as left.
+        assert_eq!(limits(target - (1 << 30), 0, false, false), Some(512 << 20));
+        assert_eq!(limits(target - (1 << 30), 8 * b, false, false), Some(768 << 20));
+        assert_eq!(limits(target - (3 << 30), 6 * b, true, false), Some(5 * b));
+        assert_eq!(limits(target - (3 << 30), 2 * b, true, false), Some(2 * b));
+        assert_eq!(limits(target - (3 << 30), 6 * b, false, true), Some(2 * b));
+        assert_eq!(limits(target, 6 * b, false, false), Some(2 * b));
+        assert_eq!(empty_limits(Some(card((15 << 30) + 1)), false, b, 6 * b, false, false), Some((2 * b, 1_000)));
     }
 
     #[test]
@@ -656,15 +695,19 @@ mod tests {
     fn compaction_waits_for_stranded_space() {
         const B: u64 = 32 << 20;
         // Full heaps, or one heap's worth free: nothing to gain.
-        assert!(!super::compaction_wanted(20 * B, 20 * B, B, false, 16 << 30));
-        assert!(!super::compaction_wanted(20 * B, 19 * B, B, false, 16 << 30));
+        assert!(!super::compaction_wanted(20 * B, 20 * B, B, false, 16 << 30, 0));
+        assert!(!super::compaction_wanted(20 * B, 19 * B, B, false, 16 << 30, 0));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
-        assert!(super::compaction_wanted(37 * B, 16 * B, B, false, 6 << 30));
+        assert!(super::compaction_wanted(37 * B, 16 * B, B, false, 6 << 30, 0));
+        // As many on a large card with room for them, and without.
+        assert!(!super::compaction_wanted(37 * B, 16 * B, B, false, 16 << 30, 1 << 30));
+        assert!(super::compaction_wanted(37 * B, 16 * B, B, false, 16 << 30, 512 << 20));
+        assert!(super::compaction_wanted(37 * B, 16 * B, B, true, 16 << 30, 1 << 30));
         // Three heaps free of forty: under a quarter.
-        assert!(!super::compaction_wanted(40 * B, 37 * B, B, false, 16 << 30));
+        assert!(!super::compaction_wanted(40 * B, 37 * B, B, false, 16 << 30, 0));
         // No heaps, or an allocator not made.
-        assert!(!super::compaction_wanted(0, 0, B, false, 16 << 30));
-        assert!(!super::compaction_wanted(10 * B, 0, 0, false, 16 << 30));
+        assert!(!super::compaction_wanted(0, 0, B, false, 16 << 30, 0));
+        assert!(!super::compaction_wanted(10 * B, 0, 0, false, 16 << 30, 0));
     }
 
     // LarpCity PR #5691: heap compaction.
@@ -673,11 +716,11 @@ mod tests {
         const B: u64 = 32 << 20;
         // Less than a quarter of the pool is free.
         let (heaps, taken) = (31 * B, 26 * B);
-        assert!(!super::compaction_wanted(heaps, taken, B, false, 16 << 30));
-        assert!(super::compaction_wanted(heaps, taken, B, true, 16 << 30));
+        assert!(!super::compaction_wanted(heaps, taken, B, false, 16 << 30, 0));
+        assert!(super::compaction_wanted(heaps, taken, B, true, 16 << 30, 0));
         // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B + 1, B, true, 16 << 30));
-        assert!(!super::compaction_wanted(10 * B, 0, 0, true, 16 << 30));
+        assert!(!super::compaction_wanted(40 * B, 38 * B + 1, B, true, 16 << 30, 0));
+        assert!(!super::compaction_wanted(10 * B, 0, 0, true, 16 << 30, 0));
     }
 
     unsafe extern "C" {
@@ -804,18 +847,18 @@ mod tests {
     fn constrained_cards_over_target_can_compact_with_two_blocks() {
         for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
             for (budget, tight) in [(8 << 30, true), (10 << 30, true), (12 << 30, true), (16 << 30, false)] {
-                assert!(!compaction_wanted(8 * b, 6 * b, b, false, budget));
-                assert!(compaction_wanted(12 * b, 9 * b, b, false, budget));
-                assert_eq!(compaction_wanted(12 * b + 1, 9 * b + 1, b, false, budget), tight && 3 * b >= 192 << 20);
-                assert!(compaction_wanted(40 * b, 37 * b, b, true, budget));
-                assert_eq!(compaction_wanted(40 * b, 38 * b, b, true, budget), tight);
-                assert!(!compaction_wanted(40 * b, 38 * b + 1, b, true, budget));
+                assert!(!compaction_wanted(8 * b, 6 * b, b, false, budget, 0));
+                assert!(compaction_wanted(12 * b, 9 * b, b, false, budget, 0));
+                assert_eq!(compaction_wanted(12 * b + 1, 9 * b + 1, b, false, budget, 0), tight && 3 * b >= 192 << 20);
+                assert!(compaction_wanted(40 * b, 37 * b, b, true, budget, 0));
+                assert_eq!(compaction_wanted(40 * b, 38 * b, b, true, budget, 0), tight);
+                assert!(!compaction_wanted(40 * b, 38 * b + 1, b, true, budget, 0));
             }
         }
         let pool = 3 << 30;
-        assert!(!compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false, 16 << 30));
-        assert!(compaction_wanted(pool, pool - (768 << 20), BLOCK_STREAMING, false, 16 << 30));
-        assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true, 16 << 30));
+        assert!(!compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false, 16 << 30, 0));
+        assert!(compaction_wanted(pool, pool - (768 << 20), BLOCK_STREAMING, false, 16 << 30, 0));
+        assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true, 16 << 30, 0));
     }
 
     #[test]
@@ -846,7 +889,7 @@ mod tests {
                 assert!(!compaction_wanted_with(10 * b, 0, 0, true, budget, true, false));
                 // Outside a recovery, exactly as before.
                 for (heaps, taken, over) in [(8 * b, 6 * b, false), (12 * b, 9 * b, false), (40 * b, 37 * b, true)] {
-                    assert_eq!(wanted(heaps, taken, over, false), compaction_wanted(heaps, taken, b, over, budget));
+                    assert_eq!(wanted(heaps, taken, over, false), compaction_wanted(heaps, taken, b, over, budget, 0));
                 }
             }
         }
@@ -872,7 +915,7 @@ mod tests {
             assert!(!compaction_wanted_with(pool, 0, 0, false, budget, false, true));
             // Ended: as before.
             for slack in [3 * b - 1, 3 * b, 5 * b, pool / 4] {
-                assert_eq!(wanted(slack, false), compaction_wanted(pool, pool - slack, b, false, budget));
+                assert_eq!(wanted(slack, false), compaction_wanted(pool, pool - slack, b, false, budget, 0));
             }
         }
     }
@@ -912,10 +955,10 @@ mod tests {
         };
         let block = select_block_size(None, Some(launch), 0);
         assert_eq!(block, BLOCK_COMPACT);
-        assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true, 9864 << 20));
-        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 9864 << 20));
-        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, launch.budget));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 16 << 30));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true, 9864 << 20, 0));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 9864 << 20, 0));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, launch.budget, 0));
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 16 << 30, 0));
     }
 
     #[test]

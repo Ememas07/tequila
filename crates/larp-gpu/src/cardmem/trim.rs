@@ -364,8 +364,10 @@ mod tests {
         assert!(!cold_mips_due(super::super::Figures { budget: 0, system: 0, ..f }, tier, || 16 * GIB));
         let mid = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 9 * GIB };
         assert!(cold_mips_due(mid, Tier::Warm, || panic!("12 GB card above 80% is already eligible")));
-        let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
+        // A 16 GB card past four fifths and what its textures' heaps may hold free.
+        let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 13 * GIB };
         assert!(cold_mips_due(large, Tier::Warm, || panic!("already eligible")));
+        assert!(!cold_mips_due(super::super::Figures { used: 12 * GIB, ..large }, Tier::Warm, || 16 * GIB));
     }
 
     #[test]

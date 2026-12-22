@@ -148,9 +148,24 @@ impl Figures {
 
     /// Start returning cold caches on cards above the tight <= 10 GiB tier
     /// (12 GB and larger) before the placement cap. Keep constrained-card
-    /// policies and the zero-budget fallback intact.
+    /// policies and the zero-budget fallback intact. What the streamed
+    /// textures' heaps may hold free ([`Figures::spare`]) is no reason to.
     pub(crate) fn trim_cold(&self) -> bool {
-        self.budget != 0 && !crate::texheap::tight_texture_budget(self.budget) && self.used >= self.target() / 5 * 4
+        self.budget != 0
+            && !crate::texheap::tight_texture_budget(self.budget)
+            && self.used >= self.target() / 5 * 4 + self.spare()
+    }
+
+    /// The free space the streamed textures' heaps may hold on a card with
+    /// more than 12 GiB, whatever part of them it is: as much as the card has
+    /// left under the target, up to [`SPARE_MOST`]; nothing on a smaller one,
+    /// which goes by the floors made for it. What one scene gives back the
+    /// next one takes: on a 16 GB card with 3 GB unused a ride through the town
+    /// gave a heap back and made one again every 14 seconds, and while the
+    /// driver makes one it can hold every other thread that asks it for memory,
+    /// for tens of milliseconds.
+    pub(crate) fn spare(&self) -> u64 {
+        if self.budget <= 12 << 30 { 0 } else { self.target().saturating_sub(self.used).min(SPARE_MOST) }
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -173,6 +188,11 @@ impl Figures {
 /// room.)
 /// (LarpCity PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
+/// The most of [`Figures::spare`].
+const SPARE_MOST: u64 = 1 << 30;
+/// What the copies leave under the target on a card with more than 12 GiB
+/// ([`placement_room_since`]).
+const COPIES_LEAVE: u64 = 512 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -1312,8 +1332,17 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     true
 }
 
+/// On a card with more than 12 GiB the copies may go on to [`COPIES_LEAVE`]
+/// under the target: four fifths of its budget are in use once the world is
+/// there, and what a ride then streamed in stayed in the PC's memory, read over
+/// the bus by every draw, with 3 GB of the card unused. As the world loads the
+/// textures and targets still find their fifth: the copies take 1 GB of 16.
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool, features: u64, reserve: Option<u64>) -> u64 {
-    copy_placement_cap(f.budget, upscaler, features, reserve).saturating_sub(f.used.saturating_add(placed))
+    let mut cap = copy_placement_cap(f.budget, upscaler, features, reserve);
+    if f.budget > 12 << 30 && reserve.is_none() {
+        cap = cap.max(f.target().saturating_sub(COPIES_LEAVE));
+    }
+    cap.saturating_sub(f.used.saturating_add(placed))
 }
 
 impl Look {
@@ -1663,6 +1692,8 @@ struct Rollback {
     progress_at: u64,
     /// No rollback before this.
     rest_until: u64,
+    /// The stranded space the card has room for ([`Figures::spare`]).
+    spare: u64,
     /// Rollbacks begun and heap bytes given back in them, for the summary.
     starts: u64,
     released: u64,
@@ -1670,7 +1701,7 @@ struct Rollback {
 
 impl Rollback {
     const NEW: Self =
-        Rollback { above_since: None, second: None, last_heaps: 0, progress_at: 0, rest_until: 0, starts: 0, released: 0 };
+        Rollback { above_since: None, second: None, last_heaps: 0, progress_at: 0, rest_until: 0, spare: 0, starts: 0, released: 0 };
 
     fn end(&mut self) {
         self.above_since = None;
@@ -1699,7 +1730,8 @@ impl Rollback {
             }
             self.last_heaps = heaps;
         }
-        if budget == 0 || block == 0 || now < self.rest_until || heaps.saturating_sub(taken) < rollback_floor(budget, block) {
+        let stranded = heaps.saturating_sub(taken);
+        if budget == 0 || block == 0 || now < self.rest_until || stranded < rollback_floor(budget, block).max(self.spare) {
             self.end();
             return false;
         }
@@ -1736,7 +1768,8 @@ pub(crate) fn idle_rollback() -> bool {
 
 fn rollback_tick(card: Option<Figures>, [heaps, taken]: [u64; 2]) {
     let Ok(mut r) = ROLLBACK.try_lock() else { return };
-    let budget = pressure_figures(card).map_or(0, |f| f.budget);
+    let (budget, spare) = pressure_figures(card).map_or((0, 0), |f| (f.budget, f.spare()));
+    r.spare = spare;
     let delay = if card.is_some_and(|f| f.trim_cold()) { ROLLBACK_WARM_MS } else { ROLLBACK_IDLE_MS };
     let on = r.step(crate::host::now_ms(), budget, heaps, taken, crate::texheap::block(), delay);
     // This mutex serializes the only writers. Leave the cache line shared
@@ -3019,6 +3052,45 @@ mod tests {
         // Back to steady: the reserve stays, however long.
         assert!(!hold(&mut r, now + 200, now + 60_000, budget, heaps, taken, block));
         assert_eq!(r.starts, 1);
+    }
+
+    /// A 16 GB card with 3 GB unused keeps what a scene left behind for the
+    /// next one, and gives it back once the card fills.
+    #[test]
+    fn a_card_with_room_keeps_its_stranded_space_until_it_fills() {
+        let (budget, block, taken) = (15 * GIB, 64 * MIB, 2 * GIB);
+        let card = |used| Figures { budget, system: budget, used };
+        let target = card(0).target();
+        assert_eq!(card(target - 3 * GIB).spare(), SPARE_MOST);
+        assert_eq!(card(target - 400 * MIB).spare(), 400 * MIB);
+        assert_eq!((card(target + 1).spare(), card(budget + 1).spare()), (0, 0));
+        // Smaller cards keep to their floors.
+        assert_eq!(Figures { budget: 12 * GIB, system: 12 * GIB, used: GIB }.spare(), 0);
+        assert_eq!(Figures { budget: 0, system: 0, used: GIB }.spare(), 0);
+        let heaps = taken + 700 * MIB;
+        let mut r = Rollback { spare: card(target - 3 * GIB).spare(), ..Rollback::default() };
+        assert!(!hold(&mut r, 0, 60_000, budget, heaps, taken, block));
+        r.spare = card(target - 400 * MIB).spare();
+        assert!(hold(&mut r, 60_100, 60_100 + ROLLBACK_IDLE_MS, budget, heaps, taken, block));
+        // Down to what there is room for, and no further.
+        assert!(!r.step(70_000, budget, taken + 390 * MIB, taken, block, ROLLBACK_IDLE_MS));
+        assert_eq!(r.starts, 1);
+    }
+
+    /// Four fifths of a 16 GB card are in use once the world is there: what
+    /// streams in after that still goes to the card while it has room.
+    #[test]
+    fn copies_go_on_to_a_large_card_under_its_target() {
+        let budget = 15 * GIB;
+        let features = feature_reserve_bytes(true, true, 1, true);
+        let room = |used, reserve| placement_room_since(Figures { budget, system: budget, used }, 0, true, features, reserve);
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        assert_eq!(room(12 * GIB, None), target - COPIES_LEAVE - 12 * GIB);
+        assert_eq!(room(target - COPIES_LEAVE, None), 0);
+        // A reserve that was asked for holds, and so does a smaller card's cap.
+        assert_eq!(room(12 * GIB, Some(GIB)), 0);
+        let small = Figures { budget: 12 * GIB, system: 12 * GIB, used: 10 * GIB };
+        assert_eq!(placement_room_since(small, 0, false, 0, None), 0);
     }
 
     /// The stranded space must stay past the floor for the whole idle time: a

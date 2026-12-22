@@ -4105,8 +4105,10 @@ impl QuietScan {
     }
 }
 
-fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64) -> bool {
-    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget)
+fn movable_pools(
+    pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64, spare: u64,
+) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget, spare)
 }
 
 // Start preventive work earlier only on the worker. Preserve tighter
@@ -4164,7 +4166,8 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     // its own capacity before copying one revision per returned id.
     let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
     // Use the same budget sample for the scan and the slack gate.
-    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget) {
+    let spare = figures.map_or(0, |(f, _)| f.spare());
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget, spare) {
         return None;
     }
     let pressure = Pressure {
@@ -6769,14 +6772,14 @@ mod kept_limit_tests {
     fn compaction_needs_both_movable_slack_and_compatible_destinations() {
         use super::movable_pools;
         const B: u64 = 32 << 20;
-        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, 16 * GIB));
-        assert!(!movable_pools(8 * B, 7 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 6 * B, B, B, true, 8 * GIB));
-        assert!(!movable_pools(8 * B, 6 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 5 * B, B, B, true, 16 * GIB));
-        assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB));
-        assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB));
-        assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB));
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, 16 * GIB, 0));
+        assert!(!movable_pools(8 * B, 7 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 6 * B, B, B, true, 8 * GIB, 0));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 5 * B, B, B, true, 16 * GIB, 0));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB, 0));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB, 0));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB, 0));
     }
 
     #[test]
@@ -6839,14 +6842,14 @@ mod kept_limit_tests {
             assert_eq!(scan(cap, upscaler), None);
             let over = scan(cap + 1, upscaler).unwrap();
             assert!(!over);
-            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
-            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over, budget));
+            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget, 0));
+            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over, budget, 0));
         }
         assert_eq!(scan(compaction_threshold_for(f, true) + 1, false), None);
         assert_eq!(scan(f.target(), false), Some(false));
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
-        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
+        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget, 0));
     }
 
     #[test]
