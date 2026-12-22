@@ -41,6 +41,10 @@ mod exchanges;
 /// child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Beer raw reflection siblings for DLSS Ray Reconstruction (`translate_rr_raw`), adapted from
+/// larp-more-better v0.8.1 (GPL-3.0-or-later), a child module likewise.
+#[path = "lower/rr_raw.rs"]
+mod rr_raw;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -1905,6 +1909,11 @@ struct Lower<'a> {
     /// The instruction being lowered is one of `scalars`: its VGPR operands are read as what
     /// the scalars make ([`Self::get`]).
     free_on: bool,
+    /// The Beer raw reflection sites of this program ([`rr_raw`]); inert outside `translate_rr_raw`.
+    raw: rr_raw::Sites,
+    /// While set, [`Self::write_placed`] collects the dwords an instruction makes instead of
+    /// writing them (the raw reflection constants read through the program's own loads).
+    capture: Option<Vec<V>>,
     /// The joins of `free` values, filled like the other joins: (phi, IR block, phi index).
     free_phis: Vec<(V, usize, usize)>,
     /// Lane masks (low dwords) written by a compare of `scalars.compares` lowered that way:
@@ -5523,6 +5532,8 @@ impl<'a> Lower<'a> {
             scalars,
             free: HashMap::new(),
             free_on: false,
+            raw: rr_raw::Sites::current(),
+            capture: None,
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
             sections: HashMap::new(),
@@ -6422,6 +6433,7 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        self.raw.verify()?;
         let mesh_shape = self.mesh_shape_now();
         if self.ping_pong_exchange && let Some(stride) = self.exchange_bank_stride {
             #[cfg(test)]
@@ -9412,6 +9424,10 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        if let Some(values) = &mut self.capture {
+            values.push(x);
+            return;
+        }
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -16135,6 +16151,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                let r = self.raw_ray(inst, r)?;
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -16298,6 +16315,7 @@ impl<'a> Lower<'a> {
                 let a = self.modified_src_bits(inst, 0)?;
                 let bb = self.modified_src_bits(inst, 1)?;
                 let r = self.s.m.select(c, cond, bb, a);
+                let r = self.raw_tag(inst, r)?;
                 write_bits(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -16579,6 +16597,7 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                let r = self.raw_cycle(inst, r)?;
                 int(self, r)
             }
         }
@@ -17911,6 +17930,7 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.raw_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
