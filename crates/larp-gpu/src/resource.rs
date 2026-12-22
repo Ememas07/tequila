@@ -3675,7 +3675,33 @@ fn hand_out_resource_inner(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+    let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if made == S_OK && !placed && depth_unordered(&desc) {
+        crate::depthahead::created(at);
+    }
+    made
+}
+
+/// Whether the title asks for depth and unordered access both: such a
+/// texture gets a colour twin ([`twin_texture`]).
+fn depth_unordered(desc: &ResourceDesc) -> bool {
+    desc.dimension != BUFFER && desc.flags & 6 == 6
+}
+
+/// Makes the host copy and the twin of the title's texture object at
+/// `address`, a [`depth_unordered`] one, as its first use would
+/// (`crate::depthahead`): the bytes they take. None if the title let go of it
+/// or it has them.
+pub(crate) fn copy_ahead(address: usize) -> Option<u64> {
+    let held = held_texture(address)?;
+    let this = held.get();
+    // (Another texture may lie where the one noted was.)
+    if !depth_unordered(&resource(this).desc) || !host_waits(this) {
+        return None;
+    }
+    let (copy, twin) = host_side(this)?;
+    Some(copy.bytes + twin.map_or(0, |twin| twin.colour.bytes))
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.

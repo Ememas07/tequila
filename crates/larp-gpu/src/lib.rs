@@ -66,6 +66,7 @@ pub mod cardmem;
 #[allow(dead_code)]
 pub(crate) mod cache_space;
 mod hostmem;
+mod depthahead;
 mod poolheap;
 mod ownedslab;
 #[allow(dead_code)]

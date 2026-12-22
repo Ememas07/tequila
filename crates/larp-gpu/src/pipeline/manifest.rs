@@ -347,6 +347,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALLOCATOR_POOL_OPT",
     "LARP_ALLOCATOR_AFFINE",
     "LARP_TWIN_SKIP_CLEAN",
+    "LARP_DEPTH_COPIES_AHEAD",
     "LARP_RT_BARRIER_COALESCE",
     "LARP_LIST_START_DEDUP",
     // Native 4K FPS Wave 2 (VODKA v0.7.7 CPU/VRAM/RT/Audio/DStorage/FG ports + feedback fixes)
