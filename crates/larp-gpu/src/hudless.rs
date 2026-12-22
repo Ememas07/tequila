@@ -148,6 +148,29 @@ fn let_go() {
     }
 }
 
+/// So many presents in a row without a copy of their frame, and the capture
+/// textures go; the next copy makes them again. More than a map or a menu
+/// mostly stays open. In play the title records HDR10's interface composite
+/// and its output pass where no copy comes of them ([`not_twice`]), and the
+/// textures its start screens filled would be held to the end of the run.
+const PRESENTS_WITHOUT: u32 = 3600;
+
+/// Whether a present, its frame `copied` or not, is the one of a row without
+/// (`row`: how many before it) at which the textures go.
+fn unused_now(row: &AtomicU32, copied: bool) -> bool {
+    if copied {
+        row.store(0, Ordering::Relaxed);
+        return false;
+    }
+    row.fetch_add(1, Ordering::Relaxed) + 1 == PRESENTS_WITHOUT
+}
+
+/// `LARP_FG_HUDLESS_KEEP=1`: the capture textures stay, used or not.
+fn kept_unused() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_HUDLESS_KEEP"))
+}
+
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -769,8 +792,17 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
         submitted.retain(|c| c.target != shown_addr);
         first
     };
-    let taken = TAKEN.swap(false, Ordering::Relaxed);
-    HUD_COUNTS[if taken || first.is_some() { HUD_TAGGED } else { HUD_MISSING }].fetch_add(1, Ordering::Relaxed);
+    let copied = TAKEN.swap(false, Ordering::Relaxed) || first.is_some();
+    HUD_COUNTS[if copied { HUD_TAGGED } else { HUD_MISSING }].fetch_add(1, Ordering::Relaxed);
+    static WITHOUT: AtomicU32 = AtomicU32::new(0);
+    let made = || lock(&HUD_TEXTURES).is_some() || lock(&SCENES).is_some();
+    if unused_now(&WITHOUT, copied) && !kept_unused() && made() {
+        tracing::info!(
+            presents = PRESENTS_WITHOUT,
+            "frame generation: no colour without the interface was copied for so many presents; its textures are let go"
+        );
+        let_go();
+    }
     report();
     first.map(|c| c.texture)
 }
@@ -849,6 +881,17 @@ mod tests {
         assert!(!textures_idle(true, false, false), "the interface composite fills them");
         assert!(!textures_idle(true, true, true));
         assert!(!textures_idle(true, true, false), "HDR10 is about to");
+    }
+
+    #[test]
+    fn unused_capture_textures_go_once_a_row_of_presents_had_no_copy() {
+        let row = AtomicU32::new(0);
+        let goes = |copied| unused_now(&row, copied);
+        assert!((1..PRESENTS_WITHOUT).all(|_| !goes(false)));
+        assert!(!goes(true), "a copy starts the row again");
+        assert!((1..PRESENTS_WITHOUT).all(|_| !goes(false)));
+        assert!(goes(false));
+        assert!((0..2 * PRESENTS_WITHOUT).all(|_| !goes(false)), "once a row");
     }
 
     #[test]
