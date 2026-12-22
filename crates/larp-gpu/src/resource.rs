@@ -1372,6 +1372,11 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// The look (`crate::coldtargets`) it was last used in
+    /// ([`HostTexture::layouts_used`]; 0: never), and whether its memory was
+    /// evicted since. Both change under the layouts' lock.
+    named: std::sync::atomic::AtomicU32,
+    away: std::sync::atomic::AtomicBool,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -1566,6 +1571,13 @@ static DISCARD_RTV_ARENA: std::sync::Mutex<DiscardRtvArena> = std::sync::Mutex::
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+}
+
+impl Layouts {
+    /// All of it in no layout.
+    fn unlaid(&self) -> bool {
+        self.each.is_empty() && self.all == crate::barriers::LAYOUT_UNDEFINED
+    }
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -2031,6 +2043,7 @@ fn make_hosted(r: &Resource) -> Option<&Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
+    crate::coldtargets::made(at, &host, twin.is_some() || host.filled);
     let _ = r.host.made.set((host, twin));
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
@@ -2301,6 +2314,8 @@ impl HostTexture {
         let format = desc.Format.0 as u32;
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            named: std::sync::atomic::AtomicU32::new(0),
+            away: std::sync::atomic::AtomicBool::new(false),
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
             s3_upgraded_rtv: false,
@@ -2628,7 +2643,7 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = self.layouts_used();
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
         } else {
@@ -2640,7 +2655,7 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layouts = self.layouts_used();
         if sub[1] == 0 && sub[0] == u32::MAX {
             layouts.all = layout;
             layouts.each.clear();
@@ -2679,12 +2694,92 @@ impl HostTexture {
         if subresource >= total {
             return None;
         }
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = self.layouts_used();
         if layouts.each.is_empty() {
             Some(layouts.all)
         } else {
             layouts.each.get(subresource as usize).copied()
         }
+    }
+
+    /// Its layouts, for a use to come: a barrier of the title's in a list
+    /// about to be sent, what the layer records of its own, or a use in a list
+    /// being recorded ([`HostTexture::used`]). An evicted texture's memory is
+    /// asked back first.
+    fn layouts_used(&self) -> std::sync::MutexGuard<'_, Layouts> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        self.named.store(crate::coldtargets::now(), Ordering::Relaxed);
+        if self.away.load(Ordering::Relaxed) {
+            self.bring_back();
+        }
+        layouts
+    }
+
+    /// A list being recorded uses it (`crate::host::HostList::uses`): a view
+    /// in a table a shader declares, read or not, or a copy the layer records
+    /// out of it (`crate::texture::alias`), which asks for no layouts. Noted
+    /// once a look, under the lock: an eviction at the same time either finds
+    /// the note or is found here.
+    #[inline]
+    pub(crate) fn used(&self) {
+        if self.named() != crate::coldtargets::now() {
+            drop(self.layouts_used());
+        }
+    }
+
+    /// Under the layouts' lock.
+    #[cold]
+    fn bring_back(&self) {
+        let started = std::time::Instant::now();
+        if !crate::residency::bring_back(&self.texture) {
+            return; // Said there. Its next use asks again.
+        }
+        self.away.store(false, Ordering::Relaxed);
+        crate::coldtargets::not_away(self.bytes, true);
+        tracing::info!(
+            texture = self.said(),
+            mb = self.bytes >> 20,
+            us = started.elapsed().as_micros() as u64,
+            "alias pool: an evicted copy's memory asked back"
+        );
+    }
+
+    /// Evicts it, if the title has it whole in no layout and nothing used
+    /// it since look `named`. The lock is held over the call: a list that
+    /// uses it meanwhile waits, and finds it evicted.
+    pub(crate) fn evict_at_rest(&self, named: u32) -> bool {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let rests = layouts.unlaid() && self.named() == named && !self.away();
+        if rests && crate::residency::evict(&self.texture) {
+            crate::coldtargets::away(self.bytes);
+            self.away.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Whether the title's last barriers left it whole in no layout: what it
+    /// holds is given up, and its next use begins with a barrier.
+    pub(crate) fn in_no_layout(&self) -> bool {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).unlaid()
+    }
+
+    pub(crate) fn named(&self) -> u32 {
+        self.named.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the host gives it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Its size, format and flags, for a line of the log.
+    pub(crate) fn said(&self) -> String {
+        format!("{}x{}x{} f{} flags {:#x}", self.desc.Width, self.desc.Height, self.desc.DepthOrArraySize, self.format, self.flags)
     }
 
     /// Its mips, array slices and planes.
@@ -2752,6 +2847,9 @@ impl Drop for HostTexture {
         }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.away() {
+            crate::coldtargets::not_away(self.bytes, false);
+        }
         if !self.casts.is_empty() {
             use crate::formatviews::{N, sub};
             sub(N::Alive, 1);

@@ -266,6 +266,9 @@ fn live_tick(at_once: bool, periodic: bool, tiered: bool, state: &mut State, sai
     {
         crate::mips::trim_cold(f);
     }
+    if periodic {
+        crate::coldtargets::tick(figures);
+    }
     TIER.store(tier as u8, Ordering::Relaxed);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     COUNTS[1].fetch_add(u64::from(at_once), Ordering::Relaxed);

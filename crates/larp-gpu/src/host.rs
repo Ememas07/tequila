@@ -17270,6 +17270,9 @@ impl HostList {
         if hit {
             return false;
         }
+        // Its memory stays while lists use it, named by a barrier or not, and
+        // comes back for this one if it was let go (`crate::coldtargets`).
+        copy.used();
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }

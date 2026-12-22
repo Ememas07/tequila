@@ -1189,6 +1189,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // Made so far: in a slab, on their own, the latter's bytes, and how
         // many of those a slab could have held.
         small_textures = ?crate::texslab::summary(),
+        alias_copies = ?crate::coldtargets::summary(),
         object_copies_made = ?crate::shadow::object_copies(),
         scratch_chunks = ?crate::host::scratch_figures(),
         // Made before a texture needed them, and while one waited; and those

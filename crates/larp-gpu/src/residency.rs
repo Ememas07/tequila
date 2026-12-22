@@ -759,6 +759,64 @@ pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
+/// Lets the memory of committed texture `resource` go, for a texture at rest
+/// (`crate::coldtargets`): its views and its address stay good, and no list
+/// that uses it may run before [`bring_back`]. The caller knows that the card
+/// runs none now.
+pub(crate) fn evict(resource: &ID3D12Resource) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return false };
+    let _driver = larp_tracy::zone!("driver: a texture at rest evicted");
+    // SAFETY: a live committed texture nothing the card runs uses (above).
+    let gone = unsafe { host.device.Evict(&[Some(pageable)]) };
+    if let Err(e) = &gone {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "residency: a texture at rest could not be evicted (said once)");
+        }
+    }
+    gone.is_ok()
+}
+
+/// Asks the memory of a texture [`evict`] let go of back, ahead of the lists
+/// that use it: the queues wait for it ([`gate`]). Past the budget too, for
+/// the frame cannot do without it; on this thread where the paging queue does
+/// not take it. `false`: it has none.
+pub(crate) fn bring_back(resource: &ID3D12Resource) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return false };
+    let objects: Pageables = smallvec::smallvec![Some(pageable)];
+    let _driver = larp_tracy::zone!("driver: a texture at rest asked back");
+    if let Some(Some(paging_device)) = DEVICE.get() {
+        let free = paging().free.pop();
+        let fence = free.or_else(|| {
+            // SAFETY: a plain creation.
+            let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(PagingFence { fence, value: 0 })
+        });
+        if let Some(f) = fence {
+            let value = f.value + 1;
+            // SAFETY: a live pageable and a fence this request alone signals.
+            match unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objects, &f.fence, value) } {
+                Ok(()) => {
+                    // No resource is named: a view made of it meanwhile need
+                    // not wait ([`settle`]), as what reads it is sent later,
+                    // behind the gate.
+                    Pending { resource: Some(0), objects, fence: f.fence, value, waited: WaitedQueues::new() }.publish();
+                    return true;
+                }
+                Err(_) => recycle_fence(f),
+            }
+        }
+    }
+    // SAFETY: as above; it is there when the call returns.
+    let back = unsafe { host.device.MakeResident(&objects) };
+    if let Err(e) = &back {
+        tracing::error!(error = %e, "residency: a texture at rest did not get its memory back");
+    }
+    back.is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // WDDM spilled-VRAM recovery (`LARP_RESIDENCY_RECLAIM`, default on).
 //

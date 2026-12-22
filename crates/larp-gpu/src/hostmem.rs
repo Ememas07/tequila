@@ -680,6 +680,8 @@ pub(crate) fn now() -> Account {
     // With those made ahead: the system's count has them too.
     let streamed_free = heaps.saturating_sub(taken) + crate::texheap::ready();
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
+    let textures = &mut pools[Pool::Textures as usize][Place::Card as usize];
+    *textures = textures.saturating_sub(crate::coldtargets::away_bytes());
     free[Place::Card as usize] += streamed_free;
     Account { pools, free, streamed_free }
 }
