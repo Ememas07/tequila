@@ -2269,8 +2269,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut raw_exit = RawExit(boot_raw);
     let reset = reset || (boot_raw.is_some() && crate::rrraw::state::boot_eval_reset());
     let title_jitter = [read::<f32>(desc, 0x168), read::<f32>(desc, 0x16C)].map(|j| if j.is_finite() { j } else { 0.0 });
+    // Under Beer RR a cut keeps the G-buffer addresses: recording runs ahead of the presents, so
+    // this frame's binding may carry the frame before, and dropping it sends the raw frame to
+    // DLSS SR undenoised. The guides' own age limit still applies.
     if reset {
-        crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        if boot_raw.is_some() {
+            BEER_RESETS.fetch_add(1, Relaxed);
+        } else {
+            crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+        }
+    }
+    if boot_raw.is_some() {
+        beer_report();
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -2591,8 +2601,6 @@ impl Drop for RawExit {
 const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
 /// Beer RR frames without any camera that Ray Reconstruction still denoised (stock hit distance).
 static RAW_NO_CAMERA_KEPT_RR: AtomicU64 = AtomicU64::new(0);
-/// How many presents old the title's view may be for a raw frame that has none of its own.
-const RAW_STOCK_CAMERA_PRESENTS: u64 = 4;
 
 fn raw_rr_failed(why: &'static str) {
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -2621,27 +2629,58 @@ fn record_raw_guides(
     let hit = guides.hit.as_ref().ok_or("the raw evaluate has no hit distance target")?;
     let depth = input_resource(list, depth).ok_or("the raw evaluate has no scene depth")?;
     let trace_camera = crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter);
-    // A frame without the title's view takes the last one seen a few presents ago rather than
-    // falling back to SR, which would restart Ray Reconstruction's history.
-    static LAST_STOCK: Mutex<Option<(([[f32; 4]; 4], [[f32; 4]; 4]), u64)>> = Mutex::new(None);
-    let now = crate::queue::presented();
-    let stock = {
-        let mut last = LAST_STOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match stock {
-            Some(view) => {
-                *last = Some((view, now));
-                Some(view)
-            }
-            None => last.filter(|&(_, at)| now.saturating_sub(at) <= RAW_STOCK_CAMERA_PRESENTS).map(|(view, _)| view),
-        }
+    let trace_matrices = trace_camera.and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted));
+    // The pass Tequila reads the title's view from (`rrhit::RESOLVE`) does not run under Beer:
+    // without the trace's own pose, the viewport camera frame generation uses stands in, then the
+    // title's view. Both are given left-handed, as the trace's is.
+    let viewport = || {
+        let (rotation, position, scale) = crate::dlssfg::viewport_pose(planes, fov)?;
+        let camera = crate::rrhit::GpuCamera::from_rh_pose(rotation, position, scale)?;
+        gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
     };
-    let camera = trace_camera
-        .or_else(|| stock.map(|(wtv, vtc)| crate::rrraw::hit::Camera::from_lh([wtv, vtc])))
-        .ok_or(RR_NO_CAMERA)?;
+    let (matrices, source) = if trace_matrices.is_some() {
+        (trace_matrices, 0)
+    } else if let Some(matrices) = viewport() {
+        (Some(matrices), 1)
+    } else {
+        (stock.map(|(wtv, vtc)| left_handed([wtv, vtc])), 2)
+    };
+    let camera = trace_camera.or_else(|| matrices.map(crate::rrraw::hit::Camera::from_lh));
+    BEER_CAMERAS[if camera.is_some() { source } else { 3 }].fetch_add(1, Relaxed);
+    let camera = camera.ok_or(RR_NO_CAMERA)?;
     let trace = crate::rrraw::boot_hit_trace(frame, depth, render, camera)?;
     let targets = crate::rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit };
     crate::rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, title_jitter, frame.token, None)?;
-    Ok(trace_camera.and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted)))
+    Ok(matrices)
+}
+
+/// A right-handed row-vector `[world to view, view to clip]` pair as the equal left-handed one.
+fn left_handed([mut to_view, mut to_clip]: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
+    for row in &mut to_view {
+        row[2] = -row[2];
+    }
+    for v in &mut to_clip[2] {
+        *v = -*v;
+    }
+    [to_view, to_clip]
+}
+
+/// Beer RR: resets asked, and where each raw frame's camera came from (the trace, the viewport,
+/// the title's view, none).
+static BEER_RESETS: AtomicU64 = AtomicU64::new(0);
+static BEER_CAMERAS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Beer RR's counts over the last 300 raw dispatches.
+fn beer_report() {
+    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    if (DISPATCHES.fetch_add(1, Relaxed) + 1).is_multiple_of(300) {
+        let [trace, viewport, view, none] = [0, 1, 2, 3].map(|i: usize| BEER_CAMERAS[i].swap(0, Relaxed));
+        let (used, fell_back, switches) = crate::rr::totals();
+        tracing::info!(
+            resets = BEER_RESETS.swap(0, Relaxed), trace, viewport, view, none, used, fell_back, switches,
+            "Beer RR: last 300 raw dispatches (used, fell_back and switches since the start)"
+        );
+    }
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.

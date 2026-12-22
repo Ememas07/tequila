@@ -612,11 +612,6 @@ pub(crate) fn took(by_rr: bool) {
     }
 }
 
-/// Whether the last DLSS evaluation was taken by Ray Reconstruction (not SR).
-pub(crate) fn took_rr_last() -> bool {
-    LAST_TAKEN.load(Relaxed) == 2
-}
-
 /// Whether NGX failed to create or evaluate the Ray Reconstruction feature
 /// at least once this boot (a size refusal does not count). Latched.
 pub(crate) fn ever_failed() -> bool {
@@ -700,6 +695,11 @@ pub(crate) struct Guides {
     pub converted: bool,
     pub view: Option<View>,
     _held: Vec<crate::resource::Held>,
+}
+
+/// Evaluations by Ray Reconstruction, dispatches without guides and denoiser switches so far.
+pub(crate) fn totals() -> (u64, u64, u64) {
+    (USED.load(Relaxed), FELL_BACK.load(Relaxed), SWITCHES.load(Relaxed))
 }
 
 fn fallback(why: &str) -> Option<Guides> {
