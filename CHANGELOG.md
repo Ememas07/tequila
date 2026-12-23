@@ -4,8 +4,24 @@
 
 What changed since 0.6.0-test.1. The list of what is new in 0.6 is below.
 
+**Your shaders are rebuilt once more:** the shader translator changed again. Later starts are fast again.
+
 ### New
 - **DualSense speaker over Bluetooth (by Ememas07):** phone calls, the police radio and interface sounds now play on the controller without a cable too, together with the haptics. With headphones in the controller they stay on your normal sound output. Plugging the cable in or out no longer loses the sound.
+- **Beer RR on cards with 8 GB:** it was switched off there without a word. It needs more memory than Ray Reconstruction alone, so watch the memory line in F9.
+
+### Smoother
+- **Less input lag with Frame Generation 2x:** the game no longer works ahead of the graphics card. In our test the delay went from about 65 to 53 ms. 4x is not fixed yet.
+
+### Fixed — picture
+- **Draw distance really moves objects now.** Until now the setting changed the grass and nothing else, because the game put its own distance back. Above 100% things far away keep their detail for longer and cost more processor time, below 100% a slow processor gets some of it back.
+- **Tree quality above Medium no longer makes trees vanish.** Trees far away keep their leaves for longer instead. It takes effect at the next start.
+- **Stripes in reflections with Beer RR at native 4K.**
+
+### Fixed — crashes and starts that never end
+- **"Precompiling shaders" that never ends:** the game now goes on when a graphics driver stands still for too long.
+- **Crash when a script reads something that no longer exists,** seen by two testers with saves made earlier. The game now goes on. Tell us if you see it again.
+- **After a crash of the graphics driver** the next start writes down what the card was doing, for the support bundle.
 
 ### Fixed — F9 panel and alerts
 - **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
