@@ -602,6 +602,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TICK_HOLD_BY_FRAME",
     "LARP_TICK_HOLD_VSYNC",
     "LARP_TICK_HOLD_USEFUL",
+    "LARP_TITLE_SETTINGS",
+    "LARP_TEST_DEDICATED_MB",
+    "LARP_HAIR_TILE_SHADOWS",
+    "LARP_WATER_DISTURBER_ORDER",
     "LARP_TICK_HOLD_STEADY",
     "LARP_TICK_HOLD_TURN",
     "LARP_REFLEX_SIM_END",
@@ -1287,7 +1291,7 @@ fn trim_manifests(current: &Path) {
 }
 
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+pub(super) fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
     if digits.len() != 32 {
         return None;
@@ -1304,7 +1308,7 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(32), |mut text, b| {
         let _ = write!(text, "{b:02x}");

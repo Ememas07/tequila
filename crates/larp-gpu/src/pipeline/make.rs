@@ -524,6 +524,10 @@ pub(crate) struct Pending {
     /// for it to be made again from its blob (milliseconds) instead of being
     /// left out.
     evicted: AtomicBool,
+    /// The name of its blob, from its making in this run
+    /// ([`super::blobs::take_last_name`]): what it is made again from. The warm
+    /// manifest has the name too, but is not loaded for a lazy start.
+    blob: OnceLock<[u8; 16]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -598,6 +602,7 @@ impl Pending {
             cold: AtomicU8::new(COLD_UNTRACKED),
             last_us: AtomicU64::new(0),
             evicted: AtomicBool::new(false),
+            blob: OnceLock::new(),
         }
     }
 
@@ -629,6 +634,7 @@ impl Pending {
             cold: AtomicU8::new(COLD_UNTRACKED),
             last_us: AtomicU64::new(0),
             evicted: AtomicBool::new(false),
+            blob: OnceLock::new(),
         }
     }
 
@@ -749,6 +755,7 @@ impl Pending {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
+                self.note_blob(name.as_deref());
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
@@ -769,6 +776,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
+                    self.note_blob(name.as_deref());
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
                 made
@@ -885,6 +893,21 @@ impl Pending {
                 panic = message,
                 "host pipeline: compilation panicked, marking this pipeline failed"
             );
+        }
+    }
+
+    /// Keeps the name of the blob it was made from or written to ([`Pending::blob`]).
+    fn note_blob(&self, name: Option<&str>) {
+        if let Some(name) = name.and_then(super::manifest::hex16) {
+            let _ = self.blob.set(name);
+        }
+    }
+
+    /// Whether its blob is on disk: made again it is loaded, never compiled.
+    fn blob_on_disk(&self) -> bool {
+        match self.blob.get() {
+            Some(name) => super::blobs::on_disk(&super::manifest::to_hex(name)),
+            None => hydrate::cached(self),
         }
     }
 
@@ -5490,13 +5513,17 @@ fn cold_sweep(now_us: u64, after_us: u64, most: usize, wanted: impl FnOnce() -> 
         (chosen, cold.len())
     };
     // One with no blob on disk would be compiled again: kept from now on.
+    let cold = chosen.len();
     chosen.retain(|p| {
-        let on_disk = hydrate::cached(p);
+        let on_disk = p.blob_on_disk();
         if !on_disk {
             p.cold.store(COLD_PINNED, Ordering::Relaxed);
         }
         on_disk
     });
+    if chosen.len() != cold {
+        tracing::debug!(cold, with_a_blob = chosen.len(), "pipelines: those with no blob on disk are never let go");
+    }
     let let_go = evict(&chosen, now_us, after_us);
     if let_go != 0 {
         tracing::info!(
