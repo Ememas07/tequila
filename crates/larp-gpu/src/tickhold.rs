@@ -49,10 +49,11 @@
 //!
 //! With V-Sync on the ticks are the hold's only while the screen takes pictures
 //! faster than they come ([`roomy`]): 42 frames a second on a screen of 150 Hz
-//! wait for no refresh. With `LARP_TICK_HOLD_USEFUL=1` they are, with frames
-//! generated, the driver's until the hold would have held them for longer than a
-//! moment, and again when it does not ([`useful`]), each time for longer
-//! ([`PAUSES`]).
+//! wait for no refresh. With frames generated they are lent to the driver for a
+//! moment where the hold finds nothing to hold with the card always at work
+//! ([`Lend`]). With `LARP_TICK_HOLD_USEFUL=1` they are the driver's until the
+//! hold would have held them for longer than a moment, and again when it does
+//! not ([`useful`]), each time for longer ([`PAUSES`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -123,6 +124,11 @@ const KEEPS: (u32, i64) = (30, 1_000);
 /// Kept for [`SETTLED`] looks, the next pause is the shortest again.
 const PAUSES: [u32; 2] = [4, 256];
 const SETTLED: u32 = 8;
+/// The looks the driver has the ticks for at most when they are lent to it, and
+/// how long the card may stand without work before a frame's lists, in
+/// microseconds, for that ([`Lend`]).
+const LENT: u32 = 3;
+const LENT_DRY: i64 = 1_500;
 
 /// A frame on its way. Every time is in microseconds from one origin.
 #[derive(Clone, Copy, Default, Debug)]
@@ -222,6 +228,7 @@ struct Hold {
     /// to the next. The first is what is seen as an uneven motion whatever the
     /// frame times say.
     strays: Vec<(i64, i64)>,
+    lend: Lend,
 }
 
 /// Since the log's last line.
@@ -241,6 +248,73 @@ struct Counts {
     slack_us: i64,
     /// From the ticks' beginnings to the card being done with their frames.
     late_us: i64,
+}
+
+/// Whose the ticks are with frames generated: the hold's, but lent to the driver
+/// for a moment where the hold finds nothing to hold although the card always has
+/// work. A line in front of the card then keeps itself up: no tick is late enough
+/// to be held, and every frame is done late after its tick. The driver's sleep
+/// takes that line away, after which the hold finds what to hold and the ticks
+/// are its own again. Where the card stands without work (the title's threads
+/// are the limit) there is no such line, and nothing is lent.
+#[derive(Clone, Copy)]
+struct Lend {
+    /// Since the last look: ticks, those held long enough, frames the card was
+    /// done with and how long it stood without work before them.
+    ticks: u32,
+    long: u32,
+    frames: u32,
+    dry: i64,
+    /// The looks the driver has them for yet, those until they may be lent
+    /// again, the next such pause, and those in a row with something to hold.
+    left: u32,
+    rest: u32,
+    rests: u32,
+    good: u32,
+}
+
+impl Default for Lend {
+    fn default() -> Self {
+        Self { ticks: 0, long: 0, frames: 0, dry: 0, left: 0, rest: 0, rests: PAUSES[0], good: 0 }
+    }
+}
+
+impl Lend {
+    fn done(&mut self, dry: i64) {
+        self.frames += 1;
+        self.dry += dry;
+    }
+
+    /// Whether the driver has the next tick. `held`: how long the last one was
+    /// held, or would have been, in microseconds.
+    fn tick(&mut self, held: i64) -> bool {
+        let (most, least) = if self.left == 0 { KEEPS } else { TAKES };
+        self.ticks += 1;
+        self.long += u32::from(held >= least);
+        if self.ticks < LOOKS {
+            return self.left != 0;
+        }
+        let long = self.long >= most;
+        let busy = self.frames >= LOOKS / 2 && self.dry < LENT_DRY * i64::from(self.frames);
+        (self.ticks, self.long, self.frames, self.dry) = (0, 0, 0, 0);
+        if self.left != 0 {
+            self.left = if long { 0 } else { self.left - 1 };
+            if self.left == 0 {
+                (self.rest, self.rests, self.good) = (self.rests, (self.rests * 2).min(PAUSES[1]), 0);
+            }
+            return self.left != 0;
+        }
+        self.good = if long { self.good + 1 } else { 0 };
+        if self.good >= SETTLED {
+            self.rests = PAUSES[0];
+        }
+        if self.rest != 0 {
+            self.rest -= 1;
+        } else if !long && busy {
+            self.left = LENT;
+        }
+        self.left != 0
+    }
 }
 
 fn keep<T>(q: &mut VecDeque<T>, value: T, most: usize) {
@@ -281,7 +355,7 @@ impl Hold {
     /// The title stood still or the mode changed: nothing before counts.
     fn forget(&mut self) {
         let Self { margin, ready, keep, by_frame, steady, counts, free, room, turned, .. } = *self;
-        let Self { useful, looks, long, pause, pauses, kept, each, .. } = *self;
+        let Self { useful, looks, long, pause, pauses, kept, each, lend, .. } = *self;
         let strays = std::mem::take(&mut self.strays);
         *self = Self {
             margin,
@@ -298,6 +372,7 @@ impl Hold {
             long,
             pause,
             pauses,
+            lend,
             kept,
             each,
             strays,
@@ -490,7 +565,7 @@ impl Hold {
     /// hold may take the ticks without a pause.
     fn generated(&mut self, each: u32) {
         if std::mem::replace(&mut self.each, each) != each {
-            (self.pause, self.pauses) = (0, PAUSES[0]);
+            (self.pause, self.pauses, self.lend) = (0, PAUSES[0], Lend::default());
         }
     }
 
@@ -599,6 +674,7 @@ impl Hold {
                 self.strays.push((took - (way.began - ahead.began), took - self.periods.back().copied().unwrap_or(took)));
             }
             note(&way, least, dry);
+            self.lend.done(dry);
             keep(&mut self.periods, took / frames, PERIODS);
             keep(&mut self.works, (took - dry).max(0) / frames, PERIODS);
             // Its lists stood behind the present before it, and its
@@ -728,18 +804,26 @@ static REFRESH_US: AtomicU32 = AtomicU32::new(0);
 static ROOMY: AtomicBool = AtomicBool::new(false);
 /// [`Hold::useful`]'s last answer.
 static USEFUL: AtomicBool = AtomicBool::new(false);
+/// [`Lend::tick`]'s last answer.
+static LENDS: AtomicBool = AtomicBool::new(false);
 
 /// Whether the ticks are better held here than by the driver with frames
-/// generated: always, unless `LARP_TICK_HOLD_USEFUL=1` asks to look
-/// ([`Hold::useful`]). Where the title's threads are the limit the hold finds
-/// nothing to hold and a frame is done a little later after its tick, but the
-/// driver's sleep costs frames and evenness there. 2x in a city street, an RTX
-/// 4080 SUPER with an i5-14600KF: 34.5 fps, 99 % of the frames within 33.7 ms,
-/// done 63 ms after their tick with the driver's sleep, the card without work
-/// for 5.3 ms of each; 37.2 fps, 30.6 ms and 70 ms with the hold, 3.3 ms.
+/// generated: always, but for the moments they are lent to it ([`Lend`]). Where
+/// the title's threads are the limit the hold finds nothing to hold and a frame
+/// is done a little later after its tick, but the driver's sleep costs frames and
+/// evenness there. 2x in a city street, an RTX 4080 SUPER with an i5-14600KF:
+/// 34.5 fps, 99 % of the frames within 33.7 ms, done 63 ms after their tick with
+/// the driver's sleep, the card without work for 5.3 ms of each; 37.2 fps,
+/// 30.6 ms and 70 ms with the hold, 3.3 ms. `LARP_TICK_HOLD_USEFUL=1`: only while
+/// the hold has something to hold ([`Hold::useful`]); `=0`: always.
 pub(crate) fn useful() -> bool {
-    static LOOK: OnceLock<bool> = OnceLock::new();
-    !*LOOK.get_or_init(|| crate::renderopt::enabled("LARP_TICK_HOLD_USEFUL")) || USEFUL.load(Relaxed)
+    const NAME: &str = "LARP_TICK_HOLD_USEFUL";
+    static LOOK: OnceLock<(bool, bool)> = OnceLock::new();
+    match *LOOK.get_or_init(|| (crate::renderopt::enabled(NAME), crate::renderopt::enabled_by_default(NAME))) {
+        (true, _) => USEFUL.load(Relaxed),
+        (_, true) => !LENDS.load(Relaxed),
+        _ => true,
+    }
 }
 
 /// The refresh of the screen the title is on, with V-Sync on.
@@ -781,6 +865,7 @@ pub(crate) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     hold.generated(each);
     let look = if keep { held } else { hold.would(frame, before - slept as i64) };
     USEFUL.store(hold.useful(look), Relaxed);
+    LENDS.store(hold.lend.tick(look), Relaxed);
     hold.began(frame, now, held);
     let refresh = REFRESH_US.load(Relaxed);
     if refresh != 0 {
@@ -1356,5 +1441,54 @@ mod tests {
         h.landed(5, 30_000, 40_000);
         assert_eq!(h.last.map(|w| w.frame), Some(2));
         assert!(h.ways.is_empty());
+    }
+
+    /// A look's ticks, all held `held`, with the card without work for `dry`
+    /// before each frame: whether the driver has the ticks after it.
+    fn look(lend: &mut Lend, held: i64, dry: i64) -> bool {
+        let mut has = false;
+        for _ in 0..LOOKS {
+            lend.done(dry);
+            has = lend.tick(held);
+        }
+        has
+    }
+
+    #[test]
+    fn a_line_nothing_can_be_held_for_is_lent_to_the_driver_until_the_hold_holds() {
+        let mut lend = Lend::default();
+        assert!(!look(&mut lend, 3_000, 200));
+        assert!(look(&mut lend, 0, 200));
+        // The driver's sleep has taken the line away.
+        assert!(!look(&mut lend, 4_000, 200));
+        for _ in 0..50 {
+            assert!(!look(&mut lend, 4_000, 200));
+        }
+        // After that long the next pause is the shortest again.
+        assert_eq!((lend.rest, lend.rests), (0, PAUSES[0]));
+    }
+
+    #[test]
+    fn nothing_is_lent_where_the_card_stands_without_work() {
+        let mut lend = Lend::default();
+        assert!((0..500).all(|_| !look(&mut lend, 0, 3_300)));
+        // Nor before enough frames were done to know.
+        let mut lend = Lend::default();
+        assert!((0..LOOKS * 9).all(|_| !lend.tick(0)));
+    }
+
+    #[test]
+    fn ticks_the_driver_does_not_help_are_lent_ever_more_seldom() {
+        let mut lend = Lend::default();
+        let had: Vec<bool> = (0..2_000).map(|_| look(&mut lend, 0, 0)).collect();
+        assert_eq!(had[..12], [true, true, true, false, false, false, false, false, true, true, true, false]);
+        assert!(had[1_000..].iter().filter(|&&h| h).count() <= 16);
+        // More or fewer generated frames are another matter.
+        let mut hold = Hold::new(1_000);
+        hold.lend = lend;
+        hold.forget();
+        assert_eq!(hold.lend.rests, PAUSES[1]);
+        hold.generated(3);
+        assert_eq!(hold.lend.rests, PAUSES[0]);
     }
 }
