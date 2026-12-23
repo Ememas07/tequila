@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.6.0 (test build)** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.6.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
 
@@ -17,16 +17,17 @@
 
 ---
 
-## What's New in v0.6.0 (test build)
+## What's New in v0.6.0
 
-Shaders are rebuilt once.
+Shaders are rebuilt once. If you use a preset, press it again once.
 
 - **Beer RR:** sharper ray traced reflections with DLSS Ray Reconstruction, and a **PS5 Pro Max** preset that turns it on.
-- **Smoother:** fewer stutters, less work for the graphics card, less video memory, faster loading.
+- **Smoother:** fewer stutters, none after the pause menu and black screens, less input lag with Frame Generation 2x, less work for the graphics card, less video memory, faster loading.
 - **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
-- **Picture:** steadier sun shadow edges and a cleaner interface with Frame Generation.
-- **DualSense:** PS5 haptics over USB and Bluetooth, speaker and police radio over USB; lights of GameSir and other RGB controllers.
+- **Picture:** draw distance now moves objects too, steadier shadows from the sun and from lamps, and a cleaner interface with Frame Generation.
+- **DualSense:** PS5 haptics and the controller's speaker over USB and Bluetooth; lights of GameSir and other RGB controllers.
 - **Photo Mode pictures** saved to your Pictures folder, and **Discord Rich Presence** (can be turned off).
+- **F9 alerts** only when something is really wrong, and F11 dismisses them.
 
 ## What's New in v0.5.2
 
@@ -80,7 +81,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.6.0-test.1"
+$env:TEQUILA_BUILD_ID = "0.6.0"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```

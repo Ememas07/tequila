@@ -1,95 +1,75 @@
 # Changelog — Tequila
 
-## v0.6.0-test.2 (2026-12-23) — Second test build
+## v0.6.0 (2026-12-23) — Beer RR, smoother play, less input lag, DualSense
 
-What changed since 0.6.0-test.1. The list of what is new in 0.6 is below.
+**Your shaders are rebuilt once:** the shader translator changed. The first start takes longer, later starts are fast again.
 
-**Your shaders are rebuilt once more:** the shader translator changed again. Later starts are fast again.
+**If you use a preset, press it again once:** Series X and PS5 Pro have changed.
 
-### New
-- **DualSense speaker over Bluetooth (by Ememas07):** phone calls, the police radio and interface sounds now play on the controller without a cable too, together with the haptics. With headphones in the controller they stay on your normal sound output. Plugging the cable in or out no longer loses the sound.
-- **Beer RR on cards with 8 GB:** it was switched off there without a word. It needs more memory than Ray Reconstruction alone, so watch the memory line in F9.
-- **PS5 Pro Max shows more in the distance:** on cards with 14 GB or more, objects and trees far away keep full detail for longer. It costs about 5% of the FPS. Press the preset again to get it.
-
-### Smoother
-- **Less input lag with Frame Generation 2x:** the game no longer works ahead of the graphics card. In our test the delay went from about 65 to 53 ms. 4x is not fixed yet.
-- **Textures and objects are read in the order the game needs them.** The ones it waits for no longer stand behind ones it can do without.
-- **PCs short of memory:** the game no longer stops for a moment to give memory back.
-
-### Fixed — picture
-- **Draw distance really moves objects now.** Until now the setting changed the grass and nothing else, because the game put its own distance back. Above 100% things far away keep their detail for longer and cost more processor time, below 100% a slow processor gets some of it back.
-- **Tree quality above Medium no longer makes trees vanish.** Trees far away keep their leaves for longer instead. It takes effect at the next start.
-- **Stripes in reflections with Beer RR at native 4K.**
-- **Dark, flickering blocks in the shadows of lamps.**
-- **People in the PS5 Pro and Series X presets:** skin and clothes were one step less sharp than on the console. Press the preset again to get it.
-- **HDR that Windows or the screen refuses:** the game now draws for SDR instead of showing wrong colours, and F10 says why.
-
-### Fixed — crashes and starts that never end
-- **"Precompiling shaders" that never ends:** the game now goes on when a graphics driver stands still for too long.
-- **Crash when a script reads something that no longer exists,** seen by two testers with saves made earlier. The game now goes on. Tell us if you see it again.
-- **Two more crashes during missions,** both from the game looking for something that is not there.
-- **After a crash of the graphics driver** the next start writes down what the card was doing, for the support bundle.
-
-### Fixed — F9 panel and alerts
-- **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
-- **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session. Before, only the bar did, and without a bar the key did nothing.
-
-### Fixed — launcher
-- **Flickering tabs and buttons that could not be clicked:** with "Animation effects" turned off in Windows, the top bar of 0.6.0-test.1 kept switching between two layouts at some window sizes.
-- **The window no longer stands still** while settings or a preset are being saved on a busy disk.
-
-## v0.6.0-test.1 (2026-12-22) — Test build: Beer RR, smoother play, DualSense
-
-**A test build, not a public release.** Most of what is below has been measured or tried on one PC only (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). That is what this build is for: tell us what is fixed, the same or worse for you.
-
-**Your shaders are rebuilt once:** the shader translator changed. Later starts are fast again.
+Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). If something is not better for you, send a Support Bundle from the launcher.
 
 ### New
-- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction now gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default.
-- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page. For cards with 12 GB or more.
+- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
+- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page, for cards with 12 GB or more. With 14 GB or more, objects and trees far away also keep full detail for longer, which costs about 5% of the FPS.
+- **Sharper Ray Reconstruction:** the newer DLSS 4.5 model (F) runs in every mode. Hair, skin and signs stay sharper while the camera turns, at the same FPS and memory in our tests. NVIDIA drivers older than 580 keep the model of before.
+- **DualSense haptics (by Ememas07)** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls, the police radio and interface sounds, with or without the cable. With headphones in the controller they stay on your normal sound output. Each has its own volume.
+- **Light bar and controller lights (by Ememas07):** the light bar no longer turns off or stays on one colour after switching windows, and DualSense and Xbox / other controllers have separate settings. RGB lights of other controllers such as GameSir work too (PadLights by WaterFB). Your own can be added in `PadLights.ini`.
+- **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
+- **Discord Rich Presence:** friends see that you are playing and what you are doing. It is on by default: Settings → Game & Paths → Discord Rich Presence turns it off.
+- **Portuguese (Portugal)** in the launcher, beside Portuguese (Brazil).
 
 ### Smoother
 - **Fewer stutters:** upscaler features, ray tracing passes and texture heaps are made ahead of time instead of in the middle of play, and F10 no longer holds the picture while it is painted.
+- **No more stutters after the pause menu and after black screens:** the graphics card fell asleep there and took a quarter of a second to wake up. It now stays awake, for up to three minutes. In our test five to six slow frames after every return are gone.
+- **Less input lag with Frame Generation 2x:** the game no longer works ahead of the graphics card. In our test the delay went from about 65 to 53 ms.
+- **Textures and objects are read in the order the game needs them.** The ones it waits for no longer stand behind ones it can do without.
 - **Less work for the graphics card:** 50 new and about 100 revised hand-written shaders for lighting, sun shadows, fog, clouds and ray tracing.
 - **Less video memory:** heaps that are no longer needed are given back, small textures and buffers share heaps, and old render targets go before a quality change makes the new ones. Trimming on 12 GB cards no longer has gaps.
 - **Intel P+E processors:** the launcher's "Intel P+E cores" profile records on eight threads instead of five. In a busy city scene this gave 36 instead of 31 fps on an i5-14600KF.
+- **RTX 20 and 30 cards:** DLSS uses model K by default instead of M, which costs these cards 14 to 24% of their FPS in press tests, and more memory. M can still be chosen in the launcher (DLSS Render Preset).
+- **PCs short of memory:** the game no longer stops for a moment to give memory back.
 - **Faster loading:** the game's code is prepared on several threads and the waits while a save loads are shorter.
 
 ### Fixed — picture
-- **Shimmering edge of the sun's shadow**, most visible behind moving cars.
+- **Draw distance really moves objects.** Until now the setting changed the grass and nothing else, because the game put its own distance back. Above 100% things far away keep their detail for longer and cost more processor time, below 100% a slow processor gets some FPS back.
+- **Tree quality above Medium no longer makes trees vanish.** Trees far away keep their leaves for longer instead. It takes effect at the next start.
+- **Shadows:** no more shimmering edge of the sun's shadow (most visible behind moving cars), stripes from headlights and lamps, or dark, flickering blocks in the shadows of lamps.
+- **People in the PS5 Pro and Series X presets:** skin and clothes were one step less sharp than on the console.
 - **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is (not yet in HDR at 4K).
 - **Black dots:** a broken pixel in the picture given to DLSS is filled from the pixels around it. FSR and XeSS now get the same cleaned picture.
-- **Shadow stripes from headlights and lamps**, and layers of dirt or paint that showed through where they are painted over.
+- **Layers of dirt or paint** that showed through where they are painted over.
+- **HDR that Windows or the screen refuses:** the game now draws for SDR instead of showing wrong colours, and F10 says why.
 
 ### Fixed — freezes and crashes
 - **The game standing still for good** when it leaves one of its own locks taken: the lock is given back, and the log says which one it was.
-- **Crash when the processor is overloaded:** the game now waits for a free job slot instead of ending.
+- **"Precompiling shaders" that never ends:** the game goes on when a graphics driver stands still for too long there.
+- **Crash when a script reads something that no longer exists,** reported with older saves: the game goes on instead. Tell us if you still see it.
+- **Crashes during missions** when the game looks for something that is not there, and when the processor is overloaded.
 - **Streaming when Windows is short of memory:** a failed read is tried again instead of being given up.
 - **Weather stuck after a mission or a script.**
+- **After a crash of the graphics driver** the next start writes down what the card was doing, for the Support Bundle.
 
-### Fixed — controls, saves and settings
+### Fixed — F9 panel and alerts
+- **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last.
+- **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session.
+
+### Fixed — controls, saves and launcher
 - Quick presses on a controller are kept when a frame is slow, and PlayStation controllers are read while rumble is being sent.
 - Mouse wheel notches no longer run together, and turning the wheel back works at once.
 - Changing one key in F10 no longer moves others, and a bad line in `bindings.ini` no longer turns the keyboard and mouse off.
 - The mouse comes back at full rate after an overlay such as NVIDIA's (Alt+Z) is closed.
 - Saving no longer fails while a virus scanner or a sync client looks at the new files, or while DLSS 5 is on.
 - A launcher setting this version does not know no longer blocks Save and Play.
-- The launcher's window buttons are inside the window in every language (in French and German, among others, the close button was cut off).
-
-### DualSense, controller lights, photos and Discord (by Ememas07)
-- **DualSense haptics** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls and the police radio over USB. Each has its own volume.
-- **Light bar:** it no longer turns off or stays on one colour after switching windows. DualSense and Xbox / other controllers have separate settings.
-- **RGB lights of other controllers** such as GameSir (PadLights). Your own can be added in `PadLights.ini`.
-- **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
-- **Discord Rich Presence:** friends see that you are playing and what you are doing. It is on by default: Settings → Game & Paths → Discord Rich Presence turns it off.
+- The launcher's window buttons are inside the window in every language (in French and German, among others, the close button was cut off), and the window no longer stands still while settings are being saved.
 
 ### Known issues
 - Changing the DLSS mode in F10 can hold the game for one to two seconds.
-- Memory use still grows in long sessions.
-- The texts of the new launcher options are in English in every language for now, except those of Beer RR and PS5 Pro Max.
+- Memory use still grows in long sessions. On a card with 8 GB the frame rate can stay lower once the memory was full, until the next start.
+- Frame Generation 4x still has more input lag than 2x.
+- A few new launcher options are in English in some languages.
 
 ### Credits
-Thanks to **Ememas07** for the DualSense, light, photo and Discord work, to **larp-more-better** for Beer RR and the DualSense audio code, to **WaterFB** for PadLights, and to **skuza** (VODKA) for fixes adapted from v0.9.0. See [ATTRIBUTION.md](ATTRIBUTION.md).
+Thanks to **Ememas07** for the DualSense, light, photo and Discord work, to **larp-more-better** for Beer RR and the DualSense audio code, to **WaterFB** for PadLights, and to **skuza** and **skuzadev** (VODKA) for fixes adapted from v0.9.0 and v0.9.1. See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## v0.5.2 (2026-12-21) — Less grain and flicker, fewer freezes
 
