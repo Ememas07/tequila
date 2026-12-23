@@ -363,12 +363,21 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled");
-        } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
-        }
+    // It takes one call of one mission, by its program, its place in it and its arguments: nothing else is changed.
+    if std::env::var("LARP_PARACHUTE_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("parachute mission guard: off (LARP_PARACHUTE_GUARD=0)");
+    } else if larp_loader::enable_parachute_guard(&hash, image.base()) {
+        tracing::info!("parachute mission guard enabled");
+    } else {
+        tracing::info!("parachute mission guard unavailable for this title image");
+    }
+    // A script that asks a field of no object goes on instead of ending the title.
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("script guard: off (LARP_SCRIPT_GUARD=0)");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+    } else {
+        tracing::info!("script guard: not for this build of the title");
     }
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     // Every thread's stack when the title stops for good (the stall observer).
