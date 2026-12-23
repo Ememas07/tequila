@@ -35,6 +35,7 @@ pub(crate) mod bufahead;
 mod byteviews;
 #[allow(dead_code)]
 pub(crate) mod card_pool;
+mod cardawake;
 #[allow(dead_code)]
 pub(crate) mod copyslab;
 mod cullfirst;
