@@ -1833,14 +1833,11 @@ fn ends_at_flip() -> bool {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
+    // Before the [`Frames`] lock: a change of the mode is given under it ([`give`]).
+    let Some(api) = api() else { return };
     let mut frames = frames();
     let Some(frame) = frames.built() else { return };
-    if ends_at_flip()
-        && let Some(api) = api()
-    {
+    if ends_at_flip() {
         frames.ended = frame;
         mark(api, frame, Kind::SimulationEnd);
     }
@@ -2051,6 +2048,28 @@ mod tests {
         for value in ["hold", " Hold "] {
             assert_eq!(parse_sl_sleep(value), SlSleep::Hold, "{value}");
         }
+    }
+
+    /// A change of the mode that is due when the heaps flip is given with the
+    /// marker lock free: asked for under it, the update thread waited for itself
+    /// and the game stood still for good.
+    #[test]
+    fn a_change_due_at_the_flip_does_not_stop_the_update_thread() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            set(Mode::Off);
+            let mut frames = frames();
+            set_active(&mut frames, true);
+            let activation = frames.tick_activation().unwrap();
+            assert!(frames.tick_begun(activation, number(), &mut |_, _| {}));
+            drop(frames);
+            GIVEN.store(Mode::On as u8, Relaxed);
+            frame_built();
+            let _ = done.send(ACTIVE.load(Relaxed));
+        });
+        let active = wait.recv_timeout(Duration::from_secs(30));
+        set(Mode::On);
+        assert_eq!(active, Ok(false));
     }
 
     #[test]
