@@ -687,6 +687,7 @@ fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Opt
 /// Waits until `fence` reaches `value` or `deadline` passes. A timeout
 /// backs paging off until the paging queue drains.
 fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core::Result<()> {
+    let started = Instant::now();
     let result = wait_until(
         value,
         deadline,
@@ -695,6 +696,7 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
         // SAFETY: a live fence; the event stays open after a timeout.
         |event| unsafe { fence.SetEventOnCompletion(value, event) },
     );
+    crate::host::note_hitch_us(crate::host::HITCH_RESIDENCY, started.elapsed().as_micros() as u64);
     if let Err(error) = &result
         && error.code() == ERROR_TIMEOUT.to_hresult()
     {

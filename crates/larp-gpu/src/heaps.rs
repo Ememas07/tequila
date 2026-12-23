@@ -1672,8 +1672,11 @@ fn unzeroed(kind: Kind) -> D3D12_HEAP_FLAGS {
 fn create_heap(device: &ID3D12Device, mut desc: D3D12_HEAP_DESC, extra: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
     let make = |desc: &D3D12_HEAP_DESC| {
         let mut heap: Option<ID3D12Heap> = None;
+        let started = std::time::Instant::now();
         // SAFETY: plain creation.
-        unsafe { device.CreateHeap(desc, &mut heap) }?;
+        let made = unsafe { device.CreateHeap(desc, &mut heap) };
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPS, started.elapsed().as_micros() as u64);
+        made?;
         heap.ok_or_else(windows::core::Error::empty)
     };
     let plain = desc.Flags;
