@@ -503,7 +503,14 @@ const UPLOAD_EARLY: usize = 6;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
-static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOW_RAM: AtomicBool = AtomicBool::new(false);
+/// The shared video memory, where the upload heaps lie, is nearly used up.
+/// Kept apart from [`LOW_RAM`]: only this makes a heap's release wait on the
+/// thread that lets it go. With little RAM left the release thread takes the
+/// spares one by one and what it has no room for stays, so that no frame
+/// waits for the driver (tens of milliseconds a heap). From VODKA v0.9.1
+/// (f1a64c91, 5c40aa0c), GPL-3.0-or-later.
+static SHARED_SHORT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
@@ -542,8 +549,18 @@ fn keeps(headroom: Option<(u64, u64)>, video: Option<[u64; 4]>) -> bool {
         && video.is_some_and(|[_, _, budget, used]| budget > 0 && used <= budget / 2)
 }
 
+fn shared_short(video: Option<[u64; 4]>) -> bool {
+    video.is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3)
+}
+
+/// Whether idle upload heaps are left for the sweep, which offers them to the
+/// release thread.
+fn defers(ram: bool, shared_short: bool) -> bool {
+    ram && !shared_short
+}
+
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
-    if video.is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3) {
+    if shared_short(video) {
         return 0; // Preserve the shared video memory budget guard.
     }
     if !ram {
@@ -1153,6 +1170,8 @@ pub(crate) fn second() {
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
+    let shared_short = shared_short(video);
+    SHARED_SHORT.store(shared_short, Ordering::Relaxed);
     // A full reaper can retry next second without making the presenting
     // thread free scratch arenas or up to 128 MiB of read buffers.
     if let Some(tx) = reaper() {
@@ -1165,6 +1184,7 @@ pub(crate) fn second() {
         return;
     }
     let now = crate::host::now_ms();
+    let defer = defers(ram, shared_short) && reaper().is_some();
     let mut retired = Vec::new();
     {
         let mut pool = pool(Kind::Upload);
@@ -1175,7 +1195,9 @@ pub(crate) fn second() {
         let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
-                if let Some(heap) = slot.take() {
+                if defer {
+                    *slot = slot.take().and_then(|heap| defer_heap(Kind::Upload, heap));
+                } else if let Some(heap) = slot.take() {
                     retired.push((Kind::Upload, heap));
                 }
                 if !pressure {
@@ -1199,13 +1221,15 @@ struct DeferredBytes<'a> {
     bytes: u64,
 }
 
+/// Only video memory running short refuses: little RAM is no reason to
+/// destroy a heap on the calling thread.
 fn reserve_release(
     pending: &AtomicU64,
     bytes: u64,
-    upload_limit: usize,
+    shared_short: bool,
     card: Option<crate::cardmem::Figures>,
 ) -> Option<DeferredBytes<'_>> {
-    if upload_limit < UPLOAD_LIMIT || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+    if shared_short || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
         return None;
     }
     reserve_bytes(pending, bytes, false)
@@ -1245,13 +1269,33 @@ impl Drop for ReleaseBatch {
 /// only while there is headroom. Every fallback drops the batch off-lock.
 fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
-    let reservation = reserve_release(&PENDING_RELEASE, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
+    let reservation =
+        reserve_release(&PENDING_RELEASE, bytes, SHARED_SHORT.load(Ordering::Relaxed), crate::cardmem::figures());
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
         return;
     }
     if let Some(tx) = reaper() {
         let _ = tx.try_send(ReleaseWork::Heaps(batch));
+    }
+}
+
+/// Offers a heap in the PC's memory to the release thread without waiting, and
+/// gives it back where that has no room. Called with the pool's lock held,
+/// once [`reaper`] has started: nothing is destroyed here. The card's state
+/// does not matter to such a heap.
+fn defer_heap(kind: Kind, heap: Heap) -> Option<Heap> {
+    debug_assert!(!kind.on_card());
+    let Some(tx) = reaper() else { return Some(heap) };
+    let Some(reservation) = reserve_release(&PENDING_RELEASE, heap.size, false, None) else { return Some(heap) };
+    let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: Some(reservation) };
+    use std::sync::mpsc::TrySendError::{Disconnected, Full};
+    match tx.try_send(ReleaseWork::Heaps(batch)) {
+        Ok(()) => None,
+        Err(Full(ReleaseWork::Heaps(mut back)) | Disconnected(ReleaseWork::Heaps(mut back))) => {
+            back.heaps.pop().map(|(_, heap)| heap)
+        }
+        Err(_) => None,
     }
 }
 
@@ -1702,7 +1746,11 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         let retire = if lent {
             Some(heap)
         } else if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
-            retire_on_return(limit, heap, others)
+            if defers(low_ram(), SHARED_SHORT.load(Ordering::Relaxed)) && limit < UPLOAD_LIMIT {
+                None // The next sweep offers it, within the second.
+            } else {
+                retire_on_return(limit, heap, others)
+            }
         } else {
             others.nth(spares_kept(kind) - 1).map(|_| heap)
         };
@@ -2188,7 +2236,7 @@ mod tests {
     #[test]
     fn deferred_release_charges_batches_through_destruction_and_never_exceeds_256_mib() {
         let pending = AtomicU64::new(0);
-        let reserve = |bytes| reserve_release(&pending, bytes, UPLOAD_LIMIT, None);
+        let reserve = |bytes| reserve_release(&pending, bytes, false, None);
         let in_driver = reserve(HEAP).unwrap();
         let queued = reserve(4 * SMALL_CARD_HEAP).unwrap();
         assert_eq!(pending.load(Ordering::Relaxed), 256 << 20);
@@ -2214,19 +2262,24 @@ mod tests {
     }
 
     #[test]
-    fn deferred_release_bypasses_card_and_system_memory_pressure() {
+    fn deferred_release_bypasses_video_memory_pressure_but_not_low_ram() {
         use crate::cardmem::Figures;
         let pending = AtomicU64::new(0);
         let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
-        let reserve = |limit, used| reserve_release(&pending, HEAP, limit, Some(Figures { used, ..f }));
-        assert!(reserve(UPLOAD_LIMIT, f.target() - 1).is_some());
+        let reserve = |short, used| reserve_release(&pending, HEAP, short, Some(Figures { used, ..f }));
+        assert!(reserve(false, f.target() - 1).is_some());
         for used in [f.target(), f.budget, f.budget + 1] {
-            assert!(reserve(UPLOAD_LIMIT, used).is_none());
+            assert!(reserve(false, used).is_none());
         }
-        for limit in [0, 1] {
-            assert!(reserve(limit, 0).is_none());
-        }
+        assert!(reserve(true, 0).is_none());
         assert_eq!(pending.load(Ordering::Relaxed), 0);
+        // The shared memory's figures decide, whatever the RAM says.
+        assert!(shared_short(Some([0, 0, 100, 76])));
+        assert!(!shared_short(Some([0, 0, 100, 75])));
+        assert!(!shared_short(Some([0, 0, 0, 76])));
+        assert!(!shared_short(None));
+        assert!(defers(true, false));
+        assert!(!defers(true, true) && !defers(false, false) && !defers(false, true));
     }
 
     #[test]

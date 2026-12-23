@@ -2226,10 +2226,14 @@ pub(crate) fn present(
     } else {
         let mut side = held(&SL_SIDE);
         let idle = side.as_mut().is_none_or(|p| p.reap().0 >= p.sent);
+        // Once the last list is through, all go, dropped without the lock.
+        let mut lists = Vec::new();
         if idle && let Some(p) = side.as_mut() {
             p.release_images();
+            lists = std::mem::take(&mut p.lists);
         }
         drop(side);
+        drop(lists);
         slfg::release_if_idle(false, idle);
     }
     if next.is_none() {
