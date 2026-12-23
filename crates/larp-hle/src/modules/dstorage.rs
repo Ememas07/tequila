@@ -1013,6 +1013,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             requested = workers,
             burst = burst_started,
+            shield = scheduling().shield,
             barrier_prio = scheduling().barrier_prio,
             land_protect = scheduling().land_protect,
             "dstorage: workers"

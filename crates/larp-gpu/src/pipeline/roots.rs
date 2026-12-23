@@ -185,6 +185,10 @@ pub(crate) fn replay(device: &ID3D12Device) -> usize {
 /// Runs `f` holding the list's file lock, shared by every process that
 /// writes this folder's list (a game and an offline precompile alike).
 pub(super) fn with_list_lock<T>(dir: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    // The very first start comes here before anything else has made the
+    // folder. Without it that run's order was lost, and the second start
+    // made its pipelines anew instead of finding them in the driver's cache.
+    std::fs::create_dir_all(dir)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -416,6 +420,17 @@ mod tests {
         assert_eq!(registry.made.len(), roots.len());
         assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), bytes);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_first_start_makes_the_folder_and_keeps_its_order() {
+        let dir = fixture("first").join("cache").join("pipelines");
+        let (mut registry, refused) = Registry::<u8>::listed(Some(&dir), |_| panic!("nothing listed"));
+        assert_eq!((refused, registry.dir.as_deref()), (0, Some(dir.as_path())));
+        registry.get(b"b", |_| Ok(1)).unwrap();
+        registry.get(b"a", |_| Ok(2)).unwrap();
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), list(&[b"b".to_vec(), b"a".to_vec()]));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
     #[test]

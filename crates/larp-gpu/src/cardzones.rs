@@ -90,6 +90,10 @@
 //!
 //! `LARP_CARD_TIMES_KINDS=<n>` lists the heaviest `n` kinds and not forty
 //! ([`kinds_listed`]), for a program too light to be among those.
+//!
+//! `LARP_CARD_TIMES_SLOW=<ms>` lists single frames and not the mean of many:
+//! each one whose work on the graphics queue took at least that long
+//! ([`slow_frame`]), for what a stutter is made of.
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -148,6 +152,40 @@ fn listed(value: &str) -> usize {
     value.trim().parse().unwrap_or(40)
 }
 
+/// `LARP_CARD_TIMES_SLOW`: from how many milliseconds on a frame is listed
+/// by itself; None for what is no such number.
+fn slow_from(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|&ms| ms > 0.0 && ms.is_finite())
+}
+
+/// With `LARP_CARD_TIMES_SLOW`, at every present: what has landed since the
+/// last one, a frame's worth, is reported where the graphics queue needed that
+/// long for it, and forgotten else.
+fn slow_frame() {
+    static FROM: OnceLock<Option<f64>> = OnceLock::new();
+    let Some(from) = *FROM.get_or_init(|| slow_from(&std::env::var("LARP_CARD_TIMES_SLOW").unwrap_or_default())) else {
+        return;
+    };
+    let queue = crate::queues::GRAPHICS;
+    let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz);
+    let ticks: u64 = {
+        let sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        sums.as_ref().map_or(0, |sums| sums.values().map(|s| s.ticks).sum())
+    };
+    if hz != 0 && ticks as f64 * 1e3 / hz as f64 >= from {
+        report();
+        return;
+    }
+    for queue in 0..2 {
+        SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        PHASES[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum::default();
+        between(queue, 0);
+    }
+    FRAMES.store(0, Ordering::Relaxed);
+    TAKEN.store(0, Ordering::Relaxed);
+}
+
 /// The frame being recorded, and whether it takes timestamps.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -200,6 +238,7 @@ pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
         TAKEN.fetch_add(u64::from(taken()), Ordering::Relaxed);
+        slow_frame();
         FRAME.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1156,6 +1195,13 @@ mod tests {
         );
         assert_eq!(by_phase([(NO_PHASE, sum(7250))].into_iter().collect(), ms), None);
         assert_eq!(by_phase(Default::default(), ms), None);
+    }
+
+    #[test]
+    fn single_frames_are_listed_from_a_number_of_milliseconds_on() {
+        for (value, from) in [("", None), ("0", None), ("-3", None), ("nan", None), ("40", Some(40.0)), (" 33.5 ", Some(33.5))] {
+            assert_eq!(slow_from(value), from, "{value}");
+        }
     }
 
     #[test]
