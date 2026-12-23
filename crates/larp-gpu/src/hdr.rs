@@ -7,7 +7,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -19,7 +19,14 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// How the last swap chain's HDR10 went, one answer for the title, F10 and
+/// what is laid over the picture. From VODKA v0.9.1 (72eb4356, by man4red,
+/// and 39d5729d), GPL-3.0-or-later.
+const PENDING: u8 = 0;
+const NOT_TEN_BIT: u8 = 1;
+const REFUSED: u8 = 2;
+const ACTIVE: u8 = 3;
+static SWAP_CHAIN: AtomicU8 = AtomicU8::new(PENDING);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -75,17 +82,45 @@ fn asked_on(value: &str) -> bool {
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
+    SWAP_CHAIN.load(Ordering::Relaxed) == ACTIVE
+}
+
+/// [`display_info`] for the title, which chooses its picture's format by it:
+/// none once the swap chain refused HDR10, so the title draws SDR instead of
+/// an HDR picture shown as SDR.
+pub fn title_display_info() -> Option<[f32; 3]> {
+    title_info(display_info()?, SWAP_CHAIN.load(Ordering::Relaxed))
+}
+
+fn title_info(info: [f32; 3], state: u8) -> Option<[f32; 3]> {
+    (state != REFUSED).then_some(info)
+}
+
+/// A refusal is remembered over the SDR pictures it leads to. The next 10-bit
+/// picture asks the display again.
+fn chain_after(before: u8, display: bool, ten_bit: bool, ok: bool) -> u8 {
+    match (display, ten_bit, ok) {
+        (false, ..) => PENDING,
+        (true, true, true) => ACTIVE,
+        (true, true, false) => REFUSED,
+        (true, false, _) if before == REFUSED => REFUSED,
+        (true, false, _) => NOT_TEN_BIT,
+    }
 }
 
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
-    if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
-    } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
-    } else {
-        String::new()
+    status_text(SWAP_CHAIN.load(Ordering::Relaxed), hdr_enabled(), display_baseline().is_some(), paper_white())
+}
+
+fn status_text(state: u8, asked: bool, display: bool, paper_white: f32) -> String {
+    match state {
+        ACTIVE => format!("Active: HDR10 (paper white {paper_white:.0} nits)."),
+        REFUSED => "The display refused HDR10 (running SDR). Restart to try again.".into(),
+        _ if !asked => String::new(),
+        _ if !display => "Windows HDR was off when the game started. Turn it on, then restart the game.".into(),
+        NOT_TEN_BIT => "The current picture is not 10-bit (running SDR).".into(),
+        _ => String::new(),
     }
 }
 
@@ -342,17 +377,23 @@ fn with_peak([min, max, full]: [f32; 3], peak: Option<f32>) -> [f32; 3] {
 /// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let display = display_info();
+    let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let want_hdr = display.is_some() && ten_bit;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    // The title draws SDR for the rest of the run after a refusal, so one
+    // passing failure must not decide it.
+    let set = || unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    let ok = set() || (want_hdr && set());
+    let before = SWAP_CHAIN.load(Ordering::Relaxed);
+    SWAP_CHAIN.store(chain_after(before, display.is_some(), ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+            if let (Some(info), Ok(sc4)) = (display, swap_chain.cast::<IDXGISwapChain4>()) {
                 let m = metadata(info);
                 // SAFETY: our live swap chain; the struct's own bytes (plain integers).
                 let set = unsafe {
@@ -422,6 +463,35 @@ mod tests {
             assert_eq!(channel, 594);
         }
         assert_eq!(pq_word([0, 0, 0], 203.0), 3 << 30);
+    }
+
+    #[test]
+    fn a_refusal_holds_until_a_ten_bit_picture_asks_again() {
+        let info = [0.001, 1000.0, 400.0];
+        assert_eq!(title_info(info, PENDING), Some(info));
+        let startup = chain_after(PENDING, true, false, true);
+        assert_eq!(startup, NOT_TEN_BIT);
+        assert_eq!(title_info(info, startup), Some(info));
+        let refused = chain_after(startup, true, true, false);
+        assert_eq!(title_info(info, refused), None);
+        let fallback = chain_after(refused, true, false, true);
+        assert_eq!(title_info(info, fallback), None);
+        let recovered = chain_after(fallback, true, true, true);
+        assert_eq!(recovered, ACTIVE);
+        assert_eq!(title_info(info, recovered), Some(info));
+        assert_eq!(chain_after(recovered, true, true, false), REFUSED);
+        assert_eq!(chain_after(recovered, true, false, true), NOT_TEN_BIT);
+        assert_eq!(chain_after(refused, false, true, true), PENDING);
+    }
+
+    #[test]
+    fn hdr_status_says_why_hdr10_is_not_active() {
+        assert_eq!(status_text(ACTIVE, true, true, 203.0), "Active: HDR10 (paper white 203 nits).");
+        assert!(status_text(REFUSED, true, true, 203.0).contains("refused"));
+        assert!(status_text(PENDING, true, false, 203.0).contains("Windows HDR was off"));
+        assert!(status_text(NOT_TEN_BIT, true, true, 203.0).contains("not 10-bit"));
+        assert_eq!(status_text(PENDING, true, true, 203.0), "");
+        assert_eq!(status_text(NOT_TEN_BIT, false, false, 203.0), "");
     }
 
     #[test]
