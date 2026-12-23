@@ -1056,7 +1056,7 @@ function updateHeroLiveReadout(): void {
     effective.textContent = [
       'Workers ' + (runtime.workers || '…'),
       'Game async ' + asyncState,
-      'ReBAR writes ' + (runtime.direct ? 'active' : 'not observed'),
+      ...(runtime.direct ? ['ReBAR writes active'] : []),
       ...(runtime.ahead ? ['Submit ahead active'] : []),
       ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
     ].join(' · ')
