@@ -64,8 +64,9 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
     ("texture_streaming_quality", "high"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
+    // The console's own value for both. "high", as before, was a step below it.
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
@@ -81,7 +82,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "medium"),
+    ("weapon_max_texture_quality", "high"),
     ("map_msaa", "on"),
     ("vrs_enabled", "off"),
     ("timecycle_quality", "medium"),
@@ -352,15 +353,29 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
+/// What PS5 Pro Max adds in the distance: objects keep their full model half as far again,
+/// and trees and their stand-ins are the finer ones. On the RTX 4080 SUPER it was measured
+/// on it takes 4 to 5 % of the frame rate and 0.4 to 0.8 GB, so only cards with memory for
+/// the large texture pool get it.
+const PS5_PRO_MAX_FAR: &[(&str, &str)] = &[
+    ("draw_scale", "150%"),
+    ("tree_quality", "high"),
+    ("imposter_quality", "high"),
+];
+
 /// PS5 Pro Max: everything in PS5 Pro, with Beer RR (raw reflection rays into DLSS Ray
-/// Reconstruction, which holds the game's reflections at Ultra). `None` on a card the PS5 Pro
-/// preset leaves without Ray Reconstruction: there is nothing for Beer RR to run on.
+/// Reconstruction, which holds the game's reflections at Ultra) and, from 14 GB,
+/// [`PS5_PRO_MAX_FAR`]. `None` on a card the PS5 Pro preset leaves without Ray
+/// Reconstruction: there is nothing for Beer RR to run on.
 fn ps5_pro_max_values_for(gpu: Option<GpuPresetProfile>) -> Option<Values> {
     let mut values = ps5_pro_values_for(gpu);
     if values.get("ray_reconstruction").map(String::as_str) != Some("on") {
         return None;
     }
     values.insert("beer_rr".into(), "on".into());
+    if gpu.is_some_and(|gpu| gpu.vram_bytes >= HIGH_STREAMING_MIN_VRAM_BYTES) {
+        values.extend(PS5_PRO_MAX_FAR.iter().map(|&(key, value)| (key.into(), value.into())));
+    }
     Some(values)
 }
 
@@ -455,7 +470,6 @@ const CONSOLE_KEEPS: &[&str] = &[
     "first_person",
     "motion_blur",
     "reflex",
-    "draw_scale",
 ];
 
 /// What Series X keeps above the console on a PC: the finest textures of cars, people
@@ -463,8 +477,8 @@ const CONSOLE_KEEPS: &[&str] = &[
 const SERIES_X_TEXTURES: &[(&str, &str)] = &[
     ("texture_quality", "high"),
     ("vehicle_max_texture_quality", "ultra"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
     ("decal_quality", "high"),
 ];
 
@@ -479,6 +493,7 @@ const SERIES_X_TEXTURES: &[(&str, &str)] = &[
 fn console_values(console: &str) -> Values {
     let mut values: Values = PS5_PRO_PRESET
         .iter()
+        .chain(PS5_PRO_MAX_FAR)
         .filter(|(key, _)| !CONSOLE_KEEPS.contains(key))
         .map(|&(key, _)| (key.into(), DEFAULT.into()))
         .collect();
@@ -879,7 +894,11 @@ mod tests {
             assert_eq!((pro["beer_rr"].as_str(), max["beer_rr"].as_str()), ("off", "on"));
             assert_eq!((max["upscaler"].as_str(), max["ray_reconstruction"].as_str()), ("dlss", "on"));
             let changed: Vec<_> = max.iter().filter(|(key, value)| pro.get(*key) != Some(value)).collect();
-            assert_eq!(changed.len(), 1, "only Beer RR differs: {changed:?}");
+            // And from 14 GB what is far away; every key is one the title's list has.
+            let far = if vram >= 14 << 30 { PS5_PRO_MAX_FAR.len() } else { 0 };
+            assert_eq!(changed.len(), 1 + far, "only Beer RR and the distance differ: {changed:?}");
+            assert_eq!(max["draw_scale"], if far > 0 { "150%" } else { "100%" });
+            assert!(max.iter().all(|(key, value)| valid_choice(key, value)), "{max:?}");
         }
         for gpu in [None, card(VENDOR_NVIDIA, 8 << 30), card(VENDOR_AMD, 24 << 30), card(VENDOR_INTEL, 16 << 30)] {
             assert_eq!(ps5_pro_max_values_for(gpu), None);
@@ -900,6 +919,9 @@ mod tests {
         assert_eq!(pro["beer_rr"], "off");
         for console in ["series-s", "series-x"] {
             assert_eq!(console_values(console)["beer_rr"], DEFAULT);
+            for (key, _) in PS5_PRO_MAX_FAR {
+                assert_eq!(console_values(console)[*key], DEFAULT, "{key}");
+            }
         }
     }
 
