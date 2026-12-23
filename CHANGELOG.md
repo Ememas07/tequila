@@ -20,7 +20,7 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 
 ### Smoother
 - **Fewer stutters:** upscaler features, ray tracing passes and texture heaps are made ahead of time instead of in the middle of play, and F10 no longer holds the picture while it is painted.
-- **No more stutters after the pause menu and after black screens:** the graphics card fell asleep there and took a quarter of a second to wake up. It now stays awake, for up to three minutes. In our test five to six slow frames after every return are gone.
+- **Far fewer stutters after the pause menu and after black screens:** the graphics card fell asleep there and took a quarter of a second to wake up. It now stays awake, for up to three minutes. In our test five to six slow frames after every return are gone, about one is left.
 - **Less input lag with Frame Generation 2x** where the graphics card is the limit: the game no longer works ahead of it. In our test the delay went from about 65 to 53 ms.
 - **Textures and objects are read in the order the game needs them.** The ones it waits for no longer stand behind ones it can do without.
 - **Less work for the graphics card:** 50 new and about 100 revised hand-written shaders for lighting, sun shadows, fog, clouds and ray tracing.
@@ -42,7 +42,7 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 
 ### Fixed — freezes and crashes
 - **The game standing still for good** when it leaves one of its own locks taken: the lock is given back, and the log says which one it was.
-- **"Precompiling shaders" that never ends:** the game goes on when a graphics driver stands still for too long there.
+- **"Precompiling shaders" that never ends:** the game goes on when a graphics driver stands still for too long there. It never happened on our PC, so tell us if you still see it.
 - **Crash when a script reads something that no longer exists,** reported with older saves: the game goes on instead. Tell us if you still see it.
 - **Crashes during missions** when the game looks for something that is not there, and when the processor is overloaded.
 - **Streaming when Windows is short of memory:** a failed read is tried again instead of being given up.
