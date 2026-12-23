@@ -1250,7 +1250,20 @@ fn raw_reflections_held(key: &str, armed: bool) -> bool {
     armed && key == "reflection_quality"
 }
 
+/// The title's own sharpness of textures by hand is left out where our upscalers work
+/// (`left_out`, `larp_gpu::dlss::leaves_out_mip_bias`); a value the player gave stays.
+fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, left_out: impl Fn() -> bool) -> bool {
+    key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
+}
+
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    if title_mip_bias_left_out(key, written, title, larp_gpu::dlss::leaves_out_mip_bias) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(title, "settings: manual_mip_bias held at 0 under our upscalers (LARP_TITLE_MIP_BIAS=1 keeps the title's)")
+        });
+        return Some(0.0);
+    }
     if raw_reflections_held(key, crate::rrtitle::armed()) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!("settings: reflection_quality held at Ultra: Beer RR raw reflections run only at that level"));
@@ -2538,6 +2551,17 @@ mod tests {
         );
         assert_eq!(join_status(Some("Restart required: x.".into()), true, String::new), "Restart required: x.");
         assert_eq!(join_status(None, true, String::new), "");
+    }
+
+    #[test]
+    fn the_titles_sharpness_by_hand_goes_only_under_our_upscalers_and_never_the_players() {
+        let left_out = |written, title, ours| title_mip_bias_left_out("manual_mip_bias", written, title, || ours);
+        assert!(left_out(None, Some(-1.5), true)); // Series S
+        assert!(!left_out(None, Some(-1.5), false)); // the title's own upscaler
+        assert!(!left_out(None, Some(0.0), true)); // Series X
+        assert!(!left_out(Some(-1.0), Some(-1.5), true)); // given by the player
+        assert!(!left_out(None, None, true));
+        assert!(!title_mip_bias_left_out("lod_scale", None, Some(-1.5), || true));
     }
 
     #[test]
