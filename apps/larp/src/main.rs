@@ -25,6 +25,8 @@ mod subrender;
 mod thread_policy;
 mod title_opt;
 mod translate;
+mod tree_keys;
+mod tree_quality;
 mod vehfree;
 mod vehlock;
 mod weather;

@@ -465,6 +465,11 @@ pub fn run(
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
+    // Trees above the title's own quality vanish without it (`tree_quality`).
+    // SAFETY: the mapped title image of this hash; no title thread runs yet.
+    if larp_hle::settings::trees_asked() && unsafe { crate::tree_quality::install(&hash, image.base()) }? {
+        larp_hle::settings::trees_fixed();
+    }
     crate::hooks::settings(&hash, image.base());
     // Beer RR raw reflections (LARP_RR_RAW_TITLE=beer, off by default): checks the boot and
     // writes the title's Beer sites; any refusal leaves the title on its stock path.

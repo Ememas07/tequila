@@ -3257,6 +3257,11 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    // The distance objects are drawn at is held only where the settings are asked for, once a
+    // frame.
+    if live && let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale) {
+        larp_hle::settings::lod_scale_at(base + at);
+    }
 }
 
 /// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the

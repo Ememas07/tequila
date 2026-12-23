@@ -31,7 +31,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -783,6 +783,32 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+/// The least `tree_quality` or `imposter_quality` above every title default
+/// (`high`; medium on the Series X, low on the Series S).
+const TREES_ABOVE: f64 = 2.0;
+
+/// Whether this run's settings ask for better trees than the title's own: for
+/// `apps/larp`'s patch before the title runs, without which they vanish.
+pub fn trees_asked() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| trees_above(&s.opts))
+}
+
+fn trees_above(opts: &[Opt]) -> bool {
+    opts.iter()
+        .filter(|o| matches!(o.def.key, "tree_quality" | "imposter_quality"))
+        .any(|o| o.written().is_some_and(|v| v >= TREES_ABOVE))
+}
+
+/// Set once `apps/larp`'s tree patch is in: the settings may go above the
+/// title's own quality.
+static TREES_FIXED: AtomicBool = AtomicBool::new(false);
+
+/// See [`trees_asked`].
+pub fn trees_fixed() {
+    TREES_FIXED.store(true, Ordering::Release);
+}
+
 /// Whether the title's settings manager is hooked, so the layer's settings
 /// floors reach the title (the Beer RR title arm holds one).
 pub fn is_hooked() -> bool {
@@ -1129,7 +1155,7 @@ fn clamp_ultra_setting(
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            println!("settings       {key} held at the title's own ({t}): trees vanish above it (LARP_TREES_ABOVE_RETAIL=1 lets it run)");
+            println!("settings       {key} held at the title's own ({t}) until the next start: trees vanish above it without the patch made there (LARP_TREES_ABOVE_RETAIL=1 lets it run)");
         });
         return Some(t);
     }
@@ -1254,7 +1280,8 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
             std::env::var("LARP_SOFT_SHADOWS_ABOVE_LOW").ok().as_deref(),
         )
     });
-    let trees_free = *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let trees_free = TREES_FIXED.load(Ordering::Acquire)
+        || *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
@@ -1320,6 +1347,78 @@ fn effective_block_value(key: &str, explicit: Option<f64>, title: Option<f64>) -
     )
 }
 
+/// The address of the title's world level of detail scale
+/// (`larp_game::hooks::Hooks::lod_scale`; 0: not known), and the scale it is
+/// held at, as an `f32`'s bits (0: the title's own, left alone).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+static LOD_SCALE: AtomicU32 = AtomicU32::new(0);
+/// The scale we last put there, and the title's own it stands for (`f32` bits; 0: none).
+static LOD_SCALE_PUT: AtomicU32 = AtomicU32::new(0);
+static LOD_SCALE_OWN: AtomicU32 = AtomicU32::new(0);
+
+/// The title's world level of detail scale is at `at`, a mapped `f32` of its
+/// image: [`hold_lod_scale`] may write it.
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Release);
+}
+
+/// `base` by the draw distance `scale`, as [`apply_draw_scale`] has it.
+fn scaled_lod(base: f64, scale: f64) -> f64 {
+    if base > 0.0 { (base * scale).clamp(0.15, 4.0) } else { base }
+}
+
+/// The object detail distance our settings ask for: `lod_scale` where it is
+/// written, else the title's by the draw distance. `None`: the title's own.
+fn lod_scale_wanted(opts: &[Opt], draw_scale: Option<f64>) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    o.written().or_else(|| Some(scaled_lod(o.title.filter(|&t| t > 0.0)?, draw_scale?)))
+}
+
+/// What stands in the title's scale: `now` there, ours `put` last, the title's own `own` it
+/// stands for and `want` asked for (`f32` bits; 0: none). The scale to write, and the title's
+/// own from here on: ours over the title's, and the title's own once nothing is asked any more.
+fn lod_scale_step(want: u32, now: u32, put: u32, own: u32) -> (Option<u32>, u32) {
+    let own = if now != 0 && now != put { now } else { own };
+    if want != 0 {
+        ((now != want).then_some(want), own)
+    } else {
+        ((put != 0 && now == put && own != 0 && own != now).then_some(own), own)
+    }
+}
+
+/// Puts our object detail distance back where the title has put its own over
+/// it: its settings block alone does not keep it (`Hooks::lod_scale`), and up to
+/// 0.6 test 1 the draw distance moved the grass and nothing else. Every frame,
+/// before the title divides its distances by it. Held as larp-more-better v0.8.1
+/// does (GPL-3.0-or-later).
+fn hold_lod_scale() {
+    let want = LOD_SCALE.load(Ordering::Relaxed);
+    let put = LOD_SCALE_PUT.load(Ordering::Relaxed);
+    let at = LOD_SCALE_AT.load(Ordering::Acquire);
+    if (want == 0 && put == 0) || at == 0 {
+        return;
+    }
+    let at = at as *mut u32;
+    // SAFETY: the title's own aligned `f32` ([`lod_scale_at`]), which it reads and
+    // writes whole.
+    let now = unsafe { at.read_volatile() };
+    let (write, own) = lod_scale_step(want, now, put, LOD_SCALE_OWN.load(Ordering::Relaxed));
+    LOD_SCALE_OWN.store(own, Ordering::Relaxed);
+    if let Some(back) = write {
+        // SAFETY: as above.
+        unsafe { at.write_volatile(back) };
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::info!(
+                scale = f32::from_bits(back),
+                was = f32::from_bits(now),
+                "settings: the object detail distance is put back over what stood there"
+            );
+        }
+    }
+    LOD_SCALE_PUT.store(want, Ordering::Relaxed);
+}
+
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
 /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
 /// or restores `o.title` when `scale` is `None`.
@@ -1337,13 +1436,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         let val = match scale {
             None => base,
             Some(s) => match o.def.key {
-                "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
-                }
+                "lod_scale" => scaled_lod(base, s),
                 "grass_lod" => {
                     if base > 0.0 {
                         (base * s).clamp(0.10, 4.0)
@@ -1433,6 +1526,13 @@ pub unsafe fn applying(block: *mut u8) {
     if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate") {
         note_frame_cap(o.written().or(o.title));
     }
+    if first && std::env::var_os("LARP_TITLE_SETTINGS").is_some_and(|v| v == "1") {
+        let title: Vec<_> =
+            s.opts.iter().filter_map(|o| Some(format!("{} {}", o.def.key, o.number(o.title?)))).collect();
+        println!("settings       the title's own values: {}", title.join(", "));
+    }
+    let lod_scale = lod_scale_wanted(&s.opts, draw_scale).map_or(0, |v| (v as f32).to_bits());
+    LOD_SCALE.store(lod_scale, Ordering::Relaxed);
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
@@ -1699,6 +1799,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    hold_lod_scale();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
@@ -2735,6 +2836,52 @@ mod tests {
         assert!(sun_shadows_clamped(Some("on"), None));
         assert!(sun_shadows_clamped(None, Some("0")));
         assert!(sun_shadows_clamped(None, Some("false")));
+    }
+
+    #[test]
+    fn better_trees_are_asked_for_by_high_and_above() {
+        let asked = |text: &str| {
+            let file = file::File::parse(&format!("[picture]\n{text}"));
+            let mut opts = options(Path::new("settings.ini"), &file);
+            opts.iter_mut().for_each(|o| o.env = None);
+            trees_above(&opts)
+        };
+        assert!(!asked("") && !asked("tree_quality = medium\n") && !asked("imposter_quality = low\n"));
+        assert!(asked("tree_quality = high\n") && asked("imposter_quality = ultra\n"));
+    }
+
+    #[test]
+    fn the_object_distance_is_held_only_where_a_setting_asks_for_it() {
+        let wanted = |text: &str, title: Option<f64>| {
+            let file = file::File::parse(&format!("[picture]\n{text}"));
+            let mut opts = options(Path::new("settings.ini"), &file);
+            opts.iter_mut().for_each(|o| o.env = None);
+            opts.iter_mut().find(|o| o.def.key == "lod_scale").unwrap().title = title;
+            lod_scale_wanted(&opts, draw_scale_value(&opts))
+        };
+        // Nothing asked: the title's own, whatever it is.
+        assert_eq!(wanted("", Some(1.0)), None);
+        assert_eq!(wanted("draw_scale = 100%\n", Some(1.0)), None);
+        // By the draw distance from the title's own value, never without one.
+        assert_eq!(wanted("draw_scale = 150%\n", Some(1.0)), Some(1.5));
+        assert_eq!(wanted("draw_scale = 50%\n", Some(0.75)), Some(0.375));
+        assert_eq!(wanted("draw_scale = 150%\n", None), None);
+        assert_eq!(wanted("draw_scale = 150%\n", Some(0.0)), None);
+        // Written by itself it goes first.
+        assert_eq!(wanted("draw_scale = 150%\nlod_scale = 2\n", Some(1.0)), Some(2.0));
+
+        let [one, more, less] = [1.0f32, 1.5, 0.75].map(f32::to_bits);
+        // Ours over the title's, again each time the title has put its own there.
+        assert_eq!(lod_scale_step(more, one, 0, 0), (Some(more), one));
+        assert_eq!(lod_scale_step(more, more, more, one), (None, one));
+        assert_eq!(lod_scale_step(more, one, more, one), (Some(more), one));
+        assert_eq!(lod_scale_step(more, 0, more, one), (Some(more), one));
+        // Another of ours over ours: the title's own is still the one before.
+        assert_eq!(lod_scale_step(less, more, more, one), (Some(less), one));
+        // Nothing asked any more: the title's own again, once, and only over ours.
+        assert_eq!(lod_scale_step(0, less, less, one), (Some(one), one));
+        assert_eq!(lod_scale_step(0, more, less, one), (None, more));
+        assert_eq!(lod_scale_step(0, one, 0, one), (None, one));
     }
 
     #[test]
