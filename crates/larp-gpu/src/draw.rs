@@ -15314,12 +15314,15 @@ impl State {
         // list's capacity can reach. Ported from VODKA v0.8.0 #4224
         // (`draw.rs`, GPL-3.0-or-later).
         let active_parts = match hash {
-            Some(hash) if exempt.is_none() && water.is_none() => crate::indirect::active_parts(
-                crate::indirect::adaptive_split_enabled(),
-                hash,
-                p.stages[0].translated().threads,
-                |layout| self.split_groups(p, layout),
-            ),
+            Some(hash) if exempt.is_none() && water.is_none() => {
+                let listed = crate::indirect::active_parts(
+                    crate::indirect::adaptive_split_enabled(),
+                    hash,
+                    p.stages[0].translated().threads,
+                    |layout| self.split_groups(p, layout),
+                );
+                crate::indirect::fitting_parts(hash, crate::dlss::raw_render()).map_or(listed, |fit| fit.min(listed))
+            }
             _ => crate::indirect::SPLIT,
         };
         if active_parts == 1 && !p.paired_groups {

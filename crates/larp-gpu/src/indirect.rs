@@ -694,6 +694,51 @@ pub(crate) fn decal_groups((w, h): (u32, u32), list_bytes: u64, mask_bytes: u64)
     [dense, padded].into_iter().find(|&n| n != 0 && list_bytes == n * 4 && mask_bytes == n * 16)
 }
 
+/// The pixels of the render grid that one group of an [`OVER`] program stands
+/// for, where its record goes by the grid: 64 for a list of 8x8 tiles, 32 for a
+/// list of rays and for the final gather's eight groups a 16x16 tile, 128 for a
+/// tile list traced at half rate. None where it goes by content.
+fn pixels_a_group(hash: &str) -> Option<u64> {
+    Some(match hash {
+        // A list of rays, or of their hits.
+        "08e50a381bf0a55d" | "0fa0a1fcb90a8d21" | "3257f01e42c55983" | "3592426e3e9142d8" | "36f04a4ed0ad1d9b"
+        | "381b0f5373ee35d4" | "381ef16494cc782d" | "3b91b8b7fbd36f87" | "3d121c93c7f9a057" | "41d9434155880e8a"
+        | "6d7fe7745ab9c6d8" | "8e5d070d8d4793ea" | "a6478bc7f3711c07" | "aeb93e0888250bd3" | "bb85ae39b74872a7"
+        // The final gathers.
+        | "2dc364df5d3278b8" | "940c2635dc1312f4" => 32,
+        // A list of 8x8 tiles.
+        "03e3e26783a5799b" | "049459e0c78e0d50" | "09a73f5bcb3ee2e8" | "0ffd3b911e35e7d0" | "11276d0c8bbe180a"
+        | "1250dc0656b3c091" | "1a90e86251be0059" | "1f1fbd86759b3da2" | "2d16a9b30ad8b6bb" | "34992f2b65a789a5"
+        | "534b3645dd344ab2" | "6547aeeef562cc81" | "6fad2980c2774c90" | "7168dd781ca7efb9" | "71883e40620a567a"
+        | "731a39171b568298" | "813783478ebb80e6" | "8673201660135e58" | "88def822f75bd744" | "89ed0b981f99573c"
+        | "9a33a94e28209a2f" | "b7953a05b189dfc1" | "b96880482a17f632" | "c4183d3cbee28e8e" | "cad2edef5ecea3ba"
+        | "cdaa46da629ca631" | "d2b169b82f67ec5b" | "dce085c07b9414b6" | "dd411d22d78b3625" | "e4a9f58e3acfcf7b"
+        | "edb8e66237fc38e6" | "fb515ca95d694c18" | "fd8393c7f4e0e3da" => 64,
+        "a41f0b553a07e79d" | "ffd9788ba9fec033" => 128,
+        _ => return None,
+    })
+}
+
+/// `LARP_SPLIT_FIT` (on; `0` = all [`SPLIT`] parts at any size): a program
+/// whose record goes by the render grid ([`pixels_a_group`]) runs in the parts
+/// the grid of `render` fills, and as the title made it where one part holds it
+/// all: no clamp, and no wait for the card's compute work ahead of it. A
+/// dimension is taken as padded to 16 pixels, as the title's tiles are.
+pub(crate) fn fitting_parts(hash: &str, render: Option<[u32; 2]>) -> Option<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !crate::abtest::pick("LARP_SPLIT_FIT", *ON.get_or_init(|| crate::optimization("LARP_SPLIT_FIT"))) {
+        return None;
+    }
+    grid_parts(hash, render?)
+}
+
+fn grid_parts(hash: &str, render: [u32; 2]) -> Option<u32> {
+    let [w, h] = render.map(|side| u64::from(side.next_multiple_of(16)));
+    let pixels = w * h;
+    (pixels != 0).then_some(())?;
+    Some(parts_for_groups(pixels.div_ceil(pixels_a_group(hash)?)))
+}
+
 fn parts_for_groups(groups: u64) -> u32 {
     let parts = groups.div_ceil(u64::from(PART));
     if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
@@ -852,12 +897,18 @@ pub(crate) enum Bound {
 /// 0b50429 + f4a371c): at native 2160p each passes 65,535 groups in x and
 /// was truncated when executed as made. The trail and in-scattering passes
 /// are from VODKA v0.8.0 #4224. GPL-3.0-or-later.
+///
+/// The ray-binned traces of the reflections and the gathers of their hits run
+/// a group for 32 rays of one list, and on the full grid (Beer RR) a ray may
+/// leave every pixel: executed as made they stop after 2,097,120 rays, fewer
+/// than the pixels of any grid above 1080p.
 const OVER: &[&str] = &[
     "002e93a6cc2aa355", // Lamp shadow trace (1/2 rate): by content; .interface group-base
     "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning: 129,600 at 2160p full-res
     "049459e0c78e0d50", // CS_RayPrePass_Water: 129,600 at 2160p full-res
     "04e36794ef6fdf63", // CS_DenoiseShadowMask: by content
     "07c93bfb77fecebb", // Lamp shadow trace (packed): by content; .interface group-base
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared: as 0fa0a1fcb90a8d21
     "09a73f5bcb3ee2e8", // CS_RayBudgeting_Fill: 129,600 at 2160p full-res
     "0e64f14fae060d04", // Lamp shadow trace (1/4 rate): by content; .interface group-base
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
@@ -873,13 +924,18 @@ const OVER: &[&str] = &[
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "3257f01e42c55983", // CS_ResolveVBuffer_Voxels: 259,200 at 2160p full-res
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar: as aeb93e0888250bd3
+    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar: as aeb93e0888250bd3
     "381b0f5373ee35d4", // CS_ResolveVBuffer: 259,200 at 2160p full-res
     "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar: 259,200 at 2160p full-res
     "3b91b8b7fbd36f87", // CS_ResolveGBuffer_Water: 259,200 at 2160p full-res
+    "3d121c93c7f9a057", // GatherAlphaVBuffer: as aeb93e0888250bd3
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed: as 0fa0a1fcb90a8d21
     "4e816e1ef600ddcf", // TraceShadowRays_Fullres: by content
     "534b3645dd344ab2", // RTShadowTrace32HQ_TiledFarOnly (1 RPP): 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "6547aeeef562cc81", // TemporalResolve1_Opaque: 129,600 at 2160p full-res
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar: as 0fa0a1fcb90a8d21
     "6fad2980c2774c90", // CS_UpdateHistory: 129,600 at 2160p full-res
     "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR: 129,600 at 2160p full-res
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
@@ -888,12 +944,14 @@ const OVER: &[&str] = &[
     "8673201660135e58", // CS_DeferredFallbacksWater_SkyProbe: 129,600 at 2160p full-res
     "88def822f75bd744", // CS_RayBudgeting_Cull: 129,600 at 2160p full-res
     "89ed0b981f99573c", // CS_ResolveVolumetrics: 129,600 at 2160p full-res
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar: as 0fa0a1fcb90a8d21
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "96ccb14ef981fd85", // Lamp shadow trace (1/8 rate): by content; .interface group-base
     "9a33a94e28209a2f", // CS_TemporalResolve2_Water: 129,600 at 2160p full-res
     "a41f0b553a07e79d", // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly: 86,400 at 5120x2160
     "a6478bc7f3711c07", // CS_ResolveGBuffer_Opaque: 259,200 at 2160p full-res
     "a7ea75e2653e54d1", // CS_DenoiseShadowMaskLDS: by content
+    "aeb93e0888250bd3", // Primary_GatherVBuffer: a group for 32 rays, 259,200 at 2160p full-res
     "b1eb5db361c10621", // Lamp shadow blur (unpacked): by content
     "b7953a05b189dfc1", // CS_DeferredFallbacksAlpha_SkyProbe: 129,600 at 2160p full-res
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
@@ -1008,20 +1066,12 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// RaytraceVBuffer_ShaderBinning (and `_WithFar`) moved to [`OVER`]
 /// (tequila-smooth Wave 12E): they are executed in parts instead.
 const GUARDED: &[&str] = &[
-    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
     "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
     "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
     "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
-    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
-    "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
     "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
-    "3d121c93c7f9a057", // GatherAlphaVBuffer
-    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
-    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
-    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
     "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
     "a74a0746279f960d", // IrradianceCache_GatherVBuffer
-    "aeb93e0888250bd3", // Primary_GatherVBuffer
     "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
     "ca91c1392fd098a4", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
     "d5f6125b52723fc9", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
@@ -1570,8 +1620,9 @@ mod guarded_tests {
 
     #[test]
     fn every_guarded_program_is_found() {
-        assert!(guarded("3592426e3e9142d8"));
         assert!(guarded("b58eb3ca6ee46427"));
+        // Runs in parts, not cut.
+        assert!(!guarded("3592426e3e9142d8") && OVER.contains(&"3592426e3e9142d8"));
         for h in GUARDED {
             assert!(guarded(h), "{h}");
         }
@@ -1673,6 +1724,29 @@ mod tests {
             assert_eq!(parts_for_groups(edge + 1), (n + 1).min(SPLIT));
         }
         assert_eq!(parts_for_groups(u64::MAX), SPLIT);
+    }
+
+    #[test]
+    fn a_grid_that_one_part_holds_is_not_split() {
+        // The binned trace of the reflections, a tile list, a half-rate shadow trace.
+        let parts = |w, h| ["6d7fe7745ab9c6d8", "03e3e26783a5799b", "ffd9788ba9fec033"].map(|p| grid_parts(p, [w, h]));
+        assert_eq!(parts(1920, 1080), [Some(1), Some(1), Some(1)]);
+        assert_eq!(parts(2293, 960), [Some(2), Some(1), Some(1)]); // 3440x1440, Quality
+        assert_eq!(parts(2560, 1440), [Some(2), Some(1), Some(1)]);
+        assert_eq!(parts(2957, 1663), [Some(3), Some(2), Some(1)]); // 2160p, Ultra Quality
+        assert_eq!(parts(3840, 2160), [Some(4), Some(2), Some(1)]);
+        assert_eq!(parts(5120, 2160), [Some(6), Some(3), Some(2)]);
+        // By content, unknown, or no grid: all the parts, as before.
+        assert_eq!(grid_parts("559d9f0184e15fe3", [1280, 720]), None);
+        assert_eq!(grid_parts("9a33a94e28209a2e", [1280, 720]), None);
+        assert_eq!(grid_parts("6d7fe7745ab9c6d8", [0, 720]), None);
+        assert_eq!(fitting_parts("6d7fe7745ab9c6d8", None), None);
+        // Whatever has a grid is one of the split programs, and what the comments of the table say.
+        for &hash in OVER {
+            let at_2160p = pixels_a_group(hash).map(|n| 3840 * 2160 / n);
+            assert!(matches!(at_2160p, None | Some(64_800 | 129_600 | 259_200)), "{hash}");
+        }
+        assert_eq!(OVER.iter().filter(|h| pixels_a_group(h).is_some()).count(), 52);
     }
 
     #[test]
@@ -1779,8 +1853,8 @@ mod tests {
     #[test]
     fn over_table_is_sorted_disjoint_and_splits_4k_passes() {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]), "OVER must be strictly sorted");
-        // The original eleven, Wave 12E's 46 and VODKA #4224's three.
-        assert_eq!(OVER.len(), 60);
+        // The original eleven, Wave 12E's 46, VODKA #4224's three and the binned reflections' eight.
+        assert_eq!(OVER.len(), 68);
         for &h in OVER {
             assert_eq!(h.len(), 16, "{h}");
             assert!(h.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{h}");

@@ -2364,6 +2364,12 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            if group_base.is_none()
+                && let Some(stage) = bound.first()
+                && crate::indirect::bounded(&stage.shader.hash).is_none()
+            {
+                tracing::warn!(shader = %stage.shader.hash, "takes no first group: past 65,535 its groups are the card's to cut");
+            }
             // A program that is told its first group counts the console's groups.
             let merged_groups = bound.first().filter(|_| group_base.is_none()).map_or([1; 3], |stage| {
                 let dxil = dxils[0].as_deref().unwrap_or_default();
