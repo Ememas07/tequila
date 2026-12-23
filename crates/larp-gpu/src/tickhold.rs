@@ -49,8 +49,9 @@
 //!
 //! With V-Sync on the ticks are the hold's only while the screen takes pictures
 //! faster than they come ([`roomy`]): 42 frames a second on a screen of 150 Hz
-//! wait for no refresh. And they are the driver's until the hold would have held
-//! them for longer than a moment, and again when it does not ([`useful`]).
+//! wait for no refresh. And with frames generated they are the driver's until the
+//! hold would have held them for longer than a moment, and again when it does not
+//! ([`useful`]), each time for longer ([`PAUSES`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -114,6 +115,13 @@ const ROOM_FRAMES: [u32; 2] = [60, 8];
 const LOOKS: u32 = 120;
 const TAKES: (u32, i64) = (90, 2_000);
 const KEEPS: (u32, i64) = (30, 1_000);
+/// How many looks the driver keeps the ticks for after the hold took them and
+/// had nothing to hold: twice as many each time, up to the second. While the
+/// driver sleeps, the hold can look useful where it is not (the title's threads
+/// are the limit): without a pause the ticks changed hands every three seconds.
+/// Kept for [`SETTLED`] looks, the next pause is the shortest again.
+const PAUSES: [u32; 2] = [4, 256];
+const SETTLED: u32 = 8;
 
 /// A frame on its way. Every time is in microseconds from one origin.
 #[derive(Clone, Copy, Default, Debug)]
@@ -182,6 +190,13 @@ struct Hold {
     useful: bool,
     looks: u32,
     long: u32,
+    /// The looks left of the pause, how long the next one is, and the looks the
+    /// hold has kept the ticks for ([`PAUSES`]); the frames generated to each of
+    /// the title's, whose change ends the pause.
+    pause: u32,
+    pauses: u32,
+    kept: u32,
+    each: u32,
     margin: i64,
     /// `LARP_TICK_HOLD_TURN`: how long before the render thread takes it a
     /// frame is to be ready, in microseconds; `None`: [`Hold::turn`] is not
@@ -251,12 +266,21 @@ impl Hold {
     const EVER: i64 = 100_000;
 
     fn new(margin: i64) -> Self {
-        Self { margin, ready: Some(READY_US), keep: true, by_frame: true, steady: Some(STEP), ..Self::default() }
+        Self {
+            margin,
+            ready: Some(READY_US),
+            keep: true,
+            by_frame: true,
+            steady: Some(STEP),
+            pauses: PAUSES[0],
+            ..Self::default()
+        }
     }
 
     /// The title stood still or the mode changed: nothing before counts.
     fn forget(&mut self) {
-        let Self { margin, ready, keep, by_frame, steady, counts, free, room, turned, useful, looks, long, .. } = *self;
+        let Self { margin, ready, keep, by_frame, steady, counts, free, room, turned, .. } = *self;
+        let Self { useful, looks, long, pause, pauses, kept, each, .. } = *self;
         let strays = std::mem::take(&mut self.strays);
         *self = Self {
             margin,
@@ -271,6 +295,10 @@ impl Hold {
             useful,
             looks,
             long,
+            pause,
+            pauses,
+            kept,
+            each,
             strays,
             ..Self::default()
         };
@@ -439,9 +467,30 @@ impl Hold {
         self.looks += 1;
         self.long += u32::from(held >= least);
         if self.looks >= LOOKS {
-            (self.useful, self.looks, self.long) = (self.long >= most, 0, 0);
+            let long = std::mem::take(&mut self.long) >= most;
+            self.looks = 0;
+            if !self.useful {
+                (self.useful, self.kept) = (long && self.pause == 0, 0);
+                self.pause = self.pause.saturating_sub(1);
+            } else if long {
+                self.kept += 1;
+                if self.kept >= SETTLED {
+                    self.pauses = PAUSES[0];
+                }
+            } else {
+                (self.useful, self.pause) = (false, self.pauses);
+                self.pauses = (self.pauses * 2).min(PAUSES[1]);
+            }
         }
         self.useful
+    }
+
+    /// `each` frames are generated to each of the title's: after a change the
+    /// hold may take the ticks without a pause.
+    fn generated(&mut self, each: u32) {
+        if std::mem::replace(&mut self.each, each) != each {
+            (self.pause, self.pauses) = (0, PAUSES[0]);
+        }
     }
 
     /// How long the tick of `frame` could have been held had it been ready
@@ -720,13 +769,15 @@ pub(crate) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     }
     let now = us(Instant::now());
     let held = if at.is_some() { now - before } else { 0 };
+    let each = crate::dlssfg::generated_each();
     let mut hold = hold();
+    hold.generated(each);
     let look = if keep { held } else { hold.would(frame, before - slept as i64) };
     USEFUL.store(hold.useful(look), Relaxed);
     hold.began(frame, now, held);
     let refresh = REFRESH_US.load(Relaxed);
     if refresh != 0 {
-        let room = hold.roomy(i64::from(refresh), i64::from(crate::dlssfg::generated_each()) + 1);
+        let room = hold.roomy(i64::from(refresh), i64::from(each) + 1);
         ROOMY.store(room, Relaxed);
     }
     held as u64
@@ -1245,6 +1296,31 @@ mod tests {
         assert!(hold.useful && !run(&mut hold, 0, LOOKS));
         // Every now and then is not enough to take them.
         assert!(!run(&mut hold, 8_000, TAKES.0 - 1) && !run(&mut hold, 0, LOOKS + 1 - TAKES.0));
+    }
+
+    #[test]
+    fn a_hold_that_had_nothing_to_hold_waits_longer_each_time() {
+        let run = |hold: &mut Hold, held: i64, looks: u32| (0..looks * LOOKS).map(|_| hold.useful(held)).last().unwrap();
+        // The title's threads are the limit, and only the driver's sleep makes
+        // the hold look useful: it takes the ticks and gives them back.
+        let mut hold = Hold::new(0);
+        let mut pause = PAUSES[0];
+        for _ in 0..10 {
+            assert!(run(&mut hold, 7_000, 1) && !run(&mut hold, 0, 1));
+            assert!(!run(&mut hold, 7_000, pause), "{pause}");
+            pause = (pause * 2).min(PAUSES[1]);
+        }
+        assert_eq!(pause, PAUSES[1]);
+        // Useful for long, it is asked again soon after the next time.
+        assert!(run(&mut hold, 7_000, 1 + SETTLED) && !run(&mut hold, 0, 1));
+        assert!(!run(&mut hold, 7_000, PAUSES[0]) && run(&mut hold, 7_000, 1));
+        // Another number of generated frames is another matter.
+        assert!(!run(&mut hold, 0, 1));
+        hold.generated(1);
+        assert!(run(&mut hold, 7_000, 1));
+        assert!(!run(&mut hold, 0, 1));
+        hold.generated(1);
+        assert!(!run(&mut hold, 7_000, PAUSES[0]));
     }
 
     #[test]

@@ -563,15 +563,25 @@ fn other_fg(any: bool, dlss_each: u32, unlocker: bool) -> bool {
     any && (dlss_each != 1 || unlocker)
 }
 
+/// Whether the hold does better than the driver's sleep: asked for by name it
+/// has the ticks whatever it is good for; with frames generated where it finds
+/// something to hold ([`crate::tickhold::useful`]); with none always. There the
+/// driver's mode costs frames even where its sleep does nothing: standing still
+/// with the title's threads the limit 42.0 fps, a frame done 55.0 ms after its
+/// tick, and 44.9 fps, 56.6 ms with the hold; the time of a frame changed by 1.4
+/// and 0.9 ms (median) from one to the next.
+const fn hold_is_better(policy: SlSleep, generated: bool, useful: bool) -> bool {
+    matches!(policy, SlSleep::Hold) || !generated || useful
+}
+
 /// [`own_hold`] as things stand, and as last given to the driver.
 fn own_hold_now(limit: u32) -> bool {
     let refresh = (crate::host::vsync_requested() && !crate::tickhold::roomy()) || crate::pacing::active();
     let any = fg_now();
     let other = any && other_fg(any, crate::dlssfg::dlss_wanted_count(), unlocker_active());
     let policy = sl_sleep_policy();
-    // Asked for by name it holds whatever it is good for.
-    let better = policy == SlSleep::Hold || crate::tickhold::useful();
-    better && own_hold(policy, other, limit != 0, refresh, crate::tickhold::given_up())
+    hold_is_better(policy, any, crate::tickhold::useful())
+        && own_hold(policy, other, limit != 0, refresh, crate::tickhold::given_up())
 }
 
 static GIVEN_OWN: AtomicBool = AtomicBool::new(false);
@@ -2119,6 +2129,15 @@ mod tests {
             assert!(!own_hold(policy, false, true, false, false));
             assert!(!own_hold(policy, false, false, true, false));
             assert!(!own_hold(policy, false, false, false, true));
+        }
+    }
+
+    #[test]
+    fn without_generated_frames_the_driver_never_has_the_ticks_for_its_sleep() {
+        for useful in [false, true] {
+            assert!(hold_is_better(SlSleep::Auto, false, useful));
+            assert!(hold_is_better(SlSleep::Hold, true, useful));
+            assert_eq!(hold_is_better(SlSleep::Auto, true, useful), useful);
         }
     }
 
