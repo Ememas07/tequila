@@ -40,6 +40,7 @@ use windows_sys::Win32::System::Threading::{
 mod destinations;
 mod inflate_cache;
 mod prefetch;
+mod shield;
 mod stats;
 mod store;
 
@@ -728,6 +729,10 @@ const MAX_HOL_BYPASS: usize = 4;
 const MAX_BARRIER_OVERRIDES: u8 = 3;
 
 struct Scheduling {
+    /// The first two readers run at the highest priority while the title waits
+    /// for what they read ([`shield`]); `LARP_DSTORAGE_SHIELD=1` or `0` says
+    /// so, else only processors with more than 16 threads for frames do.
+    shield: bool,
     barrier_prio: bool,
     land_protect: bool,
 }
@@ -740,9 +745,20 @@ fn storage_default_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
+/// Whether [`shield`] is on: a priority of the player's own wins.
+fn shielded(asked: Option<&str>, own_priority: bool, threads: usize) -> bool {
+    !own_priority && if threads > 16 { storage_default_on(asked) } else { storage_opt_in(asked) }
+}
+
 fn scheduling() -> &'static Scheduling {
     static POLICY: OnceLock<Scheduling> = OnceLock::new();
     POLICY.get_or_init(|| Scheduling {
+        shield: shielded(
+            std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref(),
+            std::env::var_os("LARP_DSTORAGE_PRIORITY").is_some()
+                || std::env::var("LARP_AUDIO_PRIORITY").is_ok_and(|v| matches!(v.trim(), "0" | "off")),
+            crate::modules::placement::effective_frame_threads(),
+        ),
         barrier_prio: storage_default_on(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()),
         land_protect: storage_opt_in(std::env::var("LARP_DSTORAGE_LAND_PROTECT").ok().as_deref()),
     })
@@ -1124,6 +1140,7 @@ fn land_read(
     job: &mut Job,
     shared_boost: bool,
     protect_aged: bool,
+    protection: &mut Option<shield::Guard>,
     mut set_boost: impl FnMut(bool),
     land: impl FnOnce(Destination),
 ) {
@@ -1135,7 +1152,7 @@ fn land_read(
     }
     // Let a queued read start while this one schedules GPU uploads.
     if release {
-        let mut lanes = scheduler.lock();
+        let mut lanes = shield::lock(&scheduler.lanes, protection);
         lanes.release_staging(job);
         let wake = scheduler.take_staging_wake(&mut lanes);
         drop(lanes);
@@ -1170,9 +1187,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     } else {
         primary
     };
-    let adaptive = auto && (burst || reader < 2);
+    let lifted = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
-    let protect_aged = scheduling().land_protect && reader == 0 && adaptive;
+    let protect_aged = scheduling().land_protect && reader == 0 && lifted;
     let mip_normal = mip_normal_priority_enabled();
     let ready = if burst { &scheduler.burst_work } else { &scheduler.work };
     let mut current = base;
@@ -1212,11 +1229,20 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             None
         };
         drop(lanes);
+        // A protected read's guard replaces the lift below, whole.
+        let guarded = scheduling().shield && auto && shield::eligible(burst, reader, &job);
+        let adaptive = lifted && !guarded;
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
-        if priority != current && set_worker_priority(priority, burst) {
+        if !guarded && priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
         stats::started(job.queued);
+        let mut protection = guarded.then(|| {
+            // A large-host primary may still be at +1 from its last job.
+            // The guard owns restoration to the automatic base from here.
+            current = base;
+            shield::raise()
+        });
         READ_FOREGROUND.set(read_is_foreground(mip_normal, job.class, job.into.as_ref()));
         let result = execute(&job.request, job.into.as_ref(), next.as_ref().map(|next| (&job.request, next)));
         READ_FOREGROUND.set(false);
@@ -1230,6 +1256,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             &mut job,
             shared_boost,
             protect_aged,
+            &mut protection,
             |boost| {
                 let target = if boost { priority } else { base };
                 if target != current && set_worker_priority(target, burst) {
@@ -1242,13 +1269,17 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
-        lanes = scheduler.lock();
+        // Diagnostics takes a second mutex in stats::status_written.
+        #[cfg(feature = "diagnostics")]
+        drop(protection.take());
+        lanes = shield::lock(&scheduler.lanes, &mut protection);
         let staging = lanes.finish(&job, result.map(drop));
         let finished = lanes.finished_waiters > 0;
-        if staging || finished {
+        if staging || finished || protection.is_some() {
             // Let the woken submitter or reader compete for the next turn.
             // Keep the lock through the next dequeue on uncontended finishes.
             drop(lanes);
+            drop(protection.take());
             scheduler.notify_staging(staging);
             if finished {
                 scheduler.finished.notify_all();
@@ -2665,7 +2696,13 @@ fn note_transient_retry(error: &std::io::Error) {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_caches, std::thread::sleep)
+    read_exact_with(
+        out,
+        offset,
+        |buf, at| shield::file_read(|| file.seek_read(buf, at)),
+        release_caches,
+        shield::retry_wait,
+    )
 }
 
 // Recovery and regression cases adapted from Elijah-J, vodka PR #2619,
@@ -2957,6 +2994,13 @@ mod queue_tests {
     }
 
     #[test]
+    fn readers_are_protected_on_large_processors_unless_the_player_set_a_priority() {
+        assert!(shielded(None, false, 20) && !shielded(None, false, 16));
+        assert!(shielded(Some("1"), false, 8) && !shielded(Some("0"), false, 32));
+        assert!(!shielded(Some("1"), true, 32) && !shielded(None, true, 32));
+    }
+
+    #[test]
     fn realtime_reads_keep_their_order_and_a_polled_read_does_not_wait() {
         // The older slot of the ring goes on ahead of a newer one, even after
         // it has started more bytes.
@@ -3192,7 +3236,7 @@ mod queue_tests {
                 finished: Condvar::new(),
             };
             let calls = RefCell::new(Vec::new());
-            land_read(&scheduler, &mut job, shared, protect, |up| {
+            land_read(&scheduler, &mut job, shared, protect, &mut None, |up| {
                 let lanes = scheduler.lanes.try_lock().expect("no priority change under lanes");
                 if staged && calls.borrow().is_empty() {
                     assert_eq!(lanes.staged, 8, "restore before taking the early staging lock");
@@ -3231,7 +3275,7 @@ mod queue_tests {
             finished: Condvar::new(),
         };
         let restored = std::cell::Cell::new(false);
-        land_read(&scheduler, &mut job, true, true, |up| {
+        land_read(&scheduler, &mut job, true, true, &mut None, |up| {
             assert!(!up);
             restored.set(true);
         }, |_| assert!(restored.get()));
