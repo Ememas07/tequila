@@ -5,7 +5,7 @@
 // few attributes for their translation, so main.ts does not need t() everywhere.
 
 export type Language =
-  | 'auto' | 'en' | 'ar' | 'zh-CN' | 'zh-TW' | 'es' | 'pt-BR' | 'fr'
+  | 'auto' | 'en' | 'ar' | 'zh-CN' | 'zh-TW' | 'es' | 'pt-BR' | 'pt-PT' | 'fr'
   | 'de' | 'ru' | 'it' | 'pl' | 'tr' | 'ja' | 'ko'
 
 export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
@@ -16,6 +16,7 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
   ['zh-TW', '繁體中文'],
   ['es', 'Español'],
   ['pt-BR', 'Português (Brasil)'],
+  ['pt-PT', 'Português (Portugal)'],
   ['fr', 'Français'],
   ['de', 'Deutsch'],
   ['ru', 'Русский'],
@@ -42,6 +43,7 @@ const catalogs: Record<Locale, () => Promise<Messages>> = {
   'zh-TW': () => merge(import('./locales/zh-TW'), import('./locales/tequila/zh-TW')),
   'es': () => merge(import('./locales/es'), import('./locales/tequila/es')),
   'pt-BR': () => merge(import('./locales/pt-BR'), import('./locales/tequila/pt-BR')),
+  'pt-PT': () => merge(import('./locales/pt-PT'), import('./locales/tequila/pt-PT')),
   'fr': () => merge(import('./locales/fr'), import('./locales/tequila/fr')),
   'de': () => merge(import('./locales/de'), import('./locales/tequila/de')),
   'ru': () => merge(import('./locales/ru'), import('./locales/tequila/ru')),
@@ -67,7 +69,8 @@ export function systemLocale(tags: readonly string[]): Locale {
       const locale = new Intl.Locale(tag.replaceAll('_', '-'))
       const code = locale.language
       if (code === 'zh') return locale.maximize().script === 'Hant' ? 'zh-TW' : 'zh-CN'
-      if (code === 'pt') return 'pt-BR'
+      // Plain "pt" is Brazil's; every other country that speaks it writes the European way.
+      if (code === 'pt') return locale.maximize().region === 'BR' ? 'pt-BR' : 'pt-PT'
       if (Object.hasOwn(catalogs, code)) return code as Locale
     } catch {
       // Ignore malformed OS language tags.
