@@ -9,18 +9,25 @@ What changed since 0.6.0-test.1. The list of what is new in 0.6 is below.
 ### New
 - **DualSense speaker over Bluetooth (by Ememas07):** phone calls, the police radio and interface sounds now play on the controller without a cable too, together with the haptics. With headphones in the controller they stay on your normal sound output. Plugging the cable in or out no longer loses the sound.
 - **Beer RR on cards with 8 GB:** it was switched off there without a word. It needs more memory than Ray Reconstruction alone, so watch the memory line in F9.
+- **PS5 Pro Max shows more in the distance:** on cards with 14 GB or more, objects and trees far away keep full detail for longer. It costs about 5% of the FPS. Press the preset again to get it.
 
 ### Smoother
 - **Less input lag with Frame Generation 2x:** the game no longer works ahead of the graphics card. In our test the delay went from about 65 to 53 ms. 4x is not fixed yet.
+- **Textures and objects are read in the order the game needs them.** The ones it waits for no longer stand behind ones it can do without.
+- **PCs short of memory:** the game no longer stops for a moment to give memory back.
 
 ### Fixed — picture
 - **Draw distance really moves objects now.** Until now the setting changed the grass and nothing else, because the game put its own distance back. Above 100% things far away keep their detail for longer and cost more processor time, below 100% a slow processor gets some of it back.
 - **Tree quality above Medium no longer makes trees vanish.** Trees far away keep their leaves for longer instead. It takes effect at the next start.
 - **Stripes in reflections with Beer RR at native 4K.**
+- **Dark, flickering blocks in the shadows of lamps.**
+- **People in the PS5 Pro and Series X presets:** skin and clothes were one step less sharp than on the console. Press the preset again to get it.
+- **HDR that Windows or the screen refuses:** the game now draws for SDR instead of showing wrong colours, and F10 says why.
 
 ### Fixed — crashes and starts that never end
 - **"Precompiling shaders" that never ends:** the game now goes on when a graphics driver stands still for too long.
 - **Crash when a script reads something that no longer exists,** seen by two testers with saves made earlier. The game now goes on. Tell us if you see it again.
+- **Two more crashes during missions,** both from the game looking for something that is not there.
 - **After a crash of the graphics driver** the next start writes down what the card was doing, for the support bundle.
 
 ### Fixed — F9 panel and alerts
