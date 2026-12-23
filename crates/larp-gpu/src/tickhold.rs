@@ -49,9 +49,10 @@
 //!
 //! With V-Sync on the ticks are the hold's only while the screen takes pictures
 //! faster than they come ([`roomy`]): 42 frames a second on a screen of 150 Hz
-//! wait for no refresh. And with frames generated they are the driver's until the
-//! hold would have held them for longer than a moment, and again when it does not
-//! ([`useful`]), each time for longer ([`PAUSES`]).
+//! wait for no refresh. With `LARP_TICK_HOLD_USEFUL=1` they are, with frames
+//! generated, the driver's until the hold would have held them for longer than a
+//! moment, and again when it does not ([`useful`]), each time for longer
+//! ([`PAUSES`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -728,11 +729,17 @@ static ROOMY: AtomicBool = AtomicBool::new(false);
 /// [`Hold::useful`]'s last answer.
 static USEFUL: AtomicBool = AtomicBool::new(false);
 
-/// Whether the ticks are better held here than by the driver.
-/// `LARP_TICK_HOLD_USEFUL=0`: as if they always were.
+/// Whether the ticks are better held here than by the driver with frames
+/// generated: always, unless `LARP_TICK_HOLD_USEFUL=1` asks to look
+/// ([`Hold::useful`]). Where the title's threads are the limit the hold finds
+/// nothing to hold and a frame is done a little later after its tick, but the
+/// driver's sleep costs frames and evenness there. 2x in a city street, an RTX
+/// 4080 SUPER with an i5-14600KF: 34.5 fps, 99 % of the frames within 33.7 ms,
+/// done 63 ms after their tick with the driver's sleep, the card without work
+/// for 5.3 ms of each; 37.2 fps, 30.6 ms and 70 ms with the hold, 3.3 ms.
 pub(crate) fn useful() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    USEFUL.load(Relaxed) || !*ASKED.get_or_init(|| crate::renderopt::enabled_by_default("LARP_TICK_HOLD_USEFUL"))
+    static LOOK: OnceLock<bool> = OnceLock::new();
+    !*LOOK.get_or_init(|| crate::renderopt::enabled("LARP_TICK_HOLD_USEFUL")) || USEFUL.load(Relaxed)
 }
 
 /// The refresh of the screen the title is on, with V-Sync on.

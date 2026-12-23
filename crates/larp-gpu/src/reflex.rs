@@ -579,8 +579,8 @@ fn other_fg(any: bool, dlss_each: u32, unlocker: bool) -> bool {
 }
 
 /// Whether the hold does better than the driver's sleep: asked for by name it
-/// has the ticks whatever it is good for; with frames generated where it finds
-/// something to hold ([`crate::tickhold::useful`]); with none always. There the
+/// has the ticks whatever it is good for; with frames generated as
+/// [`crate::tickhold::useful`] says; with none always. The
 /// driver's mode costs frames even where its sleep does nothing: standing still
 /// with the title's threads the limit 42.0 fps, a frame done 55.0 ms after its
 /// tick, and 44.9 fps, 56.6 ms with the hold; the time of a frame changed by 1.4
