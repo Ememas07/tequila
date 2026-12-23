@@ -317,6 +317,70 @@ fn print_status(line: String) {
     let _ = std::io::stdout().flush();
 }
 
+/// How long no shader may finish before the preparation leaves the rest to
+/// the game. `LARP_PREPARE_STALL_S`, in seconds; 0 waits for ever.
+fn prepare_stall_limit() -> Option<Duration> {
+    let seconds = std::env::var("LARP_PREPARE_STALL_S")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300);
+    (seconds != 0).then(|| Duration::from_secs(seconds))
+}
+
+/// Tells when no job has finished for a while. A driver call that never
+/// returns keeps its worker, and nothing can take it back.
+struct StallClock {
+    done: usize,
+    idle: Duration,
+    seen: Instant,
+}
+
+impl StallClock {
+    fn new(now: Instant) -> Self {
+        Self { done: 0, idle: Duration::ZERO, seen: now }
+    }
+
+    /// One look counts for two intervals at most: a PC that slept is no stall.
+    fn stalled(&mut self, done: usize, now: Instant, limit: Duration) -> bool {
+        let step = now.saturating_duration_since(self.seen).min(PROGRESS_INTERVAL * 2);
+        self.seen = now;
+        if done != self.done {
+            self.done = done;
+            self.idle = Duration::ZERO;
+        } else {
+            self.idle += step;
+        }
+        self.idle >= limit
+    }
+}
+
+/// Ends the preparation with what it has. Every finished shader is already in
+/// its own file; the game makes the others when it needs them. The scope
+/// cannot be left while a worker sits in the driver, and an ordinary exit
+/// would run the driver's own teardown, so the process ends at once.
+fn leave_stalled(done: usize, total: usize, idle: Duration, failures: u64) -> ! {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+    }
+    print_status(format!(
+        "stalled      no shader finished for {} s, the graphics driver does not answer: \
+         {done} of {total} are kept, the game makes the rest while playing (LARP_PREPARE_STALL_S)",
+        idle.as_secs()
+    ));
+    let code = match check_cache_writes(failures) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    };
+    // SAFETY: the pseudo handle always names this process.
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::abort()
+}
+
 struct ScanReporter<F> {
     last: Option<(usize, usize, usize)>,
     emit: F,
@@ -530,7 +594,21 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
-            queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
+            let limit = prepare_stall_limit();
+            let mut clock = StallClock::new(Instant::now());
+            queue.report_status(PROGRESS_INTERVAL, print_status, || {
+                let (done, total) = {
+                    let mut stats = lock(&stats);
+                    stats.report(print_status);
+                    (stats.done, stats.total)
+                };
+                if let (Some(limit), Some(total)) = (limit, total)
+                    && clock.stalled(done, Instant::now(), limit)
+                {
+                    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
+                    leave_stalled(done, total, clock.idle, failures);
+                }
+            });
         })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
@@ -664,6 +742,22 @@ mod tests {
             let error = preparation_device::<()>(mode, no_probe, || Err(message.into())).unwrap_err();
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn a_preparation_stalls_only_when_nothing_finishes() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(10);
+        let at = |s| start + Duration::from_secs(s);
+        let mut clock = StallClock::new(start);
+        assert!(!clock.stalled(1, at(2), limit));
+        // One long gap is the PC asleep, not a stall.
+        assert!(!clock.stalled(1, at(9000), limit));
+        assert!(!clock.stalled(1, at(9004), limit));
+        assert!(!clock.stalled(2, at(9008), limit));
+        assert!(!clock.stalled(2, at(9012), limit));
+        assert!(!clock.stalled(2, at(9016), limit));
+        assert!(clock.stalled(2, at(9020), limit));
     }
 
     #[test]

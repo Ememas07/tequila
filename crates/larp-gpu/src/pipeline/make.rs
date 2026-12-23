@@ -1872,6 +1872,11 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
     let (lock, done) = &DONE;
     let mut said = FIRST_WARNING;
     while p.made.get().is_none() {
+        // A start that was given up on ([`Patience`]) bounds the waits that
+        // began before it too.
+        let limit = limit.or_else(|| {
+            if STARTUP_GAVE_UP.load(Ordering::Relaxed) { worker_wait_limit(p, false) } else { None }
+        });
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_secs(1) {
             drivercache::long_wait();
@@ -2944,6 +2949,57 @@ pub(crate) fn recovering_preloads() -> bool {
     PHASE_PRELOADS.enabled(bulk_building())
 }
 
+/// Whether the start went on without the pipelines still being made.
+static STARTUP_GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// How long the start waits while not one pipeline is finished
+/// (`LARP_STARTUP_STALL_S`, seconds; 0: for ever).
+fn startup_stall_limit() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let seconds = std::env::var("LARP_STARTUP_STALL_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(240);
+        (seconds != 0).then_some(Duration::from_secs(seconds))
+    })
+}
+
+/// Tells a queue that no longer moves from a slow one: a compile the driver
+/// never returns from keeps the count above 0 for good. After LMB 0.8.1.
+struct Patience {
+    finished: u64,
+    idle: Duration,
+    seen: Instant,
+}
+
+impl Patience {
+    fn new(finished: u64, now: Instant) -> Self {
+        Self { finished, idle: Duration::ZERO, seen: now }
+    }
+
+    /// `moving`: something other than a finished pipeline shows progress.
+    fn over(&mut self, finished: u64, moving: bool, now: Instant, limit: Option<Duration>) -> bool {
+        // One look counts for a second at most: a PC that slept is no stall.
+        let step = now.duration_since(self.seen).min(Duration::from_secs(1));
+        self.seen = now;
+        if moving || finished != self.finished {
+            self.finished = finished;
+            self.idle = Duration::ZERO;
+        } else {
+            self.idle += step;
+        }
+        limit.is_some_and(|limit| self.idle >= limit)
+    }
+}
+
+fn give_up_startup(place: &str) {
+    STARTUP_GAVE_UP.store(true, Ordering::Relaxed);
+    tracing::warn!(
+        place, left = WAITING.load(Ordering::Relaxed), finished = FINISHED.load(Ordering::Relaxed),
+        driver = %super::blobs::stall_note(),
+        "pipelines: the start is stuck, the title goes on without the rest (LARP_STARTUP_STALL_S)"
+    );
+    notify_done();
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -2962,8 +3018,14 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
+    let mut patience = Patience::new(FINISHED.load(Ordering::Relaxed), began);
     while phases_pending(&LISTING, &WAITING) {
         std::thread::sleep(Duration::from_millis(50));
+        let (finished, listing) = (FINISHED.load(Ordering::Relaxed), LISTING.load(Ordering::Acquire));
+        if patience.over(finished, listing, Instant::now(), startup_stall_limit()) {
+            give_up_startup("render phases");
+            break;
+        }
     }
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
@@ -3136,6 +3198,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut stall = StallWatch::default();
+        let mut patience = Patience::new(batch_from, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -3145,6 +3208,19 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             // Report once per stall, even with the banner hidden.
             stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
+            // The barrier has its own patience. This one frees the menu, and
+            // the title's threads that wait before the barrier is reached.
+            let starting = waiting != 0 && (hold || recovering_preloads());
+            let moving = !starting || LISTING.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Relaxed);
+            if patience.over(finished, moving, Instant::now(), startup_stall_limit())
+                && (hold || !STARTUP_GAVE_UP.load(Ordering::Relaxed))
+            {
+                give_up_startup("start-up queue");
+                if hold {
+                    end_startup();
+                    sync_driver_compiler_priority(false);
+                }
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && !phases_pending(&LISTING, &WAITING) && since.elapsed() >= HOLD_EMPTY {
@@ -5683,6 +5759,23 @@ mod tests {
             let p = Pending::new(vec![shader], None);
             assert_eq!(worker_wait_limit(&p, false), None);
         }
+    }
+
+    #[test]
+    fn a_start_gives_up_only_when_nothing_moves() {
+        let limit = Some(Duration::from_secs(3));
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut p = Patience::new(5, start);
+        assert!(!p.over(5, false, at(1), limit));
+        assert!(!p.over(5, false, at(2), limit));
+        assert!(!p.over(6, false, at(3), limit)); // one finished
+        assert!(!p.over(6, false, at(900), limit)); // the PC slept
+        assert!(!p.over(6, true, at(901), limit)); // still reading the list
+        assert!(!p.over(6, false, at(902), limit));
+        assert!(!p.over(6, false, at(903), limit));
+        assert!(!p.over(6, false, at(904), None)); // switched off
+        assert!(p.over(6, false, at(905), limit));
     }
 
     #[test]
