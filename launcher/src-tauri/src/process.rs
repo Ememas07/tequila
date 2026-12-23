@@ -3,7 +3,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -758,9 +762,15 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command(&config, &root, kind)?;
+        let mut details = false;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
+            let off = std::env::var("LARP_GPU_CRASH_DETAILS").is_ok_and(|v| v.trim() == "0");
+            let chosen = std::env::var_os("LARP_D3D12_DRED").is_some()
+                || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
+            let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
+            details = crash_details(&mut first, lost, off, chosen);
             *self.last_env.lock().unwrap() = first
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -804,7 +814,16 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if details {
+                output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
+            }
             let result = runner.run(first, &config, &root, &mut output);
+            if kind == Kind::Play
+                && let Ok(report) = &result
+                && lost_device(report.removal_reason, report.exit.code())
+            {
+                DEVICE_LOST.store(true, Ordering::Relaxed);
+            }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let message = if active.cancelled {
@@ -1087,6 +1106,25 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
+/// Whether the last game run lost the graphics device: the next start writes
+/// what the card was doing, once.
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether a run ended with a lost graphics device.
+fn lost_device(removal: Option<u32>, exit: Option<i32>) -> bool {
+    removal.is_some() || matches!(exit.map(|v| v as u32), Some(0x887A_0005..=0x887A_0007))
+}
+
+/// Turns the light crash details on for this start when the last one lost the
+/// device. A choice of the player stands; `LARP_GPU_CRASH_DETAILS=0` keeps them off.
+fn crash_details(child: &mut Command, lost: bool, off: bool, chosen: bool) -> bool {
+    let on = lost && !off && !chosen;
+    if on {
+        child.env("LARP_D3D12_DRED", "hw");
+    }
+    on
+}
+
 fn host_removal_reason(line: &str) -> Option<u32> {
     let (_, tail) = line.split_once("; dxgi_removal_reason=0x")?;
     let digits = tail.split(|c: char| !c.is_ascii_hexdigit()).next()?;
@@ -1214,6 +1252,22 @@ mod tests {
         let env = overlay_theme_env(&config::Theme::default());
         assert!(env.starts_with("sunset;"), "{env}");
         assert!(env.contains("bg=#07142b") && env.contains("accent=#ff74be"), "{env}");
+    }
+
+    #[test]
+    fn crash_details_follow_a_lost_device_only() {
+        assert!(lost_device(Some(0x887A_0006), Some(1)));
+        assert!(lost_device(None, Some(0x887A_0005u32 as i32)));
+        assert!(!lost_device(None, Some(0xC000_0005u32 as i32)));
+        assert!(!lost_device(None, None));
+        for (lost, off, chosen) in [(false, false, false), (true, true, false), (true, false, true)] {
+            let mut child = Command::new("tequila.exe");
+            assert!(!crash_details(&mut child, lost, off, chosen));
+            assert_eq!(child.get_envs().count(), 0);
+        }
+        let mut child = Command::new("tequila.exe");
+        assert!(crash_details(&mut child, true, false, false));
+        assert!(child.get_envs().any(|(k, v)| k == "LARP_D3D12_DRED" && v == Some("hw".as_ref())));
     }
 
     #[test]

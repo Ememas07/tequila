@@ -10,7 +10,9 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    process::{Command, ExitStatus},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -76,6 +78,29 @@ pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> 
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
+
+/// How long a small helper program may take before it is ended.
+const HELPER_LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs a small helper program (no window, no administrator prompt) and ends it
+/// when it does not answer, so a check or a fix never stands for ever.
+fn within(child: &mut Command, limit: Duration) -> std::io::Result<ExitStatus> {
+    let mut child = child.spawn()?;
+    let from = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if from.elapsed() >= limit {
+            let _ = child.kill();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Windows did not answer in {} seconds. An antivirus may be holding it; try again.", limit.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = command(program).args(args).output().ok()?;
@@ -405,7 +430,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
         return None;
     }
     let title = "NVIDIA shader cache profile";
-    let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
+    let code = within(command(exe).current_dir(root).arg("nvprofile"), HELPER_LIMIT).ok()?.code();
     Some(match code {
         Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for tequila.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
@@ -1330,9 +1355,10 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
         }
         "gpupref" => {
-            let status = command("reg.exe")
-                .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
-                .status()?;
+            let status = within(
+                command("reg.exe").args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"]),
+                HELPER_LIMIT,
+            )?;
             if !status.success() {
                 bail!("Windows refused the GPU preference.");
             }
