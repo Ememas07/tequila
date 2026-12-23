@@ -927,32 +927,39 @@ fn rr_f_missing() -> bool {
     })
 }
 
-/// RR's preset, the same for every mode: the one asked, else (0, the default)
-/// F. Up to 0.6.0-test.1 that was E from Balanced up. While the camera turns F
-/// keeps hair, skin and signs sharper, stands as still when it does not, and
-/// costs the same (RTX 4080 SUPER, 3440x1440 Quality: 36.8 and 36.5 fps at
-/// night in the city, 45.7 and 46.1 by day, the same memory). E stands in for F
+/// Whether NGX perf-quality value `quality` ([`perf_quality`]) is a
+/// performance mode: MaxPerf (0) or UltraPerformance (3).
+const fn performance_mode(quality: i32) -> bool {
+    matches!(quality, 0 | 3)
+}
+
+/// RR's preset for a mode: the one asked, else (0, the default) E from Balanced
+/// up and F for Performance and Ultra Performance. F keeps hair, skin and signs
+/// sharper while the camera turns, but trembles more where it is dark: by 15 %
+/// under a turning camera, by a sixth to three quarters under a still one (RTX
+/// 4080 SUPER, 3440x1440 Quality, a yard in the afternoon). E stands in for F
 /// where the driver lacks it (`f_missing`, [`rr_f_missing`]).
-const fn rr_render_preset(preset: u32, f_missing: bool) -> u32 {
-    match preset {
-        0 | RR_PRESET_F => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
-        preset => preset,
+const fn rr_render_preset(preset: u32, performance_mode: bool, f_missing: bool) -> u32 {
+    match (preset, performance_mode) {
+        (0, true) | (RR_PRESET_F, _) => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
+        (0, false) => RR_PRESET_E,
+        (preset, _) => preset,
     }
 }
 
 /// Ray Reconstruction's six hints for `preset` ([`rr_render_preset`]), one a
 /// mode: without them `nvngx_dlssd.dll` picks by itself. After
 /// larp-more-better v0.6.3 (GPL-3.0-or-later).
-fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
+fn rr_preset_hints(preset: u32, f_missing: bool) -> [(&'static std::ffi::CStr, u32); 6] {
     [
-        c"RayReconstruction.Hint.Render.Preset.DLAA",
-        c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-        c"RayReconstruction.Hint.Render.Preset.Quality",
-        c"RayReconstruction.Hint.Render.Preset.Balanced",
-        c"RayReconstruction.Hint.Render.Preset.Performance",
-        c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", false),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", false),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", false),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", false),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", true),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", true),
     ]
-    .map(|mode| (mode, preset))
+    .map(|(mode, performance)| (mode, rr_render_preset(preset, performance, f_missing)))
 }
 
 fn preset_name(preset: u32) -> String {
@@ -1921,8 +1928,9 @@ fn make_feature(
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        let preset = rr_render_preset(crate::rr::preset(), rr_f_missing());
-        vec![(preset, rr_preset_hints(preset))]
+        let (asked, performance) = (crate::rr::preset(), performance_mode(quality));
+        let f_missing = rr_render_preset(asked, performance, false) == RR_PRESET_F && rr_f_missing();
+        vec![(rr_render_preset(asked, performance, f_missing), rr_preset_hints(asked, f_missing))]
     } else {
         sr_presets(ngx.preset, preset_explicit())
             .into_iter()
@@ -4553,16 +4561,22 @@ mod tests {
     }
 
     #[test]
-    fn ray_reconstruction_runs_f_in_every_mode_unless_asked_otherwise_or_the_driver_lacks_it() {
-        use super::{RR_PRESET_E, RR_PRESET_F, rr_preset_hints, rr_render_preset};
-        assert_eq!(rr_render_preset(0, false), RR_PRESET_F);
-        assert_eq!(rr_render_preset(0, true), RR_PRESET_E);
-        for asked in [4u32, 5, 6] {
-            assert_eq!(rr_render_preset(asked, false), asked);
-            assert_eq!(rr_render_preset(asked, true), asked.min(RR_PRESET_E));
+    fn ray_reconstruction_runs_e_from_balanced_up_and_f_below_unless_asked_otherwise() {
+        use super::{RR_PRESET_E, RR_PRESET_F, performance_mode, perf_quality, rr_preset_hints, rr_render_preset};
+        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), false), expected, "{ratio}");
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio)), true), RR_PRESET_E, "{ratio}");
         }
-        let hints = rr_preset_hints(RR_PRESET_F);
-        assert!(hints.iter().all(|&(_, v)| v == RR_PRESET_F));
+        for asked in [4u32, 5, 6] {
+            for performance in [false, true] {
+                assert_eq!(rr_render_preset(asked, performance, false), asked);
+                assert_eq!(rr_render_preset(asked, performance, true), asked.min(RR_PRESET_E));
+            }
+        }
+        let hints = rr_preset_hints(0, false);
+        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_E).count(), 4);
+        assert_eq!(hints.iter().filter(|&&(_, v)| v == RR_PRESET_F).count(), 2);
+        assert!(rr_preset_hints(RR_PRESET_F, false).iter().all(|&(_, v)| v == RR_PRESET_F));
         assert_eq!(hints.iter().map(|&(mode, _)| mode).collect::<std::collections::HashSet<_>>().len(), 6);
     }
 

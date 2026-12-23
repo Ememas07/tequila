@@ -202,9 +202,9 @@ pub fn status() -> String {
     }
 }
 
-/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) is F, or E with a driver
-/// that has no F (`crate::dlss`); a letter or number asks for that preset.
-/// Every mode runs the same one.
+/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) is E from Balanced up and F
+/// for Performance and Ultra Performance (`crate::dlss`); a letter or number
+/// asks for that preset in every mode.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| parse_preset(&std::env::var("LARP_RR_PRESET").unwrap_or_default()))
