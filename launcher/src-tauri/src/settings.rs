@@ -16,7 +16,7 @@ pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
-// 0.5.1: the player's display settings stay as they are ([`DISPLAY_KEYS`]).
+// 0.6.0: changes graphics options only (`apply_ps5_pro_preset_for`).
 const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
@@ -357,54 +357,48 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
-/// What the PS5 Pro Max preset of the 0.6.0 test builds set beside PS5 Pro. PS5 Pro has Max Ray
-/// Tracing itself now and that preset is gone; the console presets put these back as well.
-const TEST_MAX_KEYS: [&str; 3] = ["draw_scale", "tree_quality", "imposter_quality"];
-
-/// The screen's settings a preset never changes: HDR on or off and its
-/// calibration, gamma, and the display mode (Tequila 0.5.1).
-const DISPLAY_KEYS: &[&str] = &[
-    "hdr",
-    "hdr_peak_brightness",
-    "hdr_black_level",
-    "hdr_brightness",
-    "hdr_paper_white",
-    "gamma",
-    "display_mode",
+/// Keys of the preset that are no graphics quality but the player's own choice. PS5 Pro gives
+/// them a value only where the player has none; the console presets leave them alone.
+const PLAYERS_OWN: &[&str] = &[
+    "frame_generation",
+    "frame_generator",
+    "frame_rate",
+    "first_person",
+    "motion_blur",
+    "reflex",
+    "draw_scale",
 ];
 
+/// The graphics options among the picture settings. The others there are the player's: the
+/// screen and HDR, screen effects, crowds and traffic, sharpening, the overlay.
+const PICTURE_QUALITY: &[&str] = &[
+    "upscaler",
+    "upscaler_mode",
+    "ray_reconstruction",
+    "rr_mode",
+    "rr_preset",
+    "beer_rr",
+    "neural_rendering",
+    "neural_rendering_scale",
+    "texture_detail",
+    "scaling_mode",
+    "taa",
+];
+
+/// Saves the current settings.ini to settings-old.ini, then sets the graphics options: each
+/// one the preset does not name goes back to the title's own, so none stays from another
+/// preset or card. Every other line of the file is the player's and is kept.
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
-    replace_with(data_dir, ps5_pro_values_for(gpu))
-}
-
-/// Saves the current settings.ini to settings-old.ini, then replaces it with a preset's `values`.
-fn replace_with(data_dir: &Path, mut values: Values) -> Result<Values> {
-    let current = path(data_dir);
-    let before = match fs::read(&current) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
-    };
-    // A preset is a replacement. Merging could retain duplicate overrides or
-    // experimental effects from a different GPU. The screen's settings are the
-    // player's and are carried over.
-    let kept = parse(&String::from_utf8_lossy(&before));
-    for key in DISPLAY_KEYS {
-        if let Some(value) = kept.get(*key).filter(|value| *value != DEFAULT && valid_display(key, value)) {
-            values.insert((*key).into(), value.clone());
-        }
-    }
-    let after = rewrite("", &values)?;
-    atomic_write(&backup_path(data_dir), &before)?;
-    atomic_write(&current, after.as_bytes())?;
-    Ok(parse(&after))
-}
-
-fn valid_display(key: &str, value: &str) -> bool {
-    SETTINGS
+    let own = load(data_dir)?;
+    let mut values: Values = SETTINGS
         .iter()
-        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
-        .is_some_and(|def| def.choices.iter().any(|choice| choice.text == value))
+        .filter(|def| !def.ini_only() && !def.at_launch())
+        .filter(|def| def.page == Page::Untested || PICTURE_QUALITY.contains(&def.key))
+        .map(|def| (def.key.into(), DEFAULT.into()))
+        .collect();
+    values.extend(ps5_pro_values_for(gpu));
+    values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()) || !own.contains_key(key));
+    save_with_backup(data_dir, &values)
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
@@ -436,18 +430,6 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
-/// Keys of the PS5 Pro preset the console presets leave as the player set them:
-/// display, input and upscaler choices, not graphics quality.
-const CONSOLE_KEEPS: &[&str] = &[
-    "upscaler",
-    "frame_generation",
-    "frame_generator",
-    "frame_rate",
-    "first_person",
-    "motion_blur",
-    "reflex",
-];
-
 /// What Series X keeps above the console on a PC: the finest textures of cars, people
 /// and decals (memory, not GPU time; Series X runs with the 6236 MiB texture pool).
 const SERIES_X_TEXTURES: &[(&str, &str)] = &[
@@ -469,10 +451,8 @@ const SERIES_X_TEXTURES: &[(&str, &str)] = &[
 fn console_values(console: &str) -> Values {
     let mut values: Values = PS5_PRO_PRESET
         .iter()
-        .map(|&(key, _)| key)
-        .chain(TEST_MAX_KEYS)
-        .filter(|key| !CONSOLE_KEEPS.contains(key))
-        .map(|key| (key.into(), DEFAULT.into()))
+        .filter(|(key, _)| *key != "upscaler" && !PLAYERS_OWN.contains(key))
+        .map(|&(key, _)| (key.into(), DEFAULT.into()))
         .collect();
     if console == "series-x" {
         values.insert("upscaler_mode".into(), "quality".into());
@@ -503,9 +483,12 @@ pub fn detected_vram() -> u64 {
     *VRAM.get_or_init(|| detect_gpu().map_or(0, |gpu| gpu.vram_bytes))
 }
 
-/// The values the PS5 Pro preset writes on this PC, as `load` reads them back.
+/// The graphics options the PS5 Pro preset sets on this PC, as `load` reads them back: the
+/// launcher shows the preset as the active one while the settings have them all.
 pub fn ps5_pro_preset_values() -> Result<Values> {
-    Ok(parse(&rewrite("", &ps5_pro_values_for(detect_gpu()))?))
+    let mut values = ps5_pro_values_for(detect_gpu());
+    values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()));
+    Ok(parse(&rewrite("", &values)?))
 }
 
 pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
@@ -675,7 +658,7 @@ mod tests {
         assert_eq!(x["ray_reconstruction"], DEFAULT);
         assert_eq!(x["vehicle_max_texture_quality"], "ultra");
         assert_eq!(x["bvh_quality"], DEFAULT);
-        for key in CONSOLE_KEEPS {
+        for key in PLAYERS_OWN.iter().chain(&["upscaler"]) {
             assert!(!values.contains_key(*key) && !x.contains_key(*key), "{key}");
         }
         // Every key and value is one rewrite accepts, and the three presets differ.
@@ -744,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn ps5_pro_replaces_stale_display_settings_at_vram_boundaries() {
+    fn ps5_pro_replaces_stale_graphics_settings_at_vram_boundaries() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let stale = concat!(
@@ -771,13 +754,15 @@ mod tests {
             });
             let values = apply_ps5_pro_preset_for(dir, gpu).unwrap();
             assert_eq!(values, load(dir).unwrap());
-            // 0.5.1: the player's HDR and its calibration and gamma are kept.
-            assert_eq!(values["hdr"], "on");
-            for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "gamma"] {
-                assert!(values.contains_key(key), "{key}");
+            // The player's HDR with its calibration, gamma and exposure are kept.
+            let screen =
+                ["hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "gamma", "exposure"];
+            let kept = parse(stale);
+            for key in screen {
+                assert_eq!(values.get(key), kept.get(key), "{key}");
             }
             let mut graphics = values.clone();
-            graphics.retain(|key, _| !DISPLAY_KEYS.contains(&key.as_str()));
+            graphics.retain(|key, _| !screen.contains(&key.as_str()));
             assert_eq!(graphics, ps5_pro_values_for(gpu));
             assert_eq!(values["upscaler"], backend);
             assert_eq!(values["frame_generator"], backend);
@@ -792,12 +777,10 @@ mod tests {
                 }
             );
             let text = read_optional(&path(dir)).unwrap();
-            assert_eq!(text.lines().filter_map(entry).count(), values.len());
-            for key in [
-                "exposure",
-                "neural_rendering",
-                "graphics_quality_preset",
-            ] {
+            for key in graphics.keys() {
+                assert_eq!(text.lines().filter_map(entry).filter(|(k, _)| k == key).count(), 1, "{key}");
+            }
+            for key in ["neural_rendering", "graphics_quality_preset"] {
                 assert!(!text.contains(key), "{key}");
             }
             assert_eq!(fs::read(backup_path(dir)).unwrap(), stale.as_bytes());
@@ -866,21 +849,47 @@ mod tests {
             let pro = ps5_pro_values_for(gpu);
             assert_eq!((pro["ray_reconstruction"].as_str(), pro["beer_rr"].as_str()), ("off", "off"));
         }
+        for console in ["series-s", "series-x"] {
+            assert_eq!(console_values(console)["beer_rr"], DEFAULT);
+        }
+    }
 
+    #[test]
+    fn ps5_pro_changes_graphics_options_only() {
+        let nv16 = Some(GpuPresetProfile { vendor_id: VENDOR_NVIDIA, vram_bytes: 16 << 30 });
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let before = b"[picture]\r\nhdr = on\r\nupscaler = fsr\r\ntree_quality = high\r\n";
-        atomic_write(&path(dir), before).unwrap();
-        let applied = apply_ps5_pro_preset_for(dir, card(VENDOR_NVIDIA, 16 << 30)).unwrap();
-        assert_eq!((applied["beer_rr"].as_str(), applied["hdr"].as_str()), ("on", "on"));
-        assert!(!applied.contains_key("tree_quality"), "what the test builds' PS5 Pro Max set is gone");
-        assert_eq!(fs::read(backup_path(dir)).unwrap(), before);
-        // The console presets put it back to off, and what PS5 Pro Max set to the title's own.
-        for console in ["series-s", "series-x"] {
-            let values = console_values(console);
-            assert_eq!(values["beer_rr"], DEFAULT);
-            assert!(TEST_MAX_KEYS.iter().all(|key| values[*key] == DEFAULT), "{values:?}");
+        // One line for every option that is no graphics quality, none of them the preset's own.
+        let own: Values = SETTINGS
+            .iter()
+            .filter(|def| !def.ini_only() && !def.at_launch())
+            .filter(|def| def.page == Page::Picture && !PICTURE_QUALITY.contains(&def.key))
+            .map(|def| {
+                let preset = PS5_PRO_PRESET.iter().find(|(key, _)| *key == def.key).map(|&(_, value)| value);
+                let choice = def.choices.iter().find(|choice| Some(choice.text) != preset).unwrap();
+                (def.key.into(), choice.text.into())
+            })
+            .collect();
+        for key in PLAYERS_OWN.iter().chain(&["hdr", "dark_edges", "vignette", "depth_of_field", "crowd_density"]) {
+            assert!(own.contains_key(*key), "{key}");
         }
+        let mut before = own.clone();
+        before.extend([("tree_quality", "high"), ("upscaler", "fsr")].map(|(key, value)| (key.into(), value.into())));
+        atomic_write(&path(dir), rewrite("; mine\r\nnewer_key = 1\r\n", &before).unwrap().as_bytes()).unwrap();
+        let applied = apply_ps5_pro_preset_for(dir, nv16).unwrap();
+        for (key, value) in &own {
+            assert_eq!(applied.get(key), Some(value), "{key} is the player's");
+        }
+        for (key, value) in ps5_pro_values_for(nv16) {
+            assert!(PLAYERS_OWN.contains(&key.as_str()) || applied[&key] == value, "{key}");
+        }
+        assert!(!applied.contains_key("tree_quality"), "a graphics quality the preset does not name");
+        let text = read_optional(&path(dir)).unwrap();
+        assert!(text.contains("; mine") && text.contains("newer_key = 1"));
+        // A player without choices of their own gets the preset's: 60 FPS, Reflex on.
+        atomic_write(&path(dir), b"").unwrap();
+        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), ps5_pro_values_for(nv16));
+        assert!(ps5_pro_preset_values().unwrap().keys().all(|key| !PLAYERS_OWN.contains(&key.as_str())));
     }
 
     #[test]
@@ -900,31 +909,22 @@ mod tests {
             vendor_id: VENDOR_NVIDIA,
             vram_bytes: 16 * 1024 * 1024 * 1024,
         });
+        // The player's HDR and frame rate, and every line that is no graphics option, are kept.
         let mut expected = ps5_pro_values();
-        expected.insert("hdr".into(), "on".into()); // the player's HDR is kept
+        expected.extend([("hdr", "on"), ("frame_rate", "30")].map(|(key, value)| (key.into(), value.into())));
         assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), expected);
         assert!(has_settings_backup(dir).unwrap());
         assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
-
         let text = fs::read_to_string(path(dir)).unwrap();
-        let (picture, untested) = text
-            .strip_prefix("[picture]\r\n")
-            .unwrap()
-            .split_once("\r\n\r\n[untested]\r\n")
-            .unwrap();
-        assert_eq!(
-            picture.lines().count() + untested.lines().count(),
-            PS5_PRO_PRESET.len() + 1
-        );
-        for &(key, value) in PS5_PRO_PRESET {
+        for line in ["; custom settings", "hdr = on ; keep this", "unknown_key = untouched"] {
+            assert!(text.contains(line), "{line}");
+        }
+        assert!(!text.contains("alpha_transmission"));
+        let (picture, untested) = text.split_once("[untested]").unwrap();
+        for (key, value) in &expected {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
-            let section = if def.page == Page::Picture {
-                picture
-            } else {
-                untested
-            };
-            let expected = format!("{key} = {value}");
-            assert!(section.lines().any(|line| line == expected), "{key}");
+            let section = if def.page == Page::Picture { picture } else { untested };
+            assert!(section.lines().filter_map(entry).any(|line| line == (key.as_str(), value.as_str())), "{key}");
         }
 
         assert_eq!(restore_settings_backup(dir).unwrap(), parse(original));
