@@ -1484,6 +1484,55 @@ pub(super) fn road_gradients() -> bool {
     road_gradients_of(current_hash())
 }
 
+/// The programs of the reflections' rays that count the place of a pixel's words as
+/// `3 * (width * y + x)` in floats, which hold every whole number up to 2^24: from the
+/// 5,592,405th pixel on, every other one read and wrote a word beside its own. The title
+/// traces half the pixels; Beer RR traces them all, so at a native 3840x2160 the reflections
+/// went to stripes from line 1456 down. They count in whole numbers here (`lower`,
+/// `v_cvt_u32_f32`).
+const WHOLE_PLACES: &[u64] = &[
+    0x0494_59e0_c78e_0d50,
+    0x06bb_6e72_8c7c_99bf,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
+    0x0fa0_a1fc_b90a_8d21,
+    0x130d_3d04_172e_5456,
+    0x381b_0f53_73ee_35d4,
+    0x381e_f164_94cc_782d,
+    0x3b91_b8b7_fbd3_6f87,
+    0x41d9_4341_5588_0e8a,
+    0x47c4_6db3_87f3_0d7e,
+    0x4be5_9685_cba3_5bdf,
+    0x51ad_a146_938b_49a2,
+    0x6254_3c14_e97e_7ed7,
+    0x645f_9200_02a6_a43f,
+    0x6d7f_e774_5ab9_c6d8,
+    0x7168_dd78_1ca7_efb9,
+    0x8e5d_070d_8d47_93ea,
+    0xa647_8bc7_f371_1c07,
+    0xbb85_ae39_b748_72a7,
+    0xbe1e_7049_f0bd_75d0,
+    0xc446_97c4_f620_d86e,
+    0xd1dd_30f4_25ea_54d4,
+    0xf8f7_1293_0c60_6707,
+    0xfd83_93c7_f4e0_e3da,
+];
+
+/// [`rules_for`]'s tag of [`whole_places_of`].
+const WHOLE_PLACES_TAG: u64 = u64::from_le_bytes(*b"wholeplc");
+
+/// Whether program `h` is one of [`WHOLE_PLACES`]; `LARP_WHOLE_PLACES=0` leaves them all as the
+/// title made them. Keyed as [`road_gradients_of`] is.
+fn whole_places_of(h: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    WHOLE_PLACES.contains(&h) && *ON.get_or_init(|| super::lower::env_switch_on("LARP_WHOLE_PLACES"))
+}
+
+/// [`whole_places_of`] the current program.
+pub(super) fn whole_places() -> bool {
+    whole_places_of(current_hash())
+}
+
 /// [`rules_for`]'s tag of a program that leaves the cautious stall guard out ([`loops_open_of`]):
 /// a number of its own, apart from every other tag and sub-tag of the digest.
 const LOOPS_OPEN_TAG: u64 = 0x6c6f_6f70_735f_6f70;
@@ -1516,6 +1565,10 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     }
     if road_gradients_of(h) {
         f.u64(ROAD_GRADIENTS_TAG);
+        any = true;
+    }
+    if whole_places_of(h) {
+        f.u64(WHOLE_PLACES_TAG);
         any = true;
     }
     // [`TABLE`], by the code's key

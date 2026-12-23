@@ -2599,7 +2599,8 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             if (height == -1000.0f && asfloat(b128[177].y) != -1.0f)
                 height = asfloat(b128[147].x);
 
-            uint record = uint(3.0f * mad(size.x, float(pixelY), float(pixelX)));
+            // Counted whole: a float holds every whole number up to 2^24 only (`by_hash::WHOLE_PLACES`).
+            uint record = 3u * uint(mad(size.x, float(pixelY), float(pixelX)));
             rayRecords[min(record, 134217727u)] = height.xxxx;
             queuedHit = skipMarch || hitDistance >= 0;
             queuedMiss = !queuedHit;
