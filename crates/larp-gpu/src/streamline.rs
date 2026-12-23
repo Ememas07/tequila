@@ -1022,6 +1022,41 @@ pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> 
     Some(upgraded)
 }
 
+/// The system's interface behind one of Streamline's, borrowed: it lives as long as `proxy` does. `None` without
+/// Streamline, or for something that is not its own.
+pub(crate) fn native(proxy: *mut c_void) -> Option<*mut c_void> {
+    use windows::core::{IUnknown, IUnknown_Vtbl, Interface};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    api()?;
+    // SAFETY: terminated names; the export has this signature in the SDK's `sl_core_api.h`.
+    let get = unsafe {
+        let module = GetModuleHandleW(windows::core::w!("sl.interposer.dll").as_ptr());
+        let export = GetProcAddress(module, c"slGetNativeInterface".as_ptr().cast())?;
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(export)
+    };
+    let ask = || {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: a live interface and a writable local.
+        let result = unsafe { get(proxy, &mut raw) };
+        (result == 0 && !raw.is_null()).then_some(raw)
+    };
+    // SAFETY: a live interface pointer.
+    let references = |raw: *mut c_void| unsafe {
+        let table = &**(raw as *const *const IUnknown_Vtbl);
+        (table.AddRef)(raw);
+        (table.Release)(raw)
+    };
+    let raw = ask()?;
+    let one = references(raw);
+    let _ = ask()?;
+    // Each call hands out a reference in the SDK as it is now; given back, or the swap chain would outlive its window.
+    for _ in 0..if references(raw) > one { 2 } else { 0 } {
+        // SAFETY: a reference `ask` was given.
+        drop(unsafe { IUnknown::from_raw(raw) });
+    }
+    (raw != proxy).then_some(raw)
+}
+
 fn token(api: &Api, frame: u64) -> Option<Token> {
     let index = (frame as u32).max(1);
     let mut token: Token = std::ptr::null();
@@ -1386,7 +1421,7 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // next present retries instead of reporting a cache hit.
     GIVEN.store(0, Relaxed);
     dlssg(false, 1)?;
-    let requested = count.clamp(1, 3);
+    let requested = count.max(1);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
 }

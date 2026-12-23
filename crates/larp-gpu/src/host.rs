@@ -2737,8 +2737,8 @@ impl DeviceFailure {
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
-                "VODKA requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
-            code => format!("VODKA could not initialize Direct3D 12 (0x{code:08X})."),
+                "Tequila requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
+            code => format!("Tequila could not initialize Direct3D 12 (0x{code:08X})."),
         }
     }
 }
@@ -2780,15 +2780,15 @@ mod device_startup_tests {
         let slot = OnceLock::<Result<(), String>>::new();
         assert!(initialize_once(&slot, || Err(failure(0x8000_4005))).ok().is_none());
         let required = initialize_once(&slot, || panic!("retried failed device creation"));
-        assert_eq!(required, Err("VODKA could not initialize Direct3D 12 (0x80004005)."));
+        assert_eq!(required, Err("Tequila could not initialize Direct3D 12 (0x80004005)."));
     }
 
     #[test]
     fn only_the_feature_check_diagnoses_missing_barriers() {
         let mut unsupported = failure(0x887a_0004);
-        assert_eq!(unsupported.startup_message(), "VODKA could not initialize Direct3D 12 (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "Tequila could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert_eq!(unsupported.startup_message(), "VODKA requires Direct3D 12 enhanced barriers (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "Tequila requires Direct3D 12 enhanced barriers (0x887A0004).");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
@@ -2824,7 +2824,7 @@ mod device_startup_tests {
     #[test]
     fn a_caller_waits_for_a_device_being_made_on_another_thread_and_gets_its_result() {
         for (made, expected) in
-            [(true, Ok(&42)), (false, Err("VODKA could not initialize Direct3D 12 (0x80004005)."))]
+            [(true, Ok(&42)), (false, Err("Tequila could not initialize Direct3D 12 (0x80004005)."))]
         {
             let slot = OnceLock::new();
             let (begun, begins) = std::sync::mpsc::channel();
@@ -22144,9 +22144,13 @@ impl Host {
                     xefg || (streamline && crate::dlssfg::dlss_wanted()),
                 );
                 let sync_interval = vblanks::effective_sync(base_sync, held);
+                if sync_interval != 0 {
+                    crate::tickhold::synced_to(monitor_refresh(p.hwnd, &p.swap_chain));
+                }
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 let present_us = present_t0.elapsed().as_micros() as u64;
+                crate::shown::title_presented();
                 note_hitch_us(HITCH_PRESENT, present_us);
                 crate::tickhold::blocked(crate::reflex::presenting_frame(), present_us);
                 if xefg {
@@ -22295,6 +22299,7 @@ impl Host {
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            crate::shown::watch(&swap_chain);
             self.tag_back_buffers(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -27374,6 +27379,7 @@ impl MeterReport {
         crate::submitahead::line(self.submit_ahead_frames as f64);
         crate::reflex::line();
         crate::tickhold::line();
+        crate::shown::line();
         crate::kernelcalls::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::makings_line();

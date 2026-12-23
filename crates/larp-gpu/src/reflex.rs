@@ -86,6 +86,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
+use crate::framewarp::mfg::{self, Arch};
+
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
@@ -563,10 +565,13 @@ fn other_fg(any: bool, dlss_each: u32, unlocker: bool) -> bool {
 
 /// [`own_hold`] as things stand, and as last given to the driver.
 fn own_hold_now(limit: u32) -> bool {
-    let refresh = crate::host::vsync_requested() || crate::pacing::active();
+    let refresh = (crate::host::vsync_requested() && !crate::tickhold::roomy()) || crate::pacing::active();
     let any = fg_now();
     let other = any && other_fg(any, crate::dlssfg::dlss_wanted_count(), unlocker_active());
-    own_hold(sl_sleep_policy(), other, limit != 0, refresh, crate::tickhold::given_up())
+    let policy = sl_sleep_policy();
+    // Asked for by name it holds whatever it is good for.
+    let better = policy == SlSleep::Hold || crate::tickhold::useful();
+    better && own_hold(policy, other, limit != 0, refresh, crate::tickhold::given_up())
 }
 
 static GIVEN_OWN: AtomicBool = AtomicBool::new(false);
@@ -591,30 +596,43 @@ fn sl_sleep_policy() -> SlSleep {
     })
 }
 
-// Tequila can enable the built-in Ada gate before any extra frames
-// are requested. The native 2x path still needs the regular sleep.
-fn unlocked_generation(proxy: bool, ada_gate: bool, generated_each: u32) -> bool {
-    proxy || (ada_gate && generated_each > 1)
+/// The most frames to each of the title's that DLSS-G makes on a card of this
+/// family with nothing unlocked.
+const fn native_most(arch: Arch) -> u32 {
+    match arch {
+        Arch::Blackwell => 5,
+        Arch::Ada => 1,
+        Arch::AmpereTuring | Arch::Other => 0,
+    }
+}
+
+/// Whether the frames generated now are an unlocker's work. One that is only
+/// there does not count: the launcher loads it whatever is asked for, and the
+/// built-in Ada gate opens before any extra frame is. Up to the card's own
+/// count ([`native_most`]) the regular sleep stays. Without it no tick was held
+/// back at 2x on an RTX 40, and a frame was done 63 to 90 ms after its tick.
+/// `proxy`: the INT8 one, which makes every generated frame itself.
+const fn unlocked_generation(proxy: bool, unlocker: bool, generated_each: u32, native: u32) -> bool {
+    proxy || (unlocker && generated_each > native)
 }
 
 fn unlocker_active() -> bool {
     // The INT8 loader runs before Streamline. Check actual residency too:
     // a requested proxy that failed to load must never change native pacing.
     static INT8_FG: OnceLock<bool> = OnceLock::new();
-    let proxy = crate::streamline::mfg_unlocker_resident()
-        || crate::framewarp::mfg::external_loaded()
-        || *INT8_FG.get_or_init(|| {
-            let enabled = match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
-            };
-            // SAFETY: a terminated module name. We only test the returned handle.
-            enabled && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
-                windows::core::w!("dlssg_sm86.dll").as_ptr()
-            ) }.is_null()
-        });
-    unlocked_generation(proxy, crate::framewarp::mfg::gate_patched(), crate::dlssfg::generated_each())
+    let proxy = *INT8_FG.get_or_init(|| {
+        let enabled = match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
+        };
+        // SAFETY: a terminated module name. We only test the returned handle.
+        enabled && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+            windows::core::w!("dlssg_sm86.dll").as_ptr()
+        ) }.is_null()
+    });
+    let unlocker = crate::streamline::mfg_unlocker_resident() || mfg::external_loaded() || mfg::gate_patched();
+    unlocked_generation(proxy, unlocker, crate::dlssfg::generated_each(), native_most(mfg::arch()))
 }
 
 fn sl_sleep_now() -> bool {
@@ -1521,6 +1539,9 @@ struct Frames {
     /// the last one whose heaps flipped.
     tick: Option<u64>,
     flipped: u64,
+    /// The frame whose simulation's end was marked at its heaps' flip
+    /// ([`ends_at_flip`]).
+    ended: u64,
     /// The frame the update thread has built and the render thread has not
     /// begun, 0 for none.
     built: u64,
@@ -1594,30 +1615,36 @@ impl Frames {
     /// The tick has returned: its simulation's end, if its start was in
     /// this activation.
     fn tick_ended(&mut self, mark: &mut impl FnMut(u64, Kind)) {
-        if let Some(frame) = self.tick.take() {
+        if let Some(frame) = self.tick.take()
+            && frame != self.ended
+        {
             mark(frame, Kind::SimulationEnd);
         }
     }
 
-    /// The update thread flipped the heaps ([`frame_built`]).
-    fn built(&mut self) {
-        if let Some(frame) = self.tick
-            && std::mem::replace(&mut self.flipped, frame) != frame
-            && std::mem::replace(&mut self.built, frame) != 0
-        {
+    /// The update thread flipped the heaps ([`frame_built`]): the frame, at
+    /// its tick's first flip.
+    fn built(&mut self) -> Option<u64> {
+        let frame = self.tick?;
+        if std::mem::replace(&mut self.flipped, frame) == frame {
+            return None;
+        }
+        if std::mem::replace(&mut self.built, frame) != 0 {
             NOT_BEGUN.fetch_add(1, Relaxed);
         }
+        Some(frame)
     }
 
-    /// The render thread posted a frame's token item ([`frame_posted`]).
-    fn posted(&mut self, token: u64, number: impl FnOnce() -> u64) {
+    /// The render thread posted a frame's token item ([`frame_posted`]): the
+    /// frame, if a tick made it.
+    fn posted(&mut self, token: u64, number: impl FnOnce() -> u64) -> Option<u64> {
         let built = std::mem::take(&mut self.built);
         if token != 0 {
             NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
-            return;
+            return None;
         }
         if !self.active {
-            return;
+            return None;
         }
         let frame = if built != 0 { (built, true) } else { (number(), false) };
         self.posted.push_back(frame);
@@ -1625,6 +1652,7 @@ impl Frames {
             self.posted.pop_front();
             NOT_RUN.fetch_add(1, Relaxed);
         }
+        (built != 0).then_some(built)
     }
 
     /// The origin event: the submit thread is in the oldest posted frame,
@@ -1754,6 +1782,7 @@ pub fn tick_begin() {
     let Some(activation) = activation else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
+    let mut driver_us = 0;
     if !sleeps {
         UNSLEPT.fetch_add(1, Relaxed);
     } else {
@@ -1772,8 +1801,9 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+        driver_us = slept;
     }
-    let held = crate::tickhold::tick(frame, own);
+    let held = crate::tickhold::tick(frame, own, driver_us);
     if held != 0 {
         crate::host::note_hitch_us(crate::host::HITCH_REFLEX, held);
     }
@@ -1788,13 +1818,34 @@ pub fn tick_end() {
     frames().tick_ended(&mut |frame, kind| mark(api, frame, kind));
 }
 
+/// `LARP_REFLEX_SIM_END=flip` (the default) or `tick`: a simulation ends for
+/// the driver as its frame is ready for the render thread, not as its tick
+/// returns, which it does only after it has waited for the render thread to
+/// take the frame. With that wait inside it the simulation looks as long as
+/// the whole frame, and the driver does not know that it could begin later.
+/// VODKA, NEAT and LMB mark it there too (GPL-3.0-or-later).
+fn ends_at_flip() -> bool {
+    static FLIP: OnceLock<bool> = OnceLock::new();
+    *FLIP.get_or_init(|| !std::env::var("LARP_REFLEX_SIM_END").is_ok_and(|v| v.trim().eq_ignore_ascii_case("tick")))
+}
+
 /// The update thread flips the frame heaps: the tick it is in has a frame
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
-    if ACTIVE.load(Relaxed) {
-        frames().built();
+    if !ACTIVE.load(Relaxed) {
+        return;
     }
+    let mut frames = frames();
+    let Some(frame) = frames.built() else { return };
+    if ends_at_flip()
+        && let Some(api) = api()
+    {
+        frames.ended = frame;
+        mark(api, frame, Kind::SimulationEnd);
+    }
+    drop(frames);
+    crate::tickhold::built(frame);
 }
 
 /// The render thread posts a frame's token item, with the token the frame's
@@ -1804,7 +1855,10 @@ pub fn frame_built() {
 pub fn frame_posted(token: u64) {
     // With the mode off nothing is built or posted (a change forgets both).
     if ACTIVE.load(Relaxed) {
-        frames().posted(token, number);
+        let frame = frames().posted(token, number);
+        if let Some(frame) = frame {
+            crate::tickhold::taken(frame);
+        }
     }
 }
 
@@ -2000,12 +2054,17 @@ mod tests {
     }
 
     #[test]
-    fn built_in_ada_gate_keeps_native_2x_pacing() {
-        assert!(!unlocked_generation(false, true, 1));
-        assert!(unlocked_generation(false, true, 2));
-        assert!(unlocked_generation(false, true, 3));
-        assert!(unlocked_generation(true, false, 1));
-        assert!(!unlocked_generation(false, false, 3));
+    fn an_unlocker_counts_only_past_what_the_card_makes_itself() {
+        let unlocked = |arch, each| unlocked_generation(false, true, each, native_most(arch));
+        // An RTX 40 makes 2x itself, an RTX 50 every count, an RTX 20 or 30 none.
+        assert!(!unlocked(Arch::Ada, 1) && unlocked(Arch::Ada, 2) && unlocked(Arch::Ada, 3));
+        assert!((1..=5).all(|each| !unlocked(Arch::Blackwell, each)));
+        assert!(unlocked(Arch::AmpereTuring, 1) && unlocked(Arch::Other, 1));
+        // Nothing generated, nothing unlocked.
+        assert!(!unlocked(Arch::AmpereTuring, 0));
+        assert!(!unlocked_generation(false, false, 3, native_most(Arch::Ada)));
+        // The INT8 proxy makes them all.
+        assert!(unlocked_generation(true, false, 1, native_most(Arch::Ada)));
     }
 
     #[test]
