@@ -4,13 +4,13 @@
 
 **Your shaders are rebuilt once:** the shader translator changed. The first start takes longer, later starts are fast again.
 
-**If you use a preset, press it again once:** Series S, Series X and PS5 Pro have changed.
+**If you use a preset, press it again once:** Series X and PS5 Pro have changed.
 
 Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). If something is not better for you, send a Support Bundle from the launcher.
 
 ### New
-- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. The Series S, Series X and PS5 Pro presets turn it on for cards with 12 GB or more; otherwise it is off by default. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
-- **PS5 Pro Max preset:** the PS5 Pro preset with full detail for longer on objects and trees far away, which costs about 5% of the FPS. It is beside Series S, Series X and PS5 Pro on the Play page, for cards with 16 GB or more.
+- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail, and car windows and paint crawl with less noise while the camera turns. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default; the PS5 Pro Max preset turns it on. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
+- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page, for cards with 12 GB or more. With 14 GB or more, objects and trees far away also keep full detail for longer, which costs about 5% of the FPS.
 - **DualSense haptics (by Ememas07)** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls, the police radio and interface sounds, with or without the cable. With headphones in the controller they stay on your normal sound output. Each has its own volume.
 - **Light bar and controller lights (by Ememas07):** the light bar no longer turns off or stays on one colour after switching windows, and DualSense and Xbox / other controllers have separate settings. RGB lights of other controllers such as GameSir work too (PadLights by WaterFB). Your own can be added in `PadLights.ini`.
 - **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
@@ -32,8 +32,6 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 ### Fixed — picture
 - **Draw distance really moves objects.** Until now the setting changed the grass and nothing else, because the game put its own distance back. Above 100% things far away keep their detail for longer and cost more processor time, below 100% a slow processor gets some FPS back.
 - **Tree quality above Medium no longer makes trees vanish.** Trees far away keep their leaves for longer instead. It takes effect at the next start.
-- **Grain in reflections:** car windows and paint crawled with noise while the camera turned. The Series S, Series X and PS5 Pro presets now use Ray Reconstruction with Beer RR on cards with 12 GB or more, which cleans it up. It takes about 10% more of the graphics card's time than without both: turn them off in Settings → Upscaling & Frame Gen if you prefer the FPS.
-- **Flickering dots in lamp shadows:** where a lamp shines along clothes, cloth or walls, small dots could change with every frame. Ray Reconstruction removes them, so the presets turn it on for cards with 12 GB or more. Without it they are still there.
 - **Shadows:** no more shimmering edge of the sun's shadow (most visible behind moving cars), and no more dark, flickering blocks in the shadows of lamps.
 - **People in the PS5 Pro and Series X presets:** skin and clothes were one step less sharp than on the console.
 - **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is (not yet in HDR at 4K).
