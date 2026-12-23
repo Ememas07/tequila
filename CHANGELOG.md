@@ -63,7 +63,7 @@ Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-
 - The launcher's window buttons are inside the window in every language (in French and German, among others, the close button was cut off), and the window no longer stands still while settings are being saved.
 
 ### Known issues
-- Changing the DLSS mode in F10 can hold the game for one to two seconds.
+- Changing the DLSS mode in F10 can hold the game for one to three seconds.
 - Memory use still grows in long sessions. On a card with 8 GB the frame rate can stay lower once the memory was full, until the next start.
 - Frame Generation 4x still has more input lag than 2x.
 - A few new launcher options are in English in some languages.
