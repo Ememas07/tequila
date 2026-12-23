@@ -21,7 +21,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Unbounded** (The Unbounded Project Authors), SIL Open Font License 1.1: launcher and in-game overlay display type (see `launcher/src/fonts/` and `crates/larp-gpu/src/overlay/fonts/`).
 - **VI-Ultrawide** by **outcome**: ultrawide aspect-ratio support (see `licenses/VI-Ultrawide-CREDITS.txt`).
 - **LarpCity** (`gamingwithhomie69/larpcity`), **deebsy**, **SASKOMANDO** & **wh0am-i**: warm pipeline manifest foundation and mod loader support.
-- **PadLights** (`WaterFB/PadLights`): light colours of third-party RGB controllers, adapted by **Ememas07**.
+- **PadLights** (`WaterFB/PadLights`): light colours of third-party RGB controllers, used with **WaterFB**'s permission and adapted by **Ememas07**.
 - **Ememas07**: DualSense light bar and audio port, DualSense speaker over Bluetooth, controller light settings, Photo Mode pictures, Discord Rich Presence.
 - **lobomfz** (`VIctory-xmem`): memory utilities.
 - **@ddxsuperman**: `LARP_HEAP_DIRECT` direct-heap path.

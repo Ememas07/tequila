@@ -245,7 +245,7 @@ export default {
   "Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.": "DualSense の内蔵スピーカーと警察無線の音量を調整します（-24～+24 dB）。空欄で 0 dB。",
   "Haptics Diagnostic Log": "ハプティクス診断ログ",
   "Writes DualSense haptics, speaker, and police radio mixing levels and frame counts to the log.": "ハプティクス、スピーカー、警察無線のミキシングレベルとフレーム数をログに記録します。",
-  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "Xbox ガイドボタンの LED、SDL 対応の RGB コントローラー、GameSir パッド（PadLights 経由）を制御します。自動は対応コントローラーで有効になり、競合を避けるため DualSense の検出時は無効のままです。",
+  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights by WaterFB. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "Xbox ガイドボタンの LED、SDL 対応の RGB コントローラー、GameSir パッド（WaterFB の PadLights 経由）を制御します。自動は対応コントローラーで有効になり、競合を避けるため DualSense の検出時は無効のままです。",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "ゲームの PS5 用トリガー効果（銃の抵抗、車のアクセルの段差）を、PS5 の振動カーブとライトバーとともに L2/R2 に送ります。USB と Bluetooth に対応し、DualSense を接続すると自動で有効になります。",
   "How stiff the adaptive triggers feel.": "アダプティブトリガーの硬さ。",
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "ダイナミックはゲームに連動します（PS5 と同じくパトカーのライトが赤と青に点滅）。",

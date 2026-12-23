@@ -2517,6 +2517,7 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">About</h3>
         <p class="about-line">Tequila v${esc(boot?.appVersion || '0.4.2')}</p>
         <p class="about-credit">Fork of VODKA (skuza-oss/vodka). Includes ports from larp-more-better and LarpCity. Licensed under GPL-3.0-or-later.</p>
+        <p class="about-credit">PadLights: WaterFB · DualSense, Photo Mode, Discord: Ememas07</p>
       </div>`
     updateChrome()
     return

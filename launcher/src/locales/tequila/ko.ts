@@ -245,5 +245,5 @@ export default {
   "Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.": "DualSense 내장 스피커와 경찰 무전의 음량을 조절합니다(-24~+24 dB). 비워 두면 0 dB입니다.",
   "Haptics Diagnostic Log": "햅틱 진단 로그",
   "Writes DualSense haptics, speaker, and police radio mixing levels and frame counts to the log.": "햅틱, 스피커, 경찰 무전의 믹싱 레벨과 프레임 수를 로그에 기록합니다.",
-  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "Xbox 가이드 버튼 LED, SDL RGB 컨트롤러, GameSir 패드(PadLights 사용)를 제어합니다. 자동은 호환 컨트롤러에서 켜지며, 충돌을 막기 위해 DualSense가 감지되면 꺼진 상태를 유지합니다.",
+  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights by WaterFB. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "Xbox 가이드 버튼 LED, SDL RGB 컨트롤러, GameSir 패드(WaterFB의 PadLights 사용)를 제어합니다. 자동은 호환 컨트롤러에서 켜지며, 충돌을 막기 위해 DualSense가 감지되면 꺼진 상태를 유지합니다.",
 } satisfies Record<string, string>

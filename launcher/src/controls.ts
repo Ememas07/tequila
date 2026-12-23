@@ -161,7 +161,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'xboxLed',
     label: 'Other Controllers LED (Xbox / GameSir)',
-    description: 'Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.',
+    description: 'Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights by WaterFB. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.',
     control: 'select',
     choices: [
       ['auto', 'Auto (off if DualSense connected)'],

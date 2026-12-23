@@ -1,4 +1,4 @@
-// Adapted from WaterFB/PadLights (https://github.com/WaterFB/Padlights)
+// Adapted from WaterFB/PadLights (https://github.com/WaterFB/Padlights), with the author's permission
 //! Sends the title's light-bar color to connected third-party RGB controllers
 //! (GameSir Super Nova, Tarantula Pro, Cyclone 2, G7 Pro 8K PC, Nova 2 Lite,
 //! plus optional `[pad.*]` custom HID profiles in `PadLights.ini`).

@@ -245,5 +245,5 @@ export default {
   "Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.": "调整 DualSense 内置扬声器和警用电台的音量（-24 至 +24 dB）。留空为 0 dB。",
   "Haptics Diagnostic Log": "触觉诊断日志",
   "Writes DualSense haptics, speaker, and police radio mixing levels and frame counts to the log.": "将触觉、扬声器和警用电台的混音电平与帧数写入日志。",
-  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "控制 Xbox 西瓜键 LED、SDL RGB 手柄，以及通过 PadLights 控制 GameSir 手柄。“自动”会在兼容手柄上启用；检测到 DualSense 时保持关闭，以避免冲突。",
+  "Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights by WaterFB. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.": "控制 Xbox 西瓜键 LED、SDL RGB 手柄，以及通过 PadLights (WaterFB) 控制 GameSir 手柄。“自动”会在兼容手柄上启用；检测到 DualSense 时保持关闭，以避免冲突。",
 } satisfies Record<string, string>
