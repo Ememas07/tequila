@@ -858,11 +858,20 @@ pub(crate) fn dedicated_bytes() -> u64 {
     if let Some(&bytes) = SIZE.get() {
         return bytes;
     }
-    let bytes = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let bytes = imitated_bytes().unwrap_or_else(|| crate::host::host().map_or(0, |h| h.adapter_memory()));
     if bytes != 0 {
         let _ = SIZE.set(bytes);
     }
     bytes
+}
+
+/// The card `LARP_TEST_DEDICATED_MB` has the rules by card size take ours for, to try on a large
+/// card what a small one gets (beside `--card-budget`: the system's own budget stays what it is).
+/// After larp-more-better v0.8.1 (GPL-3.0-or-later).
+fn imitated_bytes() -> Option<u64> {
+    let mb: u64 = std::env::var("LARP_TEST_DEDICATED_MB").ok()?.trim().parse().ok().filter(|&mb| mb > 0)?;
+    tracing::warn!(mb, "card memory: this card is taken for one of this size (LARP_TEST_DEDICATED_MB)");
+    Some(mb << 20)
 }
 
 /// One frame's look for the guard (from [`pressure_tick`]).
@@ -1886,7 +1895,9 @@ pub(crate) fn placement_room() -> u64 {
 /// nothing else (about 2.5 GiB on a 12 to 16 GB card), and the shared copies
 /// alias one another, so a card with room keeps a host copy of its own for
 /// each resource. `LARP_ALIAS_SHARE=1` (or `on`, `true`, `yes`) or `0` (or
-/// `off`, `false`, `no`) chooses it only on eligible cards. Restored
+/// `off`, `false`, `no`) chooses it only on eligible cards. Where Beer RR
+/// is asked for the pool is not shared unless that asks for it: Beer RR
+/// cannot run beside it ([`alias_allowed`]). Restored
 /// from VODKA v0.7.7 (`cardmem.rs`, `share_pool`), GPL-3.0-or-later.
 ///
 /// Until the first figures there are this says no without settling; after
@@ -1898,7 +1909,14 @@ pub(crate) fn share_pool() -> bool {
     match SHARE_POOL.get() {
         Some(&share) => share,
         None => pressure_figures(figures()).is_some_and(|f| {
-            *SHARE_POOL.get_or_init(|| alias_allowed(f, dedicated_bytes(), *ASKED))
+            *SHARE_POOL.get_or_init(|| {
+                let beer = crate::rrraw::state::requested();
+                let share = alias_allowed(f, dedicated_bytes(), *ASKED, beer);
+                if beer && !share && alias_allowed(f, dedicated_bytes(), *ASKED, false) {
+                    tracing::info!("alias pool: not shared on this small card, Beer RR is asked for");
+                }
+                share
+            })
         }),
     }
 }
@@ -1918,8 +1936,10 @@ pub(crate) fn alias_disabled() -> bool {
 
 // A launch cap or another process's allocations can put a large card
 // below the threshold. Never use those to opt it into overlapping heaps.
-fn alias_allowed(f: Figures, dedicated: u64, asked: Option<bool>) -> bool {
-    asked != Some(false) && f.budget != 0 && share_by_budget(f.budget.max(f.system).max(dedicated))
+// Beer RR keeps rays in memory of its own between the title's passes and does
+// not start beside a shared pool: asked for, it goes before the saving.
+fn alias_allowed(f: Figures, dedicated: u64, asked: Option<bool>, beer: bool) -> bool {
+    asked.unwrap_or(!beer) && f.budget != 0 && share_by_budget(f.budget.max(f.system).max(dedicated))
 }
 
 /// [`share_pool`]'s reading of `LARP_ALIAS_SHARE`: `Some` only when it says
@@ -2549,12 +2569,15 @@ mod tests {
     #[test]
     fn alias_sharing_requires_a_small_card_and_budget_even_when_requested() {
         let small = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert!(alias_allowed(small, 8 * GIB, None));
-        assert!(!alias_allowed(small, 8 * GIB, Some(false)));
-        assert!(!alias_allowed(small, SHARE_UNDER, Some(true)));
-        assert!(!alias_allowed(small, 16 * GIB, None));
-        assert!(!alias_allowed(Figures { system: SHARE_UNDER, ..small }, 0, Some(true)));
-        assert!(!alias_allowed(Figures { budget: 0, ..small }, 0, None));
+        assert!(alias_allowed(small, 8 * GIB, None, false));
+        assert!(!alias_allowed(small, 8 * GIB, Some(false), false));
+        assert!(!alias_allowed(small, SHARE_UNDER, Some(true), false));
+        assert!(!alias_allowed(small, 16 * GIB, None, false));
+        assert!(!alias_allowed(Figures { system: SHARE_UNDER, ..small }, 0, Some(true), false));
+        assert!(!alias_allowed(Figures { budget: 0, ..small }, 0, None, false));
+        // Beer RR does not start beside a shared pool: it goes first, unless the
+        // pool was asked for by name.
+        assert!(!alias_allowed(small, 8 * GIB, None, true) && alias_allowed(small, 8 * GIB, Some(true), true));
         for unset in [None, Some(""), Some("maybe")] {
             assert_eq!(share_asked(unset), None, "{unset:?}");
         }
