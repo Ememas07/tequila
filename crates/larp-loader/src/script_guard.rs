@@ -9,7 +9,13 @@
 //! access that would have ended the title comes this way: with nothing wrong it costs nothing. What follows such an
 //! access is not touched, so a call on no object still ends the title as before.
 //!
-//! `LARP_SCRIPT_GUARD=0` turns it off.
+//! Two more of the kind, known from many players' reports:
+//! - The interpreter's load through an address ([`THROUGH_AT`], `read 0x2c` or `0x30`), as a mission's console game
+//!   begins: a clean-up function without its data asks whether two handles are 0. Here they are, so it leaves them.
+//! - The search for an entity ([`SEARCH_AT`], `read 0x8`) when the model it looks for is not there. It leaves by its
+//!   own "no match". Found by the LinkoArts fork of larp; both as VODKA v0.9.1 answers them (GPL-3.0-or-later).
+//!
+//! `LARP_SCRIPT_GUARD=0` turns all of it off.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
@@ -22,6 +28,18 @@ const INTERPRETER: std::ops::Range<usize> = 0x3de2550..0x3de9bab;
 /// `movzx ecx, byte [rcx+rdx+8]`, where the reports came from.
 const SEEN_AT: usize = 0x3de8e27;
 const SEEN_CODE: [u8; 5] = [0x0f, 0xb6, 0x4c, 0x11, 0x08];
+/// `mov edx, [rdx]`, then the jump to the next instruction: the load through an address a script made.
+const THROUGH_AT: usize = 0x3de5030;
+const THROUGH_CODE: [u8; 3] = [0x8b, 0x12, 0xe9];
+/// The entity search: `mov rcx, [r14+8]` and the call behind it, before its loop took anything.
+const SEARCH_AT: usize = 0x4aad563;
+const SEARCH_CODE: [u8; 9] = [0x49, 0x8b, 0x4e, 0x08, 0xe8, 0x14, 0x8d, 0x30, 0x00];
+/// Its own way out with "no match": `xor ebp, ebp ; mov eax, ebp ; add rsp, 78h ; pop ... ; ret`.
+const NO_MATCH_AT: usize = 0x4aad5e9;
+const NO_MATCH_CODE: [u8; 21] = [
+    0x31, 0xed, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x78, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41,
+    0x5f, 0xc3,
+];
 /// An object's first 8 bytes say what it is; its fields come behind them.
 const FIRST_FIELD: usize = 8;
 /// No memory is ever mapped below: an address there is a field of no object.
@@ -132,7 +150,15 @@ fn register(ctx: &mut CONTEXT, number: usize) -> &mut u64 {
 
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let base = TITLE_BASE.load(Relaxed);
-    let Some((access, at)) = (base != 0).then(|| recover_for(base, fault, ctx)).flatten() else { return false };
+    if base == 0 {
+        return false;
+    }
+    let (access, at) = if search_without_a_model(base, fault, ctx) {
+        (Access::Load(1), FIRST_FIELD)
+    } else {
+        let Some(done) = recover_for(base, fault, ctx) else { return false };
+        done
+    };
     let n = SEEN.fetch_add(1, Relaxed).saturating_add(1);
     if n <= LINES || n.is_power_of_two() {
         // The program's number, for the report.
@@ -158,6 +184,15 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> Opti
         return None;
     }
     let code: [u8; 8] = crate::crash::diagnostic_bytes(ctx.Rip as usize)?;
+    if ctx.Rip as usize == base + THROUGH_AT && code.starts_with(&THROUGH_CODE) {
+        // The whole address is the field's: an object's place, 0, is in it already.
+        if ctx.Rdx as usize != fault.ExceptionInformation[1] {
+            return None;
+        }
+        ctx.Rdx = 0;
+        ctx.Rip += 2;
+        return Some((Access::Load(2), fault.ExceptionInformation[1]));
+    }
     let Field { access, registers, len } = field(&code)?;
     let [a, b] = registers.map(|number| *register(ctx, number));
     if a != 0 && b != 0 {
@@ -173,6 +208,23 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> Opti
     }
     ctx.Rip += len as u64;
     Some((access, fault.ExceptionInformation[1]))
+}
+
+/// Has an entity search that got no model leave with "no match". Its registers are those it sets before its loop, and
+/// it holds nothing there.
+fn search_without_a_model(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let code = |at: usize| base.checked_add(at).and_then(crate::crash::diagnostic_bytes);
+    let there = fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && fault.NumberParameters >= 2
+        && fault.ExceptionInformation[..2] == [0, 8]
+        && ctx.Rip as usize == base.wrapping_add(SEARCH_AT)
+        && (ctx.R14, ctx.R15, ctx.Rbx, ctx.Rbp) == (0, 0x40, 0, 0)
+        && code(SEARCH_AT) == Some(SEARCH_CODE)
+        && base.checked_add(NO_MATCH_AT).and_then(crate::crash::diagnostic_bytes) == Some(NO_MATCH_CODE);
+    if there {
+        ctx.Rip = (base + NO_MATCH_AT) as u64;
+    }
+    there
 }
 
 #[cfg(test)]
@@ -224,6 +276,59 @@ mod tests {
         ] {
             assert_eq!(field(other), None, "{other:02x?}");
         }
+    }
+
+    /// A fault and the registers at it, all of them 0.
+    fn at(address: usize) -> (EXCEPTION_RECORD, CONTEXT) {
+        // SAFETY: the Windows structures contain integers, pointers and byte arrays.
+        let (mut fault, ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+        fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        fault.NumberParameters = 2;
+        fault.ExceptionInformation[1] = address;
+        (fault, ctx)
+    }
+
+    #[test]
+    fn a_handle_of_no_data_is_zero() {
+        let mut image = vec![0x90u8; INTERPRETER.len()];
+        let base = image.as_ptr() as usize - INTERPRETER.start;
+        let place = THROUGH_AT - INTERPRETER.start;
+        image[place..place + 8].copy_from_slice(&[0x8b, 0x12, 0xe9, 0xab, 0x2d, 0, 0, 0]);
+        for handle in [0x2c, 0x30] {
+            let (fault, mut ctx) = at(handle);
+            ctx.Rip = (base + THROUGH_AT) as u64;
+            ctx.Rdx = handle as u64;
+            assert_eq!(recover_for(base, &fault, &mut ctx), Some((Access::Load(2), handle)));
+            assert_eq!((ctx.Rdx, ctx.Rip as usize), (0, base + THROUGH_AT + 2));
+            // Another register's address, or one that may be there: not this fault.
+            ctx.Rip = (base + THROUGH_AT) as u64;
+            assert_eq!(recover_for(base, &fault, &mut ctx), None);
+            let (fault, mut ctx) = at(NOTHING);
+            ctx.Rip = (base + THROUGH_AT) as u64;
+            ctx.Rdx = NOTHING as u64;
+            assert_eq!(recover_for(base, &fault, &mut ctx), None);
+        }
+    }
+
+    #[test]
+    fn a_search_without_a_model_ends_with_no_match() {
+        let mut image = vec![0x90u8; NO_MATCH_AT + NO_MATCH_CODE.len() - SEARCH_AT];
+        let base = image.as_ptr() as usize - SEARCH_AT;
+        image[..SEARCH_CODE.len()].copy_from_slice(&SEARCH_CODE);
+        image[NO_MATCH_AT - SEARCH_AT..].copy_from_slice(&NO_MATCH_CODE);
+        let (fault, mut ctx) = at(8);
+        ctx.Rip = (base + SEARCH_AT) as u64;
+        ctx.R15 = 0x40;
+        assert!(search_without_a_model(base, &fault, &mut ctx));
+        assert_eq!(ctx.Rip as usize, base + NO_MATCH_AT);
+        // Later in its loop, or with other code there, it is another fault.
+        ctx.Rip = (base + SEARCH_AT) as u64;
+        ctx.Rbx = 1;
+        assert!(!search_without_a_model(base, &fault, &mut ctx));
+        ctx.Rbx = 0;
+        image[0] = 0x90;
+        assert!(!search_without_a_model(base, &fault, &mut ctx));
+        assert_eq!(ctx.Rip as usize, base + SEARCH_AT);
     }
 
     #[test]
