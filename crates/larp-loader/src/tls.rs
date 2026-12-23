@@ -184,6 +184,27 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// The calling thread's block of the title's static TLS: what the title's
+/// redirected `[gs:58h][0]` loads reach, from the slot [`title_tls_index`]
+/// names. `None` before the image is mapped, if it has no static TLS, or on
+/// a thread that has no block of it; never another slot, since slot 0 is
+/// another module's.
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()?;
+    let array: usize;
+    // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process, and
+    // `index` is the one the OS gave the title's image.
+    let block = unsafe { ((array + index as usize * 8) as *const usize).read() };
+    (block != 0).then_some(block)
+}
+
 /// Signature of MSVC's `__dyn_tls_on_demand_init` thunk (`0x55db994` in Scarlett):
 /// `xor r8d, r8d; xor ecx, ecx; lea edx, [r8 + 2]; jmp rel32 __dyn_tls_init`.
 const DYN_TLS_INIT_SIG: [u8; 10] = [0x45, 0x33, 0xC0, 0x33, 0xC9, 0x41, 0x8D, 0x50, 0x02, 0xE9];

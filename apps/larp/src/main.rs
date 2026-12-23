@@ -7,6 +7,7 @@ mod agility;
 mod census;
 mod copyback;
 mod first_person_fov;
+mod hair;
 mod heap_events;
 mod hooks;
 mod inspect;

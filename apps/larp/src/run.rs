@@ -486,6 +486,11 @@ pub fn run(
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The ripples and foam of small waters against their turn of every frame
+    // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
