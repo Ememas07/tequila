@@ -106,7 +106,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console Profile',
-    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Beer RR.',
+    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Max Ray Tracing.',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
@@ -483,6 +483,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'beer_rr',
   'display_mode',
   'hdr',
   'resolution',
@@ -529,7 +530,6 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
-  'beer_rr',
   'neural_rendering',
   'neural_rendering_scale',
   'dlssInt8',
@@ -583,8 +583,8 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  beer_rr: 'Ultra ray-traced reflections: the raw rays go straight to DLSS Ray Reconstruction. Needs a GeForce RTX card. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
+  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
+  beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
@@ -766,7 +766,7 @@ export const icons = {
   chevronUp: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 9.8 3.5-3.6 3.5 3.6"/></svg>`,
   chevron: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.2 3.5 3.6 3.5-3.6"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m4.2 4.2 7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
-  beer: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 6.4v6.2a1.4 1.4 0 0 0 1.4 1.4h4.8a1.4 1.4 0 0 0 1.4-1.4V6.4"/><path d="M10.8 7.6h1.2a1.6 1.6 0 0 1 1.6 1.6v1.2a1.6 1.6 0 0 1-1.6 1.6h-1.2"/><path d="M5.7 8.6v3M8.3 8.6v3"/><path d="M3.2 6.4a1.9 1.9 0 0 1 .5-3.6 2.3 2.3 0 0 1 4-.7 1.9 1.9 0 0 1 2.9 1.2 1.6 1.6 0 0 1 .2 3.1z" fill="currentColor" stroke="none"/></svg>`,
+  rays: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.6 3.4 11.9 11.6H3.3z"/><path d="M1 9.6l4-1.7"/><path d="M10 7.2l5-1.4M10.5 8.4H15M11 9.6l4 1.4"/></svg>`,
   spark: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v11.6M2.2 8h11.6M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
   refresh: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.3-3.4L13 6"/><path d="M13 2.8V6H9.8"/></svg>`,
   download: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.8M5 7.5 8 10.6l3-3.1M3 13h10"/></svg>`,

@@ -1882,7 +1882,7 @@ export default {
   "Recommended Setup:": "Configuração recomendada:",
   "Reduces input latency, especially helpful with DLSS Frame Generation.": "Reduz a latência de entrada, sobretudo útil com a geração de fotogramas DLSS.",
   "Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.": "Desenha numa resolução interna mais baixa e reconstrói a imagem com DLSS, FSR ou XeSS.",
-  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "Substitui os redutores de ruído RT integrados pelo NVIDIA DLSS Ray Reconstruction (predefinição F). Requer nvngx_dlssd.dll em Runtimes.",
+  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.": "Substitui os redutores de ruído RT integrados pelo NVIDIA DLSS Ray Reconstruction. Requer nvngx_dlssd.dll em Runtimes.",
   "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.": "O Series S usa menos VRAM e atinge 60 FPS mais facilmente; o Series X usa predefinições de consola mais altas.",
   "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).": "Mostra no ecrã o tempo por fotograma, os FPS e a VRAM usada (F9 liga e desliga em qualquer altura).",
   "Subrender Workers": "Threads de gravação",

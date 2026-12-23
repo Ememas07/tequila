@@ -1456,7 +1456,7 @@ export default {
   "Rendering threads": "렌더링 스레드",
   "Repair": "복구",
   "Repair required": "복구 필요",
-  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "내장 공간 RT 디노이저를 NVIDIA DLSS 레이 리컨스트럭션(프리셋 F)으로 대체합니다. 런타임에 nvngx_dlssd.dll이 필요합니다.",
+  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.": "내장 공간 RT 디노이저를 NVIDIA DLSS 레이 리컨스트럭션으로 대체합니다. 런타임에 nvngx_dlssd.dll이 필요합니다.",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "RTX 20/30/40에서 DLSS 프레임 생성을 쓰려면 NVIDIA Streamline + MFG-Unlocker 런타임 설치가 필요합니다.",
   "Reset": "초기화",
   "Reset Default": "기본값 복원",

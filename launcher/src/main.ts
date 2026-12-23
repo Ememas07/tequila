@@ -1281,7 +1281,7 @@ function renderQuickGraphicsInner(): string {
     <div class="quick-grid">
       ${row(
         'Console profile',
-        'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Beer RR.',
+        'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Max Ray Tracing.',
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
@@ -1701,7 +1701,7 @@ function renderPs5ProPill(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
   const active = presetActive(ps5PresetValues)
   const max = ps5MaxPresetValues
-    ? `<button type="button" class="ps5-pill beer-pill" data-action="apply-ps5-pro-max-preset" aria-pressed="${presetActive(ps5MaxPresetValues)}" title="Everything in PS5 Pro plus Beer RR: Ultra ray-traced reflections through DLSS Ray Reconstruction. With 14 GB of VRAM or more, objects and trees far away keep full detail for longer, for about 5% fewer FPS. Applies on next launch. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.beer}</span><span class="ps5-pill-text">PS5 Pro Max</span></button>`
+    ? `<button type="button" class="ps5-pill beer-pill" data-action="apply-ps5-pro-max-preset" aria-pressed="${presetActive(ps5MaxPresetValues)}" title="Everything in PS5 Pro plus Max Ray Tracing: Ultra ray-traced reflections through DLSS Ray Reconstruction. With 14 GB of VRAM or more, objects and trees far away keep full detail for longer, for about 5% fewer FPS. Applies on next launch. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.rays}</span><span class="ps5-pill-text">PS5 Pro Max</span></button>`
     : ''
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
@@ -3703,7 +3703,7 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
       : command === 'apply_ps5_pro_max_preset'
-        ? 'PS5 Pro Max applied: PS5 Pro + Beer RR (previous settings backed up to settings-old.ini)'
+        ? 'PS5 Pro Max applied: PS5 Pro + Max Ray Tracing (previous settings backed up to settings-old.ini)'
         : applying
           ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
           : 'Previous settings.ini restored')

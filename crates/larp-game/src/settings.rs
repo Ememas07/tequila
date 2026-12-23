@@ -50,7 +50,7 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
-    /// Beer RR: Ray Reconstruction takes the title's reflection rays raw
+    /// Beer RR, "Max Ray Tracing" to the player: Ray Reconstruction takes the title's reflection rays raw
     /// (`larp_gpu::rrraw`): 0 off, 1 on.
     BeerRr,
     /// DLSS 5 neural rendering on the finished picture
@@ -822,8 +822,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "beer_rr",
         page: Page::Picture,
-        label: "Beer RR",
-        about: "Ultra ray-traced reflections: the raw rays go straight to DLSS Ray Reconstruction. Needs an RTX card, DLSS and Ray Reconstruction.",
+        label: "Max Ray Tracing",
+        about: "Beer RR reflections: sharper on water, wet roads, glass and cars. Needs an RTX card, DLSS and Ray Reconstruction.",
         target: Target::BeerRr,
         choices: TitleChoices::Fixed(SWITCH),
         when: When::Start("the title's code is patched for it once, before it runs"),

@@ -1477,7 +1477,7 @@ export default {
   "Render scale (title's)": "Échelle de rendu (du jeu)",
   "Rendering threads": "Threads de rendu",
   "Repair": "Réparer",
-  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "Remplace les débruiteurs RT spatiaux intégrés par NVIDIA DLSS Ray Reconstruction (préréglage F). Nécessite nvngx_dlssd.dll dans les composants.",
+  "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.": "Remplace les débruiteurs RT spatiaux intégrés par NVIDIA DLSS Ray Reconstruction. Nécessite nvngx_dlssd.dll dans les composants.",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "Nécessite les composants NVIDIA Streamline + MFG-Unlocker pour débloquer la génération d’images DLSS sur RTX 20/30/40.",
   "Reset": "Réinitialiser",
   "Reset Default": "Rétablir les valeurs par défaut",

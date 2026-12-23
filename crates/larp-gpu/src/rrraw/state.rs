@@ -2032,7 +2032,7 @@ fn status_of(engaged: bool, reason: Reason) -> String {
     match (engaged, reason) {
         (true, _) => "Active: Ray Reconstruction gets the raw reflection rays.".to_owned(),
         (false, Reason::RrNotDenoising | Reason::RrRefused | Reason::RrBroken) => {
-            "Waiting for Ray Reconstruction: turn it on to use Beer RR.".to_owned()
+            "Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.".to_owned()
         }
         (false, reason) => format!("Ready, not used in this picture ({reason})."),
     }

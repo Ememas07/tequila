@@ -1,6 +1,6 @@
 # Changelog — Tequila
 
-## v0.6.0 (2026-12-23) — Beer RR, smoother play, less input lag, DualSense
+## v0.6.0 (2026-12-23) — Max Ray Tracing, smoother play, less input lag, DualSense
 
 **Your shaders are rebuilt once:** the shader translator changed. The first start takes longer, later starts are fast again.
 
@@ -9,8 +9,8 @@
 Most of what is below was measured or tried on one PC (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). If something is not better for you, send a Support Bundle from the launcher.
 
 ### New
-- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail, and car windows and paint crawl with less noise while the camera turns. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default; the PS5 Pro Max preset turns it on. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
-- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page, for cards with 12 GB or more. With 14 GB or more, objects and trees far away also keep full detail for longer, which costs about 5% of the FPS.
+- **Max Ray Tracing, sharper reflections (Beer RR by larp-more-better):** DLSS Ray Reconstruction gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail, and car windows and paint crawl with less noise while the camera turns. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Graphics. In game: F10. Off by default; the PS5 Pro Max preset turns it on. It uses more video memory than Ray Reconstruction alone, so watch the memory line in F9 on a card with 8 GB.
+- **PS5 Pro Max preset:** the PS5 Pro preset with Max Ray Tracing on top, beside Series S, Series X and PS5 Pro on the Play page, for cards with 12 GB or more. With 14 GB or more, objects and trees far away also keep full detail for longer, which costs about 5% of the FPS.
 - **DualSense haptics (by Ememas07)** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls, the police radio and interface sounds, with or without the cable. With headphones in the controller they stay on your normal sound output. Each has its own volume.
 - **Light bar and controller lights (by Ememas07):** the light bar no longer turns off or stays on one colour after switching windows, and DualSense and Xbox / other controllers have separate settings. RGB lights of other controllers such as GameSir work too (PadLights by WaterFB). Your own can be added in `PadLights.ini`.
 - **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
