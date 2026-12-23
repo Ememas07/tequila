@@ -21,7 +21,7 @@
 
 Shaders are rebuilt once. If you use a preset, press it again once.
 
-- **Max Ray Tracing:** sharper ray traced reflections with DLSS Ray Reconstruction (Beer RR by larp-more-better), and a **PS5 Pro Max** preset that turns it on.
+- **Max Ray Tracing:** sharper ray traced reflections with DLSS Ray Reconstruction (Beer RR by larp-more-better). The **PS5 Pro** preset turns it on for cards with 12 GB or more.
 - **Smoother:** fewer stutters, none after the pause menu and black screens, less input lag with Frame Generation 2x, less work for the graphics card, less video memory, faster loading.
 - **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
 - **Picture:** draw distance now moves objects too, steadier shadows from the sun and from lamps, and a cleaner interface with Frame Generation.

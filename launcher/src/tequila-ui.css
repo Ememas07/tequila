@@ -1895,54 +1895,6 @@
   cursor: default;
 }
 
-/* PS5 Pro Max: PS5 Pro with Beer RR. Amber where PS5 Pro is sunset pink, with a slow
- * glint when it comes on (three times: an endless one keeps drawing the window behind the game). */
-.teq-shell .beer-pill {
-  color: #ffe9b8;
-  background:
-    linear-gradient(#0d0b14, #0d0b14) padding-box,
-    linear-gradient(120deg, #fff1c9, #ffb52e 45%, #ff7a18) border-box;
-}
-
-.teq-shell .beer-pill .ps5-pill-glyph {
-  width: 15px;
-  height: 15px;
-  color: #ffc247;
-}
-
-.teq-shell .beer-pill:hover:not(:disabled) {
-  box-shadow: 0 0 20px rgba(255, 181, 46, 0.34);
-}
-
-.teq-shell .beer-pill:hover:not(:disabled) .ps5-pill-glyph {
-  transform: rotate(-14deg);
-}
-
-.teq-shell .beer-pill[aria-pressed="true"] {
-  color: #2a1400;
-  background:
-    linear-gradient(105deg, transparent 38%, rgba(255, 255, 255, 0.55) 50%, transparent 62%) padding-box,
-    linear-gradient(120deg, #ffe08a, #ffb52e 45%, #ff8a2b) padding-box,
-    linear-gradient(120deg, #fff1c9, #ffb52e 45%, #ff7a18) border-box;
-  background-size: 260% 100%, 100% 100%, 100% 100%;
-  background-position: 130% 0, 0 0, 0 0;
-  box-shadow: 0 0 24px rgba(255, 170, 40, 0.42);
-  animation: beer-glint 5.5s ease-in-out 3;
-}
-
-.teq-shell .beer-pill[aria-pressed="true"] .ps5-pill-glyph {
-  color: #2a1400;
-}
-
-@keyframes beer-glint {
-  0%, 62% { background-position: 130% 0, 0 0, 0 0; }
-  100% { background-position: -40% 0, 0 0, 0 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .teq-shell .beer-pill[aria-pressed="true"] { animation: none; }
-}
-
 .teq-shell .ps5-undo {
   display: inline-flex;
   align-items: center;

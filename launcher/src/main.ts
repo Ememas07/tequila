@@ -170,8 +170,6 @@ let settingsRequest = 0
 let hasSettingsBackup = false
 let presetBusy = false
 let ps5PresetValues: Values | null = null
-/** What PS5 Pro Max (PS5 Pro + Beer RR) writes on this PC; null where the card cannot run it. */
-let ps5MaxPresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<boolean> = Promise.resolve(true)
 let pendingSettingWrites: Values = {}
@@ -1281,7 +1279,7 @@ function renderQuickGraphicsInner(): string {
     <div class="quick-grid">
       ${row(
         'Console profile',
-        'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Max Ray Tracing.',
+        'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. With 12 GB of VRAM or more it turns on Max Ray Tracing.',
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
@@ -1700,13 +1698,10 @@ function presetActive(presetValues: Values | null): boolean {
 function renderPs5ProPill(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
   const active = presetActive(ps5PresetValues)
-  const max = ps5MaxPresetValues
-    ? `<button type="button" class="ps5-pill beer-pill" data-action="apply-ps5-pro-max-preset" aria-pressed="${presetActive(ps5MaxPresetValues)}" title="Everything in PS5 Pro plus Max Ray Tracing: Ultra ray-traced reflections through DLSS Ray Reconstruction. With 14 GB of VRAM or more, objects and trees far away keep full detail for longer, for about 5% fewer FPS. Applies on next launch. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.rays}</span><span class="ps5-pill-text">PS5 Pro Max</span></button>`
-    : ''
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
     : ''
-  return `<span class="ps5-sep" aria-hidden="true"></span><button type="button" class="ps5-pill" data-action="apply-ps5-pro-preset" aria-pressed="${active}" title="Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">PS5 Pro</span></button>${max}${undo}`
+  return `<span class="ps5-sep" aria-hidden="true"></span><button type="button" class="ps5-pill" data-action="apply-ps5-pro-preset" aria-pressed="${active}" title="Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">PS5 Pro</span></button>${undo}`
 }
 
 function renderShareSettings(): string {
@@ -3687,7 +3682,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_max_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
   if (presetDisabled()) return
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
@@ -3703,11 +3698,9 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_
       ? (target === 'series-x'
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
-      : command === 'apply_ps5_pro_max_preset'
-        ? 'PS5 Pro Max applied: PS5 Pro + Max Ray Tracing (previous settings backed up to settings-old.ini)'
-        : applying
-          ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
-          : 'Previous settings.ini restored')
+      : applying
+        ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
+        : 'Previous settings.ini restored')
   })
   presetBusy = false
   updateChrome()
@@ -3723,11 +3716,9 @@ async function loadPs5PresetValues(): Promise<void> {
   if (ps5PresetValues) return
   try {
     ps5PresetValues = await invoke<Values>('ps5_pro_preset_values')
-    ps5MaxPresetValues = await invoke<Values | null>('ps5_pro_max_preset_values')
     updateQuickGraphics()
   } catch {
     ps5PresetValues = null
-    ps5MaxPresetValues = null
   }
 }
 
@@ -4364,8 +4355,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       applyBestPreset()
       break
     case 'apply-ps5-pro-preset':
-    case 'apply-ps5-pro-max-preset':
-      await replaceSettings(name === 'apply-ps5-pro-max-preset' ? 'apply_ps5_pro_max_preset' : 'apply_ps5_pro_preset')
+      await replaceSettings('apply_ps5_pro_preset')
       // PS5 Pro runs as Series X (its texture pool), as in VODKA and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
