@@ -227,7 +227,7 @@ export default {
   "Settings exported to {0}": "設定已匯出到 {0}",
   "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "已匯入 {0} 項畫面設定與 {1} 項啟動選項。先前的設定已備份。",
   "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset. PS5 Pro Max adds Beer RR.": "Series S 佔用的視訊記憶體較少，更容易達到 60 FPS；Series X 使用更高的主機畫質預設。PS5 Pro 會套用針對 60 FPS 調校的 RTX 預設。PS5 Pro Max 額外加入 Beer RR。",
-  "Everything in PS5 Pro plus Beer RR: Ultra ray-traced reflections through DLSS Ray Reconstruction. Applies on next launch. Your current settings are saved first.": "包含 PS5 Pro 的全部設定，並加入 Beer RR：透過 DLSS Ray Reconstruction 呈現超高級光線追蹤反射。下次啟動時生效。會先儲存你目前的設定。",
+  "Everything in PS5 Pro plus Beer RR: Ultra ray-traced reflections through DLSS Ray Reconstruction. With 14 GB of VRAM or more, objects and trees far away keep full detail for longer, for about 5% fewer FPS. Applies on next launch. Your current settings are saved first.": "包含 PS5 Pro 的全部設定，並加入 Beer RR：透過 DLSS Ray Reconstruction 呈現超高級光線追蹤反射。顯示記憶體達到 14 GB 以上時，遠處的物體和樹木會在更遠距離保持完整細節，FPS 約降低 5%。下次啟動時生效。會先儲存你目前的設定。",
   "Ultra ray-traced reflections: the raw rays go straight to DLSS Ray Reconstruction. Needs a GeForce RTX card. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).": "超高級光線追蹤反射：原始光線直接交給 DLSS Ray Reconstruction 處理。需要 GeForce RTX 顯示卡。開啟時會同時開啟 DLSS 與 Ray Reconstruction（下次啟動時生效）。",
   "Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.": "需要 GeForce RTX 顯示卡：此功能以 DLSS Ray Reconstruction 運作。",
   "PS5 Pro Max applied: PS5 Pro + Beer RR (previous settings backed up to settings-old.ini)": "已套用 PS5 Pro Max：PS5 Pro + Beer RR（先前的設定已備份到 settings-old.ini）",

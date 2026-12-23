@@ -1701,7 +1701,7 @@ function renderPs5ProPill(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
   const active = presetActive(ps5PresetValues)
   const max = ps5MaxPresetValues
-    ? `<button type="button" class="ps5-pill beer-pill" data-action="apply-ps5-pro-max-preset" aria-pressed="${presetActive(ps5MaxPresetValues)}" title="Everything in PS5 Pro plus Beer RR: Ultra ray-traced reflections through DLSS Ray Reconstruction. Applies on next launch. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.beer}</span><span class="ps5-pill-text">PS5 Pro Max</span></button>`
+    ? `<button type="button" class="ps5-pill beer-pill" data-action="apply-ps5-pro-max-preset" aria-pressed="${presetActive(ps5MaxPresetValues)}" title="Everything in PS5 Pro plus Beer RR: Ultra ray-traced reflections through DLSS Ray Reconstruction. With 14 GB of VRAM or more, objects and trees far away keep full detail for longer, for about 5% fewer FPS. Applies on next launch. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.beer}</span><span class="ps5-pill-text">PS5 Pro Max</span></button>`
     : ''
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
