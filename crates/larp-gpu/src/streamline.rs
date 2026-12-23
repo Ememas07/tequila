@@ -556,7 +556,7 @@ fn dlss_int8_fg() -> bool {
 }
 
 /// Whether `LARP_DLSS_INT8` asks for a mode (the proxy will be loaded).
-fn dlss_int8_wanted() -> bool {
+pub(crate) fn dlss_int8_wanted() -> bool {
     std::env::var("LARP_DLSS_INT8").ok().is_some_and(|v| matches!(dlss_int8_modes(&v), Ok(Some(_))))
 }
 

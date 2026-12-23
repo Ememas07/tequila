@@ -489,7 +489,7 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "Choose D, E or F. Auto uses E for Balanced and higher, F for Performance and Ultra Performance.",
+        about: "Choose D, E or F. Auto uses F, and E with an NVIDIA driver older than 580.",
         target: PresentationTarget::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,

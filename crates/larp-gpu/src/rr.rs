@@ -202,10 +202,9 @@ pub fn status() -> String {
     }
 }
 
-/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) lets `crate::dlss`
-/// pick per mode, Preset E on DLAA, Ultra Quality, Quality and Balanced and
-/// Preset F on Performance and Ultra Performance (larp-more-better v0.6.3,
-/// GPL-3.0-or-later); a letter or number forces that preset on every mode.
+/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) is F, or E with a driver
+/// that has no F (`crate::dlss`); a letter or number asks for that preset.
+/// Every mode runs the same one.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| parse_preset(&std::env::var("LARP_RR_PRESET").unwrap_or_default()))
@@ -1069,8 +1068,8 @@ mod tests {
     }
 
     #[test]
-    fn default_rr_preset_is_the_per_mode_e_f_split() {
-        assert_eq!(preset(), 0, "unset: dlss picks E on quality modes and F on performance modes");
+    fn an_unset_rr_preset_leaves_the_choice_to_dlss() {
+        assert_eq!(preset(), 0);
         for auto in ["", " auto ", "DEFAULT", "0"] {
             assert_eq!(parse_preset(auto), 0, "{auto:?}");
         }

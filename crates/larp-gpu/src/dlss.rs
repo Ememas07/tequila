@@ -517,11 +517,12 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// model; kept as the fallback where a runtime refuses [`PRESET_M`].
 const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: DLSS 4.5's second-generation
-/// transformer, the preset requested by default (larp-more-better v0.6.3,
-/// GPL-3.0-or-later). `LARP_DLSS_PRESET` still picks any other.
+/// transformer, the preset requested by default on an RTX 40 or 50
+/// (larp-more-better v0.6.3, GPL-3.0-or-later; [`preset_by_card`]).
+/// `LARP_DLSS_PRESET` still picks any other.
 const PRESET_M: u32 = 13;
 /// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E` / `_F`: RR's
-/// transformer presets for the quality modes and the performance modes.
+/// transformer of DLSS 4, and the second generation that came with DLSS 4.5.
 const RR_PRESET_E: u32 = 5;
 const RR_PRESET_F: u32 = 6;
 
@@ -846,13 +847,43 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The NVIDIA driver's release in hundredths (580.00 = 58000), by
+/// NvAPI_SYS_GetDriverAndBranchVersion (`nvapi_interface.h`).
+pub(crate) fn driver_version() -> Option<u32> {
+    let query = crate::reflex::interface().ok()?;
+    // SAFETY: NvAPI's initialized query interface, no reference taken.
+    let ptr = unsafe { query(0x2926_AAAD) };
+    if ptr.is_null() {
+        return None;
+    }
+    let mut version = 0;
+    let mut branch = [0u8; 64];
+    // SAFETY: NvU32* and NvAPI_ShortString outputs of this query.
+    let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
+    // SAFETY: both outputs have the sizes declared by NVAPI.
+    let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
+    (status == 0 && version != 0).then_some(version)
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else the
+/// card's ([`preset_by_card`]).
 fn preset() -> u32 {
-    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).unwrap_or(PRESET_M)
+    use crate::framewarp::mfg::{Arch, arch};
+    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
+        .unwrap_or_else(|| preset_by_card(arch() == Arch::AmpereTuring, crate::streamline::dlss_int8_wanted()))
+}
+
+/// The preset for a card with nothing asked: M, and K on an RTX 20 or 30.
+/// Those compute M without FP8, which takes 14 to 24 % of their frame rate and
+/// twice the memory of K (press tests; an RTX 3080 Ti at 4K, Quality: 42 fps
+/// with K, 32 with M). The INT8 package brings them kernels of its own for M.
+// The split by card is VODKA v0.9.1's (a7faaf53, skuzadev), GPL-3.0-or-later.
+const fn preset_by_card(without_fp8: bool, int8_kernels: bool) -> u32 {
+    if without_fp8 && !int8_kernels { PRESET_K } else { PRESET_M }
 }
 
 /// `LARP_DLSS_PRESET` as a preset number: a letter `A`..`O` or the number;
-/// `None` for unset or unreadable (the default, [`PRESET_M`]).
+/// `None` for unset or unreadable (the default, [`preset_by_card`]).
 fn parse_preset(raw: Option<&str>) -> Option<u32> {
     let v = raw?.trim();
     match v.parse::<u32>() {
@@ -880,38 +911,48 @@ fn preset_explicit() -> bool {
     *EXPLICIT.get_or_init(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).is_some())
 }
 
-/// RR's preset for one mode: an explicit preset everywhere, else (0, the
-/// default) E for DLAA, Ultra Quality, Quality and Balanced and F for
-/// Performance and Ultra Performance.
-const fn rr_render_preset(preset: u32, performance_mode: bool) -> u32 {
-    match (preset, performance_mode) {
-        (0, false) => RR_PRESET_E,
-        (0, true) => RR_PRESET_F,
-        (preset, _) => preset,
+/// The first NVIDIA driver that has RR's preset F (580.00, in hundredths).
+// The check is VODKA v0.9.1's (07f9db80, skuzadev), GPL-3.0-or-later.
+const RR_F_DRIVER: u32 = 58_000;
+
+/// Whether the driver is known and too old for RR's preset F.
+fn rr_f_missing() -> bool {
+    static MISSING: OnceLock<bool> = OnceLock::new();
+    *MISSING.get_or_init(|| {
+        let old = driver_version().filter(|&v| v < RR_F_DRIVER);
+        if let Some(v) = old {
+            tracing::warn!("DLSS RR: NVIDIA driver {}.{:02} is older than 580.00 and has no preset F: preset E stands in for it", v / 100, v % 100);
+        }
+        old.is_some()
+    })
+}
+
+/// RR's preset, the same for every mode: the one asked, else (0, the default)
+/// F. Up to 0.6.0-test.1 that was E from Balanced up. While the camera turns F
+/// keeps hair, skin and signs sharper, stands as still when it does not, and
+/// costs the same (RTX 4080 SUPER, 3440x1440 Quality: 36.8 and 36.5 fps at
+/// night in the city, 45.7 and 46.1 by day, the same memory). E stands in for F
+/// where the driver lacks it (`f_missing`, [`rr_f_missing`]).
+const fn rr_render_preset(preset: u32, f_missing: bool) -> u32 {
+    match preset {
+        0 | RR_PRESET_F => if f_missing { RR_PRESET_E } else { RR_PRESET_F },
+        preset => preset,
     }
 }
 
-/// The six Ray Reconstruction render preset hints for `preset`
-/// (`LARP_RR_PRESET`; 0 = default): explicitly E on the quality modes and
-/// F on the performance ones, so `nvngx_dlssd.dll` does not take every mode
-/// to F. Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+/// Ray Reconstruction's six hints for `preset` ([`rr_render_preset`]), one a
+/// mode: without them `nvngx_dlssd.dll` picks by itself. After
+/// larp-more-better v0.6.3 (GPL-3.0-or-later).
 fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
-    let hi = rr_render_preset(preset, false);
-    let lo = rr_render_preset(preset, true);
     [
-        (c"RayReconstruction.Hint.Render.Preset.DLAA", hi),
-        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Quality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Balanced", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Performance", lo),
-        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", lo),
+        c"RayReconstruction.Hint.Render.Preset.DLAA",
+        c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+        c"RayReconstruction.Hint.Render.Preset.Quality",
+        c"RayReconstruction.Hint.Render.Preset.Balanced",
+        c"RayReconstruction.Hint.Render.Preset.Performance",
+        c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
     ]
-}
-
-/// Whether NGX perf-quality value `quality` ([`perf_quality`]) is a
-/// performance mode: MaxPerf (0) or UltraPerformance (3).
-const fn performance_mode(quality: i32) -> bool {
-    matches!(quality, 0 | 3)
+    .map(|mode| (mode, preset))
 }
 
 fn preset_name(preset: u32) -> String {
@@ -922,8 +963,16 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// The preset of the Super Resolution feature made last (0: none yet).
+static SR_PRESET: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn active_preset() -> Option<String> {
-    NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| preset_name(ngx.preset))
+    NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| {
+        preset_name(match SR_PRESET.load(Relaxed) {
+            0 => ngx.preset,
+            made => made,
+        })
+    })
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -1866,14 +1915,14 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    // Each preset to try, in turn, with its six hints: RR's split E/F
-    // (one try), or SR's asked preset then K for a runtime without M.
+    // Each preset to try, in turn, with its six hints: RR's one, or SR's
+    // asked preset then K for a runtime without M.
     let tries: Vec<(u32, [(&'static std::ffi::CStr, u32); 6])> = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        let preset = crate::rr::preset();
-        vec![(rr_render_preset(preset, performance_mode(quality)), rr_preset_hints(preset))]
+        let preset = rr_render_preset(crate::rr::preset(), rr_f_missing());
+        vec![(preset, rr_preset_hints(preset))]
     } else {
         sr_presets(ngx.preset, preset_explicit())
             .into_iter()
@@ -1940,6 +1989,9 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if packed.is_none() {
+        SR_PRESET.store(preset_val, Relaxed);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -4492,27 +4544,26 @@ mod tests {
     }
 
     #[test]
-    fn rr_preset_hints_select_e_on_balanced_and_above_and_honor_explicit_override() {
-        use super::{RR_PRESET_E, RR_PRESET_F, perf_quality, performance_mode, rr_preset_hints, rr_render_preset};
-        assert_eq!(
-            rr_preset_hints(0),
-            [
-                (c"RayReconstruction.Hint.Render.Preset.DLAA", 5),
-                (c"RayReconstruction.Hint.Render.Preset.UltraQuality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Quality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Balanced", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Performance", 6),
-                (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", 6),
-            ]
-        );
-        for explicit in [4u32, 5, 6] {
-            assert!(rr_preset_hints(explicit).iter().all(|&(_, v)| v == explicit));
+    fn an_rtx_20_or_30_gets_k_unless_the_int8_kernels_are_there() {
+        use super::{PRESET_K, PRESET_M, preset_by_card};
+        assert_eq!(preset_by_card(false, false), PRESET_M);
+        assert_eq!(preset_by_card(false, true), PRESET_M);
+        assert_eq!(preset_by_card(true, false), PRESET_K);
+        assert_eq!(preset_by_card(true, true), PRESET_M);
+    }
+
+    #[test]
+    fn ray_reconstruction_runs_f_in_every_mode_unless_asked_otherwise_or_the_driver_lacks_it() {
+        use super::{RR_PRESET_E, RR_PRESET_F, rr_preset_hints, rr_render_preset};
+        assert_eq!(rr_render_preset(0, false), RR_PRESET_F);
+        assert_eq!(rr_render_preset(0, true), RR_PRESET_E);
+        for asked in [4u32, 5, 6] {
+            assert_eq!(rr_render_preset(asked, false), asked);
+            assert_eq!(rr_render_preset(asked, true), asked.min(RR_PRESET_E));
         }
-        // The preset a made feature runs, by the mode NGX is told.
-        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
-            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio))), expected, "{ratio}");
-        }
-        assert_eq!(rr_render_preset(6, false), 6);
+        let hints = rr_preset_hints(RR_PRESET_F);
+        assert!(hints.iter().all(|&(_, v)| v == RR_PRESET_F));
+        assert_eq!(hints.iter().map(|&(mode, _)| mode).collect::<std::collections::HashSet<_>>().len(), 6);
     }
 
     #[test]
