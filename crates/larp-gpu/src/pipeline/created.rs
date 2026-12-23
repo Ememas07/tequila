@@ -1170,11 +1170,11 @@ fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
 /// and has a worker make it again from its blob, unbound (`make::again`), so
 /// that its next draw finds it made.
 ///
-/// `LARP_COLD_PSO_EVICT` (`1`/`on`: while memory is short, the default on a
-/// card of up to [`cold::UNSET_UP_TO`]; `0`/`off`: nothing is let go;
-/// `always`: whatever the card's memory, for a test) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw: default
-/// [`cold::COLD_AFTER_S`], [`cold::OVER_COLD_AFTER_S`] past the budget; at
-/// least [`cold::LEAST_AFTER_S`]).
+/// `LARP_COLD_PSO_EVICT` (`1`/`on`: while memory is short; `0`/`off`, the
+/// default: nothing is let go, [`cold::when_from`] says why; `always`: whatever
+/// the card's memory, for a test) and `LARP_COLD_PSO_AFTER_S` (seconds without
+/// a draw: default [`cold::COLD_AFTER_S`], [`cold::OVER_COLD_AFTER_S`] past the
+/// budget; at least [`cold::LEAST_AFTER_S`]).
 pub(crate) mod cold {
     use crate::host::FastMap;
     use std::sync::OnceLock;
@@ -1209,22 +1209,18 @@ pub(crate) mod cold {
         Always,
     }
 
-    /// With `LARP_COLD_PSO_EVICT` unset: while memory is short, on a card of
-    /// at most this many bytes. From 0.5 to 0.6 test 1 nothing was let go, as
-    /// those let go came back late then and distant lights popped in; now they
-    /// are made again ahead of their draws. An 8 GB card's driver held 570 MB
-    /// more after 20 minutes of play and the card went past its budget: 22 to
-    /// 13 fps. A larger card has the room, and keeps the shorter way to a
-    /// pipeline that is never let go (`make::Binding`).
-    pub(crate) const UNSET_UP_TO: u64 = 12 << 30;
-
-    /// `LARP_COLD_PSO_EVICT` as `setting`: without one [`When::Short`] on a
-    /// `card` of up to [`UNSET_UP_TO`] bytes and [`When::Never`] on others;
-    /// [`When::Never`] for `0`/`off`/`false`/`no`, [`When::Always`] for
-    /// `always`, else [`When::Short`].
-    pub(crate) fn when_from(setting: Option<&str>, card: u64) -> When {
+    /// `LARP_COLD_PSO_EVICT` as `setting`: [`When::Never`] without one and for
+    /// `0`/`off`/`false`/`no`, [`When::Always`] for `always`, else
+    /// [`When::Short`].
+    ///
+    /// Nothing is let go by itself on any card: it gives no memory back and
+    /// costs stutters. A drive of 1.5 km with a card held to 8 GB, and those
+    /// not drawn for a minute let go: 723 pipelines gone and as much of the
+    /// card in use as without (the driver keeps what it has), and 46 of them
+    /// wanted by a draw before they were made again: 9 frames above 45 ms and
+    /// up to 101, against 2 and 53.
+    pub(crate) fn when_from(setting: Option<&str>) -> When {
         match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") if (1..=UNSET_UP_TO).contains(&card) => When::Short,
             None | Some("" | "0" | "off" | "false" | "no") => When::Never,
             Some("always") => When::Always,
             _ => When::Short,
@@ -1240,7 +1236,7 @@ pub(crate) mod cold {
         static WHEN: OnceLock<When> = OnceLock::new();
         *WHEN.get_or_init(|| {
             let asked = std::env::var("LARP_COLD_PSO_EVICT").ok();
-            let when = when_from(asked.as_deref(), crate::cardmem::dedicated_bytes());
+            let when = when_from(asked.as_deref());
             tracing::info!(
                 ?when,
                 after_s = after_us(false) / 1_000_000,
@@ -2119,7 +2115,7 @@ mod tests {
     }
 
     use super::cold::{
-        COLD_AFTER_S, Cold, LEAST_AFTER_S, OVER_COLD_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, UNSET_UP_TO, When,
+        COLD_AFTER_S, Cold, LEAST_AFTER_S, OVER_COLD_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, When,
         after_us_from, when_from,
     };
 
@@ -2239,24 +2235,14 @@ mod tests {
 
     #[test]
     fn the_cold_switches_read_their_settings() {
-        // LARP_COLD_PSO_EVICT: while memory is short, by itself on a card of up to 12 GB.
-        let (small, large) = (8 << 30, 16 << 30);
-        for unset in [None, Some(""), Some(" ")] {
-            assert_eq!(when_from(unset, small), When::Short, "{unset:?}");
-            assert_eq!(when_from(unset, UNSET_UP_TO), When::Short, "{unset:?}");
-            assert_eq!(when_from(unset, large), When::Never, "{unset:?}");
-            // The card's size is not known.
-            assert_eq!(when_from(unset, 0), When::Never, "{unset:?}");
+        // LARP_COLD_PSO_EVICT: nothing goes by itself.
+        for never in [None, Some(""), Some(" "), Some("0"), Some("off"), Some(" FALSE "), Some("no")] {
+            assert_eq!(when_from(never), When::Never, "{never:?}");
         }
-        for card in [small, large] {
-            for short in ["1", "on", " TRUE "] {
-                assert_eq!(when_from(Some(short), card), When::Short, "{short}");
-            }
-            for off in ["0", "off", " FALSE ", "no"] {
-                assert_eq!(when_from(Some(off), card), When::Never, "{off}");
-            }
-            assert_eq!(when_from(Some(" Always"), card), When::Always);
+        for short in ["1", "on", " TRUE "] {
+            assert_eq!(when_from(Some(short)), When::Short, "{short}");
         }
+        assert_eq!(when_from(Some(" Always")), When::Always);
         // LARP_COLD_PSO_AFTER_S: 20 minutes, 5 past the budget, at least 30 s.
         assert_eq!(after_us_from(None, false), COLD_AFTER_S * 1_000_000);
         assert_eq!(after_us_from(None, true), OVER_COLD_AFTER_S * 1_000_000);
