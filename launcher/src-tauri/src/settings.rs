@@ -21,8 +21,9 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
-    // PS5 Pro Max turns it on (`ps5_pro_max_values_for`).
-    ("beer_rr", "off"),
+    // Goes with Ray Reconstruction (`ps5_pro_values_for`): without it the edges of car
+    // windows fray and reflections smear while the camera turns.
+    ("beer_rr", "on"),
     ("frame_generation", "off"),
     ("frame_generator", "dlss"),
     ("frame_rate", "60"),
@@ -350,6 +351,9 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
             values.insert("ray_reconstruction".into(), "off".into());
         }
     }
+    if values.get("ray_reconstruction").map(String::as_str) != Some("on") {
+        values.insert("beer_rr".into(), "off".into());
+    }
     values
 }
 
@@ -363,19 +367,16 @@ const PS5_PRO_MAX_FAR: &[(&str, &str)] = &[
     ("imposter_quality", "high"),
 ];
 
-/// PS5 Pro Max: everything in PS5 Pro, with Beer RR (raw reflection rays into DLSS Ray
-/// Reconstruction, which holds the game's reflections at Ultra) and, from 14 GB,
-/// [`PS5_PRO_MAX_FAR`]. `None` on a card the PS5 Pro preset leaves without Ray
-/// Reconstruction: there is nothing for Beer RR to run on.
+/// PS5 Pro Max: everything in PS5 Pro and [`PS5_PRO_MAX_FAR`]. `None` on a card without the
+/// memory for that, or that the PS5 Pro preset leaves without Ray Reconstruction.
 fn ps5_pro_max_values_for(gpu: Option<GpuPresetProfile>) -> Option<Values> {
     let mut values = ps5_pro_values_for(gpu);
-    if values.get("ray_reconstruction").map(String::as_str) != Some("on") {
+    if values.get("ray_reconstruction").map(String::as_str) != Some("on")
+        || gpu.is_none_or(|gpu| gpu.vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES)
+    {
         return None;
     }
-    values.insert("beer_rr".into(), "on".into());
-    if gpu.is_some_and(|gpu| gpu.vram_bytes >= HIGH_STREAMING_MIN_VRAM_BYTES) {
-        values.extend(PS5_PRO_MAX_FAR.iter().map(|&(key, value)| (key.into(), value.into())));
-    }
+    values.extend(PS5_PRO_MAX_FAR.iter().map(|&(key, value)| (key.into(), value.into())));
     Some(values)
 }
 
@@ -397,7 +398,7 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
 
 fn apply_ps5_pro_max_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let values = ps5_pro_max_values_for(gpu)
-        .context("PS5 Pro Max needs a GeForce RTX card with 12 GB of memory (it runs on DLSS Ray Reconstruction)")?;
+        .context("PS5 Pro Max needs a GeForce RTX card with 16 GB of memory")?;
     replace_with(data_dir, values)
 }
 
@@ -486,11 +487,14 @@ const SERIES_X_TEXTURES: &[(&str, &str)] = &[
 /// larp-more-better's `series-s` / `series-x`, GPL-3.0-or-later): every graphics
 /// quality the PS5 Pro preset sets goes back to the title's own default, which the
 /// title picks for the console it runs as, so the three choices differ.
-/// - Series S: DLSS Balanced, no Ray Reconstruction: really asks less of the GPU.
+/// - Series S: DLSS Balanced: really asks less of the GPU.
 /// - Series X: DLSS Quality and the finest textures of cars, people and decals.
 ///
+/// Both with Ray Reconstruction and Beer RR on the cards the PS5 Pro preset gives them to:
+/// without them car windows and paint crawl with noise while the camera turns.
+///
 /// Merged into the player's file (`save_with_backup`), so the ↺ button restores it.
-fn console_values(console: &str) -> Values {
+fn console_values(console: &str, gpu: Option<GpuPresetProfile>) -> Values {
     let mut values: Values = PS5_PRO_PRESET
         .iter()
         .chain(PS5_PRO_MAX_FAR)
@@ -504,12 +508,16 @@ fn console_values(console: &str) -> Values {
         values.insert("upscaler_mode".into(), "balanced".into());
         values.insert("ray_reconstruction".into(), "off".into());
     }
+    if gpu.is_some_and(|gpu| gpu.vendor_id == VENDOR_NVIDIA && gpu.vram_bytes >= RR_PRESET_MIN_VRAM_BYTES) {
+        values.insert("ray_reconstruction".into(), "on".into());
+        values.insert("beer_rr".into(), "on".into());
+    }
     values
 }
 
 pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
     ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
-    save_with_backup(data_dir, &console_values(console))
+    save_with_backup(data_dir, &console_values(console, detect_gpu()))
 }
 
 /// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
@@ -697,12 +705,12 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 mod tests {
     #[test]
     fn console_presets_reset_quality_and_keep_display_choices() {
-        let values = console_values("series-s");
+        let values = console_values("series-s", None);
         assert_eq!(values["upscaler_mode"], "balanced");
         assert_eq!(values["ray_reconstruction"], "off");
         assert_eq!(values["vehicle_max_texture_quality"], DEFAULT);
         assert_eq!(values["bvh_quality"], DEFAULT);
-        let x = console_values("series-x");
+        let x = console_values("series-x", None);
         assert_eq!(x["upscaler_mode"], "quality");
         assert_eq!(x["ray_reconstruction"], DEFAULT);
         assert_eq!(x["vehicle_max_texture_quality"], "ultra");
@@ -886,22 +894,31 @@ mod tests {
     }
 
     #[test]
-    fn ps5_pro_max_is_ps5_pro_with_beer_rr_on_cards_that_run_ray_reconstruction() {
+    fn ps5_pro_has_beer_rr_beside_ray_reconstruction_and_max_adds_what_is_far_away() {
         let card = |vendor_id, vram_bytes| Some(GpuPresetProfile { vendor_id, vram_bytes });
         for vram in [11 << 30, 16 << 30, 32 << 30] {
             let gpu = card(VENDOR_NVIDIA, vram);
-            let (pro, max) = (ps5_pro_values_for(gpu), ps5_pro_max_values_for(gpu).unwrap());
-            assert_eq!((pro["beer_rr"].as_str(), max["beer_rr"].as_str()), ("off", "on"));
-            assert_eq!((max["upscaler"].as_str(), max["ray_reconstruction"].as_str()), ("dlss", "on"));
+            let pro = ps5_pro_values_for(gpu);
+            assert_eq!((pro["ray_reconstruction"].as_str(), pro["beer_rr"].as_str()), ("on", "on"));
+            for console in ["series-s", "series-x"] {
+                let values = console_values(console, gpu);
+                assert_eq!((values["ray_reconstruction"].as_str(), values["beer_rr"].as_str()), ("on", "on"));
+                assert!(values.iter().all(|(key, value)| value == DEFAULT || valid_choice(key, value)), "{values:?}");
+            }
+            let Some(max) = ps5_pro_max_values_for(gpu) else {
+                assert!(vram < HIGH_STREAMING_MIN_VRAM_BYTES);
+                continue;
+            };
+            assert!(vram >= HIGH_STREAMING_MIN_VRAM_BYTES);
             let changed: Vec<_> = max.iter().filter(|(key, value)| pro.get(*key) != Some(value)).collect();
-            // And from 14 GB what is far away; every key is one the title's list has.
-            let far = if vram >= 14 << 30 { PS5_PRO_MAX_FAR.len() } else { 0 };
-            assert_eq!(changed.len(), 1 + far, "only Beer RR and the distance differ: {changed:?}");
-            assert_eq!(max["draw_scale"], if far > 0 { "150%" } else { "100%" });
+            assert_eq!(changed.len(), PS5_PRO_MAX_FAR.len(), "only the distance differs: {changed:?}");
+            assert_eq!(max["draw_scale"], "150%");
             assert!(max.iter().all(|(key, value)| valid_choice(key, value)), "{max:?}");
         }
         for gpu in [None, card(VENDOR_NVIDIA, 8 << 30), card(VENDOR_AMD, 24 << 30), card(VENDOR_INTEL, 16 << 30)] {
             assert_eq!(ps5_pro_max_values_for(gpu), None);
+            let pro = ps5_pro_values_for(gpu);
+            assert_eq!((pro["ray_reconstruction"].as_str(), pro["beer_rr"].as_str()), ("off", "off"));
         }
 
         let temp = tempfile::tempdir().unwrap();
@@ -914,13 +931,12 @@ mod tests {
         let applied = apply_ps5_pro_max_preset_for(dir, card(VENDOR_NVIDIA, 16 << 30)).unwrap();
         assert_eq!((applied["beer_rr"].as_str(), applied["hdr"].as_str()), ("on", "on"));
         assert_eq!(fs::read(backup_path(dir)).unwrap(), before);
-        // PS5 Pro and the console presets turn it off again.
-        let pro = apply_ps5_pro_preset_for(dir, card(VENDOR_NVIDIA, 16 << 30)).unwrap();
-        assert_eq!(pro["beer_rr"], "off");
+        // Where a card has no use for it the console presets turn it off again.
         for console in ["series-s", "series-x"] {
-            assert_eq!(console_values(console)["beer_rr"], DEFAULT);
+            let values = console_values(console, card(VENDOR_NVIDIA, 8 << 30));
+            assert_eq!(values["beer_rr"], DEFAULT);
             for (key, _) in PS5_PRO_MAX_FAR {
-                assert_eq!(console_values(console)[*key], DEFAULT, "{key}");
+                assert_eq!(values[*key], DEFAULT, "{key}");
             }
         }
     }
