@@ -102,6 +102,39 @@ pub(crate) fn prime(device: &ID3D12Device) {
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
 }
 
+/// `LARP_STATIC_SAMPLER_BIAS=<levels>`: the title's own static anisotropic samplers of the
+/// programs that fill the G-buffer (terrain, some objects) take this level bias and 16x, as
+/// the samplers it binds do (`crate::sampler`). Unset: as the title has them.
+fn world_bias() -> Option<f32> {
+    static BIAS: OnceLock<Option<f32>> = OnceLock::new();
+    *BIAS.get_or_init(|| {
+        let bias = std::env::var("LARP_STATIC_SAMPLER_BIAS").ok()?.trim().parse::<f32>().ok().filter(|b| b.is_finite())?;
+        tracing::info!(bias, "static samplers: the anisotropic ones of the world take a level bias (LARP_STATIC_SAMPLER_BIAS)");
+        Some(bias.clamp(-8.0, 8.0))
+    })
+}
+
+/// The static samplers of a program as its root signature gets them; `world`: a pixel program
+/// that fills the G-buffer.
+pub(crate) fn given(samplers: &[StaticSampler], world: bool) -> std::borrow::Cow<'_, [StaticSampler]> {
+    match world_bias().filter(|_| world && samplers.iter().any(plain_anisotropic)) {
+        Some(bias) => samplers.iter().cloned().map(|s| sharper(s, bias)).collect::<Vec<_>>().into(),
+        None => samplers.into(),
+    }
+}
+
+fn plain_anisotropic(s: &StaticSampler) -> bool {
+    s.filter == 0x55 && s.mip_lod_bias == 0.0
+}
+
+fn sharper(mut s: StaticSampler, bias: f32) -> StaticSampler {
+    if plain_anisotropic(&s) {
+        s.mip_lod_bias = bias;
+        s.max_anisotropy = 16;
+    }
+    s
+}
+
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
 /// For a sampler not in [`TITLE`] the place is this run's own, and so is the
@@ -271,6 +304,21 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    #[test]
+    fn only_the_plain_anisotropic_ones_are_made_sharper() {
+        for w in &TITLE {
+            let (before, after) = (sampler(w), words(&sharper(sampler(w), -0.5)));
+            if w[0] == 0x55 && w[4] == 0 {
+                let mut want = *w;
+                (want[4], want[5]) = ((-0.5f32).to_bits(), 16);
+                assert_eq!(after, want);
+            } else {
+                assert_eq!(after, words(&before));
+            }
+        }
+        assert_eq!(TITLE.iter().filter(|w| plain_anisotropic(&sampler(w))).count(), 4);
     }
 
     #[test]

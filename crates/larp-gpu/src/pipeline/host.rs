@@ -2142,8 +2142,13 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // Three colour targets or more: the G-buffer.
+            let world = visibility == D3D12_SHADER_VISIBILITY_PIXEL
+                && compute.is_none()
+                && g.is_some_and(|g| g.targets.NumRenderTargets >= 3);
+            let own = super::samplers::given(&t.static_samplers, world);
+            places.extend(super::samplers::places(&host.device, &own));
+            for (n, s) in own.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
