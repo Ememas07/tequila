@@ -194,7 +194,7 @@ fn set_up() -> Result<Option<usize>, String> {
         let hooks = larp_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;
         render::reflex::install(base, hooks);
-        tequila_sound::install(base, tequila_sound::Host::from_env())?;
+        tequila_sound::install(base, tequila_sound::Host { begins: Some(engine::placement::sounds), ..tequila_sound::Host::from_env() })?;
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;

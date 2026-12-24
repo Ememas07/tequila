@@ -12,6 +12,8 @@
 //!   - `primary`: one processor of each core.
 //!   - `title`: each of the console's fourteen processors is a core here, and threads go where the engine puts them. (Not with fewer than fourteen cores.)
 //!   - `free`: nothing is bound.
+//! - `LARP_AUDIO_CORES`: the threads that decode the sound are where the renderer's are (`fast`), there but on one processor of each core (`primary`), or
+//!   anywhere (`all`).
 //! - `LARP_BG_ECORES`: `0` leaves the work nobody waits for anywhere, `1` moves it even with `LARP_CORES=free`.
 //! - `LARP_JOB_CORES=all`: the engine's workers may use the slower ones too.
 //! - `LARP_DISABLE_ECOQOS=0`: the threads do not each ask for full speed (the program as a whole does, `system::threads`).
@@ -337,6 +339,32 @@ pub(crate) fn in_front() {
     }
 }
 
+/// The processors for the threads that decode the sound, of those the renderer's have; `None`: any. (Every one of them where the renderer's are not bound,
+/// as they do less than a tenth of one.)
+fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> Option<usize> {
+    match asked.map(str::trim) {
+        Some("all") => None,
+        Some("primary") => {
+            let all = held.map_or(u64::MAX, |mask| mask as u64);
+            let ones = cores.iter().map(|c| c.1 & all).fold(0, |ones, c| ones | c & c.wrapping_neg());
+            (ones != 0).then_some(ones as usize).or(held)
+        }
+        _ => held,
+    }
+}
+
+/// The calling thread is one of those that decode the sound.
+pub(crate) fn sounds() {
+    let at = placement();
+    let mask = for_sound(std::env::var("LARP_AUDIO_CORES").ok().as_deref(), at.ours.or(at.bound), &topology().0);
+    // SAFETY: the calling thread.
+    let me = unsafe { GetCurrentThread() };
+    if let Some(mask) = mask {
+        hold(me, mask);
+    }
+    full_speed(me);
+}
+
 /// The calling thread is the program's first one.
 pub(crate) fn first() {
     // SAFETY: the calling thread.
@@ -541,6 +569,19 @@ mod tests {
         assert_eq!(cores_for_each(&cores(0, 0, 12, 2)), None);
         let each = cores_for_each(&cores(0, 0, 16, 2)).unwrap();
         assert_eq!([0, 0b1, 0b1_0010_0000_0000, 1 << 14, 0xFFFF_FFFF].map(|wish| translated(wish, &each)), [None, Some(3), Some(3 << 18 | 3 << 24), None, None]);
+    }
+
+    #[test]
+    fn the_sound_goes_where_the_renderer_does_unless_it_is_said_otherwise() {
+        // Eight cores of two processors each, of which the renderer has the first four.
+        let all = cores(0, 0, 8, 2);
+        assert_eq!(for_sound(None, None, &all), None);
+        assert_eq!(for_sound(None, Some(0xFF), &all), Some(0xFF));
+        assert_eq!(for_sound(Some("fast"), Some(0xFF), &all), Some(0xFF));
+        assert_eq!(for_sound(Some("primary"), Some(0xFF), &all), Some(0x55));
+        assert_eq!(for_sound(Some(" primary "), None, &all), Some(0x5555));
+        assert_eq!(for_sound(Some("primary"), None, &[]), None);
+        assert_eq!(for_sound(Some("all"), Some(0xFF), &all), None);
     }
 
     #[test]

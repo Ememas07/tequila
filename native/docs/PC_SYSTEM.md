@@ -262,7 +262,7 @@ files with programs leaves the game's working set, 4 MiB at a time. `LARP_RAM_TR
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
 
-`LARP_AUDIO_HEAP_LOCK=1` holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
+`LARP_AUDIO_HEAP_LOCK=1` (or Tequila's `LARP_AUDIO_LOCK=1`) holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
 
 ## Files
 
@@ -394,6 +394,7 @@ silent it decodes a frame itself. Every ten seconds the log says how many voices
 The mixer's own thread is put under Windows' "Pro Audio" (`scheduling.rs`; `LARP_AUDIO_MMCSS=0` leaves it out).
 Waves are decoded some 40 to 85 ms ahead, and the engine has 80 ms more behind that; `LARP_AUDIO_BUFFER_MS=<up to 500>` makes the first part longer. The three
 threads' priority: `LARP_AUDIO_PRIORITY=0` leaves it at the usual one, `LARP_XMA_PRIORITY=highest`, `above_normal` or `normal` sets it.
+`LARP_AUDIO_CORES`: they run where the renderer's threads do (`fast`), on one processor of each core there (`primary`), or anywhere (`all`).
 
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds

@@ -65,14 +65,16 @@ pub struct Crew {
     orders: Mutex<Orders>,
     more: Condvar,
     begun: AtomicBool,
+    /// What a thread does first.
+    begins: Option<fn()>,
 }
 
 impl Crew {
-    pub fn new() -> Crew {
+    pub fn new(begins: Option<fn()>) -> Crew {
         // Every place has one order in the list at most, so the lists never grow.
         let room = || VecDeque::with_capacity(crate::xma::VOICES);
         let orders = Orders { blocks: room(), voices: room(), packets: room(), awake: 0, resting: 0 };
-        Crew { orders: Mutex::new(orders), more: Condvar::new(), begun: AtomicBool::new(false) }
+        Crew { orders: Mutex::new(orders), more: Condvar::new(), begun: AtomicBool::new(false), begins }
     }
 
     /// Leaves an order.
@@ -157,6 +159,9 @@ impl Sound {
         if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
         }
+        if let Some(begins) = self.crew.begins {
+            begins();
+        }
         lock(&self.crew.orders).awake += 1;
         loop {
             self.work(self.crew.wait());
@@ -209,7 +214,7 @@ mod tests {
 
     #[test]
     fn the_most_urgent_kind_comes_first_and_each_kind_in_its_order() {
-        let crew = Crew::new();
+        let crew = Crew::new(None);
         for job in [Job::Packet(1), Job::Voice(7), Job::Block(3), Job::Voice(2), Job::Block(1), Job::Packet(0)] {
             crew.send(job, Haste::Soon);
         }

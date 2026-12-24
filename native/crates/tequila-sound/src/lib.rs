@@ -45,6 +45,8 @@ pub struct Host {
     pub record: Option<PathBuf>,
     /// So many milliseconds of every wave are decoded ahead, or a little more; 0 for as many as are needed as a rule.
     pub ahead: u32,
+    /// Called on each of our threads when it begins: the program says where they run.
+    pub begins: Option<fn()>,
 }
 
 impl Host {
@@ -55,6 +57,7 @@ impl Host {
         Host {
             record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from),
             ahead: milliseconds.unwrap_or(0),
+            begins: None,
         }
     }
 }
@@ -72,12 +75,12 @@ struct Sound {
 impl Sound {
     #[cfg(test)]
     fn new(record: Option<PathBuf>) -> Sound {
-        Sound::of(Host { record, ahead: 0 })
+        Sound::of(Host { record, ..Default::default() })
     }
 
-    fn of(Host { record, ahead }: Host) -> Sound {
+    fn of(Host { record, ahead, begins }: Host) -> Sound {
         Sound {
-            crew: crew::Crew::new(),
+            crew: crew::Crew::new(begins),
             voices: xma::Voices::new(xma::room_for(ahead)),
             streams: opus::Streams::new(),
             rooms: reverb::Rooms::new(),
