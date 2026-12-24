@@ -1533,6 +1533,15 @@ pub(crate) mod tests {
         assert_eq!((pipelines.stats().made, lock(&pipelines.shared.queues).at_ahead), (402, 0));
     }
 
+    /// Until as many are counted as there are: who waits for one may have it a moment before that.
+    fn counted(pipelines: &Pipelines, all: usize) {
+        let began = Instant::now();
+        while lock(&pipelines.shared.there).len() < all {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn what_nobody_wanted_for_long_goes_and_comes_again() {
         let (Some(device), Some(pack)) = (device(), small_pack("idle")) else { return };
@@ -1542,6 +1551,7 @@ pub(crate) mod tests {
         let long = Duration::from_secs(20);
         let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(all.iter().all(|m| m.wait(long).is_some()));
+        counted(&pipelines, 6);
         let there = || all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
         // SAFETY: nothing here has a state in a list.
@@ -1570,6 +1580,7 @@ pub(crate) mod tests {
         assert!(all[2].wait(Duration::from_millis(5)).is_none());
         assert!(Arc::ptr_eq(&pipelines.get(&with_mask(2), false), &all[2]));
         assert!(all[2].wait(long).is_some() && pipelines.want(&all[2]));
+        counted(&pipelines, 4);
         let s = pipelines.stats();
         assert_eq!((s.made, s.waiting, s.gone, there()), (7, 0, 3, vec![0, 1, 1, 1, 1, 0]));
         // Four are too many, and three of them nobody's any more. The new one stays.
@@ -1583,6 +1594,7 @@ pub(crate) mod tests {
         let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(1).drawn_stay(true);
         let all = [0, 1, 2, 3].map(|sample_mask| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() }), false));
         assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        counted(&pipelines, 4);
         // SAFETY: nothing here has a state in a list.
         let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
         turns(1);
