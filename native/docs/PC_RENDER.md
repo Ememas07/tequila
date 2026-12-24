@@ -781,9 +781,9 @@ again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipelin
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
 (one that takes 5 ms or more has a line of its own, with what it is).
 
-If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
-and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
-then; in usual frames nobody is, but for one look every three seconds to compare with. The log has the stacks by numbers.
+If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
+threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
+stopped for some microseconds then, and only if it worked since the last look. One usual frame every three seconds is told of too, to compare with.
 
 With the same switch the calls into the driver are timed (`slow::begins`): one that takes a millisecond or more has a line of its own, with the programs,
 how long ago their state was made and how often a list had it set. (The first dispatch or draw with a program costs no more than the others, a microsecond,
