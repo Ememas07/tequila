@@ -77,7 +77,7 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`], [`JOINED`], [`RAW`] or [`TITLES`].
+    /// Its form: [`USUAL`], [`JOINED`], or one of the second forms ([`REFLECTIONS`] and on).
     pub form: u8,
     /// Something to say of it, though it is made: why ours was not taken.
     pub note: Option<String>,
@@ -87,11 +87,15 @@ pub const USUAL: u8 = 0;
 /// Half of a pair that hands on only what is read: a pixel program under its hash, or a mesh program under a key ([`numbered`]). What it binds
 /// stands with the usual form.
 pub const JOINED: u8 = 2;
-/// The version of a shadow program that leaves the noise of its rays to Ray Reconstruction (`shaders/replace/raw`): its code alone, what it
-/// binds stands with the usual form.
-pub const RAW: u8 = 3;
+/// The second forms, 80 to 95: a program as a setting wants it, whole and with bindings of its own. The renderer takes one in the place of the
+/// usual form while that setting is on (`native/docs/MAKING_THE_PACK.md` lists them).
+///
+/// This one: the translation that hands Ray Reconstruction the title's reflection rays raw (`emit::translate_rr_raw`; Max Ray Tracing, Beer).
+pub const REFLECTIONS: u8 = 80;
+/// The version of a shadow program that leaves the noise of its rays to Ray Reconstruction (`shaders/replace/raw`).
+pub const RAW: u8 = 81;
 /// The translation of the game's own program where the usual form is one of ours: for whoever wants that one left out.
-pub const TITLES: u8 = 4;
+pub const TITLES: u8 = 82;
 
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
@@ -108,7 +112,8 @@ pub struct Went {
     pub ours: usize,
     /// Joined forms, of mesh and of pixel programs.
     pub joined: usize,
-    /// Raw versions of ours, and translations beside ours.
+    /// Raw reflection programs, raw versions of ours, and translations beside ours.
+    pub reflections: usize,
     pub raw: usize,
     pub titles: usize,
     /// Programs that were made otherwise than they should have been, and why.
@@ -207,7 +212,7 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
         Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: false, form, note })
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
-    let mut out = Vec::new();
+    let mut out: Vec<_> = reflections(hash, container, &native).map(|made| made.map_err(missing)).into_iter().collect();
     match ours::of(hash, native.stage).map(|own| replaced(own, container, &native)) {
         None => out.push(titles(stage, USUAL, None).map_err(missing)),
         Some(Ok(host)) => {
@@ -215,7 +220,7 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
             match bindings::written(&host, &native) {
                 Ok(bindings) => {
                     if let Some(code) = ours::raw(hash) {
-                        let raw = ours::fits(code, &host).map(|()| made(code.to_vec(), Vec::new(), RAW));
+                        let raw = ours::fits(code, &host).map(|()| made(code.to_vec(), bindings.clone(), RAW));
                         out.push(raw.map_err(missing));
                     }
                     // (Of a program that does not translate there is none.)
@@ -233,6 +238,20 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
         out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
     }
     out
+}
+
+/// Program `hash` as Max Ray Tracing wants it, if it is one of the five that differ, looking its views up as the usual translation does. An error
+/// too where it comes out as that one: then the translator did not know it.
+fn reflections(hash: u64, container: &[u8], native: &NativeProgram) -> Option<Result<Made, String>> {
+    emit::rr_raw(hash).then(|| {
+        let (usual, heap) = chosen(container, false)?;
+        let made = || emit::translate_rr_raw(container, emit::RrRaw::default());
+        let host = guarded(|| if heap { emit::with_promote_cbvs_disabled(made) } else { made() }.map_err(|e| e.to_string()))?;
+        if host.dxil == usual.dxil {
+            return Err("its raw form is the usual one".to_owned());
+        }
+        Ok(Made { hash, stage: Stage::Compute, bindings: bindings::written(&host, native)?, code: host.dxil, ours: false, form: REFLECTIONS, note: None })
+    })
 }
 
 /// Our own program in the place of the translation.
@@ -487,6 +506,7 @@ impl State<'_> {
         }
         self.went.made[m.stage as usize] += usize::from(m.form == USUAL);
         self.went.joined += usize::from(m.form == JOINED);
+        self.went.reflections += usize::from(m.form == REFLECTIONS);
         self.went.raw += usize::from(m.form == RAW);
         self.went.titles += usize::from(m.form == TITLES);
         self.went.ours += usize::from(m.ours && m.form == USUAL);
