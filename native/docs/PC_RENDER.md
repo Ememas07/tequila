@@ -796,7 +796,8 @@ A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
-(one that takes 5 ms or more has a line of its own, with what it is).
+(one that takes 5 ms or more has a line of its own, with what it is); `waiting for the window`: the thread that shows generated pictures has it, and is
+in a present that does not come back.
 
 If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
 threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
