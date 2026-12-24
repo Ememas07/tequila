@@ -375,6 +375,7 @@ pub(super) fn make() -> Result<(), String> {
                 .map_err(err("the queue for graphics"))?;
             (graphics, card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64)
         };
+        super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });

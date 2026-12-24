@@ -117,6 +117,7 @@ mod stock;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod theirs;
 mod mip_bias;
 pub mod upscaler;
 mod tickhold;

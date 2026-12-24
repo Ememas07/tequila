@@ -2367,6 +2367,31 @@ pub(crate) mod tests {
         assert!(!these.is_empty());
     }
 
+    /// The title's own programs that `LARP_SHADER_REPLACE=0` puts in the place of ours, on the card: the compute ones by their form, and the pipelines of
+    /// the pixel ones (`LARP_SHADER_REPLACE=0` for this test).
+    #[test]
+    #[ignore = "needs the pack (`TEQUILA_TEST_PACK`) and the list of the game's pipelines beside it"]
+    fn the_titles_own_programs_are_made() {
+        use super::super::{pack::TITLES, theirs};
+        let device = chosen_device(false);
+        let file = real();
+        let pack = Arc::new(Pack::open(&file).unwrap());
+        let titles: Vec<_> = pack.of_form(TITLES).collect();
+        let pixels: Vec<u64> = titles.iter().filter(|t| t.1 != Stage::Compute).map(|t| t.0).collect();
+        assert!(pixels.iter().all(|&hash| pack.joined(hash, Stage::Pixel).is_none() && pack.joined(hash, Stage::Quad).is_none()), "a pair of ours with theirs");
+        let mut all: Vec<Pipeline> = titles.iter().filter(|t| t.1 == Stage::Compute).map(|t| Pipeline::compute(t.0, TITLES)).collect();
+        let compute = all.len();
+        let mut seen = std::collections::BTreeSet::new();
+        let list = created::pipelines(&file.with_file_name("render.pipelines")).unwrap();
+        all.extend(list.into_iter().filter(|p| p.pixel.is_some_and(|h| pixels.contains(&h) && theirs::wanted(h)) && seen.insert((p.mesh, p.vertex, p.pixel))));
+        println!("{compute} compute programs, {} pipelines of {} pixel ones", seen.len(), pixels.len());
+        let these: Vec<(&Pipeline, bool)> = all.iter().map(|p| (p, false)).collect();
+        let (began, mut went) = (Instant::now(), Went::default());
+        make(&device, &pack, &these, &mut went);
+        went.print(began);
+        assert!(compute > 100 && !seen.is_empty());
+    }
+
     /// (d) All of the game's pipelines, on the software device. `TEQUILA_PART=2/10`: the second tenth; `TEQUILA_QUAD=1`: with the quad
     /// mask; `TEQUILA_KIND=compute`: those of kinds that begin so; `TEQUILA_EACH=programs`: one of each set of programs, `=states`: one of
     /// each graphics state with each set of targets a pixel program writes.

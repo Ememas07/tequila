@@ -39,7 +39,7 @@ use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
-use super::{card, created, driver, raw, raw_shadows, trial};
+use super::{card, created, driver, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, roomy};
 
@@ -323,7 +323,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     }
     let Ok(program) = std::env::current_exe() else { return false };
     let seconds = seconds();
-    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes()].concat(), &depends(places));
+    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));
     if ready.is() {
         return true;
     }
