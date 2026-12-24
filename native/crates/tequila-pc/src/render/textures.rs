@@ -8,7 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -104,6 +104,10 @@ pub(crate) struct InPlace {
     stage: AtomicU8,
     /// Frames' ends at which the card still had memory of its own there.
     waited: AtomicU8,
+    /// The last frame it was brought in, and whether a list behind a word did ([`InPlace::again`]).
+    last: AtomicU64,
+    /// It was brought more than once in a frame, some time.
+    often: AtomicBool,
 }
 
 /// Queues, for [`InPlace::owed`].
@@ -153,6 +157,20 @@ impl InPlace {
             space.no_longer(self.rows.address, self.rows.bytes);
         }
         Ok(shown)
+    }
+
+    /// It is brought in `frame` (counted from 1), behind a word if that may be (`goes_late`). Whether it goes with its list instead, because it is one that
+    /// is written more than once in a frame; and whether something of this frame's may yet come behind this.
+    pub(super) fn again(&self, frame: u64, goes_late: bool) -> [bool; 2] {
+        let mut late = false;
+        let first = self.last.fetch_update(AcqRel, Acquire, |was| {
+            late = was == frame << 1 | 1;
+            (was >> 1 != frame).then_some(frame << 1 | u64::from(goes_late && !self.often.load(Relaxed)))
+        });
+        if first.is_err() {
+            self.often.store(true, Relaxed);
+        }
+        [self.often.load(Relaxed), first.is_err() && late]
     }
 
     pub(crate) fn given_up(&self) -> bool {
@@ -706,6 +724,8 @@ impl Textures {
             owed: AtomicU8::new(0),
             stage: AtomicU8::new(InPlace::NOT_YET),
             waited: AtomicU8::new(0),
+            last: AtomicU64::new(0),
+            often: AtomicBool::new(false),
         })
     }
 
@@ -872,6 +892,14 @@ impl Textures {
                 self.tell(&t, "copied again", p);
             }
             self.owed(&t, p);
+        }
+    }
+
+    /// What was brought of it last may be overtaken by what was brought before: unless it is written again, it goes there once more, when all of
+    /// this frame is through.
+    pub(super) fn once_more(&self, t: &Arc<Tex>) {
+        if let Some(p) = &t.in_place {
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed)));
         }
     }
 

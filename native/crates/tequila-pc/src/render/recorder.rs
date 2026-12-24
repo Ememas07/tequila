@@ -81,13 +81,15 @@ pub(crate) struct Open {
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
     /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it. (For builds beside the
-    /// graphics queue: the list that wrote what they read.)
+    /// graphics queue, and for rows that go behind a word: the list that wrote what they read.)
     pub(crate) behind: u64,
     pub(crate) leads: Option<Box<super::layouts::Split>>,
     /// It reads or changes structures for rays: builds beside the graphics queue have to be through.
     pub(crate) traces: bool,
     /// What it reads and writes, while somebody asks ([`super::overlap`]).
     pub(crate) touch: Option<Box<Touch>>,
+    /// What the card needs until it is through with the list, and nobody after that.
+    pub(crate) holds: Vec<super::shelf::Room>,
 }
 
 /// Whether lists for graphics begin without a wait for everything, as the one before ended with one, and textures stay where they are over a split of
@@ -184,6 +186,11 @@ pub(crate) trait Lists: Send + Sync {
         let _ = token;
         self.waste(open);
     }
+    /// The list is closed and runs behind the word that is written next in the engine's list `token`: nobody on the card waits for it. (Where there
+    /// are no words: right behind what was sent before.)
+    fn send_late(&self, open: Open, token: usize) {
+        self.send(open, token);
+    }
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
@@ -210,6 +217,7 @@ pub(crate) struct Renderer {
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
     parts: Parts,
+    pub(super) shelf: super::shelf::Shelf,
     pub(super) nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
@@ -336,6 +344,7 @@ impl Renderer {
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
             parts: Parts::new(device)?,
+            shelf: Default::default(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -505,7 +514,7 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + &self.shelf.line()
     }
 }
 
@@ -936,15 +945,9 @@ impl Recorder {
                 }
                 self.tracker.emit(&open.list);
             }
+            let mut late = None;
             if self.compute_queue {
-                // (The frame's end is on the other queue, which this one need not have come to by then.)
-                for t in &read {
-                    if t.in_place.as_ref().is_some_and(|p| p.wanted()) {
-                        self.put_in_place(&open.list, t);
-                    } else {
-                        r.textures.left_out(t, COMPUTE);
-                    }
-                }
+                late = self.bring_rows(&mut open, &read);
             } else {
                 r.textures.wrote(read);
             }
@@ -961,13 +964,18 @@ impl Recorder {
                 r.why(&format!("a list that does not close: {e}"));
                 r.lists.waste(open);
                 self.apart.clear();
-                apart.into_iter().for_each(|open| r.lists.waste(open));
+                apart.into_iter().chain(late).for_each(|open| r.lists.waste(open));
                 return;
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
             let name = open.name;
             r.lists.send(open, self.token);
+            if let Some(mut open) = late {
+                open.behind = name;
+                crash::sent(&mut open);
+                r.lists.send_late(open, self.token);
+            }
             if let Some(mut open) = apart {
                 open.behind = name;
                 // SAFETY: our context, on its thread; what the builds read was put into the list that was just sent.

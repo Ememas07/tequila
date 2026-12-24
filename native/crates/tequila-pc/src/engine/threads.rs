@@ -38,7 +38,9 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). So whoever wants it gets the title's own five
+//! threads ([`crate::settings::begins_async`]), unless
+//! `LARP_SUBRENDER_WORKERS` asks for a number.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -307,6 +309,14 @@ mod tests {
             assert_eq!([12, 16, 24].map(|n| resolve_workers(auto, 8, n)), [None, Some(8), Some(8)]);
             assert_eq!(resolve_workers(auto, 5, 16), None);
         }
+    }
+
+    #[test]
+    fn async_compute_begins_with_the_title_s_five_unless_a_number_is_asked_for() {
+        for auto in [None, Some("auto"), Some(""), Some("bad")] {
+            assert_eq!([false, true].map(|on| workers(auto, on, 8, 24)), [Some(8), None], "{auto:?}");
+        }
+        assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, 8, 24)), [Some(8), Some(6), None]);
     }
 }
 
@@ -859,7 +869,29 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
     let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+    let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    workers(text.as_deref(), crate::settings::begins_async(), most, logical)
+}
+
+/// Asynchronous compute has places for the title's own threads only. A number that somebody asks for comes first.
+fn workers(asked: Option<&str>, asynchronous: bool, most: usize, logical: usize) -> Option<usize> {
+    let usual = resolve_workers(asked, most, logical);
+    if !asynchronous || is_count(asked) {
+        return usual;
+    }
+    if usual.is_some() {
+        tracing::info!("recording threads: the title's own {BUILT}, for asynchronous compute");
+    }
+    None
+}
+
+fn is_count(asked: Option<&str>) -> bool {
+    asked.is_some_and(|text| text.trim().parse::<usize>().is_ok())
+}
+
+/// Whether somebody asked for a number of recording threads.
+pub(crate) fn counted() -> bool {
+    is_count(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref())
 }
 
 /// Gives the title in the image at `base` the recording threads

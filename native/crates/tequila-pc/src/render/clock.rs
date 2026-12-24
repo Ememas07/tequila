@@ -116,6 +116,21 @@ fn beside(mut spans: Vec<Span>) -> ([u64; CARDS], u64) {
     (busy, both)
 }
 
+/// How often no queue had anything to do for at least so long, and how long in all: then the card waited for the processor, or did what has no clock. (Sorts them.)
+fn idle(spans: &mut [Span], least: u64) -> (u64, u64) {
+    spans.sort_unstable_by_key(|s| s.from);
+    let (mut until, mut times, mut ticks) = (spans.first().map_or(0, |s| s.from), 0, 0);
+    for s in spans {
+        let gap = s.from.saturating_sub(until);
+        if gap >= least.max(1) {
+            times += 1;
+            ticks += gap;
+        }
+        until = until.max(s.to);
+    }
+    (times, ticks)
+}
+
 #[derive(Default, Clone, Copy)]
 struct Queue {
     first: u64,
@@ -269,6 +284,9 @@ impl Clock {
             }
             text.push(';');
         }
+        // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
+        let (times, ticks) = idle(&mut s.spans, self.rate as u64);
+        text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
         let (busy, both) = beside(std::mem::take(&mut s.spans));
         if busy[1..].iter().any(|&b| b != 0) {
             let each: Vec<String> = busy.iter().map(|&b| format!("{:.2}", ms(b))).collect();
@@ -338,6 +356,16 @@ mod tests {
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
+    #[test]
+    fn the_card_waits_only_where_no_queue_works() {
+        let span = |queue, from, to| Span { from, to, queue };
+        // (Another queue fills the first gap; the next is 50 long; the last one is too short to count.)
+        let mut spans = [span(0, 1000, 1100), span(0, 1200, 1300), span(1, 1050, 1250), span(2, 1350, 1400), span(0, 1409, 1500)];
+        assert_eq!(idle(&mut spans, 10), (1, 50));
+        assert_eq!(idle(&mut spans, 9), (2, 59));
+        assert_eq!(idle(&mut [], 9), (0, 0));
+    }
+
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
     /// begins anew.
     #[test]
@@ -350,7 +378,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
