@@ -326,6 +326,9 @@ extern "system" fn signals(this: &Queue, fence: &Fence, value: u64) -> i32 {
         return NOT_THERE;
     }
     this.submission.signal(this.which, &fence.word, value);
+    if !super::frames::world_drawn() {
+        fence.sent.store(value, Relaxed);
+    }
     DONE
 }
 
@@ -358,6 +361,8 @@ extern "system" fn shows(this: &Queue, planes: u32, first: *const Plane) -> i32 
 struct Fence {
     head: Head,
     word: Arc<Word>,
+    /// Last signal handed to the queue during startup. Diagnostics only, never permission to reuse a list.
+    sent: std::sync::atomic::AtomicU64,
 }
 
 static FENCES: Table<20> = Table({
@@ -374,7 +379,25 @@ static FENCES: Table<20> = Table({
 pub(super) fn fence(value: u64) -> usize {
     let word = Arc::<Word>::default();
     word.reached(value);
-    given(Fence { head: Head::new(&FENCES), word })
+    given(Fence { head: Head::new(&FENCES), word, sent: value.into() })
+}
+
+#[derive(Default)]
+struct Waits {
+    calls: u64,
+    micros: u64,
+    after_signal: u64,
+    longest: u64,
+}
+
+static LOADING: Mutex<std::collections::BTreeMap<u32, Waits>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub(super) fn report_loading() {
+    let all = std::mem::take(&mut *lock(&LOADING));
+    for (thread, waits) in all {
+        tracing::info!(thread, calls = waits.calls, total_ms = waits.micros / 1000, already_sent_ms = waits.after_signal / 1000,
+            longest_us = waits.longest, "loading: engine queue waits before first world frame");
+    }
 }
 
 /// The calling thread sleeps until the fence at `fence` is at least at `value`. `false`: that is none of ours.
@@ -383,7 +406,29 @@ pub(super) fn fence(value: u64) -> usize {
 /// As [`one_of`].
 pub(super) unsafe fn wait(fence: usize, value: u64) -> bool {
     // SAFETY: the caller's.
-    unsafe { one_of::<Fence, _>(fence, &FENCES) }.map(|f| f.word.wait(value)).is_some()
+    let Some(f) = (unsafe { one_of::<Fence, _>(fence, &FENCES) }) else { return false };
+    if super::frames::world_drawn() {
+        f.word.wait(value);
+        return true;
+    }
+    let sent = f.sent.load(Relaxed).wrapping_sub(value) & 1 << 55 == 0;
+    let began = std::time::Instant::now();
+    f.word.wait(value);
+    let us = began.elapsed().as_micros() as u64;
+    // SAFETY: a question about this thread.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut all = lock(&LOADING);
+    if super::frames::world_drawn() {
+        return true;
+    }
+    let waits = all.entry(thread).or_default();
+    waits.calls += 1;
+    waits.micros += us;
+    waits.longest = waits.longest.max(us);
+    if sent {
+        waits.after_signal += us;
+    }
+    true
 }
 
 extern "system" fn says(this: &Fence) -> u64 {

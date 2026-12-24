@@ -144,12 +144,25 @@ pub(super) fn ends(draws: u64) {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {
             let now = Instant::now();
-            tracing::info!(frame = so_far(), draws = of_it, "loading: first world frame");
+            loading("first world frame");
+            super::objects::report_loading();
             crate::system::loading::report();
             now
         });
     }
     super::cardawake::frame(of_it);
+}
+
+/// Cumulative worker times. Sample without resetting any of the frame or renderer reports.
+pub(crate) fn loading(phase: &str) {
+    use super::slow::{On, sums};
+    let times = sums();
+    let ms = |on: On| times[on as usize] / 1_000_000;
+    let (awake_sent, awake_busy) = super::cardawake::during_loading();
+    // SAFETY: a question about this thread.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    tracing::info!(thread, frame = now(), presented = so_far(), queue_ms = ms(On::Card), draw_wait_ms = ms(On::Programs),
+        texture_wait_ms = ms(On::Textures), heap_ms = ms(On::Heaps), awake_sent, awake_busy, "loading: {phase}");
 }
 
 /// How many the window has shown.
@@ -222,7 +235,10 @@ pub(super) fn shown() {
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
     let (past, slow, felt) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
+        let rate = rate.get_or_insert_with(|| {
+            loading("first present");
+            Rate::from(now, Duration::ZERO, drawn)
+        });
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
         if world_drawn() {

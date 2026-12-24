@@ -27,6 +27,7 @@
 //! `LARP_CARD_AWAKE=0` turns all of it off, `boost` only the counting.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -186,6 +187,14 @@ impl Load {
     }
 }
 
+static SENT: AtomicU64 = AtomicU64::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Before the world, how many counts went to the card and how often the last one was still running.
+pub(super) fn during_loading() -> (u64, u64) {
+    (SENT.load(Relaxed), BUSY.load(Relaxed))
+}
+
 /// Gives the card something to do. Where it cannot be made or sent the first
 /// time says so and nothing is tried again.
 fn count() {
@@ -196,9 +205,18 @@ fn count() {
             .inspect_err(|e| tracing::warn!(error = %e, "the card is given nothing to do on black screens"))
             .ok()
     });
-    if let Some(Err(e)) = kept.as_mut().map(|l| l.send(!super::frames::world_drawn())) {
-        tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
-        *kept = None;
+    let starting = !super::frames::world_drawn();
+    if let Some(load) = kept {
+        match load.send(starting) {
+            Ok(sent) if starting => {
+                (if sent { &SENT } else { &BUSY }).fetch_add(1, Relaxed);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
+                *kept = None;
+            }
+        }
     }
 }
 
