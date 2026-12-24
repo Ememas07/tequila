@@ -111,7 +111,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 120 | Weather stuck on one cycle | there | `engine/weather.rs`, on unless `LARP_WEATHER_FIX=0`; the launcher passes it. |
 | 123a | Gym crash: DLSS FG without depth/motion | there | `render/generate.rs` `take`, `screen_generated.rs` `generates`: the frame is shown as it is. |
 | 123b | Dynamic descriptor heap fragmenting | not needed | Classic's staging ring, `larp-gpu/src/descriptor/stage.rs`. |
-| 124 | XeSS frame generation | now there | `render/xefg.rs`. New: one long frame counts at most a quarter longer than usual, and `LARP_XESS_PATH` falls back to the folder beside the program. |
+| 124 | XeSS frame generation | now there | `render/xefg.rs`. New: one long frame counts at most a quarter longer than usual, and `LARP_XESS_PATH` falls back to the folder beside the program. Its pictures wait for the refresh as in classic; until this round they went past it, `LARP_XESS_ALLOW_TEARING` or not. |
 | 125 | Phone paused DLSS 5 | there | `render/neural.rs` `Room::lacks`. Classic constants I could name match: 12 frames, 64 MiB, 256 MiB twice, 1800. |
 | 126 | Overlay windows taken for the game's | there | Native creates the window itself and keeps its handle: `system/window.rs` `create`. |
 | 127 | Ultrawide applied before hooks | there | `engine/wide.rs` `install`, once in the start order, from `settings/mod.rs`; `engine/shapes.rs` stands in if it fails. |
