@@ -173,6 +173,16 @@ pub unsafe fn watch_scene_bars(base: usize) {
     unsafe { canvas::install(base) }
 }
 
+/// Whether the end of a frame runs beside the next one with the settings as they are now ([`overlap`]).
+pub(crate) fn ends_beside() -> bool {
+    overlap::wanted()
+}
+
+/// The same before the game runs, when nobody knows yet whether Ray Reconstruction is to be had.
+pub(crate) fn will_end_beside() -> bool {
+    rr::asked() && !neural::asked() && generate::asked().0 == 0
+}
+
 /// The names of the PC's graphics cards, in the order the setting `adapter` counts them: `#1` is the first.
 pub fn cards() -> Vec<String> {
     card::names()

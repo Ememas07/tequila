@@ -2,7 +2,7 @@
 //! engine's own does not fit an upscaler of ours. The same rules, switches and words as in Tequila's `larp-hle` `settings.rs` (there partly adapted
 //! from larp-more-better v0.6.3, GPL-3.0-or-later), so that one file gives one picture in both ways to run the game.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// What lets a value through, and when a value is held.
@@ -76,7 +76,9 @@ fn switch(name: &'static str, read: fn(&str) -> bool) -> bool {
 /// The value the engine gets for `key`: `chosen` by the player or none, `own` the engine's. None: its own stays.
 pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> Option<f64> {
     if key == "async_compute_enabled" {
-        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), ASYNC_BY_ITSELF);
+        let ours = ours(ASYNC_BY_ITSELF, crate::render::ends_beside());
+        TOLD.store(ours.into(), Relaxed);
+        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), ours);
     }
     if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
         // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
@@ -95,9 +97,39 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     }
 }
 
-/// Whether the title computes beside the graphics queue where the player says nothing. (Its own value is off. It takes the title's own five recording
-/// threads, so this also settles how many there are: [`begins_async`].)
+/// Whether the title computes beside the graphics queue where the player says nothing, and the end of a frame does not run beside the next one
+/// ([`ours`]). (Its own value is off. It takes the title's own five recording threads, so this also settles how many there are: [`begins_async`].)
 const ASYNC_BY_ITSELF: bool = false;
+
+/// The end of a frame beside the next one wants the card's units for computing at the same time as the title's own work there, and brings more: with
+/// both a frame takes longer than with that alone.
+fn ours(by_itself: bool, ends_beside: bool) -> bool {
+    by_itself && !ends_beside
+}
+
+/// What [`ours`] was when the engine last heard of it, or was to (2: never).
+static TOLD: AtomicU8 = AtomicU8::new(2);
+
+/// Asked once a frame: whether the engine has to hear anew whether it computes beside the graphics queue, as the player's other settings changed what
+/// is best, and he says nothing about this one. (Nobody holds the settings.)
+pub(super) fn async_turns() -> bool {
+    if !ASYNC_BY_ITSELF {
+        return false;
+    }
+    let now = ours(ASYNC_BY_ITSELF, crate::render::ends_beside());
+    if !turned(TOLD.swap(now.into(), Relaxed), now) || super::value_of("async_compute_enabled").is_some() {
+        return false;
+    }
+    let waits = async_waits();
+    if now && let Some(why) = waits {
+        tracing::info!("settings: asynchronous compute would be worth it with these settings: from the next start on, {why}");
+    }
+    waits.is_none()
+}
+
+fn turned(told: u8, now: bool) -> bool {
+    told != 2 && told != u8::from(now)
+}
 
 /// `LARP_ASYNC_COMPUTE=0` leaves graphics queues for all: there is nothing beside them.
 fn has_queues() -> bool {
@@ -118,7 +150,7 @@ fn at_start(chosen: Option<f64>, queues: bool, by_itself: bool) -> bool {
 /// Whether the title is to begin with asynchronous compute. That is settled together with the number of its recording threads, before it runs: with
 /// more than its own five there are no places for the contexts of it.
 pub(crate) fn begins_async() -> bool {
-    at_start(super::value_of("async_compute_enabled"), has_queues(), ASYNC_BY_ITSELF)
+    at_start(super::value_of("async_compute_enabled"), has_queues(), ours(ASYNC_BY_ITSELF, crate::render::will_end_beside()))
 }
 
 /// Why a change of that setting does not count in this run, if it does not.
@@ -209,6 +241,16 @@ mod tests {
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, true)), [true, false, true]);
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, false)), [false, false, true]);
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, false, true)), [false; 3]);
+    }
+
+    #[test]
+    fn async_compute_gives_way_to_the_end_of_a_frame_beside_the_next() {
+        assert_eq!([(false, false), (false, true), (true, false), (true, true)].map(|(by_itself, beside)| ours(by_itself, beside)), [false, false, true, false]);
+        // With it the player's own word still counts, and at the start it settles the threads too.
+        assert_eq!([None, Some(1.0)].map(|chosen| async_compute(chosen, false, true, ours(true, true))), [None, Some(1.0)]);
+        assert_eq!([None, Some(1.0)].map(|chosen| at_start(chosen, true, ours(true, true))), [false, true]);
+        // The engine hears of a change once, and of none before it had a first value.
+        assert_eq!([(2, true), (2, false), (0, false), (1, true), (0, true), (1, false)].map(|(told, now)| turned(told, now)), [false, false, false, false, true, true]);
     }
 
     #[test]

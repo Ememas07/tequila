@@ -710,6 +710,11 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=0`: all on the engine's queue; `says`: the log has
 every reason to wait there is, with the list it is in.
 
+The title's own asynchronous compute wants the same units of the card at the same time: with both a frame takes longer than with this alone. So where it is chosen for the
+player (`ASYNC_BY_ITSELF` in `settings/held.rs`; it is not now) that is only where the end of a frame does not run beside the next. It is settled at the start, with the
+number of recording threads. When the player's settings change that in play, asynchronous compute goes off or comes back at once if the title runs with its own five threads;
+with eight it cannot come, and the log says that the next start has it. What the player says about it himself counts always.
+
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), a pixel is the mean of what is under it, as light. Beside an interface that
 is narrower than the picture all is black while a menu stops the game (`pause_bars`), and the engine's bars of its scenes go on there. A picture of a
@@ -797,6 +802,9 @@ when the usual time and the longest of all are taken away, the card's memory aga
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
 (one that takes 5 ms or more has a line of its own, with what it is).
+
+With generated pictures there is one more line every five seconds, `with the generated ones a picture every ...`: how far apart the window was given its pictures, the engine's
+and the generated ones, and by how much one step differs from the one before it (nought: perfectly even).
 
 If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
 threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
