@@ -51,6 +51,12 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
     OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && o.allowed())
 }
 
+/// The version of our pixel program `hash` that takes its 16-bit values two to a dword (`shaders/replace/packed_halves.hlsli`). It binds what the other does.
+pub(crate) fn packed(hash: u64) -> Option<Ours> {
+    let code = PACKED.iter().find(|p| p.0 == hash)?.1;
+    of(hash, HwStage::Ps).map(|o| Ours { code, ..*o })
+}
+
 /// The version of program `hash` that hands Ray Reconstruction its shadows raw (`shaders/replace/raw`).
 /// Beside it stands what stands beside ours for that program, if there is one; if not, it binds what the translation does.
 pub(crate) fn raw(hash: u64) -> Option<Ours> {
@@ -71,7 +77,7 @@ pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
         part(o.hash, o.code);
         [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(o.hash, t.unwrap_or_default().as_bytes()));
     }
-    for (hash, code) in RAW {
+    for (hash, code) in RAW.iter().chain(PACKED) {
         part(*hash, code);
     }
     all.into_iter().map(|(hash, digest)| (hash, *digest.finalize().as_bytes())).collect()
@@ -378,4 +384,25 @@ pub(crate) fn faults() -> Vec<String> {
         out.push("none are there".to_owned());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handed::declared;
+
+    #[test]
+    fn our_packed_programs_take_the_same_values_in_less_room() {
+        assert!(!PACKED.is_empty() && packed(1).is_none());
+        for (hash, _) in PACKED {
+            let (usual, tight) = (of(*hash, HwStage::Ps).unwrap(), packed(*hash).unwrap());
+            let [usual, tight] = [usual.code, tight.code].map(|code| declared(code, false).unwrap());
+            // (The one more is where in the triangle the pixel is.)
+            let weights = |v: &&(String, u32, u8)| v.0 != "sv_barycentrics";
+            let tight: Vec<_> = tight.iter().filter(weights).collect();
+            assert_eq!(usual.iter().map(|v| (&v.0, v.1)).collect::<Vec<_>>(), tight.iter().map(|v| (&v.0, v.1)).collect::<Vec<_>>(), "{hash:016x}");
+            let room = |all: &mut dyn Iterator<Item = u8>| all.map(u8::count_ones).sum::<u32>();
+            assert!(room(&mut tight.iter().map(|v| v.2)) < room(&mut usual.iter().map(|v| v.2)), "{hash:016x}");
+        }
+    }
 }

@@ -103,7 +103,7 @@ fn run() -> Result<(), String> {
     )?;
     std::fs::write(beside(to), recipe(card)).map_err(|e| format!("{}: {e}", beside(to)))?;
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} raw reflections, {} raw shadows, {} of the game's beside ours, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.reflections, went.raw, went.titles, went.kept);
+    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} packed, {} raw reflections, {} raw shadows, {} of the game's beside ours, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.packed, went.reflections, went.raw, went.titles, went.kept);
     went.notes.iter().for_each(|(hash, note)| println!("  {hash:016x}: {note}"));
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);

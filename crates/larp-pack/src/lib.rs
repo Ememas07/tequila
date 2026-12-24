@@ -109,6 +109,9 @@ pub const USUAL: u8 = 0;
 /// Half of a pair that hands on only what is read: a pixel program under its hash, or a mesh program under a key ([`numbered`]). What it binds
 /// stands with the usual form.
 pub const JOINED: u8 = 2;
+/// Half of a pair that hands its 16-bit values on two to a dword, as the console does: a mesh or a pixel program under its hash. The renderer
+/// takes it where both of a pair have one and they fit. What it binds stands with the usual form.
+pub const PACKED: u8 = 3;
 /// The second forms, 80 to 95: a program as a setting wants it, whole and with bindings of its own. The renderer takes one in the place of the
 /// usual form while that setting is on (`native/docs/MAKING_THE_PACK.md` lists them).
 ///
@@ -134,6 +137,8 @@ pub struct Went {
     pub ours: usize,
     /// Joined forms, of mesh and of pixel programs.
     pub joined: usize,
+    /// Packed forms, of mesh and of pixel programs.
+    pub packed: usize,
     /// Raw reflection programs, raw versions of ours, and translations beside ours.
     pub reflections: usize,
     pub raw: usize,
@@ -258,7 +263,7 @@ fn chosen(container: &[u8], quad: bool) -> Result<(HostShader, bool), String> {
 
 /// The program of `container` as the renderer wants it, a pixel program also with the quad mask, and before them their other forms. A mesh
 /// program that hands on more than a PC's may hands on the position alone; [`joined`] makes its others. ([`set_card`] first.)
-pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
+pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, Missing>> {
     let native = match guarded(|| native(container)) {
         Ok(native) => native,
         Err(why) => return vec![Err(Missing { hash, stage: None, why })],
@@ -301,7 +306,64 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
         // (With the quad mask it is the translation's: ours leave no pixels out.)
         out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
     }
+    if tight.has(container, stage) {
+        out.extend(packed(hash, stage, container, &native, &out));
+    }
     out
+}
+
+/// What the pairs hand on that are worth a packed form ([`PACKED`]): values of 16 bits among so many that the card holds few groups of the mesh
+/// program at a time, between two programs the game compiled together ([`pairs`]).
+#[derive(Default)]
+pub struct Tight(HashSet<Vec<(String, u32, u8)>>);
+
+impl Tight {
+    /// With as many components as this (the position has four more) a pair of texture clusters of an NVIDIA card holds eight groups of 128 vertices
+    /// and more (`render/meshtrim.rs`), which is enough.
+    const ENOUGH: u32 = 8;
+
+    pub fn of<'a>(containers: impl Iterator<Item = &'a [u8]>, card: Card) -> Self {
+        let (mut handed, mut taken) = (HashSet::new(), HashSet::new());
+        for container in containers.filter(|_| card.nvidia) {
+            let Some(outputs) = handed::stage(container) else { continue };
+            let Ok(values) = handed::declared(container, outputs) else { continue };
+            if values.iter().map(|v| v.2.count_ones()).sum::<u32>() > Self::ENOUGH && handed::halves(container, outputs) {
+                if outputs { &mut handed } else { &mut taken }.insert(values);
+            }
+        }
+        handed.retain(|values| taken.contains(values));
+        Self(handed)
+    }
+
+    fn has(&self, container: &[u8], stage: Stage) -> bool {
+        matches!(stage, Stage::Mesh | Stage::Pixel) && handed::declared(container, stage == Stage::Mesh).is_ok_and(|values| self.0.contains(&values))
+    }
+}
+
+/// The packed forms ([`PACKED`]) of the program whose usual ones are in `usual`. One that cannot be made is none: the pair does without.
+fn packed(hash: u64, stage: Stage, container: &[u8], native: &NativeProgram, usual: &[Result<Made, Missing>]) -> Vec<Result<Made, Missing>> {
+    let stages: &[Stage] = match stage {
+        Stage::Mesh => &[Stage::Mesh],
+        Stage::Pixel => &[Stage::Pixel, Stage::Quad],
+        _ => &[],
+    };
+    let of = |stage: Stage| -> Option<Made> {
+        let usual = usual.iter().flatten().find(|m| m.stage == stage && m.form == USUAL)?;
+        let made = |code: Vec<u8>| Made { hash, stage, bindings: Vec::new(), code, ours: usual.ours, form: PACKED, note: None };
+        if usual.ours {
+            let host = replaced(&ours::packed(hash)?, container, native).ok()?;
+            return bindings::written(&host, native).is_ok_and(|b| b == usual.bindings).then(|| made(host.dxil));
+        }
+        // (Bound as the usual form is, whichever way that was: see `chosen`.)
+        [false, true].into_iter().find_map(|heap| {
+            let host = guarded(|| emit::translate_packed(container, stage == Stage::Quad, heap).map_err(|e| e.to_string())).ok()??;
+            bindings::written(&host, native).is_ok_and(|b| b == usual.bindings).then_some(host)
+        })
+        .map(|host| made(host.dxil))
+    };
+    // (A pixel program needs both of its forms so, or a pair would change with the mask.)
+    let made: Vec<Made> = stages.iter().filter_map(|&stage| of(stage)).collect();
+    if made.len() == stages.len() { made.into_iter().map(Ok).collect() } else { Vec::new() }
 }
 
 /// Program `hash` as Max Ray Tracing wants it, if it is one of the five that differ, looking its views up as the usual translation does. An error
@@ -620,6 +682,7 @@ impl State<'_> {
         }
         self.went.made[m.stage as usize] += usize::from(m.form == USUAL);
         self.went.joined += usize::from(m.form == JOINED);
+        self.went.packed += usize::from(m.form == PACKED);
         self.went.reflections += usize::from(m.form == REFLECTIONS);
         self.went.raw += usize::from(m.form == RAW);
         self.went.titles += usize::from(m.form == TITLES);
@@ -694,6 +757,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             _ => {}
         }
     }
+    let tight = Tight::of(containers.iter().map(|c| c.1), card);
     let state = Mutex::new(State { pack, went: Went::default(), failed: None, forms: HashMap::new(), pixels: HashMap::new(), large: BTreeMap::new() });
     let hold = || state.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -710,7 +774,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             })
         };
         let is_kept = kept.is_some();
-        let made = kept.map_or_else(|| program(hash, container).into_iter().map(|m| checked(m, check)).collect(), |kept| kept.into_iter().map(Ok).collect::<Vec<_>>());
+        let made = kept.map_or_else(|| program(hash, container, &tight).into_iter().map(|m| checked(m, check)).collect(), |kept| kept.into_iter().map(Ok).collect::<Vec<_>>());
         // (Ours are the whole program and stand in no pair that needs this.)
         let good = || made.iter().filter_map(|m| m.as_ref().ok()).filter(|m| m.form == USUAL);
         let first = good().next().filter(|m| !m.ours);
@@ -770,6 +834,33 @@ mod tests {
         assert_eq!("matrox-32".parse::<Card>(), Err(()));
         assert_eq!((CARD.to_string().as_str(), "amd-64+rdna2+wine".parse()), ("nvidia-32+half", Ok(Card { amd: true, lanes: 64, rdna2: true, wine: true, ..Card::default() })));
         assert_eq!(["nvidia-32+", "nvidia-32+quarter"].map(str::parse::<Card>), [Err(()); 2]);
+    }
+
+    /// A mesh program and a pixel program with the same nine components between them. `half`: whether four of them have 16 bits.
+    fn pair(half: bool, names: [&str; 2]) -> [Vec<u8>; 2] {
+        use super::handed::tests::{part, parts};
+        [(b"OSG1", 13u32), (b"ISG1", 0)].map(|(which, kind)| {
+            let mut p = part(&[("SV_Position", 0, 1, 0, 15, 0), (names[0], 0, 0, 1, 15, 0), (names[1], 0, 0, 2, 15, 0), (names[1], 1, 0, 3, 1, 0)]);
+            if half {
+                p[8 + 32 + 16] = 6;
+            }
+            parts(&[(which, &p), (b"DXIL", &(kind << 16 | 0x66).to_le_bytes())])
+        })
+    }
+
+    #[test]
+    fn both_programs_of_a_pair_with_halves_are_packed_or_none() {
+        let [mesh, pixel] = pair(true, ["COLOR", "TEXCOORD"]);
+        let [other, _] = pair(true, ["COLOR", "NORMAL"]);
+        let [whole, whole_pixel] = pair(false, ["BLENDWEIGHT", "TEXCOORD"]);
+        let all = [&mesh, &pixel, &other, &whole, &whole_pixel];
+        let tight = Tight::of(all.iter().map(|c| &c[..]), CARD);
+        assert!(tight.has(&mesh, Stage::Mesh) && tight.has(&pixel, Stage::Pixel));
+        // Nobody takes what the third hands on, and the last two have no halves.
+        assert!(!tight.has(&other, Stage::Mesh) && !tight.has(&whole, Stage::Mesh) && !tight.has(&whole_pixel, Stage::Pixel));
+        // (Another make of card holds them elsewhere.)
+        let amd = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
+        assert!(!Tight::of(all.iter().map(|c| &c[..]), amd).has(&mesh, Stage::Mesh));
     }
 
     struct Folder(PathBuf);
