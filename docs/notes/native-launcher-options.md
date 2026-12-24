@@ -51,9 +51,9 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Variable | Native | Who / note |
 | --- | --- | --- |
 | `LARP_GAME_DIR`, `LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_LOG`, `LARP_MNK_BINDINGS` | yes | |
-| `LARP_LOG_FILE` | yes | set for Native only, to `logs\tequila.log`. start: the native log goes beside it as `tequila-native.log`, that of the pipelines as `tequila-native-pipelines.log` |
+| `LARP_LOG_FILE` | yes | set for Native only, to `logs\tequila.log`. The native log goes beside it as `tequila-native.log`, that of the pipelines as `tequila-native-pipelines.log` |
 | `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_XESS_PATH` | yes | the launcher always names the folders beside `tequila.exe`, or those in the game's `bin` folder. A start without the launcher gets them from `apps/larp/src/native.rs` |
-| `LARP_STREAMLINE_DIR` | yes, for `nvngx_dlssg.dll` | set by the launcher where Streamline is installed. start: name `streamline` beside `tequila.exe` for a start without the launcher; native itself looks only in `native\streamline` |
+| `LARP_STREAMLINE_DIR` | yes, for `nvngx_dlssg.dll` | set by the launcher where Streamline is installed, and by `tequila.exe` for a start without the launcher (`streamline` beside it) |
 | neural rendering's library, `dlss-nr-compat` beside `tequila.exe` | yes | no variable: both look there |
 | `LARP_XESS_FG` | no | not needed: it hands the choice made in `settings.ini` to the classic engine; Native reads `frame_generator` itself |
 | `LARP_RT` | no | not needed: native always uses the card's ray tracing |
@@ -74,7 +74,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 
 The launcher always sets `LARP_MNK_BINDINGS` for Play, so both engines read the same file. `Walk`,
 `WalkScale` and the other lines only the games' own menus write are kept when the launcher saves.
-A native start without the launcher looks in `native\` first. start: name the classic one's file.
+For a start without the launcher `tequila.exe` names `bindings.ini` beside it, if there is one.
 
 ## Presets
 
