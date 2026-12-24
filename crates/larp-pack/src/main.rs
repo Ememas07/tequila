@@ -1,4 +1,4 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --other]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--card <kind> | --amd | --other]`: makes the pack from
 //! the game's files or collected containers. `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,19 +45,20 @@ fn validator() -> Option<PathBuf> {
 
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let mut card = Card { nvidia: true, amd: false, lanes: 32 };
+    let mut card = Card { nvidia: true, lanes: 32, half: true, ..Card::default() };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
             "--check" => check = true,
             "--against" => against = arguments.next(),
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
-            "--amd" => card = Card { nvidia: false, amd: true, lanes: 64 },
-            "--other" => card = Card { nvidia: false, amd: false, lanes: 32 },
+            "--card" => card = arguments.next().and_then(|n| n.parse().ok()).ok_or("--card wants a word like nvidia-32+half (tequila native-card says this PC's)")?,
+            "--amd" => card = Card { amd: true, lanes: 64, half: true, ..Card::default() },
+            "--other" => card = Card { lanes: 32, half: true, ..Card::default() },
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --other]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --other]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         of_game(from.as_ref(), threads).map_err(of)?

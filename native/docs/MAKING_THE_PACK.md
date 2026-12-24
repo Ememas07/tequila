@@ -200,7 +200,7 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
-(`nvidia-32`), and is made again when another is put in.
+(`nvidia-32+half`: its maker, the lanes, and what else the translator asks of a card), and is made again when another is put in.
 
 ## What was measured (2026-12-23, for `nvidia-32`)
 

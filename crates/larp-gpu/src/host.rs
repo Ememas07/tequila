@@ -3172,7 +3172,7 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
 
 /// Whether the selected adapter is an NVIDIA Blackwell GPU (RTX 50-series or
 /// Blackwell Pro/Workstation, excluding Ada/Quadro RTX 5000).
-fn is_blackwell_adapter(nvidia: bool, name: &str) -> bool {
+pub fn is_blackwell_adapter(nvidia: bool, name: &str) -> bool {
     if !nvidia {
         return false;
     }
@@ -20580,7 +20580,7 @@ pub(crate) fn cached_wine() -> Option<bool> {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         // SAFETY: plain lookups in ntdll, always loaded.

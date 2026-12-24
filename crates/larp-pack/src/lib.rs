@@ -32,19 +32,36 @@ const STACK: usize = 64 << 20;
 const ROOM: u64 = 1 << 16;
 
 /// The kind of card the programs are for: a pack for one kind is not right for another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Card {
     pub nvidia: bool,
     pub amd: bool,
     /// The most lanes of a wave.
     pub lanes: u32,
+    /// It works with 16-bit floats by itself (`Native16BitShaderOpsSupported`): Tequila's measured tuning of single programs wants that.
+    pub half: bool,
+    pub blackwell: bool,
+    pub rdna2: bool,
+    pub rx_9000: bool,
+    /// The game runs under Wine or Proton.
+    pub wine: bool,
+}
+
+impl Card {
+    /// What else it is, by the words [`Card`]'s own word has for it.
+    fn also(&mut self) -> [(&'static str, &mut bool); 5] {
+        let Self { half, blackwell, rdna2, rx_9000, wine, .. } = self;
+        [("half", half), ("blackwell", blackwell), ("rdna2", rdna2), ("rx9000", rx_9000), ("wine", wine)]
+    }
 }
 
 impl std::fmt::Display for Card {
-    /// One word, for the name of a file: `nvidia-32`.
+    /// One word, for the name of a file: `nvidia-32+half`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let maker = if self.nvidia { "nvidia" } else if self.amd { "amd" } else { "other" };
-        write!(f, "{maker}-{}", self.lanes)
+        write!(f, "{maker}-{}", self.lanes)?;
+        let mut all = *self;
+        all.also().iter().filter(|(_, is)| **is).try_for_each(|(word, _)| write!(f, "+{word}"))
     }
 }
 
@@ -52,9 +69,14 @@ impl std::str::FromStr for Card {
     type Err = ();
 
     fn from_str(word: &str) -> Result<Self, ()> {
-        let (maker, lanes) = word.split_once('-').ok_or(())?;
+        let mut words = word.split('+');
+        let (maker, lanes) = words.next().and_then(|w| w.split_once('-')).ok_or(())?;
         let lanes = lanes.parse().map_err(|_| ())?;
-        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", lanes }).ok_or(())
+        let mut card = matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", lanes, ..Self::default() }).ok_or(())?;
+        for word in words {
+            *card.also().into_iter().find(|(known, _)| *known == word).ok_or(())?.1 = true;
+        }
+        Ok(card)
     }
 }
 
@@ -163,6 +185,13 @@ pub fn set_card(card: Card) {
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
     emit::set_host_max_wave(card.lanes);
+    // (The rest of what Tequila's classic renderer tells the translator of a card, `larp-gpu`'s `host.rs`.)
+    emit::set_host_native_16bit(card.half);
+    emit::set_host_blackwell(card.blackwell);
+    emit::set_host_rdna2(card.rdna2);
+    emit::set_host_wine(card.wine);
+    // (By the numbers of one of them.)
+    emit::set_host_rx_9000(if card.rx_9000 { 0x1002 } else { 0 }, if card.rx_9000 { 0x7550 } else { 0 });
 }
 
 fn native(container: &[u8]) -> Result<NativeProgram, String> {
@@ -653,15 +682,17 @@ pub fn make<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32 };
+    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false };
 
     #[test]
     fn a_kind_of_card_is_one_word() {
-        for card in [CARD, Card { nvidia: false, amd: true, lanes: 64 }, Card { nvidia: false, amd: false, lanes: 16 }] {
+        for card in [CARD, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }, Card { nvidia: false, amd: false, lanes: 16, ..Card::default() }] {
             assert_eq!(card.to_string().parse(), Ok(card));
         }
         assert_eq!("".parse::<Card>(), Err(()));
         assert_eq!("matrox-32".parse::<Card>(), Err(()));
+        assert_eq!((CARD.to_string().as_str(), "amd-64+rdna2+wine".parse()), ("nvidia-32+half", Ok(Card { amd: true, lanes: 64, rdna2: true, wine: true, ..Card::default() })));
+        assert_eq!(["nvidia-32+", "nvidia-32+quarter"].map(str::parse::<Card>), [Err(()); 2]);
     }
 
     struct Folder(PathBuf);
@@ -726,7 +757,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(Pack::open(&at.0, CARD).unwrap().list.len(), 1);
         // Another kind of card begins anew.
-        assert!(Pack::open(&at.0, Card { nvidia: false, amd: true, lanes: 64 }).unwrap().list.is_empty());
+        assert!(Pack::open(&at.0, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }).unwrap().list.is_empty());
     }
 
     #[test]

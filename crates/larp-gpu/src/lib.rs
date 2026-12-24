@@ -221,7 +221,7 @@ mod writers;
 pub use draw::world_drawn_for;
 pub use host::{
     DeviceAhead, alt_enter, ask_display_mode, closes_game_window, display_mode_status, make_device_ahead,
-    mesh_shader_support, on_background_thread,
+    is_blackwell_adapter, mesh_shader_support, on_background_thread, on_wine,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };

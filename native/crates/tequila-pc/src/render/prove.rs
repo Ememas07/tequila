@@ -486,16 +486,20 @@ impl Recorder {
             match call {
                 Call::Groups(groups, indirect) => {
                     let mut parts = parts::of(&made.plan, self.hashes()[0], indirect.is_none().then_some(groups[0]));
-                    let mut cut = None;
-                    if parts > 1
+                    let (mut cut, mut pairs) = (None, 0);
+                    if (parts > 1 || made.paired)
                         && let Some(address) = indirect
                     {
                         self.tracker.emit(list);
-                        cut = self.cut(list, address);
-                        parts = if cut.is_some() { parts } else { 1 };
+                        cut = self.cut(list, address, made.paired);
+                        (parts, pairs) = match cut {
+                            None => (1, 0),
+                            Some(_) if made.paired => (parts.div_ceil(2), parts::PAIRED),
+                            Some(_) => (parts, 0),
+                        };
                     }
                     for part in 0..parts {
-                        self.first_group = part * PART;
+                        self.first_group = part * PART | pairs;
                         if !self.arguments(list, pipe, made, 0) {
                             self.first_group = 0;
                             return false;
@@ -503,7 +507,7 @@ impl Recorder {
                         self.tracker.emit(list);
                         match (indirect, cut) {
                             (_, Some(at)) => list.ExecuteIndirect(&r.signatures[2], 1, &r.parts.numbers, Parts::place(at, part), None, 0),
-                            (None, _) => list.Dispatch((groups[0] - self.first_group).min(PART), groups[1], groups[2]),
+                            (None, _) => list.Dispatch((groups[0] - part * PART).min(PART), groups[1], groups[2]),
                             (Some(address), _) => _ = self.indirect(list, 2, address),
                         }
                     }
