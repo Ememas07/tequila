@@ -62,6 +62,17 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "RightStickMouse",
 ];
 
+/// Lines only the game's own menus write; the launcher has no control for them.
+const GAMES_OWN: &[&str] = &[
+    "Walk",
+    "WalkScale",
+    "Horn",
+    "AutoPadLayout",
+    "AircraftPitchForward",
+    "AircraftPitchBack",
+    "AircraftGear",
+];
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BindingsPayload {
@@ -85,6 +96,8 @@ pub struct Bindings {
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
     pub keys: BTreeMap<String, Vec<String>>,
+    /// The lines of [`GAMES_OWN`], kept as they are.
+    pub others: Vec<(String, String)>,
 }
 
 impl Default for Bindings {
@@ -147,6 +160,7 @@ impl Default for Bindings {
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
             keys,
+            others: Vec::new(),
         }
     }
 }
@@ -296,6 +310,7 @@ pub fn parse(text: &str) -> Result<Bindings> {
             .iter()
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
+        others: Vec::new(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
     for (idx, raw_line) in text.lines().enumerate() {
@@ -379,6 +394,10 @@ pub fn parse(text: &str) -> Result<Bindings> {
                 .to_owned();
             continue;
         }
+        if let Some(name) = GAMES_OWN.iter().find(|name| name.eq_ignore_ascii_case(key)) {
+            b.others.push(((*name).to_owned(), val.trim().to_owned()));
+            continue;
+        }
         let Some(action) = canonical_action(key) else {
             bail!("bindings.ini line {line_no}: unknown binding '{key}'");
         };
@@ -454,6 +473,9 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
         normalized_keys.insert(canon.to_owned(), out);
     }
     b.keys = normalized_keys;
+    b.others.retain(|(name, value)| {
+        GAMES_OWN.contains(&name.as_str()) && !value.contains(['\n', '\r', '#'])
+    });
     Ok(b)
 }
 
@@ -474,6 +496,10 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
+
+    for (name, value) in &b.others {
+        out.push_str(&format!("{name} = {value}\n"));
+    }
 
     let write_action = |out: &mut String, action: &str, write_none: bool| {
         if let Some(list) = b.keys.get(action)
@@ -576,6 +602,23 @@ mod tests {
         assert!(text.contains("A = Shift, Enter"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
+    }
+
+    #[test]
+    fn lines_of_the_games_own_menus_are_kept() {
+        let text = "MoveUp = W\nwalk = LAlt, G\nWalkScale = 0.3\nHorn = N\nAutoPadLayout = 0\n";
+        let parsed = parse(text).unwrap();
+        let saved = format_ini(&validate_and_normalize(parsed.clone()).unwrap());
+        for line in ["Walk = LAlt, G\n", "WalkScale = 0.3\n", "Horn = N\n", "AutoPadLayout = 0\n"] {
+            assert!(saved.contains(line), "{line}");
+        }
+        assert_eq!(parse(&saved).unwrap().others, parsed.others);
+        assert!(!parsed.keys.contains_key("Walk"));
+        assert!(parse("Wlak = G\n").is_err());
+        // Nothing but such lines comes in from the page.
+        let mut odd = parsed;
+        odd.others = vec![("Walk".into(), "G\nA = F1".into()), ("Nonsense".into(), "1".into())];
+        assert!(validate_and_normalize(odd).unwrap().others.is_empty());
     }
 
     #[test]

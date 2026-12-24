@@ -250,7 +250,6 @@ export default {
   "No effect with the native engine.": "对原生引擎无效。",
   "With the native engine only the worker count applies.": "使用原生引擎时仅工作线程数生效。",
   "For the classic engine. The native one prepares itself before play.": "用于经典引擎。原生引擎会在游戏前自行准备。",
-  "The native engine does not know Stable and uses the value of its own menu.": "原生引擎不支持 Stable，会使用其自身菜单中的值。",
   "Native version": "原生版",
   "Files missing": "缺少文件",
   "Not made yet": "尚未生成",
@@ -270,7 +269,6 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "原生版运行时显卡停止响应。请通过“控制台 → 打开日志文件夹”保留最新日志，并在报告中注明显卡、驱动版本、帧生成设置和场景。请删去个人路径。",
   "The native version cannot start: {0}": "原生版无法启动：{0}",
   "Stop TEQUILA before deleting its files": "删除文件前请先停止 TEQUILA",
-  "The native engine has no XeSS and uses the game's own upscaler.": "原生引擎不支持 XeSS，会使用游戏自带的超分辨率。",
   "The native engine generates frames with DLSS only.": "原生引擎仅支持用 DLSS 生成帧。",
   "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "原生引擎在此仅接受 4096、6144、8192、10240 或 12288 MB。",
 } satisfies Record<string, string>

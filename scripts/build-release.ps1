@@ -258,20 +258,24 @@ if ($SkipBuild) {
 
     # The native version first: tequila.exe carries its two files too (apps/larp/build.rs), for
     # players who get tequila.exe alone and for launchers whose updater does not know native\ yet.
-    Invoke-Build (Join-Path $repo 'native') @{
+    # Library and tool one after the other: at once they write over each other's files.
+    $nativeEnv = @{
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $nativeTargetDir
         TEQUILA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p tequila-game --target $targetTriple }
+    }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
+    Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
     foreach ($name in $nativeBuilt) {
         if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
             throw "The native build made no $name in '$nativeOutput'."
         }
     }
 
-    # tequila.exe: fat LTO and one codegen unit, as the published builds are.
+    # tequila.exe: fat LTO and one codegen unit, as the published builds are. native-pack: it can make
+    # the native version's render.pack from the player's game.
     Invoke-Build $repo @{
         TEQUILA_NATIVE_DIR = $nativeOutput
         DXC = $dxc
@@ -281,7 +285,7 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         TEQUILA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    } { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
 
     # Embed the web UI built above.
     $launcherEnv = @{
