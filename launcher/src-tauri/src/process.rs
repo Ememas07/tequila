@@ -1526,6 +1526,51 @@ mod tests {
         assert_eq!(follow.tail.first, root.join("tequila-native.log"));
     }
 
+    /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When
+    /// this fails, the native version has learned one: its row there has to go, and the table in
+    /// docs/notes/native-launcher-options.md to change.
+    #[test]
+    fn options_noted_as_classic_only_are_not_read_by_native() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
+        let crates = repo.join("native/crates");
+        if !crates.is_dir() {
+            return;
+        }
+        let mut sources = String::new();
+        let mut folders = vec![crates];
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    sources.push_str(&fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        for (option, variable) in [
+            ("asyncCompute", "LARP_ASYNC_COMPUTE"),
+            ("lazyPipelines", "LARP_LAZY_PIPELINES"),
+            ("keptMipsMb", "LARP_KEPT_MIPS_MB"),
+            ("texturePolicy", "LARP_TEXTURE_POLICY"),
+            ("quadPrewarm", "LARP_QUAD_PREWARM"),
+            ("rainBarriers", "LARP_RAIN_BARRIERS"),
+            ("dlssInt8", "LARP_DLSS_INT8"),
+            ("ultrawide", "LARP_ULTRAWIDE"),
+            ("xboxLed", "LARP_XBOX_LED"),
+            ("dsSpeaker", "LARP_DS_SPEAKER"),
+            ("dsSpeakerGainDb", "LARP_DS_SPEAKER_GAIN_DB"),
+            ("dsPoliceRadio", "LARP_DS_POLICE_RADIO"),
+            ("dsPs5Feel", "LARP_DS_PS5_FEEL"),
+            ("dsHapticsLog", "LARP_HAPTICS_LOG"),
+            ("shaderReplace", "LARP_SHADER_REPLACE"),
+        ] {
+            let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
+            let read = sources.contains(&format!("\"{variable}\""));
+            assert_eq!(noted, !read, "{option} ({variable}): noted in controls.ts {noted}, read by native {read}");
+        }
+    }
+
     #[test]
     fn the_native_log_is_read_as_it_grows_and_over_a_restart() {
         let temp = tempfile::tempdir().unwrap();

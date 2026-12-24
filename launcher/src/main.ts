@@ -23,6 +23,7 @@ import {
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
+  nativeNotes,
   pathFields,
   postfxFields,
   worldFields,
@@ -66,6 +67,7 @@ import type {
   LogLine,
   ModList,
   ModRow,
+  NativeState,
   Package,
   PathCheckState,
   Paths,
@@ -733,6 +735,10 @@ function ingestLogMetrics(line: LogLine): void {
  * Chrome, Navigation & Live Indicator Updates
  * ============================================================================ */
 
+/** What the runner says of a native Play (src-tauri/src/process.rs). */
+const NATIVE_STARTING = 'Starting the native version'
+const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
+
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC <b>Setup</b>'
   if (tab !== 'Play') return esc(tab)
@@ -775,7 +781,8 @@ function updateTopbarLiveChip(): void {
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        label.textContent = `Running ${elapsed}${fpsPart}`
+        // (The first native start makes its files for several minutes before there is a game.)
+        label.textContent = process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -1278,6 +1285,14 @@ function renderQuickGraphicsInner(): string {
   return `
     <div class="quick-grid">
       ${row(
+        'Game engine',
+        'Native: a Windows program made from your own copy of the game. Classic: the console version.',
+        renderSegmentedHtml('option', 'engine', config.launch.engine, [
+          { value: 'native', label: 'Native' },
+          { value: 'classic', label: 'Classic' },
+        ]),
+      )}
+      ${row(
         'Console profile',
         'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. With 12 GB of VRAM or more it turns on Max Ray Tracing.',
         renderSegmentedHtml('option', 'console', config.launch.console, [
@@ -1493,6 +1508,7 @@ function renderTitleSettingRow(def: Definition): string {
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
+        ${nativeNote(def.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1506,6 +1522,15 @@ function renderTitleSettingRow(def: Definition): string {
 function describeCpuValues(workers: number, asyncCompute: boolean): string {
   const w = workers === 0 ? 'engine Auto workers' : `${workers} workers`
   return `${w}, async compute ${asyncCompute ? 'on' : 'off'}`
+}
+
+/** Says so where a row does nothing, or less, with the native version of the game chosen. */
+function nativeNote(key: string): string {
+  let note = config.launch.engine === 'native' ? nativeNotes[key] : undefined
+  if (!note && key === 'mipBias' && config.launch.engine === 'native' && config.launch.mipBias === 'stable') {
+    note = 'The native engine does not know Stable and uses the value of its own menu.'
+  }
+  return note ? `<p class="setting-desc exp-note">${esc(note)}</p>` : ''
 }
 
 /** Warning line + plain-English summary of what the CPU Profile will apply. */
@@ -1562,6 +1587,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
               <span class="mod-dot" title="Modified from default"></span>
             </div>
             <p class="setting-desc">${esc(desc)}</p>
+            ${nativeNote(field.key)}
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
@@ -1633,6 +1659,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         </div>
         <p class="setting-desc">${esc(desc)}</p>
         ${field.key === 'cpuProfile' ? cpuProfileNotes() : ''}
+        ${nativeNote(field.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1664,6 +1691,7 @@ function renderPathSettingRow(key: keyof Paths): string {
             <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(st.detail)}</span>
           </div>
           <p class="setting-desc">${esc(field.help)}</p>
+          ${nativeNote(field.key)}
         </div>
       </div>
       <div class="path-input-group">
@@ -3648,7 +3676,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key === 'engine') && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3879,6 +3907,9 @@ let setupLoading = false
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
+let nativeState: NativeState | undefined
+let nativeResult = ''
+let nativeAsked = false
 let savesExtra: string | null = null
 let vodkaPreview: VodkaProfilePreview | null = null
 let vodkaCustomDir: string | null = null
@@ -3928,7 +3959,7 @@ async function refreshSetup(): Promise<void> {
   setupLoading = true
   if (tab === 'Setup') renderPane()
   try {
-    const [checks, saves] = await Promise.all([
+    const [checks, saves, native] = await Promise.all([
       invoke<SetupCheck[]>('pc_checks', {
         config,
         console: config.launch.console,
@@ -3937,10 +3968,12 @@ async function refreshSetup(): Promise<void> {
       config.paths.dataDir
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
         : Promise.resolve([] as SaveSource[]),
+      invoke<NativeState>('native_state', { config }).catch(() => undefined),
       refreshVodkaPreview(),
     ])
     setupChecks = checks
     saveSources = saves
+    nativeState = native
   } catch (error) {
     setNotice(error, true)
   } finally {
@@ -4029,6 +4062,40 @@ function renderSetupRow(check: SetupCheck): string {
         ${flags && check.fix ? `<span class="setup-flags">${esc(flags)}</span>` : ''}
       </div>
     </article>`
+}
+
+/** What the native version made from the game's files, how large it is, and a way to delete it. */
+function renderNative(): string {
+  const n = nativeState
+  if (!n || (config.launch.engine !== 'native' && n.missing.length && !n.madeBytes && !n.pipelineBytes)) return ''
+  const status = n.running ? 'Game running' : n.missing.length ? 'Files missing' : n.made ? 'Ready' : 'Not made yet'
+  const dot = n.running || (n.made && !n.missing.length) ? 'ok' : n.missing.length ? 'warn' : 'hollow'
+  const nothing = !n.madeBytes && !n.pipelineBytes
+  const busy = setupBusy !== null || n.running || !!process?.active
+  const actions = nativeAsked
+    ? `<button type="button" class="btn sm" data-action="native-keep">Cancel</button>
+       <button type="button" class="btn sm primary" data-action="native-clean"${busy ? ' disabled' : ''}><span>Delete</span></button>`
+    : `<button type="button" class="btn sm" data-action="native-ask"${busy || nothing ? ' disabled' : ''}><span>Delete made files</span></button>`
+  return `
+    <section class="runtimes-header-bar">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">Native version</span>
+          <span class="readiness-pill"><span class="dot ${dot}"></span><span>${status}</span></span>
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${esc(n.folder)}</span></div>
+      </div>
+      <div class="runtimes-top-actions">${actions}</div>
+    </section>
+    <section class="card" aria-label="Native version">
+      <article class="runtime-row">
+        <div class="runtime-info">
+          <p class="runtime-detail">Made from your game: ${formatBytes(n.madeBytes)} · Pipelines: ${formatBytes(n.pipelineBytes)}${n.freeBytes == null ? '' : ` · Free: ${formatBytes(n.freeBytes)}`}</p>
+          <p class="runtime-detail">${nativeAsked ? 'The next native start makes them again. That takes several minutes.' : 'Every native start uses these files. Saves and settings are not among them.'}</p>
+          ${nativeResult ? `<p class="runtime-files-note">${esc(nativeResult)}</p>` : ''}
+        </div>
+      </article>
+    </section>`
 }
 
 function renderSaves(): string {
@@ -4229,6 +4296,7 @@ function renderSetup(): string {
         </div>
       </section>
       <section class="card" aria-label="PC checks">${list}</section>
+      ${renderNative()}
       ${renderVodkaMigration()}
       ${renderSaves()}
     </div>`
@@ -4466,7 +4534,29 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
+    case 'native-ask':
+    case 'native-keep':
+      nativeAsked = name === 'native-ask'
+      renderPane()
+      break
+    case 'native-clean': {
+      nativeAsked = false
+      setupBusy = 'native-files'
+      renderPane()
+      try {
+        const freed = await invoke<number>('clean_native', { config })
+        nativeResult = `Freed ${formatBytes(freed)}.`
+      } catch (error) {
+        nativeResult = String(error)
+      } finally {
+        setupBusy = null
+      }
+      await refreshSetup()
+      break
+    }
     case 'setup-recheck':
+      nativeAsked = false
+      nativeResult = ''
       setupResults = {}
       await refreshSetup()
       break
@@ -5342,6 +5432,9 @@ async function main(): Promise<void> {
       const wasActive = !!process?.active
       process = payload
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      if (process.active && process.message === NATIVE_FELL_BACK) {
+        setNotice(NATIVE_FELL_BACK, true, [{ label: 'Open Logs Folder', action: 'open-logs' }])
+      }
       if (!process.active) {
         stopping = false
         telemetry.startedAt = null

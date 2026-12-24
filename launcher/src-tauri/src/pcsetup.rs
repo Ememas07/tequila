@@ -469,7 +469,7 @@ fn check_native(config: &Config) -> Option<Check> {
     } else if state.made {
         Check::new("native", title, Status::Ok, "Ready.")
     } else {
-        Check::new("native", title, Status::Info, "The first start makes its files from your game. That takes a few minutes, once.")
+        Check::new("native", title, Status::Info, "The first start makes its files from your game. That takes several minutes, once.")
     })
 }
 
