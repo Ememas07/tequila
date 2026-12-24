@@ -431,8 +431,10 @@ fn a_long_dispatch_runs_in_parts() {
         }";
     let Some(code) = compiled("cs_6_6", COUNTS) else { return };
     let data = Data { stage: COMPUTE, words: vec![[0, 0, 6 + 0x104, 0]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
-    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
-    let Some(mut d) = Desk::new("parts", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    // Give the test program the hash of a list whose length goes by its contents (parts::BY_CONTENT).
+    let hash = 0x559d_9f01_84e1_5fe3;
+    let object = Object { programs: vec![(5, hash)], parts: vec![] };
+    let Some(mut d) = Desk::new("parts", &[(hash, 3, 0, data.written(), code)], &[object]) else { return };
     let program = d.m.take(0x130);
     put(program + 0x108, [0xffu8; 4]);
     put(program + 0x112, [ROOT_UAV, 1]);
