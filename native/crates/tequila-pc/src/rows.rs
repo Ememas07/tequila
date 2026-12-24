@@ -1,4 +1,4 @@
-//! The rows "Memory" and "Advanced" of Darner's menu, by their keys there: what the native program does with each (`docs/F1_MENU.md`).
+//! The rows "Memory" and "Advanced" of the imported menu, by their keys there: what the native program does with each (`docs/F1_MENU.md`).
 //!
 //! The menu asks [`about`] whether a row can be changed, and calls [`set`] with Darner's key and value. Only rows that change something here take one: the
 //! others say why not, so that none pretends to work. At the start the same come from the environment ([`begins`]), under the names in [`ROWS`].
@@ -46,7 +46,7 @@ pub static ROWS: &[Row] = &[
     now("skip_title_asserts", "LARP_SKIP_TITLE_ASSERTS", &["0", "1"]),
     now("what_limits_fps", "LARP_WHAT_LIMITS_FPS", &["0", "1"]),
     now("advisor", "LARP_ADVISOR", &["1", "0"]),
-    now("fps_line", "LARP_FPS_LINE", &["1", "0"]),
+    now("fps_line", "LARP_FPS_LINE", &["0", "1"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -74,7 +74,7 @@ const _: () = assert!(ROWS.len() <= AT.len());
 static ADVICE: AtomicBool = AtomicBool::new(true);
 static LIMITS: AtomicBool = AtomicBool::new(false);
 /// Whether the frame rate is there while no panel says it.
-static FPS_LINE: AtomicBool = AtomicBool::new(true);
+static FPS_LINE: AtomicBool = AtomicBool::new(false);
 
 /// What the driver's profile had for the game's programs at this start, in MiB; nought: no answer.
 pub(crate) static SHADER_HEAP: AtomicU32 = AtomicU32::new(0);
@@ -107,6 +107,15 @@ pub fn is(key: &str) -> Option<&'static str> {
 pub fn set(key: &str, value: &str) -> bool {
     let Some(i) = find(key) else { return false };
     let Does::Now(values) = ROWS[i].does else { return false };
+    // (The launcher has other sizes than the menu, and a player may name any.)
+    if key == "card_budget"
+        && !values.contains(&value.trim())
+        && let Ok(mib) = value.trim().parse::<u32>()
+    {
+        AT[i].store(0, Relaxed);
+        limit::set_most(Some(u64::from(mib)).filter(|&mib| mib > 0));
+        return true;
+    }
     let Some(at) = values.iter().position(|v| *v == value.trim()) else { return false };
     AT[i].store(at, Relaxed);
     let (value, on) = (values[at], values[at] == "1");
@@ -186,6 +195,7 @@ mod tests {
         assert!(!set("what_limits_fps", "2") && limits());
         turn_limits();
         assert!(!limits() && is("what_limits_fps") == Some("0"));
+        assert!(set("card_budget", " 7168 ") && set("card_budget", "0") && !set("card_budget", "much") && set("card_budget", ""));
         assert!(!set("relay", "2") && is("relay").is_none() && !set("what", "1"));
     }
 

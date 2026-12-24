@@ -1,6 +1,9 @@
 //! Panels of ours over the picture (`docs/PC_RENDER.md`, "Panels"): how the game runs (F3, F9: [`overlay`]) and the player's settings (F1, or F10).
 //!
-//! A thread of its own has them. The settings are Darner's menu ([`f1`]). The thread hears the keys from the window, reads the pads, does what the
+//! Tequila's own are in [`tequila`]: F9, F10, F11. The others here come with the imported menu ([`f1`]), and only if that is asked for, but for notices
+//! and the achievements' page.
+//!
+//! A thread of its own has them. The thread hears the keys from the window, reads the pads, does what the
 //! player wants, and paints a panel anew when something on it has changed. The renderer asks with every picture what lies over it: a look at one number as long as nothing does.
 pub(crate) mod awards;
 mod awards_glyphs;
@@ -14,6 +17,7 @@ mod notice;
 mod overlay;
 mod page;
 mod paint;
+pub(crate) mod tequila;
 pub(crate) mod waiting;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -25,7 +29,7 @@ use tequila_input::{Asked, mnk, pad};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::{render, rows, screenshot, settings};
@@ -68,6 +72,8 @@ enum Event {
     Away,
     /// The achievements' page is to be looked at again.
     Page,
+    /// A mouse button went down while Tequila's menu is open.
+    Click(tequila::Click),
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -99,7 +105,11 @@ pub fn install() {
         _ => 2,
     };
     FIGURES.store(figures, Relaxed);
-    if figures > 0 || rows::limits() || rows::fps_line() {
+    // (Tequila's figures read the variable themselves.)
+    if !tequila::others() {
+        FIGURES.store(0, Relaxed);
+    }
+    if tequila::others() && (figures > 0 || rows::limits() || rows::fps_line()) {
         tell(Event::Changed);
     }
 }
@@ -141,6 +151,9 @@ pub(crate) fn page_changed() {
 }
 
 fn more_figures() {
+    if !tequila::others() {
+        return tequila::more_figures();
+    }
     FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
     tell(Event::Changed);
 }
@@ -181,8 +194,10 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F2: usize = 0x71;
     const F3: usize = 0x72;
     const F4: usize = 0x73;
+    const F7: usize = 0x76;
     const F9: usize = 0x78;
     const F10: usize = 0x79;
+    const F11: usize = 0x7A;
     const STILL_DOWN: isize = 1 << 30;
     if THREAD.get().is_none() {
         return false;
@@ -191,15 +206,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    // (F1 to F4 are only the imported menu's.)
+    let theirs = ours && tequila::others();
     match message {
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if theirs && wparam == F2 => {
             if !again {
                 rows::turn_limits();
             }
             true
         }
         // (With Alt it closes the window, which is Windows' affair.)
-        WM_KEYDOWN if ours && wparam == F4 => {
+        WM_KEYDOWN if theirs && wparam == F4 => {
             if !again {
                 rows::turn_fps_line();
             }
@@ -211,7 +228,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F3 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if theirs && wparam == F3 => {
             if !again {
                 FIGURES.store(overlay::shown_or_not(FIGURES.load(Relaxed)), Relaxed);
                 tell(Event::Changed);
@@ -224,17 +241,26 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
+        // (With nothing to dismiss the key is the game's.)
+        WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
+        // (Also with the menu open.)
+        WM_KEYDOWN if ours && wparam == F7 && open() && !tequila::others() => {
+            if !again {
+                settings::change_first_person();
+            }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if open() || wparam == F10 || (wparam == F1 && tequila::others()) => {
             if !again {
                 key(true);
             }
             true
         }
-        WM_KEYUP if wparam == F4 => {
+        WM_KEYUP if wparam == F4 && tequila::others() => {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F1 | F2 | F3 | F9 | F10) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F9 | F10) || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
             key(false);
             true
         }
@@ -259,6 +285,15 @@ pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
         return;
     }
     use f1::base::mouse;
+    if !tequila::others() && !awards_page::is_open() {
+        if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
+            && !mnk::capturing_rebind()
+            && let Some(click) = tequila::click(window, lparam, matches!(message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK))
+        {
+            tell(Event::Click(click));
+        }
+        return;
+    }
     match message {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let at = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
@@ -374,8 +409,12 @@ struct Panels {
     limits: bool,
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
+    tequila: tequila::Tequila,
     /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
     painted: [Option<Arc<Pane>>; 6],
+    /// Tequila's, over them; and whether the renderer has not got them all yet.
+    ours: Vec<Arc<Pane>>,
+    stale: bool,
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -400,6 +439,11 @@ impl Panels {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             self.turn(event, Instant::now());
+            // (Of keys in quick succession each is done, and what comes of them painted once.)
+            while let Ok(event) = heard.try_recv() {
+                self.turn(Some(event), Instant::now());
+            }
+            self.lay();
         }
     }
 
@@ -424,8 +468,15 @@ impl Panels {
             Some(Event::Away) => self.keys.clear(),
             _ => {}
         }
-        let limits = rows::limits();
-        let rate = figures == 0 && rows::fps_line();
+        let others = tequila::others();
+        if !others {
+            if let Some(Event::Click(click)) = &event {
+                self.tequila.clicked(*click);
+            }
+            self.tequila.turn(picture, now);
+        }
+        let limits = others && rows::limits();
+        let rate = others && figures == 0 && rows::fps_line();
         let another_kind = figures != self.figures || limits != self.limits || rate != self.rate.is_some();
         let figures_due = (figures > 0 || limits || rate) && (another || another_kind || self.next.is_none_or(|next| now >= next));
         if awards_page::is_open() && !OPEN.load(Relaxed) {
@@ -437,8 +488,8 @@ impl Panels {
         let awards = awards_page::shown();
         let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
         self.awards = awards;
-        let menu = f1::overlay::changed();
-        let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || another && open();
+        let menu = if others { f1::overlay::changed() } else { 0 };
+        let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || others && another && open();
         // (Without a picture nobody would see it: it waits.)
         let notice_changed = picture[0] != 0 && (self.notices.turn(now) || another);
         if !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
@@ -494,7 +545,22 @@ impl Panels {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);
             }
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
+        self.stale = true;
+    }
+
+    /// The renderer gets what there is now, if it is anything else.
+    fn lay(&mut self) {
+        if !tequila::others()
+            && let Some(laid) = self.tequila.painted()
+        {
+            // (The pixels are the painter's; a pane has its own, for as long as the renderer may want them.)
+            self.ours = laid.iter().map(|l| Arc::new(Pane { at: l.at, size: l.image.size, texels: l.image.texels.clone() })).collect();
+            self.stale = true;
+        }
+        if !std::mem::take(&mut self.stale) {
+            return;
+        }
+        let panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);
@@ -507,6 +573,9 @@ impl Panels {
         let held = wanted(&self.keys) | wanted_of_pad(&pads) | if by_pad { f1::TOGGLE } else { 0 };
         let new = pads.buttons & !self.pad;
         self.pad = pads.buttons;
+        if !tequila::others() {
+            return OPEN.store(self.tequila.input(held, &self.keys), Relaxed);
+        }
         if !self.keys.is_empty() || new != 0 || by_pad {
             f1::from_pad(self.keys.is_empty());
         }

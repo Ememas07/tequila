@@ -18,7 +18,7 @@ const WAITS: Duration = Duration::from_secs(10);
 
 fn folder() -> Option<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = of("LARP_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("tequila")));
+    let home = crate::settings::home();
     let set = std::env::var("LARP_SCREENSHOT_DIR").ok().filter(|set| !set.trim().is_empty());
     folder_for(Some(set.as_deref().unwrap_or(crate::settings::screenshot_folder())), of("USERPROFILE"), home)
 }

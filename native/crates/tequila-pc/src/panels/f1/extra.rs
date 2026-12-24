@@ -301,7 +301,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_scale",
         store: Store::Menu,
-        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        values: &[("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%")],
         first: Some("LARP_PANEL_SCALE"),
     },
     Start {
@@ -318,7 +318,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("80", "80%"), ("30", "30%"), ("50", "50%"), ("65", "65%"), ("90", "90%"), ("100", "100%")],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
@@ -353,7 +353,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "hdr_paper_white",
         store: Store::Menu,
-        values: &[("150", "look.nits.150"), ("80", "look.nits.80"), ("100", "look.nits.100"), ("200", "look.nits.200"), ("250", "look.nits.250"), ("300", "look.nits.300"), ("400", "look.nits.400"), ("500", "look.nits.500")],
+        values: &[("150", "look.nits.150"), ("80", "look.nits.80"), ("100", "look.nits.100"), ("203", "203"), ("250", "look.nits.250"), ("300", "look.nits.300"), ("400", "look.nits.400"), ("500", "look.nits.500")],
         first: Some("LARP_HDR_PAPER_WHITE"),
     },
     Start {
@@ -472,7 +472,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("LARP_CUTSCENE_GATE") },
     Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("LARP_FORCE_MFG_RTX40") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("LARP_ADVISOR") },
-    Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("LARP_FPS_LINE") },
+    Start { key: "fps_line", store: Store::Menu, values: OFF_ON, first: Some("LARP_FPS_LINE") },
     // Darner's Stats rows: what the panel (F3) shows, at once (`LARP_PANEL_*`).
     Start {
         key: "stats_see",
@@ -585,7 +585,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "sharpener",
         store: Store::Menu,
-        values: &[("nis", "NIS"), ("cas", "CAS"), ("rcas", "RCAS")],
+        values: &[("rcas", "RCAS"), ("cas", "CAS")],
         first: Some("LARP_SHARPENER"),
     },
     Start { key: "mip_bias", store: Store::Menu, values: MIP_BIASES, first: Some("LARP_MIP_BIAS") },

@@ -299,6 +299,12 @@ pub fn load(path: PathBuf) {
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
 }
 
+/// The player's own folder: where the settings are, and beside them the saves. (Tequila has no other one: `LARP_DATA_DIR`, which its launcher names,
+/// else a folder `data` beside the program, else `%LOCALAPPDATA%\larp\data`; `larp-core` finds it.)
+pub(crate) fn home() -> Option<PathBuf> {
+    state().as_ref().and_then(|s| Some(s.path.parent()?.to_owned()))
+}
+
 /// What the player should know of the file.
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
@@ -380,6 +386,7 @@ fn tell(o: &Opt) {
         Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),
         Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         _ => {}
     }
 }
@@ -509,9 +516,10 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
 }
 
 /// This program has nothing for it to change (yet).
-fn idle(_of: &Setting) -> bool {
-    // (Every option has something by now.)
-    false
+fn idle(of: &Setting) -> bool {
+    // (Max Ray Tracing is Ray Reconstruction with the other renderer's own replacements for the engine's programs. The figures are always on the left,
+    // as Tequila has them. And what has one choice is no choice.)
+    matches!(of.target, Target::BeerRr | Target::PanelSide) || of.choices.len() < 2
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -519,6 +527,11 @@ fn idle(_of: &Setting) -> bool {
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     let (path, def) = take(key, pick)?;
     keep_chosen(&path, def)
+}
+
+/// An option gets another of its choices until the game ends. (While the player goes through them.)
+pub(crate) fn try_pick(key: &str, pick: Option<usize>) -> Result<(), String> {
+    take(key, pick).map(|_| ())
 }
 
 /// An option gets another value until the game ends, as the file would name it. (For scenes.)

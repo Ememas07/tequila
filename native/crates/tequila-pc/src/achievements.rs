@@ -34,7 +34,7 @@ const WORTH: [u32; 54] = [
 const SECRET: std::ops::RangeInclusive<usize> = 46..=49;
 
 /// Darner's own texts, by language.
-const TEXTS: [(&str, &str); 9] = [
+static TEXTS: [(&str, &str); 9] = [
     ("en", include_str!("../../../locales/en.json")),
     ("cs", include_str!("../../../locales/cs.json")),
     ("de", include_str!("../../../locales/de.json")),
@@ -114,10 +114,8 @@ impl Progress {
     }
 }
 
-/// Where Darner has them.
 fn file() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
-    Some(PathBuf::from(local).join("tequila").join("Achievements").join("progress.txt"))
+    Some(crate::settings::home()?.join("Achievements").join("progress.txt"))
 }
 
 /// The value of `key` in one of the files of texts, which have one text a line.

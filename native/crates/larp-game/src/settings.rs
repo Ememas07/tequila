@@ -628,6 +628,9 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
 }
 
+/// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
+pub const TEQUILAS: usize = 124;
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -1283,7 +1286,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "fsr4_int8",
         page: Page::Picture,
         label: "FSR 4 INT8 model",
-        about: "FSR with your own amd_fidelityfx_upscaler_dx12.dll from the folder fsr4-int8 beside the program in the place of AMD's.",
+        about: "FSR with your own amd_fidelityfx_upscaler_dx12.dll from the folder fsr4-int8 beside settings.ini in the place of AMD's.",
         target: Target::Fsr4Int8,
         choices: SWITCH,
         when: When::Start("AMD's library is loaded once, before the game begins"),
@@ -1783,6 +1786,7 @@ mod tests {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
+        assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
             let key = theirs.key;
             assert_eq!((ours.key, ours.label, ours.env), (key, theirs.label, theirs.env));

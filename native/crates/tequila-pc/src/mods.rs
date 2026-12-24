@@ -126,14 +126,13 @@ fn darners(program: &Path) -> Option<&Path> {
     if program.file_name().is_some_and(|name| name.eq_ignore_ascii_case(NATIVE)) { program.parent() } else { Some(program) }
 }
 
-/// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); those Darner reads (`mods` in the folder above `darner.exe`'s,
-/// beside it, and in `%LOCALAPPDATA%\darner`); and `mods` beside this program, whose folder is `program`.
-fn dirs_of(named: Option<PathBuf>, program: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
+/// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` in the folder above `tequila.exe`'s and
+/// beside it; and `mods` beside this program, whose folder is `program`.
+fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
     let darner = program.and_then(darners);
     let beside = [darner.and_then(Path::parent), darner].into_iter().flatten().map(|dir| dir.join("mods"));
-    let local = local.map(|dir| dir.join("tequila").join("mods"));
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in named.into_iter().chain(beside).chain(local).chain(program.map(|dir| dir.join("mods"))) {
+    for dir in named.into_iter().chain(beside).chain(program.map(|dir| dir.join("mods"))) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -165,7 +164,7 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref(), folder("LOCALAPPDATA").as_deref());
+    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
     let folders: Vec<Vec<PathBuf>> = dirs
@@ -202,13 +201,12 @@ mod tests {
 
     #[test]
     fn the_folders_are_darners_wherever_this_program_lies() {
-        let local = Path::new("L");
-        let below = dirs_of(None, Some(Path::new("root/bin/native")), Some(local));
-        assert_eq!(below, ["root/mods", "root/bin/mods", "L/tequila/mods", "root/bin/native/mods"].map(PathBuf::from));
+        let below = dirs_of(None, Some(Path::new("root/bin/native")));
+        assert_eq!(below, ["root/mods", "root/bin/mods", "root/bin/native/mods"].map(PathBuf::from));
         // Where `darner.exe` would be: beside it is its own, once.
-        let beside = dirs_of(Some("mine".into()), Some(Path::new("root/bin")), Some(local));
-        assert_eq!(beside, ["mine", "root/mods", "root/bin/mods", "L/tequila/mods"].map(PathBuf::from));
-        assert!(dirs_of(None, None, None).is_empty());
+        let beside = dirs_of(Some("mine".into()), Some(Path::new("root/bin")));
+        assert_eq!(beside, ["mine", "root/mods", "root/bin/mods"].map(PathBuf::from));
+        assert!(dirs_of(None, None).is_empty());
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {

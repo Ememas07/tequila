@@ -46,6 +46,7 @@ pub struct Now {
     pub window: Option<(u32, u32)>,
 }
 
+pub use dlss::{DLSS, FSR, XESS};
 pub use framewarp::{OverlayStats as Warp, WarpState};
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -439,8 +440,12 @@ mod hostmem {
             if place == Place::Card { self.all } else { 0 }
         }
 
-        pub(crate) fn largest(&self, _: Place) -> Vec<(Pool, u64)> {
-            Vec::new()
+        /// (No account is kept here of what the memory is used for. The panel names no part this small but adds them up as "Other": the bar shows how
+        /// much is in use, and nothing is said of what for.)
+        pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
+            const SMALL: u64 = 63 << 20;
+            let all = self.total(place);
+            (0..all.div_ceil(SMALL)).map(|n| (Pool::Diagnostics, SMALL.min(all - n * SMALL))).collect()
         }
     }
 

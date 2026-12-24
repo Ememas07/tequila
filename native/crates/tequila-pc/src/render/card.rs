@@ -137,6 +137,13 @@ pub(super) fn memory() -> Option<[u64; 3]> {
     Some([used, room, beside])
 }
 
+/// What Windows gives this process and what it has, of the card's own memory and of the PC's beside it. (Its own word: what the player says of
+/// it, [`super::limit`], is a wish of ours, and no lack of memory.)
+pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
+    let of = |kind| memory_of(kind).map(|[used, room]| [room, used]);
+    Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
+}
+
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
