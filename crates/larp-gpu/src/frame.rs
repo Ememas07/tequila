@@ -428,6 +428,21 @@ type Clocks = [Clock; LAST.len()];
 static SMOOTH: LazyLock<bool> =
     LazyLock::new(|| std::env::var("LARP_SMOOTH_FRAME_PACING").as_deref() == Ok("1"));
 
+/// A cap applied from F10, while the title may still ask for the old one.
+#[derive(Clone, Copy)]
+struct Live {
+    interval: Duration,
+    /// The last frame of the protection.
+    until: u64,
+    /// The interval before the change: what a stale request asks for.
+    stale: Option<Duration>,
+}
+
+/// A frame's length at `fps`, rounded to the microsecond.
+fn interval_of(fps: u32) -> Duration {
+    Duration::from_micros((1_000_000u64 + u64::from(fps) / 2) / u64::from(fps))
+}
+
 // Change the cap and restart the clock under the same lock. A concurrent
 // SetFrameIntervalX must not restore an interval chosen before an F10 edit.
 #[derive(Default)]
@@ -438,7 +453,7 @@ struct FrameClock {
     /// unfocused cap ([`interval_for_focus`]).
     base: Option<Duration>,
     configured_fps: Option<u32>,
-    live: Option<(Duration, u64)>,
+    live: Option<Live>,
     mip_sample: Option<mip_limits::Sample>,
 }
 
@@ -474,11 +489,10 @@ impl FrameClock {
             self.live = None;
             return;
         };
-        let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
-        let interval = Duration::from_micros(us);
+        let interval = interval_of(fps);
         // The title reads the previous value just before committing the
         // changed settings block. Absorb stale requests for four frames (#219).
-        self.live = Some((interval, frame.saturating_add(4)));
+        self.live = Some(Live { interval, until: frame.saturating_add(4), stale: self.base });
         self.restart(interval);
         tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     }
@@ -517,15 +531,28 @@ impl FrameClock {
     }
 
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
-        if let Some((interval, until)) = self.live && frame <= until {
-            return interval;
+        if let Some(live) = self.live && frame <= live.until {
+            let asked = Duration::from_micros(u64::from(asked_us));
+            // Above 60 a slower request that is not the stale one is the
+            // title's own (a 30 FPS cutscene that starts right after the
+            // change): absorbed, the cutscene would run at the cap. From VODKA.
+            let own = live.interval < SIXTIETH
+                && asked > live.interval
+                && asked_us != 16_667
+                && live.stale.is_some_and(|old| old != asked);
+            if !own {
+                return live.interval;
+            }
         }
-        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
-        // configured 40 FPS at boot and on later display commits (#1023).
-        match asked_us {
-            16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
-            0 => SIXTIETH,
-            us => Duration::from_micros(u64::from(us)),
+        match (asked_us, self.configured_fps) {
+            // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
+            // configured 40 FPS at boot and on later display commits (#1023).
+            (16_667, Some(40)) => Duration::from_micros(25_000),
+            // The title never asks for more than 60 Hz, whatever its limit.
+            // Slower requests (30 FPS sequences) stay the title's.
+            (16_667, Some(fps)) if fps > 60 => interval_of(fps),
+            (0, _) => SIXTIETH,
+            (us, _) => Duration::from_micros(u64::from(us)),
         }
     }
 }
@@ -1254,6 +1281,40 @@ mod tests {
         clock.apply(None, Some(40), 304);
         assert_eq!(clock.effective_interval_us(16_667, 304), Duration::from_millis(25));
         assert_eq!(clock.effective_interval_us(16_667, 309), SIXTIETH);
+    }
+
+    #[test]
+    fn caps_above_60_replace_the_titles_60_hz_request_only() {
+        for (fps, us) in [(80, 12_500), (100, 10_000), (120, 8_333), (144, 6_944), (240, 4_167)] {
+            let clock = FrameClock { configured_fps: Some(fps), ..Default::default() };
+            assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_micros(us));
+            // 30 FPS sequences stay at 30.
+            assert_eq!(clock.effective_interval_us(33_333, 0), Duration::from_micros(33_333));
+            assert_eq!(clock.effective_interval_us(0, 0), SIXTIETH);
+        }
+        let mut clock = FrameClock::default();
+        clock.apply(Some(144), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_micros(6_944));
+        clock.apply(None, Some(60), 201);
+        assert_eq!(clock.effective_interval_us(16_667, 300), SIXTIETH);
+    }
+
+    #[test]
+    fn a_30_fps_cutscene_right_after_a_cap_above_60_keeps_its_rate() {
+        let mut clock = FrameClock::default();
+        clock.restart(SIXTIETH);
+        clock.apply(Some(120), None, 100);
+        // The stale 60 Hz value and faster requests are absorbed.
+        assert_eq!(clock.effective_interval_us(16_667, 101), Duration::from_micros(8_333));
+        assert_eq!(clock.effective_interval_us(0, 101), Duration::from_micros(8_333));
+        // A slower one is the cutscene's own.
+        assert_eq!(clock.effective_interval_us(33_333, 101), Duration::from_micros(33_333));
+        // From 30, a 30 FPS request in the window is the stale value.
+        let mut clock = FrameClock::default();
+        clock.restart(Duration::from_micros(33_333));
+        clock.apply(Some(120), None, 100);
+        assert_eq!(clock.effective_interval_us(33_333, 104), Duration::from_micros(8_333));
+        assert_eq!(clock.effective_interval_us(33_333, 105), Duration::from_micros(33_333));
     }
 
     #[test]
