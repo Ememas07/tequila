@@ -127,6 +127,8 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    /// A combination of the pad opens our menu. (One that is open it always closes.)
+    opens: bool,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -159,6 +161,7 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            opens: crate::chord_gate::wanted(),
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -203,7 +206,9 @@ impl Reader {
         let mut asked = Vec::new();
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
-        if self.gate.step(&mut pad, now) {
+        if !(self.opens || out) {
+            self.gate = Gate::default();
+        } else if self.gate.step(&mut pad, now) {
             asked.push(Asked::Menu);
         }
         pad.buttons &= !OURS;
@@ -453,7 +458,7 @@ mod tests {
     fn a_pads_combination_opens_the_menu_and_the_game_sees_none_of_it() {
         use crate::hotkeys::{CREATE, TOUCHPAD};
         use crate::pad::{MENU, VIEW};
-        let mut reader = Reader::new(None);
+        let mut reader = Reader { opens: true, ..Reader::new(None) };
         let begin = Instant::now();
         let mut at = |ms, out, buttons| {
             let (pad, asked) = reader.asks(out, PadState { buttons, ..PadState::REST }, begin + Duration::from_millis(ms));
@@ -468,6 +473,12 @@ mod tests {
         assert_eq!(at(700, false, CREATE | TOUCHPAD | VIEW), (0, vec![Asked::FirstPerson]));
         at(800, true, 0);
         assert_eq!(at(900, true, CREATE | TOUCHPAD | VIEW), (0, vec![]), "not behind the menu");
+        // Unless they are asked for, the game has both buttons at once, and the menu is only closed so.
+        let mut reader = Reader { opens: false, ..Reader::new(None) };
+        let mut at = |ms, out| reader.asks(out, PadState { buttons: VIEW | MENU, ..PadState::REST }, begin + Duration::from_millis(ms));
+        assert_eq!(at(0, false).1, vec![]);
+        assert_eq!(at(10, false).0.buttons, VIEW | MENU);
+        assert_eq!(at(20, true).1, vec![Asked::Menu]);
     }
 
     #[test]

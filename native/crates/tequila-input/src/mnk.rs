@@ -3379,6 +3379,21 @@ mod tests {
         assert!(step_aim_sensitivity(1.15).is_ok() && trouble().len() == 1);
         set_binding("Horn", Some(b'Q')).unwrap();
         assert_eq!((trouble().len(), load_bindings().unwrap().horn), (0, b'Q'));
+        // One key changed leaves the others of a file from before `AutoPadLayout` as they were. (Tequila's test.)
+        let kept = std::fs::read_to_string(&ini).unwrap();
+        let old = DEFAULT_BINDINGS_INI.replace("\r\n", "\n").replace("AutoPadLayout = 1\n", "");
+        assert!(!old.contains("AutoPadLayout = 1") && parse(&old).unwrap().auto_pad_layout);
+        let auto = || parse(&std::fs::read_to_string(&ini).unwrap()).unwrap().auto_pad_layout;
+        std::fs::write(&ini, &old).unwrap();
+        set_binding("Horn", Some(b'M')).unwrap();
+        assert!(auto() && parse(&std::fs::read_to_string(&ini).unwrap()).unwrap().horn == b'M');
+        for (setting, is) in [("", false), ("auto_pad_layout = 1\r\n", true)] {
+            std::fs::write(&ini, format!("{setting}MoveUp = W\r\n")).unwrap();
+            set_binding("MoveUp", Some(b'Z')).unwrap();
+            assert_eq!((auto(), std::fs::read_to_string(&ini).unwrap()), (is, format!("{setting}MoveUp = Z\r\n")));
+        }
+        std::fs::write(&ini, kept).unwrap();
+        set_binding("Horn", Some(b'Q')).unwrap();
         let mine = std::fs::read_to_string(&ini).unwrap();
         reset_defaults().unwrap();
         assert_eq!((forward(), std::fs::read_to_string(ini.with_extension("ini.old")).unwrap()), (vec![b'W'], mine));
