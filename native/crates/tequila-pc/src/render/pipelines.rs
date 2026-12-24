@@ -889,6 +889,8 @@ impl Programs {
         let shader = |stage, hash| {
             let program = match p.form {
                 0 => pack.program(hash, stage),
+                // (Of a draw's programs only one is ours as a rule: the other is the title's in any case.)
+                super::pack::TITLES if p.graphics.is_some() => pack.second(hash, stage, super::pack::TITLES).unwrap_or_else(|| pack.program(hash, stage)),
                 form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
             };
             program.map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings })
