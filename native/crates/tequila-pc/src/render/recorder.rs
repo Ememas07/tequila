@@ -81,7 +81,7 @@ pub(crate) struct Open {
     pub(crate) crumbs: Vec<String>,
     /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it.
     pub(crate) behind: u64,
-    pub(crate) leads: bool,
+    pub(crate) leads: Option<Box<super::layouts::Split>>,
 }
 
 /// Whether lists for graphics begin without a wait for everything, as the one before ended with one, and textures stay where they are over a split of
@@ -879,7 +879,7 @@ impl Recorder {
         };
         r.views.settle();
         if worked {
-            open.leads = split;
+            open.leads = split.then(|| self.tracker.split());
             self.led = if split { open.name } else { 0 };
             if !split {
                 if let Some(clock) = clock::running() {

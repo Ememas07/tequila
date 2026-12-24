@@ -182,7 +182,7 @@ struct Change {
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pending {
     changes: Vec<Change>,
     /// Where the last batch begins, and those before it.
@@ -308,6 +308,30 @@ pub(crate) struct Counts {
     pub(crate) entered: u64,
     /// Parts of depth textures copied to what shaders write, or back.
     pub(crate) handed: u64,
+}
+
+/// Enough to end a split if the engine discards its continuation. Keep the layouts together so a normal split
+/// needs no allocation per texture. The pending changes borrow the resources kept here.
+#[derive(Default)]
+pub(crate) struct Split {
+    textures: Vec<Arc<Tex>>,
+    now: Vec<Layout>,
+    pending: Pending,
+}
+
+impl Split {
+    pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList7) {
+        let mut t = Tracker { pending: self.pending.clone(), ..Default::default() };
+        let mut now = &self.now[..];
+        for tex in &self.textures {
+            let state = t.entry(tex);
+            let (these, rest) = now.split_at(state.now.len());
+            state.now.copy_from_slice(these);
+            now = rest;
+        }
+        t.leave();
+        t.emit(list);
+    }
 }
 
 /// See the module. One for each context.
@@ -489,6 +513,16 @@ impl Tracker {
     /// A list ends, and the same segment's next one runs right behind it: textures stay where they are, and what waits waits in that one.
     pub(crate) fn carry(&mut self) {
         self.carried = true;
+    }
+
+    pub(crate) fn split(&self) -> Box<Split> {
+        let mut textures = Vec::with_capacity(self.states.len());
+        let mut now = Vec::new();
+        for state in self.states.values() {
+            textures.push(state.tex.clone());
+            now.extend_from_slice(&state.now);
+        }
+        Box::new(Split { textures, now, pending: self.pending.clone() })
     }
 
     pub(crate) fn carried(&self) -> bool {
