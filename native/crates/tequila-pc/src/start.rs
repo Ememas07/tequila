@@ -29,6 +29,7 @@ pub fn begin() -> usize {
         // (What it was stands in the panic's own message.)
         Err(_) => "something of ours failed while starting".into(),
     };
+    let why = mods::blamed(why);
     tracing::error!("the game cannot start: {why}");
     // (Without what was to be compiled before play it starts all the same, and is waiting.)
     if render::only_compiles().is_none() {

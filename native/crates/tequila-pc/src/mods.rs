@@ -13,12 +13,21 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 //!
-//! (Tequila turns hooks of its own off when a mod is loaded, `LARP_MODS_KEEP_JOB_HOOKS`. There are none of those here.)
+//! With a mod loaded, our changes to how the engine's threads wait and wake are left out ([`JOB_HOOKS`]): most `.asi` mods clash with them, as Tequila's
+//! testers found (0.4.3). `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them, and so does a switch of theirs that the player sets for that one;
+//! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
+//!
+//! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
+//! not start: then [`blamed`] names the mods.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 mod host_name;
+
+/// Those that were loaded, by their files' names, and those left to a plugin host.
+static LOADED: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -218,7 +227,11 @@ pub fn load_mods() {
     let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
+    let mut loaded = Vec::new();
     load_from(&dirs, load_library, |event| {
+        if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
+            loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+        }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
         {
@@ -226,6 +239,79 @@ pub fn load_mods() {
         }
         report(event);
     });
+    if !loaded.is_empty() {
+        let said = |name: &str| std::env::var(name).ok();
+        for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
+            // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
+            unsafe { std::env::set_var(name, "0") };
+        }
+    }
+    let _ = LOADED.set(loaded);
+}
+
+/// To an error while the game starts: that a mod may be behind it, if there is one.
+pub fn blamed(why: String) -> String {
+    with_mods(why, LOADED.get().map_or(&[], Vec::as_slice))
+}
+
+fn with_mods(why: String, loaded: &[String]) -> String {
+    if loaded.is_empty() {
+        return why;
+    }
+    format!("{why}. These mods were loaded before, and one may have changed the game's program first: {}. Try without them", loaded.join(", "))
+}
+
+/// Our changes that clash with most `.asi` mods. (Of Tequila's list `LARP_PHASE_AWARE_SPIN` is missing: there is no such change here.)
+const JOB_HOOKS: &[&str] = &["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640", "LARP_SYSDEP_LINKED_RECHECK"];
+
+/// Those that act only through another: to ask for the first keeps the second.
+const JOB_HOOK_PARENTS: &[(&str, &str)] = &[("LARP_JOINWAKE_5DF640", "LARP_JOIN_WAKE")];
+
+/// Which [`JOB_HOOKS`] a list names, with or without their `LARP_`, in any case. `None`: all of them (no list, an empty one, or `all`).
+fn named_job_hooks(list: Option<&str>) -> Option<Vec<&'static str>> {
+    let list = list.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))?;
+    let mut named = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let bare = item.get(..5).filter(|p| p.eq_ignore_ascii_case("LARP_")).map_or(item, |_| &item[5..]);
+        match JOB_HOOKS.iter().copied().find(|key| key[5..].eq_ignore_ascii_case(bare)) {
+            Some(key) if !named.contains(&key) => named.push(key),
+            Some(_) => {}
+            None => tracing::warn!("mods: LARP_MODS_DISABLE_JOB_HOOKS names {item}, which is none of {}", JOB_HOOKS.join(", ")),
+        }
+    }
+    Some(named)
+}
+
+fn asks_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Which of [`JOB_HOOKS`] are left out because a mod is loaded: those the player did not set, unless all are kept (`keep`) or only some are to go
+/// (`only`). `value` reads a switch.
+fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
+    if keep.is_some_and(|v| v.trim() == "1") {
+        tracing::info!("mods: our changes to the engine's jobs are kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        return Vec::new();
+    }
+    let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
+    let mut needed: Vec<&'static str> = Vec::new();
+    for &(child, parent) in JOB_HOOK_PARENTS {
+        if !given(child).is_some_and(|v| !asks_off(&v)) {
+            continue;
+        }
+        match given(parent) {
+            None => needed.push(parent),
+            Some(v) if asks_off(&v) => tracing::warn!("mods: {child} does nothing without {parent}, which is off"),
+            Some(_) => {}
+        }
+    }
+    let named = named_job_hooks(only);
+    let goes = |key: &&'static str| given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
+    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(goes).collect();
+    if !off.is_empty() {
+        tracing::info!("mods: left out, as they clash with most mods: {} (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them, a name set to 1 that one)", off.join(", "));
+    }
+    off
 }
 
 /// Logs one mod event.
@@ -259,7 +345,7 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, dirs_of, error_meaning, load_folders, load_from};
+    use super::{JOB_HOOKS, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -270,6 +356,40 @@ mod tests {
         let beside = dirs_of(Some("mine".into()), Some(Path::new("root/bin")));
         assert_eq!(beside, ["mine", "root/bin/mods"].map(PathBuf::from));
         assert!(dirs_of(None, None).is_empty());
+    }
+
+    #[test]
+    fn a_mod_leaves_out_what_clashes_with_mods_and_no_more() {
+        let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
+        assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
+        assert!(quiet_job_hooks(env(&[]), Some(" 1 "), None).is_empty());
+        // One that the player set stays as it is set, and empty is not set.
+        let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None);
+        assert!(!off.contains(&"LARP_JOB_FUTEX") && off.contains(&"LARP_TTAS_SPINFIX"));
+        assert!(!quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "0")]), None, None).contains(&"LARP_JOB_FUTEX"));
+        // One that needs another keeps that too, unless the player says no.
+        let off = quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "on")]), None, None);
+        assert!(!off.contains(&"LARP_JOIN_WAKE") && !off.contains(&"LARP_JOINWAKE_5DF640") && off.len() == JOB_HOOKS.len() - 2);
+        assert!(!quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "1"), ("LARP_JOIN_WAKE", "0")]), None, None).contains(&"LARP_JOIN_WAKE"));
+        assert!(quiet_job_hooks(env(&[("LARP_JOINWAKE_5DF640", "off")]), None, None).contains(&"LARP_JOIN_WAKE"));
+        // Only some.
+        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ttas_spinfix , LARP_JOB_FUTEX,bogus,TTAS_SPINFIX ")), ["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX"]);
+        assert_eq!(quiet_job_hooks(env(&[]), None, Some(" ALL ")), JOB_HOOKS);
+        assert!(quiet_job_hooks(env(&[]), None, Some("bogus")).is_empty());
+    }
+
+    /// Every name in the list is one that something here reads.
+    #[test]
+    fn what_a_mod_leaves_out_is_there() {
+        let read = [include_str!("engine/futex.rs"), include_str!("engine/joinwake.rs"), include_str!("engine/spins.rs")].concat();
+        assert!(JOB_HOOKS.iter().all(|name| read.contains(&format!("var(\"{name}\")"))));
+    }
+
+    #[test]
+    fn an_error_at_the_start_names_the_mods() {
+        assert_eq!(with_mods("it is another at +1".into(), &[]), "it is another at +1");
+        let said = with_mods("it is another at +1".into(), &["a.dll".into(), "b.asi".into()]);
+        assert!(said.starts_with("it is another at +1. ") && said.contains("a.dll, b.asi"));
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
