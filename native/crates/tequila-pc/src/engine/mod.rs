@@ -15,6 +15,7 @@ pub mod draw_distance;
 pub mod effects;
 pub mod first_person;
 mod guards;
+mod hair;
 mod image;
 mod jobpool;
 mod lock_retry;
@@ -37,6 +38,9 @@ mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod tree_keys;
+mod tree_quality;
+pub(crate) mod ultra;
 mod vehfree;
 mod vehlock;
 pub mod view_angle;
@@ -110,6 +114,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    ultra::install(base);
+    hair::install(base, image::BYTES);
+    // SAFETY: by contract.
+    unsafe { tree_quality::install(crate::title::BUILD, base) }?;
     // (Two ends of the game Darner's players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);

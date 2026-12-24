@@ -22,7 +22,56 @@ pub(super) fn lay_out() -> Laid {
         // SAFETY: the section lies in the program.
         unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (base + section.rva as usize) as *mut u8, n) };
     }
+    relocate(&file, &info, base);
     Laid { base }
+}
+
+/// The program's own addresses, for where it lies now.
+fn relocate(file: &[u8], info: &larp_pe::ImageInfo, base: usize) {
+    const PREFERRED: u64 = 0x1_4000_0000;
+    let table = info.sections.iter().find(|s| s.name.starts_with(".reloc")).expect("it can be moved");
+    let blocks = &file[table.file_offset as usize..][..table.file_size.min(table.virtual_size) as usize];
+    let u32_at = |at: usize| u32::from_le_bytes(blocks[at..at + 4].try_into().unwrap());
+    let mut at = 0;
+    while at + 8 <= blocks.len() && u32_at(at + 4) >= 8 {
+        let (page, bytes) = (u32_at(at) as usize, u32_at(at + 4) as usize);
+        for entry in blocks[at + 8..at + bytes].chunks_exact(2).map(|e| u16::from_le_bytes([e[0], e[1]])) {
+            if entry >> 12 == 10 {
+                let place = (base + page + usize::from(entry & 0xFFF)) as *mut u64;
+                // SAFETY: the table names places in the program.
+                unsafe { place.write_unaligned(place.read_unaligned() - PREFERRED + base as u64) };
+            }
+        }
+        at += bytes;
+    }
+}
+
+/// What the changes say of themselves (`TEQUILA_TEST_LOG=1`, `--nocapture`).
+struct Print;
+
+impl tracing::Subscriber for Print {
+    fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+        *of.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = if field.name() == "message" { write!(self.0, " {value:?}") } else { write!(self.0, " {field}={value:?}") };
+            }
+        }
+        let mut line = Line(event.metadata().level().to_string());
+        event.record(&mut line);
+        println!("{}", line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// Places whose changes only warn if they do not fit: each must be another than the program's own.
@@ -44,11 +93,21 @@ const CHANGED: &[(usize, &str)] = &[
     (0x00AD_5100, "a vehicle buffer pool, again"),
     (0x00C3_263B, "the trap of an empty pool"),
     (0x050E_B750, "the search for an instance"),
+    (0x003B_10A5, "hair in the sun"),
+    (0x00DC_576F, "where a tree becomes flat"),
+    (0x0005_1C8C, "which of a tree's meshes"),
+    (0x0646_D1E0, "a tree's distances"),
+    (0x01EE_A9E0, "the reflections' reset"),
+    (0x0358_D170, "the reflections' end"),
 ];
 
 #[test]
 #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
 fn every_change_of_the_engine_fits_the_program_and_the_others() {
+    // (Only if it is asked for: without a log the changes must go in as well.)
+    if std::env::var_os("TEQUILA_TEST_LOG").is_some() {
+        let _ = tracing::subscriber::set_global_default(Print);
+    }
     let laid = lay_out();
     // SAFETY: the program of this build, of which nothing ever runs.
     unsafe {
