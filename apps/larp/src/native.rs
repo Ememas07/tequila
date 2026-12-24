@@ -297,11 +297,16 @@ impl Native<'_> {
             .env("LARP_CACHE_DIR", &self.config.cache_dir);
         // (What the launcher names anyway; for a start without it.)
         let unset = |variable: &str| std::env::var_os(variable).is_none_or(|value| value.is_empty());
-        for (variable, name) in [("LARP_DLSS_PATH", "dlss"), ("LARP_FSR_PATH", "fsr"), ("LARP_XESS_PATH", "xess")] {
+        for (variable, name) in [("LARP_DLSS_PATH", "dlss"), ("LARP_FSR_PATH", "fsr"), ("LARP_XESS_PATH", "xess"), ("LARP_STREAMLINE_DIR", "streamline")] {
             let models = self.beside.join(name);
             if unset(variable) && models.is_dir() {
                 run.env(variable, models);
             }
+        }
+        // One file of keys for both engines: the one beside `tequila.exe`, where there is one.
+        let keys = self.beside.join("bindings.ini");
+        if unset("LARP_MNK_BINDINGS") && keys.is_file() {
+            run.env("LARP_MNK_BINDINGS", keys);
         }
         // What `tequila run` takes on its command line, where the environment says nothing. (Series X is what the program takes for itself.)
         let given = [
