@@ -687,6 +687,8 @@ pub(crate) mod estimate;
 use estimate::{Estimate, Role};
 #[path = "prove.rs"]
 pub(crate) mod prove;
+#[path = "keep_draws.rs"]
+mod keep_draws;
 
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
@@ -1157,6 +1159,9 @@ impl Recorder {
                 self.wait(Wait::WINDOWS);
             }
             self.tracker.emit_said(&list);
+            if listing::on() && matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) {
+                self.keep_draw(&list, made, work);
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let proof = if prove::on() && quad == 0xf { Some(self.prove(&list, Pipe::Graphics, made, prove::Call::Draw(work))) } else { None };

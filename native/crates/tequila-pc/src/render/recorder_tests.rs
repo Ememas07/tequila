@@ -1645,3 +1645,6 @@ mod estimate;
 
 #[path = "prove_tests.rs"]
 mod prove;
+
+#[path = "keep_draws_tests.rs"]
+mod keep_draws;

@@ -813,6 +813,27 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
   the raw forms (they write another picture on purpose), and what has no form 82.
 * It costs up to 640 MB of the card's memory and frames; it is no run to measure.
 
+### Mesh programs outside the game
+
+A mesh program is compared and timed without the game, on what it read in a frame of it.
+
+* `LARP_PC_RENDER_KEEP_DRAWS=<file>` with a `shot`: the draws of the programs the file names are kept with all they read, in `<file>.kept`
+  (`keep_draws.rs`; about 600 MB for the ground cover of a frame). A line of the file is a program and the entries it takes, `<hash> <slot>.<entry> ..`,
+  or `follow <hash> <slot>.<entry> <stride> <first> <step> <count>`: numbers of textures in that buffer. `kept.txt` has the draws and what lies in
+  which `<n>.bin`; `LOST` is what was not there or too large. `native/tools/meshes/ground-cover.txt` has the nine programs of the ground cover.
+* `native/tools/meshes`: `b.bat replay` and `b.bat asm` make the tools (Visual Studio's compiler and the Windows SDK). `probe.py` and `asm.exe`
+  make a program that also writes its outputs down, from the text of either one (`dxc -dumpbin`); `replay.exe <kept> <hash> compare A B` says for
+  every output how often and by how much two of them differ, over all vertices, `time` how long the card takes for all the draws (programs in
+  turns; `SMALL=1`: without their pixels; `SECS`). With a game beside it the lowest tenth of short runs is what repeats. `fill.py` stands in for
+  the list of a packed draw's pieces, which is too large to keep: every group is taken for full. `synth.py` makes up draws that reach the
+  branches a frame does not.
+* `shaders/native`: programs of ours with the bindings of the translated ones, for `LARP_PC_RENDER_SWAP`. The pack does not have them.
+
+`a6a6702e5c2a8ba9` (184 draws of a night frame, 2821 groups, 285569 vertices; RTX 4080): 0.48 ms translated, 0.29 ms ours. Counts and triangles are
+the same, positions differ at 116 vertices, by 0.015 pixels at the most, tangents and normals not at all, texture coordinates in the last place. What
+the translated program loses is not the length of its chain of loads alone: a version with every load at the start and four gusts a turn had the
+shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, and not on data of the day.
+
 ## Switches
 
 | switch | |
@@ -871,6 +892,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_PC_RENDER_PROVE_TO=<folder>` | where what comes of it goes (`tequila-proofs` in the folder for temporary files), 8 GB at the most |
 | `LARP_PC_RENDER_PROVE_MOST=<n>` | so many calls of one program (48) |
 | `LARP_PC_RENDER_PROVE_WHOLE=<hash>+<hash>` | the first calls of these are kept with all they read, whatever comes of them |
+| `LARP_PC_RENDER_KEEP_DRAWS=<file>` | with a `shot`, the draws of the mesh programs it names are kept with all they read ("Mesh programs outside the game") |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
