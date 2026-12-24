@@ -15,6 +15,7 @@ pub(crate) mod memory;
 mod movies;
 mod naps;
 mod network;
+mod opens;
 pub(crate) mod pieces;
 pub mod program;
 mod reads;
@@ -142,6 +143,7 @@ fn ours(base: usize) -> Vec<Ours> {
         ending::imports(),
         threads::imports(),
         naps::imports(),
+        opens::imports(),
         network::imports(),
         layouts::imports(),
         crate::render::libraries::imports(),

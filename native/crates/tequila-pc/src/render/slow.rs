@@ -172,6 +172,53 @@ impl Slow {
     }
 }
 
+/// Tells of a game that stands still: nothing is a frame then, and so nothing else says a word. `LARP_STALL_S`: after so many seconds (20; 0: never), as in
+/// Tequila's `stall.rs`, whose watch this is.
+pub(super) struct Stall {
+    after: Duration,
+    /// The frame it is at, since when, and what the time had gone to by then.
+    at: (u64, Instant, Sums),
+    said: bool,
+}
+
+impl Stall {
+    pub(super) fn asked(now: Instant) -> Stall {
+        Self::after(std::env::var("LARP_STALL_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20), now)
+    }
+
+    fn after(seconds: u64, now: Instant) -> Stall {
+        Stall { after: Duration::from_secs(seconds), at: (0, now, Default::default()), said: false }
+    }
+
+    /// Looked at every second or so. `frame`: the engine's (0: it has not begun one); `more`: what else there is to say.
+    pub(super) fn look(&mut self, frame: u64, now: Instant, more: impl FnOnce() -> String) -> Option<String> {
+        let sums = || SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
+        let stood = now.saturating_duration_since(self.at.1);
+        if frame != self.at.0 {
+            let told = self.said.then(|| format!("the game goes on after {:.0} s without a frame", stood.as_secs_f64()));
+            (self.at, self.said) = ((frame, now, sums()), false);
+            return told;
+        }
+        if frame == 0 || self.said || self.after.is_zero() || stood < self.after {
+            return None;
+        }
+        self.said = true;
+        let mut line = format!("the game stands still: frame {frame} has lasted {:.0} s; {}; what ended meanwhile:", stood.as_secs_f64(), more());
+        let kinds = sums().into_iter().zip(self.at.2).zip(NAMES).map(|(([time, n], [time_before, before]), name)| (time - time_before, n - before, name));
+        let mut any = false;
+        for (time, n, name) in kinds.filter(|k| k.1 > 0) {
+            any = true;
+            let _ = write!(line, " {name} {:.0} ms ({n}),", time as f64 / 1e6);
+        }
+        if any {
+            line.pop();
+        } else {
+            line.push_str(" nothing");
+        }
+        Some(line)
+    }
+}
+
 /// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
 /// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
 fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
@@ -228,6 +275,22 @@ mod tests {
         time_calls();
         let (timed, [time, times]) = after(2 * HELD);
         assert!(timed && times >= 1 && time >= 2 * HELD.as_nanos() as u64);
+    }
+
+    #[test]
+    fn a_game_that_stands_still_is_told_of_once() {
+        let began = Instant::now();
+        let at = |s: u64| began + Duration::from_secs(s);
+        let mut stall = Stall::after(20, began);
+        let mut look = |frame, s| stall.look(frame, at(s), || "3 pipelines are waited for".into());
+        assert_eq!([look(0, 40), look(1, 41), look(1, 60)], [None, None, None], "a start, or not long enough");
+        let line = look(1, 61).unwrap();
+        assert!(line.starts_with("the game stands still: frame 1 has lasted 20 s; 3 pipelines are waited for; what ended meanwhile:"), "{line}");
+        assert_eq!(look(1, 62), None);
+        assert_eq!(look(2, 70).unwrap(), "the game goes on after 29 s without a frame");
+        assert_eq!([look(3, 71), look(3, 80)], [None, None]);
+        let mut never = Stall::after(0, began);
+        assert_eq!([never.look(1, at(1), String::new), never.look(1, at(900), String::new)], [None, None]);
     }
 
     #[test]

@@ -700,6 +700,9 @@ sleeps until the card is so far. When the window shows a frame that took half as
 last frame is kept; with the rate, every five seconds, the log has the four longest: their number, how long they took, when they were over, and what there
 was of each kind. All threads count together, so it can be more than the frame took. What is usual is the middle one of the last ninety.
 
+When no frame has begun for 20 s the log says so once, with what is waited for and what ended meanwhile, and again when the game goes on (`LARP_STALL_S`;
+0: never).
+
 A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
