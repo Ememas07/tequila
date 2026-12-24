@@ -33,9 +33,13 @@ const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
 /// Where such files are, below the user's `AppData\Local`.
 const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
 
-/// Windows lets a program switch those copies off where the PC is set up for developers. What came of it, for the log.
+/// Windows lets a program switch the driver's own file off where the PC is set up for developers. What came of it, for the log.
+///
+/// Never the other kind with it (`IMPLICIT_D3D_CACHE_FOR_DRIVER`): that is Windows' file, with the finished code ([`Place`]). On a PC in developer mode it
+/// was switched off here as well. Everything was compiled before play, nothing of it was kept, and each pipeline took 35 ms in play instead of one or two:
+/// 72 draws waited in the first two minutes of a play test, for 40 to 540 ms each (12-24).
 pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
-    let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
+    let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
     // SAFETY: a plain call.
     match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) }) {
         Ok(()) => "is off",
