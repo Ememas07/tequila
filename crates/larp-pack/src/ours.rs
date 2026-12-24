@@ -32,6 +32,9 @@ pub(crate) struct Ours {
 const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 /// Written and measured for NVIDIA's cards; elsewhere the translation runs (`WAVE7_NVIDIA` there).
 const NVIDIA_ALONE: u64 = 0x5772_4872_8544_d74b;
+/// Faulty: it keeps the surface's colour, the depth and more in whole numbers (`uint v42 = v41.x`), so tiles of 16 x 16 pixels come out dark. The
+/// title's own runs until it is put right.
+const CUT_TO_WHOLE: u64 = 0x7e39_ed4b_9938_3eeb;
 
 fn name(stage: HwStage) -> &'static str {
     match stage {
@@ -128,7 +131,7 @@ struct Named {
 
 impl Ours {
     fn allowed(&self) -> bool {
-        self.hash != FACE_RIG && (self.hash != NVIDIA_ALONE || emit::host_nvidia()) && waves(self.code) && {
+        ![FACE_RIG, CUT_TO_WHOLE].contains(&self.hash) && (self.hash != NVIDIA_ALONE || emit::host_nvidia()) && waves(self.code) && {
             let promoted = [self.cbvs, self.srvs, self.tsrvs, self.tuavs].iter().any(Option::is_some);
             !promoted || emit::promote_bindings_enabled()
         }
