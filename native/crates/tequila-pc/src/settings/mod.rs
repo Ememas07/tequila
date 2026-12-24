@@ -142,6 +142,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
             (Ok(n @ 0..=15), _) => Some(f64::from(n)),
+            (_, b"auto") => Some(0.0),
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
@@ -1145,9 +1146,15 @@ mod tests {
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
-        let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));
+        let of = |text: &str| {
+            let (size, rest) = text.split_once('\n').unwrap();
+            let mut all = opts(rest);
+            let o = opt(&mut all, "resolution");
+            o.env = size.strip_prefix("resolution = ").and_then(|size| meant(o.def, size));
+            chosen(&all).map(|(shape, _)| (shape.output, shape.smaller))
+        };
         assert_eq!(of("resolution = 3440x1440\n"), Some(((3440, 1440), None)));
-        assert_eq!(of("aspect_ratio = 21:9\n"), None);
+        assert_eq!(of("\naspect_ratio = 21:9\n"), None);
         if std::env::var_os("LARP_CONSOLE").is_none() {
             assert_eq!(of("resolution = 2560x1440\naspect_ratio = 21:9\n"), Some(((3440, 1440), None)));
             assert_eq!(of("resolution = 2560x1440\nsupersampling = 1.5\n"), Some(((3840, 2160), Some((2560, 1440)))));
