@@ -226,7 +226,7 @@ mod tests {
         all.clear();
         assert!(all.none());
         for i in 0..=MOST as u32 {
-            all.add(Wait::of([1 << [2, 3, 4, 5, 6, 7, 9][i as usize], 0x400], [0, 0]).unwrap());
+            all.add(Wait { sync: [1 << [2, 3, 4, 5, 6, 7, 9][i as usize], 0x400], access: [0, 0] });
         }
         assert_eq!(all.0, [Wait::FULL]);
     }
