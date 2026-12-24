@@ -43,6 +43,45 @@ const TOGETHER: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0
 /// More different waits than this at one place, and it is waited for everything.
 const MOST: usize = 6;
 
+/// The engine's bits, by the stages Direct3D takes them with. A union of stages permits the union of their accesses.
+fn valid(sync: u32, access: u32) -> bool {
+    if sync == 0 {
+        return access == NO_ACCESS;
+    }
+    if sync & ALL != 0 || access == COMMON || access == NO_ACCESS {
+        return true;
+    }
+    let mut left = access;
+    if sync & INDEX_INPUT != 0 {
+        left &= !0x4;
+    }
+    if sync & (VERTEX | SHADING) != 0 {
+        left &= !0x1;
+    }
+    if sync & (PIXEL | SHADING) != 0 {
+        left &= !0x1_0000;
+    }
+    if sync & (VERTEX | PIXEL | COMPUTE | SHADING) != 0 {
+        left &= !(0x2 | WRITTEN | READ);
+    }
+    if sync & 0x20 != 0 {
+        left &= !(0x20 | 0x40);
+    }
+    if sync & 0x40 != 0 {
+        left &= !0x8;
+    }
+    if sync & COPY != 0 {
+        left &= !COPIES;
+    }
+    if sync & 0x400 != 0 {
+        left &= !(0x1000 | 0x2000);
+    }
+    if sync & INDIRECT != 0 {
+        left &= !NUMBERS;
+    }
+    left == 0
+}
+
 impl Wait {
     /// Everything before, for everything after.
     pub(crate) const FULL: Wait = Wait { sync: [ALL; 2], access: [COMMON; 2] };
@@ -56,7 +95,7 @@ impl Wait {
     /// A barrier of the engine's. `None`: it waits for nothing, or nothing waits.
     pub(crate) fn of(sync: [u32; 2], access: [u32; 2]) -> Option<Wait> {
         let known = sync.iter().all(|s| s & !STAGES == 0) && access.iter().all(|&a| a == NO_ACCESS || a & !ACCESSES == 0);
-        if !known {
+        if !known || !valid(sync[0], access[0]) || !valid(sync[1], access[1]) {
             return Some(Wait::FULL);
         }
         if sync.contains(&0) {
