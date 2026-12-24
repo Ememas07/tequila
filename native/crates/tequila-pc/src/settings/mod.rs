@@ -189,6 +189,12 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             continue;
         };
+        if until_the_end(o.def) {
+            if !e.value.eq_ignore_ascii_case("default") {
+                tracing::info!("settings: {at}: {} is chosen in the menu for as long as the game runs, not in this file; it does not count", e.key);
+            }
+            continue;
+        }
         // (As in Tequila: the size is given at the start, not in this file.)
         if o.def.at_launch() {
             if !e.value.eq_ignore_ascii_case("default") {
@@ -207,6 +213,12 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         }
     }
     opts
+}
+
+/// Chosen for as long as the game runs, as in Tequila: the launcher's presets put the graphics back to what they are by themselves and do not know this
+/// one, so in the file it would outlast them.
+fn until_the_end(of: &Setting) -> bool {
+    of.target == Target::RrPreset
 }
 
 /// How long somebody else may have the file for himself.
@@ -247,6 +259,9 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 /// Writes what is chosen for one option into the file. One after the other, and each what is chosen by then: of two changes in quick succession the last
 /// one stands there.
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
+    if until_the_end(of) {
+        return Ok(());
+    }
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
     let kept = keep(path, of, pick.map_or("default", |i| of.choices[i].text));
@@ -390,7 +405,9 @@ fn tell(o: &Opt) {
         Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
-        _ => {}
+        Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
+        // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide => {}
     }
 }
 
@@ -522,9 +539,8 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
 
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
-    // (Max Ray Tracing is Ray Reconstruction with the other renderer's own replacements for the engine's programs. The figures are always on the left,
-    // as Tequila has them. And what has one choice is no choice.)
-    matches!(of.target, Target::BeerRr | Target::PanelSide) || of.choices.len() < 2
+    // (The figures are always on the left, as Tequila has them. And what has one choice is no choice.)
+    matches!(of.target, Target::PanelSide) || of.choices.len() < 2
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -664,6 +680,11 @@ impl Block {
     }
 }
 
+/// What the engine gets for a field: what Max Ray Tracing holds it at, else what is chosen, unless that breaks the picture. None: its own.
+fn counts(key: &'static str, chosen: Option<f64>, own: f64) -> Option<f64> {
+    crate::render::raw::holds(key).or_else(|| held::held(key, chosen, Some(own)))
+}
+
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
 fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     Some(match key {
@@ -701,7 +722,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let now = crate::render::raw::holds(o.def.key).or_else(|| held::held(o.def.key, o.value(), Some(own))).or_else(|| at_distance(o.def.key, own, scale?));
+            let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -800,7 +821,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let v = crate::render::raw::holds(key).or_else(|| held::held(key, o.value(), Some(own))).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = counts(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
@@ -1067,13 +1088,75 @@ mod tests {
         assert_eq!(file.text(), theirs.replace("70%", "50%"));
     }
 
+    /// The launcher's presets, from its own source: every line of them is known here, does something, and gives the engine the value it gives in the
+    /// other way to run the game (whose table `larp-game` holds against ours).
+    #[test]
+    fn the_launchers_presets_count_in_full() {
+        let source = include_str!("../../../../../launcher/src-tauri/src/settings.rs");
+        let list = |name: &str| -> Vec<(&str, &str)> {
+            let from = source.split_once(&format!("const {name}: &[(&str, &str)] = &[")).expect(name).1.split_once("];").unwrap().0;
+            let all: Vec<_> = from.lines().filter_map(|l| l.trim().strip_prefix("(\"")?.strip_suffix("\"),")?.split_once("\", \"")).collect();
+            assert_eq!(all.len(), from.lines().filter(|l| l.trim().starts_with('(')).count(), "{name}: every line is read");
+            all
+        };
+        let pro = list("PS5_PRO_PRESET");
+        assert!(pro.len() > 50 && pro.contains(&("beer_rr", "on")) && pro.contains(&("ray_reconstruction", "on")));
+        let with = |changes: &[(&'static str, &'static str)]| {
+            let mut all = pro.clone();
+            for &(key, value) in changes {
+                all.iter_mut().find(|(k, _)| *k == key).expect(key).1 = value;
+            }
+            all
+        };
+        // (What `ps5_pro_values_for` makes of it for other cards, and `console_values` for the consoles.)
+        let off = [("ray_reconstruction", "off"), ("beer_rr", "off")];
+        let of_card = |brand| with(&[off[0], off[1], ("upscaler", brand), ("frame_generator", brand), ("reflex", "off"), ("texture_streaming_quality", "medium")]);
+        let mut presets = vec![("PS5 Pro", pro.clone()), ("PS5 Pro, 8 GB", with(&[off[0], off[1], ("texture_streaming_quality", "medium")])), ("PS5 Pro, AMD", of_card("fsr")), ("PS5 Pro, Intel", of_card("xess"))];
+        for (name, mut own) in [("Series X", list("SERIES_X_TEXTURES")), ("Series S", vec![("ray_reconstruction", "off")])] {
+            own.push(("upscaler_mode", if name == "Series X" { "quality" } else { "balanced" }));
+            let rest: Vec<_> = pro.iter().filter(|(k, _)| *k != "upscaler" && !own.iter().any(|(o, _)| o == k)).map(|&(k, _)| (k, "default")).collect();
+            own.extend(rest);
+            presets.push((name, own));
+        }
+        for (name, preset) in presets {
+            let text: String = preset.iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
+            let mut all = opts(&text);
+            for (key, value) in preset {
+                let o = opt(&mut all, key);
+                assert!(!idle(o.def) && !o.def.at_launch() && !until_the_end(o.def), "{name}: {key} does nothing here");
+                let wants = o.def.choices.iter().find(|c| c.text == value).map(|c| c.value);
+                assert_eq!(wants.is_none(), value == "default", "{name}: {key} has no {value}");
+                assert_eq!(o.value(), wants, "{name}: {key} = {value}");
+                let goes = match o.def.target {
+                    Target::Field { at, .. } => {
+                        // (Whatever the engine has there by itself, the preset's value is not held back.)
+                        for own in [0.0, 1.0, 3.0] {
+                            assert!(wants.is_none() || counts(o.def.key, wants, own) == wants, "{name}: {key} = {value} is held back");
+                        }
+                        format!("the engine's settings, {at:#x}")
+                    }
+                    ours => format!("{ours:?}"),
+                };
+                println!("{name}: {key} = {value} -> {goes} {:?}", o.value());
+            }
+        }
+    }
+
+    /// The model of Ray Reconstruction is the menu's alone.
+    #[test]
+    fn what_is_chosen_until_the_end_is_not_in_the_file() {
+        assert_eq!(opt(&mut opts("rr_preset = f\n"), "rr_preset").value(), None);
+        assert!(!file::default_text().contains("rr_preset"));
+        assert_eq!(keep_chosen(Path::new("Z:/nowhere/settings.ini"), setting("rr_preset")), Ok(()));
+    }
+
     /// Every option Tequila's own file has stands in a new one, in the same section and order, and nothing of the size.
     #[test]
     fn a_new_file_has_every_option_at_its_default() {
         let text = file::default_text();
         let file = file::File::parse(&text);
         let keys: Vec<_> = file.entries().map(|e| (e.key, e.value)).collect();
-        let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch()).map(|s| (s.key, "default"));
+        let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch() && !until_the_end(s)).map(|s| (s.key, "default"));
         assert_eq!(keys, of(larp_game::settings::Page::Picture).chain(of(larp_game::settings::Page::Untested)).collect::<Vec<_>>());
         assert!(opts(&text).iter().all(|o| o.value().is_none()));
     }
