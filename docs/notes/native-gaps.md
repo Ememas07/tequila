@@ -48,7 +48,9 @@ What is there, but not the same by default:
 
 ## settings.ini
 
-45 of the 46 rows of the classic version are in native's table with the same names, choices and variables (compared by a script); native has 24 more.
+The 124 rows of the classic version's F10 are the first 124 of native's, with the same key, label, variable, choices, default and place in the engine's
+settings: `larp-game` has a test that compares the two tables. Native has more behind them. The classic table has three rows apart from these: `rr_mode`,
+`rr_preset` and `exposure`. No renderer is ever connected to them there (`LIVE_PICTURE` is set by its tests alone), so they are not shown and do nothing.
 
 | Keys | Native | Checked in |
 | --- | --- | --- |
@@ -56,13 +58,15 @@ What is there, but not the same by default:
 | `hdr`, `hdr_peak_brightness`, `hdr_black_level`, `hdr_brightness`, `hdr_paper_white` | same | `settings/mod.rs`, `render/hdr.rs` |
 | `upscaler`, `upscaler_mode`, `upscaler_sharpening`, `upscaler_sharpener` | same | `render/upscaler.rs`, `dlss.rs`, `fsr.rs`, `xess.rs`, `sharpen.rs` |
 | `ray_reconstruction`, `beer_rr`, `neural_rendering`, `neural_rendering_scale` | same | `render/rr.rs`, `raw.rs`, `neural.rs` |
-| `rr_mode` | not needed: no effect in the classic version either | `larp-game/src/settings.rs` |
+| `rr_mode` | not needed: no effect in the classic version either | `larp-hle/settings/menu.rs` |
+| `rr_preset`, `exposure` | native's own: they work here | `render/rr.rs`, `laid.rs` |
+| the engine's graphics settings (quality of shadows, light, water, trees and so on, some 80 rows) | same: put into the engine's block, with the same ones held where a value breaks the picture | `settings/mod.rs`, `held.rs`, `late.rs` |
 | `frame_generation`, `frame_generator` | same: DLSS, FSR and XeSS; 3x and 4x of DLSS as the card, its driver and the player's unlocker allow. Changed in play, not at the next start | `render/generate.rs`, `dlssg.rs`, `fsrfg.rs`, `xefg.rs`, `unlock.rs` |
 | `reflex`, `frame_warp`, `frame_warp_reach` | same | `render/reflex.rs`, `warp.rs` |
 | `depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, `heat_haze` | same, and at once: the classic version needs a new start for four of them | `engine/effects.rs` |
 | `texture_detail`, `draw_scale`, `crowd_density`, `traffic_density` | same | `engine/mod.rs`, `draw_distance.rs`, `crowds.rs` |
 | `first_person`, `first_person_fov`, `rain_fix` | same | `engine/first_person.rs`, `view_angle.rs`, `rain.rs` |
-| `exposure`, `panel_scale`, `panel_opacity`, `perf_alerts` | same | `render/laid.rs`, `panels/` |
+| `panel_scale`, `panel_opacity`, `perf_alerts` | same | `panels/` |
 
 ## The launcher's options
 

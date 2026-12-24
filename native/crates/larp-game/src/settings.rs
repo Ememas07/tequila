@@ -1845,8 +1845,8 @@ mod tests {
     fn tequilas_rows_come_first_and_are_the_truth() {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
-        // Which files are wanted, and that it is changed at once.
-        let said_otherwise = ["sync_interval", "frame_generator"];
+        // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
+        let said_otherwise = ["sync_interval", "frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
