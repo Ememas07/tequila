@@ -123,7 +123,7 @@ pub(crate) fn who() -> Who {
 /// Which one in the place of the engine's own it has, and the size it draws in for a picture so large (none: its own, or nobody has asked yet).
 pub(super) fn draws_for([width, height]: [u32; 2]) -> Option<(&'static str, [u32; 2])> {
     let Choice { who, part } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
-    Some((who.name(), [width, height].map(|n| drawn(n as i32, f32::from_bits(part)) as u32)))
+    Some((who.name(), drawn(who, [width, height].map(|n| n as i32), f32::from_bits(part)).map(|n| n as u32)))
 }
 
 /// How long a wish stands before a reset is asked for: the card holds all the old targets until it is through with them, and somebody who goes
@@ -188,12 +188,18 @@ extern "system" fn pick() -> u32 {
     told(picked, able, who() != Who::Own)
 }
 
-/// The engine draws in multiples of 8 this way.
-const GRID: i32 = 8;
+/// The engine lights its picture in squares of so many pixels, and only full ones: 3440x1440 at 0.58 was 1995x835 once, and wrong at its edges.
+const GRID: i32 = 16;
+/// It counts so many of them in a row. Beyond pixel 4096 nothing is lit: at 5120 the right side had no lamps.
+const SQUARES: i32 = 256;
 
-fn drawn(output: i32, part: f32) -> i32 {
-    let steps = (f64::from(output) * f64::from(part) / f64::from(GRID) + 0.5).floor() as i32;
-    steps.min(output / GRID).max(1) * GRID
+/// How large the engine draws for an output so large. (Both from Tequila's `dlss.rs`, the second after larp-more-better v0.6.3.)
+fn drawn(who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
+    // One part for both sides, so that the picture keeps its shape.
+    let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
+    // (DLSS at the full size takes the output as it is, 1080 lines too.)
+    let unit = if who == Who::Dlss && part == 1.0 { 1 } else { GRID };
+    output.map(|n| ((f64::from(n) * f64::from(part) / f64::from(unit)).round() as i32).min(n / unit).max(1) * unit)
 }
 
 extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width: i32, of_height: i32) -> i32 {
@@ -205,7 +211,7 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
         return said;
     }
     let part = f32::from_bits(part);
-    let (w, h) = (drawn(of_width, part), drawn(of_height, part));
+    let [w, h] = drawn(who, [of_width, of_height], part);
     // SAFETY: the two answers the engine's function has just written.
     unsafe {
         width.write(w);
@@ -246,10 +252,8 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))?;
     }
     tracing::info!("upscaler: {}", asked());
-    if asked().who == Who::Dlss && super::rr::on() {
-        // SAFETY: by contract.
-        unsafe { super::rr::filters_off(base) };
-    }
+    // SAFETY: by contract.
+    unsafe { super::rr::filters_off(base) };
     // (Without this a choice counts at the next start.)
     // SAFETY: by contract; the bytes are compared.
     match unsafe { larp_loader::detour(base + mode.reset_sizes.rva, mode.reset_sizes.entry, mode.reset_sizes.rip_relative, resetting as *const () as usize, &RESET) } {
@@ -264,10 +268,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_are_in_steps_of_eight_and_never_more_than_the_output() {
-        assert_eq!((drawn(2560, 1.0), drawn(1440, 1.0)), (2560, 1440));
-        assert_eq!((drawn(2560, 2.0 / 3.0), drawn(1440, 2.0 / 3.0)), (1704, 960));
-        assert_eq!((drawn(1080, 1.0), drawn(4, 0.5)), (1080, 8));
+    fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {
+        let two_thirds = 2.0 / 3.0;
+        assert_eq!([Who::Dlss, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080], [1920, 1072]]);
+        assert_eq!(drawn(Who::Dlss, [3840, 2160], two_thirds), [2560, 1440]);
+        assert_eq!(drawn(Who::Dlss, [3840, 2160], 0.77), [2960, 1664]);
+        assert_eq!(drawn(Who::Dlss, [3440, 1440], 0.58), [2000, 832]);
+        assert_eq!(drawn(Who::Dlss, [5120, 1440], 1.0), [4096, 1152]);
+        assert_eq!(drawn(Who::Dlss, [4, 4], 0.5), [16, 16]);
     }
 
     #[test]

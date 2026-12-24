@@ -74,40 +74,65 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let all = Textures::new(&gpu.device).unwrap();
     let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| made(&all, o, SIZE, 28, 5));
     let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
-    let (far, whose) = (made(&all, 0x600, SIZE, 34, 5), made(&all, 0x700, SIZE, 42, 5));
+    let half_size = SIZE.map(|s| s / 2);
+    let far = made(&all, 0x600, half_size, 10, 5);
+    let (light, through) = (made(&all, 0x700, SIZE, 61, 5), made(&all, 0x800, SIZE, 61, 5));
     let view = View::of(&constants(0.0, [0.0; 2], 0.1)).unwrap();
     let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
 
     // The more is told, the later it fails.
     let mut told = Told::default();
-    let why = |told: &Told, w: &Wanted, now| look(told, w, now, false).err().unwrap_or_default();
+    let why = |told: &Told, w: &Wanted, now| look(told, w, now).err().map(|m| m.why).unwrap_or_default();
     assert!(why(&told, &wanted, 100).contains("surfaces are not found"));
     let weak = |t: &Arc<Tex>| Arc::downgrade(t);
     told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [weak(&colour), weak(&facing), weak(&head_on)] });
-    assert!(why(&told, &wanted, 100).contains("camera"));
+    // (Without a camera it goes on.)
+    assert!(look(&told, &wanted, 100).is_ok_and(|f| f.view.is_none() && f.mirrored.is_none()));
     let other = View { jitter: [0.5, 0.5], ..view };
     for (frame, view) in [(99, view), (100, other)] {
         told.cameras.push_back(Camera { frame, depth: depth.id, size: SIZE, drawn: true, view });
     }
-    assert!(why(&told, &wanted, 100).contains("mirrored"));
-    // (One that was used before goes on without for a while.)
-    assert!(look(&told, &wanted, 100, true).is_ok_and(|f| f.mirrored.is_none()));
-    told.mirrored.push_back(Mirrored { frame: 100, depth: depth.id, size: SIZE, textures: [weak(&far), weak(&whose)] });
-    assert!(why(&told, &wanted, 100 + FRESH + 1).contains("surfaces are not found"));
+    crate::render::rr_hit::tests::keep(Some((&far.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, half_size)), depth.id, 100);
+    let late = look(&told, &wanted, 100 + FRESH + 1).err().unwrap();
+    assert!(late.why.contains("no surfaces") && late.since == Some(FRESH + 1));
     assert!(why(&told, &Wanted { hdr: false, ..wanted }, 100).contains("light"));
-    let found = look(&told, &wanted, 100, false).unwrap();
+    // (Of a frame long ago it does not count.)
+    assert!(look(&told, &wanted, 105).is_ok_and(|f| f.mirrored.is_none()));
+    let found = look(&told, &wanted, 100).unwrap();
     // The camera that moved the picture so, not the last one.
-    assert!(found.view == view && found.textures().count() == 5);
+    assert!(found.view == Some(view) && found.textures().count() == 3 && found.mirrored.is_some());
 
-    // Up (0, 0, 1 is the middle of both numbers; red: how smooth), a sky in the first row, one ray that hit something.
-    fill(&gpu, &colour, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff00_00ff });
-    fill(&gpu, &facing, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { (0x800 << 12 | 0x800) << 8 | 0x40 });
-    fill(&gpu, &head_on, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff80_8080 });
-    fill(&gpu, &far, DXGI_FORMAT_R16G16_FLOAT, 4, |x, y| if (x, y) == (20, 10) { 0x4900 } else { 0 });
-    fill(&gpu, &whose, DXGI_FORMAT_R32_UINT, 4, |x, _| if x < 8 { 0x2000_0000 } else { 0 });
-    fill(&gpu, &depth, DXGI_FORMAT_R32_TYPELESS, 4, |_, _| 0.01f32.to_bits());
+    // Along (1, 0, 0): the lower twelve bits are x. (Red: how smooth.) A sky in the first row; a surface of its own kind in the last.
+    fill(&gpu, &colour, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| match y {
+        0 => 0,
+        15 => 0x1300_00ff,
+        _ => 0xff00_00ff,
+    });
+    fill(&gpu, &facing, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |x, y| match (x, y) {
+        (_, 0) => 0,
+        (16.., _) => (0x800 << 12 | 0xfff) << 8 | 0x40,
+        _ => (0x800 << 12 | 0xfff) << 8 | 0xc0,
+    });
+    fill(&gpu, &head_on, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff40_4080 });
+    // Ten metres everywhere, thirty beyond a step in depth; one that is no number.
+    let distance = |x: u32, y: u32| if x >= 6 { 30.0 } else if (x, y) == (1, 4) { f32::NAN } else { -10.0 };
+    let rows: Vec<u8> = (0..half_size[1])
+        .flat_map(|y| {
+            let mut row: Vec<u8> = (0..half_size[0]).flat_map(|x| [number(distance(x, y)), 0, 0, 0]).flat_map(u16::to_le_bytes).collect();
+            row.resize(PITCH as usize, 0);
+            row
+        })
+        .collect();
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, rows.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+    gpu.write_buffer(&buffer, 0, &rows);
+    gpu.copy_rows(&far.resource, &buffer, DXGI_FORMAT_R16G16B16A16_FLOAT, half_size, PITCH, true);
+    fill(&gpu, &depth, DXGI_FORMAT_R32_TYPELESS, 4, |x, _| if x < 12 { 0.01f32 } else { 0.001 }.to_bits());
+    fill(&gpu, &light, DXGI_FORMAT_R8_UNORM, 1, |x, _| if x < 4 { 51 } else { 0 });
+    fill(&gpu, &through, DXGI_FORMAT_R8_UNORM, 1, |_, y| if y < 4 { 102 } else { 0 });
+    let color = made(&all, 0x900, SIZE, 26, 5);
+    let beside = Beside { color: &color, masks: [Some(&light), Some(&through)], planes: [1000.0, 0.1], inverted: true };
     let mut guides = None;
-    gpu.run(|l| guides = Some(super::guides(&gpu.device, l, &found, SIZE).unwrap()));
+    gpu.run(|l| guides = Some(super::guides(&gpu.device, l, &found, SIZE, &beside).unwrap()));
     let read = |t: &ID3D12Resource, format: DXGI_FORMAT, bytes: u32| {
         let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
         gpu.copy_rows(t, &buffer, format, SIZE, PITCH, false);
@@ -118,15 +143,38 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
         }
     };
     let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-3);
-    let [colours, mirrors, faces, hits] = guides.unwrap();
+    let Guides { surfaces: [colours, mirrors, faces, hits], mask } = guides.unwrap();
     let (colours, mirrors, faces) = (read(&colours, FORMATS[0], 8), read(&mirrors, FORMATS[1], 8), read(&faces, FORMATS[2], 8));
     let hits = read(&hits, FORMATS[3], 2);
-    assert!(near(&colours(5, 0), &[0.5, 0.5, 0.5, 1.0]) && near(&mirrors(5, 0), &[0.0, 0.0, 0.0, 1.0]) && near(&faces(5, 0), &[0.0; 4]) && hits(5, 0)[0] > 65000.0);
+    assert!(near(&colours(5, 0), &[0.5, 0.5, 0.5, 1.0]) && near(&mirrors(5, 0), &[0.0, 0.0, 0.0, 1.0]) && near(&faces(5, 0), &[0.0; 4]) && hits(5, 0)[0] == 64.0);
     assert!(near(&colours(5, 5), &[1.0, 0.0, 0.0, 1.0]), "{:?}", colours(5, 5));
-    assert!(near(&faces(5, 5), &[0.0, 0.0, 1.0, 1.0 - 64.0 / 255.0]), "{:?}", faces(5, 5));
-    let m = mirrors(5, 5);
-    assert!(m[0] > 0.0 && m[0] < 1.0 && m[0] == m[1] && m[1] == m[2], "{m:?}");
-    // The hit itself, what lies beside it, and what nobody traced.
-    assert_eq!([hits(20, 10)[0], hits(21, 10)[0], hits(26, 10)[0], hits(3, 10)[0]], [10.0, 10.0, 0.0, 0.0]);
+    assert!(near(&faces(5, 5), &[1.0, 0.0, 0.0, 1.0 - 192.0 / 255.0]), "{:?}", faces(5, 5));
+    // Coloured as the engine has it, but grey for what has no colour of its own there.
+    let (m, grey) = (mirrors(5, 5), mirrors(5, 15));
+    assert!(m[0] > m[1] && m[1] == m[2] && m[1] > 0.0 && m[0] < 1.0, "{m:?}");
+    assert!(grey[0] == grey[1] && grey[1] == grey[2] && (grey[0] - m[0]).abs() < 0.1, "{grey:?} {m:?}");
+    // What lies around it of the same surface, not what is behind the step, nor the one that is no number; nothing where it is rough.
+    let all = [hits(5, 5)[0], hits(3, 9)[0], hits(11, 9)[0], hits(13, 9)[0], hits(20, 9)[0]];
+    assert!(all.iter().zip([10.0, 10.0, 10.0, 30.0, 64.0]).all(|(a, b)| (a - b).abs() < 0.05), "{all:?}");
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
+    gpu.copy_rows(&mask.unwrap(), &buffer, DXGI_FORMAT_R8_UNORM, SIZE, PITCH, false);
+    let mask = gpu.read_buffer(&buffer, 0, (PITCH * SIZE[1]).into());
+    assert_eq!([(0, 0), (0, 8), (8, 0), (8, 8)].map(|(x, y)| mask[(y * PITCH + x) as usize]), [102, 51, 102, 0]);
+    crate::render::rr_hit::tests::keep(None, 0, 0);
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// A number of sixteen bits (those that are ordinary, and none).
+fn number(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7e00;
+    }
+    let bits = v.to_bits();
+    (bits >> 16 & 0x8000) as u16 | (((bits >> 23 & 0xff) as i32 - 112) as u16) << 10 | (bits >> 13 & 0x3ff) as u16
+}
+
+#[test]
+fn the_engine_s_filters_stay_unless_the_variable_leaves_them_out() {
+    assert_eq!(["", "1", "0", " Reflections "].map(left_out), [[false; 2], [false; 2], [true; 2], [true, false]]);
+    assert_eq!([near_and_far([1000.0, 0.1]), near_and_far([0.0, 1.0]), near_and_far([0.1, f32::INFINITY])], [Some([0.1, 1000.0]), None, None]);
 }
