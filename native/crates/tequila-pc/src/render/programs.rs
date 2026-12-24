@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use super::ahead::{Drawn, Wanted};
+use super::ahead::{Drawn, Wanted, may_fade};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
 use super::light;
-use super::pipelines::{Made, Pipelines};
+use super::pipelines::{KEPT, Made, Missing, Pipelines};
 use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
@@ -93,8 +93,29 @@ impl Programs {
     }
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
-    pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    /// `there`: so many were asked for this way already. Returned: how many are now.
+    pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
+        let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
+        before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        there + before.len().min(room)
+    }
+
+    /// Compiles those of `all` that are not kept on disk yet, on as many threads as there are, and returns when they are there: how many that were. The
+    /// engine wants its compute programs one after the other while it enters the world, and stands still for each: with nothing prepared before play
+    /// that took minutes, three seconds for each large one, on one thread.
+    pub(crate) fn at_once(&self, all: &[Pipeline]) -> usize {
+        let missing = |of: &&Pipeline| self.pipelines.missing(of, false).is_ok_and(|m| m != Missing::Nothing);
+        let mut some: Vec<&Pipeline> = all.iter().filter(missing).collect();
+        if some.is_empty() {
+            return 0;
+        }
+        // (The largest first, or the last of them would keep everybody waiting for one thread.)
+        some.sort_by_cached_key(|of| std::cmp::Reverse(self.pipelines.work(of)));
+        self.pipelines.hurry(true);
+        let made: Vec<_> = some.iter().map(|of| self.pipelines.prepare(of, false)).collect();
+        made.iter().for_each(|m| _ = m.wait(Duration::from_secs(600)));
+        self.pipelines.hurry(false);
+        made.len()
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -134,6 +155,11 @@ impl Programs {
         let program = match created::pipeline(&words) {
             Ok(of) => {
                 let whole = self.pipelines.get(&of, false);
+                // What is drawn whole now fades sooner or later: its form for that is there by then, and nobody waits for it. (On a PC with memory enough:
+                // there are two states of it then.)
+                if self.pipelines.most() > KEPT && may_fade(&of) {
+                    let _ = self.pipelines.prepare(&of, true);
+                }
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);

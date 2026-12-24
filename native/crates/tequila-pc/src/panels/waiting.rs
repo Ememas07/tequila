@@ -41,6 +41,8 @@ struct Now {
     left: Option<Duration>,
     /// It is over, and the game is starting.
     begins: bool,
+    /// The player wants to play now, and what the game cannot do without is still to be done.
+    hastens: bool,
 }
 
 /// What the pointer can be over.
@@ -55,7 +57,7 @@ enum Spot {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WISH: AtomicU8 = AtomicU8::new(Wish::Wait as u8);
 /// What stands there, and since when it says how long it takes.
-static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false }, None));
+static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false, hastens: false }, None));
 static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
@@ -118,6 +120,17 @@ pub(crate) fn wish() -> Wish {
     }
 }
 
+/// The button was pressed, and it takes a little longer until the game can begin. What [`at`] says is of that from now on.
+pub(crate) fn hastens() {
+    let mut n = now();
+    if !n.0.hastens {
+        // (How long all of it takes says nothing any more.)
+        *n = (Now { hastens: true, left: None, ..n.0 }, None);
+        drop(n);
+        anew();
+    }
+}
+
 /// There is nothing to wait for any more but the game's own window.
 pub(crate) fn begins() {
     now().0.begins = true;
@@ -177,6 +190,11 @@ fn page(now: &Now, over: Spot) -> Page {
     }
     page.words([MARGIN, 9.7], [ROOM / 2.0, 1.5], format!("{} %", (part * 100.0) as u32), How::of(TEXT).bold());
     page.words([MARGIN + ROOM / 2.0, 9.7], [ROOM / 2.0, 1.5], how_long(now.left), How::of(QUIET).at(Side::Right));
+    if now.hastens {
+        let what = "The game starts as soon as the programs it cannot start without are ready. The rest is prepared at the next start.";
+        page.words([MARGIN, BUTTON[0][1] - 0.1], [ROOM, BUTTON[1][1] + 0.3], what, How::of(TEXT).wrap());
+        return page;
+    }
     page.fill(BUTTON[0], BUTTON[1], if over == Spot::Button { ACCENT } else { EDGE });
     let [[x, y], [w, h]] = BUTTON;
     if over != Spot::Button {
@@ -200,11 +218,12 @@ fn how_long(left: Option<Duration>) -> String {
 }
 
 /// What of it a place in the window belongs to.
-fn spot(at: [f32; 2], em: f32, begins: bool) -> Spot {
+/// `pressed`: there is no button any more.
+fn spot(at: [f32; 2], em: f32, pressed: bool) -> Spot {
     let on = |[[x, y], [w, h]]: [[f32; 2]; 2]| at[0] >= x * em && at[0] < (x + w) * em && at[1] >= y * em && at[1] < (y + h) * em;
     if on(CLOSE) {
         Spot::Close
-    } else if on(BUTTON) && !begins {
+    } else if on(BUTTON) && !pressed {
         Spot::Button
     } else {
         Spot::None
@@ -287,6 +306,11 @@ fn over_is(window: HWND, spot: Spot) {
     }
 }
 
+fn no_button() -> bool {
+    let n = now().0;
+    n.begins || n.hastens
+}
+
 fn wants(what: Wish) {
     WISH.store(what as u8, Release);
 }
@@ -294,7 +318,7 @@ fn wants(what: Wish) {
 extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const STILL_DOWN: isize = 1 << 30;
     let place = |lparam: LPARAM| POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
-    let on = |at: POINT| spot([at.x as f32, at.y as f32], em(window), now().0.begins);
+    let on = |at: POINT| spot([at.x as f32, at.y as f32], em(window), no_button());
     match message {
         NEW => show(window),
         // SAFETY: this thread's window.
@@ -334,7 +358,7 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
                 _ => {}
             }
         }
-        WM_KEYDOWN if lparam & STILL_DOWN == 0 && [VK_RETURN, VK_SPACE].contains(&(wparam as u16)) && !now().0.begins => wants(Wish::GoOn),
+        WM_KEYDOWN if lparam & STILL_DOWN == 0 && [VK_RETURN, VK_SPACE].contains(&(wparam as u16)) && !no_button() => wants(Wish::GoOn),
         WM_DPICHANGED if lparam != 0 => {
             // SAFETY: Windows sends the place it proposes along.
             let r = unsafe { *(lparam as *const RECT) };
@@ -354,7 +378,7 @@ mod tests {
 
     #[test]
     fn it_says_how_far_it_is_and_how_long_it_takes() {
-        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false };
+        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, hastens: false };
         let text = page(&is, Spot::None).text().join("|");
         for part in ["43 %", "about 6 minutes left", "Play now"] {
             assert!(text.contains(part), "{part}: {text}");
@@ -365,6 +389,9 @@ mod tests {
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
         assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
+        // Pressed, and something the game cannot do without is missing: how far that is, and no button.
+        let text = page(&Now { hastens: true, ..is }, Spot::None).text().join("|");
+        assert!(text.contains("43 %") && text.contains("cannot start without") && !text.contains("Play now"), "{text}");
     }
 
     #[test]

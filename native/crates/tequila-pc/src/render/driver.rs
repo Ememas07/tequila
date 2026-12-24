@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +21,10 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessAffinityMask, GetThreadTimes, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SET_INFORMATION,
+};
 use windows::core::Interface;
 
 use crate::d3d::err;
@@ -219,6 +223,48 @@ pub(super) fn behind() -> Duration {
     larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
 }
 
+/// Of the processors `allowed` (a bit each) the last core's: the highest two, which Windows numbers side by side for the two hardware threads of one core.
+/// None with fewer than twelve, too few to give a core away.
+fn last_core(allowed: usize) -> Option<usize> {
+    let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
+    (allowed.count_ones() >= 12).then(|| highest(allowed) | highest(allowed & !highest(allowed)))
+}
+
+/// Keeps those threads on the last core (`LARP_DRIVER_THREADS=0`: wherever Windows puts them). They never take a processor the game asks for, but one that
+/// runs on the other half of a core takes a part of what the thread there gets done. `known`: those it was done for already.
+///
+/// From `driver_threads.rs` of LarpSandwich Native by MochaMishu (GPL-3.0-or-later), which measured five of twenty processors busy with it for as long as
+/// somebody played, and frames of 24.3 ms instead of 25.3 with this.
+pub(super) fn aside(known: &mut BTreeSet<u32>) {
+    static CORE: OnceLock<Option<usize>> = OnceLock::new();
+    let core = *CORE.get_or_init(|| {
+        if std::env::var("LARP_DRIVER_THREADS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+            return None;
+        }
+        let (mut process, mut system) = (0, 0);
+        // SAFETY: a plain question about this process.
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }.ok()?;
+        last_core(process)
+    });
+    let Some(core) = core else { return };
+    let new: Vec<u32> = larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background") && !known.contains(&t.id())).map(|t| t.id()).collect();
+    let kept = new.iter().filter(|&&id| keep_on(id, core)).count();
+    if kept > 0 {
+        tracing::info!("PC renderer: {kept} threads the driver compiles with beside the game stay on the last core (processors {core:#x})");
+    }
+    known.extend(new);
+}
+
+fn keep_on(id: u32, core: usize) -> bool {
+    // SAFETY: a handle for the one call, closed behind it. (The thread may have ended: then there is none.)
+    unsafe {
+        let Ok(thread) = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, false, id) else { return false };
+        let done = SetThreadAffinityMask(thread, core) != 0;
+        let _ = CloseHandle(thread);
+        done
+    }
+}
+
 /// Thousandths of a millisecond a second, by the last two looks.
 static LATELY: AtomicU64 = AtomicU64::new(0);
 
@@ -311,6 +357,30 @@ mod tests {
             assert!(local.join(name).exists(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn the_last_core_is_the_highest_two_processors_allowed() {
+        let of = [0xffff, 0x0fff, 0xffff_ffff, 0b1011_1111_1111_1111, 0x07ff, 0xff, 0].map(last_core);
+        assert_eq!(of, [Some(0xc000), Some(0x0c00), Some(0xc000_0000), Some(0b1010_0000_0000_0000), None, None, None]);
+    }
+
+    #[test]
+    fn a_thread_is_kept_on_a_core() {
+        let (tell, id) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a plain question and this thread's own places.
+            unsafe {
+                tell.send(windows::Win32::System::Threading::GetCurrentThreadId()).unwrap();
+                wait.recv().unwrap();
+                SetThreadAffinityMask(windows::Win32::System::Threading::GetCurrentThread(), 1)
+            }
+        });
+        assert!(keep_on(id.recv().unwrap(), 2) && !keep_on(0, 2));
+        go.send(()).unwrap();
+        // (Windows says what it was before.)
+        assert_eq!(thread.join().unwrap(), 2);
     }
 
     #[test]

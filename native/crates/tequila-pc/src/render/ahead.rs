@@ -31,6 +31,31 @@ const NAMES: [u8; 16] = [0xff; 16];
 /// With more than this of lists in it the file is written anew at a start: in the order they say, without them.
 const LISTS: usize = 256 << 10;
 
+/// What was drawn with on Tequila's own long drives through the map, by the classic version and this one: names ([`name_of`]) and nothing else, sixteen
+/// bytes each, what was drawn with in the most runs in front. Whoever goes somewhere new, and fast, would wait for the disk at every other street
+/// without it. (Written by the test `what_was_drawn_with_is_written_down_for_others`. The idea is LarpSandwich Native's `often.bin`, by MochaMishu,
+/// GPL-3.0-or-later; the names are our own.)
+pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
+
+/// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
+pub(super) fn often(names: &[u8], all: &[Pipeline], drawn: &[Wanted]) -> Vec<Wanted> {
+    let mut place: HashMap<Name, usize> = names.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
+    drawn.iter().for_each(|(of, quad)| _ = place.remove(&name_of(of, *quad)));
+    let mut found = Vec::with_capacity(place.len());
+    for of in all {
+        for quad in [false, true] {
+            // (A compute program has one form.)
+            if (!quad || of.compute.is_none())
+                && let Some(i) = place.remove(&name_of(of, quad))
+            {
+                found.push((i, (of.clone(), quad)));
+            }
+        }
+    }
+    found.sort_unstable_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, of)| of).collect()
+}
+
 /// A pipeline, and whether in the form that leaves out pixels of each four.
 pub(crate) type Wanted = (Pipeline, bool);
 
@@ -186,6 +211,11 @@ fn kind(p: &Pipeline) -> Option<(bool, bool, Vec<i32>, i32)> {
 /// 191 pipelines). So these fade also where nothing was drawn yet: a first start has no list to learn it from, and would leave them all to play.
 const WORLD: [&[i32]; 3] = [&[29, 28, 28, 28, 34, 28], &[29, 28, 28, 28, 28, 28], &[29, 28, 34]];
 const WORLD_DEPTH: i32 = 20;
+
+/// Whether what a pipeline draws can fade in and out ([`WORLD`]).
+pub(super) fn may_fade(p: &Pipeline) -> bool {
+    kind(p).is_some_and(|k| of_the_world(&k))
+}
 
 fn of_the_world((_, pixel, targets, depth): &(bool, bool, Vec<i32>, i32)) -> bool {
     *pixel && *depth == WORLD_DEPTH && WORLD.contains(&&**targets)
@@ -381,6 +411,127 @@ mod tests {
         kinds.sort_by_key(|(_, n)| std::cmp::Reverse((n[4], n[0])));
         println!("(mesh, pixel, targets, depth): listed, with a program for the mask, of four samples, drawn whole, drawn with the mask");
         kinds.iter().for_each(|(k, n)| println!("{k:?}: {n:?}"));
+    }
+
+    #[test]
+    fn what_others_drew_with_is_found_by_its_name() {
+        let all = [compute(7), pair(1, 2), pair(3, 4)].map(|w| of(&w));
+        let named = [(&all[2], true), (&all[0], false), (&all[1], false), (&of(&pair(8, 9)), false)];
+        let names: Vec<u8> = named.iter().flat_map(|(p, quad)| name_of(p, *quad).to_le_bytes()).collect();
+        assert_eq!(hashes(&often(&names, &all, &[])), [(3, 4, true), (7, 0, false), (1, 2, false)]);
+        // (What this PC has drawn with itself is known already, in that form.)
+        assert_eq!(hashes(&often(&names, &all, &[(all[0].clone(), false), (all[2].clone(), false)])), [(3, 4, true), (1, 2, false)]);
+        let own: HashSet<_> = OFTEN.as_chunks::<16>().0.iter().collect();
+        assert!(OFTEN.len().is_multiple_of(16) && own.len() == OFTEN.len() / 16 && own.len() > 3000);
+    }
+
+    /// What the classic version calls a pipeline in its lists (`crates/larp-gpu/src/pipeline/make.rs`, `key_of`; `host.rs`, `describe`).
+    /// (Its list has the programs in the engine's order, which is one of two.)
+    fn classic(p: &Pipeline, pixel_first: bool) -> String {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut sum = blake3::Hasher::new();
+        let mut programs = [("compute", p.compute), ("vertex", p.vertex), ("mesh", p.mesh), ("pixel", p.pixel)];
+        if pixel_first {
+            programs.reverse();
+        }
+        for (stage, hash) in programs {
+            hash.iter().for_each(|h| _ = sum.update(stage.as_bytes()).update(format!("{h:016x}").as_bytes()));
+        }
+        if let Some(g) = &p.graphics {
+            let d = &g.depth;
+            let depth = D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: d.DepthEnable,
+                DepthWriteMask: d.DepthWriteMask,
+                DepthFunc: d.DepthFunc,
+                StencilEnable: d.StencilEnable,
+                StencilReadMask: d.StencilReadMask,
+                StencilWriteMask: d.StencilWriteMask,
+                FrontFace: d.FrontFace,
+                BackFace: d.BackFace,
+            };
+            let bias = g.rasterizer.DepthBias;
+            let rasterizer = D3D12_RASTERIZER_DESC { DepthBias: if g.depth_format.0 == 118 { bias.saturating_mul(256) } else { bias }, ..g.rasterizer };
+            let bounds = if d.DepthBoundsTestEnable.as_bool() { " depth-bounds" } else { "" };
+            let input = |i: &crate::render::desc::Input| {
+                let name = std::ffi::CStr::from_bytes_until_nul(&i.name).unwrap();
+                format!("{name:?} {} {} {} {} {} {}", i.index, i.format.0, i.slot, i.offset, i32::from(i.per_instance), i.step)
+            };
+            let inputs: Vec<String> = g.inputs.iter().map(input).collect();
+            let text = format!(
+                "{:?} {} {rasterizer:?} {depth:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+                g.blend, g.sample_mask, g.strip_cut.0, g.topology, g.targets, g.depth_format.0, g.samples
+            );
+            sum.update(text.as_bytes());
+        }
+        sum.finalize().to_hex()[..32].to_owned()
+    }
+
+    /// `TEQUILA_TEST_CLASSIC`: a folder of the classic version's lists (`created-pipelines.bin`, `drawn-pipelines.txt`, `drawn-runs.txt`), `TEQUILA_TEST_KEPT`:
+    /// one of this renderer's (`drawn.bin`); several of either with `;` between. What they and the list so far have goes into the list.
+    #[test]
+    #[ignore = "writes a file of the source, from the lists runs of the game kept"]
+    fn what_was_drawn_with_is_written_down_for_others() {
+        let folders = |name: &str| std::env::var(name).unwrap_or_default().split(';').filter(|f| !f.is_empty()).map(std::path::PathBuf::from).collect::<Vec<_>>();
+        let mut times = HashMap::<Name, (usize, usize)>::new();
+        for folder in folders("TEQUILA_TEST_CLASSIC") {
+            let read = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
+            // (In how many runs each was drawn with; the older list says only that it was.)
+            let mut drawn = HashMap::<String, usize>::new();
+            read("drawn-pipelines.txt").lines().for_each(|l| _ = drawn.entry(l.trim().to_owned()).or_default());
+            read("drawn-runs.txt").lines().filter_map(|l| l.split_once(' ')).for_each(|(key, _)| *drawn.entry(key.to_owned()).or_default() += 1);
+            let (all, mut found) = (drawn.len(), 0);
+            for p in created::pipelines(&folder.join("created-pipelines.bin")).expect("the classic version's list") {
+                let whole = [false, true].map(|first| classic(&p, first));
+                let masked = whole.each_ref().map(|key| blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned());
+                for (key, quad) in whole.map(|key| (key, false)).into_iter().chain(masked.map(|key| (key, true))) {
+                    if let Some(runs) = drawn.remove(&key) {
+                        found += 1;
+                        times.entry(name_of(&p, quad)).or_default().0 += runs + 1;
+                    }
+                }
+            }
+            println!("{found} of {all} that {} names are found", folder.display());
+        }
+        for folder in folders("TEQUILA_TEST_KEPT") {
+            let have = std::fs::read(folder.join(FILE)).expect("the list of a run");
+            let said = Said::of(&have);
+            println!("{} in {}", said.met.len(), folder.display());
+            said.met.iter().for_each(|((p, quad), _)| times.entry(name_of(p, *quad)).or_default().0 += 1);
+        }
+        for (i, name) in OFTEN.as_chunks::<16>().0.iter().enumerate() {
+            times.entry(Name::from_le_bytes(*name)).or_default().1 = OFTEN.len() - i;
+        }
+        let mut names: Vec<_> = times.into_iter().collect();
+        names.sort_unstable_by_key(|(name, (runs, before))| (std::cmp::Reverse((*runs, *before)), *name));
+        let bytes: Vec<u8> = names.iter().flat_map(|(n, _)| n.to_le_bytes()).collect();
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/often.bin"), bytes).unwrap();
+        println!("{} names", names.len());
+    }
+
+    /// How much of the preparation the compute programs are, and what the list of what is often drawn with finds.
+    #[test]
+    #[ignore = "needs the pack and its list"]
+    fn what_comes_first_before_play() {
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let real = crate::render::pack::tests::real();
+        let pack = std::sync::Arc::new(crate::render::pack::Pack::open(&real).unwrap());
+        let pipelines = Pipelines::new(&gpu.device, pack.clone(), 0).unwrap();
+        let all = created::pipelines(&real.with_extension("pipelines")).unwrap();
+        let found = often(OFTEN, &all, &[]);
+        let quads = found.iter().filter(|(_, quad)| *quad).count();
+        println!("{} of the {} often drawn with are found, {quads} of them with the mask, {} of compute", found.len(), OFTEN.len() / 16, found.iter().filter(|(p, _)| p.compute.is_some()).count());
+        let work = |all: &mut dyn Iterator<Item = &Pipeline>| all.fold((0, 0u64), |(n, ms), p| (n + 1, ms + u64::from(pipelines.work(p))));
+        println!("compute programs of the pack: {:?} (how many, ms of a thread)", work(&mut crate::render::prepare::alone(&pack).iter()));
+        println!("of the engine's list: {:?}; often: {:?}", work(&mut all.iter().filter(|p| p.compute.is_some())), work(&mut found.iter().map(|(p, _)| p).filter(|p| p.compute.is_some())));
+        let mut kinds: HashMap<_, usize> = HashMap::new();
+        found.iter().filter(|(p, quad)| *quad && !may_fade(p)).for_each(|(p, _)| *kinds.entry(kind(p)).or_default() += 1);
+        println!("fades, but is not known as the world's: {kinds:?}");
+        for (what, first) in [("alone", Vec::new()), ("with those often drawn with", found.clone())] {
+            let order = in_order(all.clone(), first);
+            println!("a first start prepares, {what}: {} forms, {} with the mask", order.len(), order.iter().filter(|(_, (_, quad))| *quad).count());
+        }
+        let mut seen = HashSet::new();
+        println!("all pairs of programs: {:?}", work(&mut all.iter().filter(|p| seen.insert([p.compute, p.mesh, p.vertex, p.pixel]))));
     }
 
     #[test]
