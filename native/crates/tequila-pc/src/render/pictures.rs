@@ -13,6 +13,8 @@ struct Wish {
     path: PathBuf,
     /// The first frame it may be of.
     from: u64,
+    /// For the game's Photo Mode: in HDR what is brighter than white still differs.
+    photo: bool,
     taken: bool,
     done: Option<Result<(), String>>,
 }
@@ -26,10 +28,18 @@ fn wishes() -> MutexGuard<'static, Vec<Wish>> {
 /// Wants the window's picture as it will be a few frames from now, as the file `path`. Which frame that is. (Asked for the same file again, the wish
 /// before is forgotten.)
 pub fn want(path: &Path) -> u64 {
-    let from = frames::so_far() + LATER;
+    want_from(path, frames::so_far() + LATER, false)
+}
+
+/// Wants the next picture the window shows, for the game's Photo Mode: a few frames later the game tells of it.
+pub fn want_next(path: &Path) {
+    want_from(path, frames::so_far() + 1, true);
+}
+
+fn want_from(path: &Path, from: u64, photo: bool) -> u64 {
     let mut all = wishes();
     all.retain(|w| w.path != path);
-    all.push(Wish { path: path.to_owned(), from, taken: false, done: None });
+    all.push(Wish { path: path.to_owned(), from, photo, taken: false, done: None });
     from
 }
 
@@ -45,15 +55,21 @@ pub(super) fn wanted(n: u64) -> bool {
     wishes().iter().any(|w| !w.taken && w.from <= n)
 }
 
-/// Frame `n`: its size and its texels (red, green, blue), or why there is none of it.
-pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
+/// Whether one of those is a photo.
+pub(super) fn photo(n: u64) -> bool {
+    wishes().iter().any(|w| w.photo && !w.taken && w.from <= n)
+}
+
+/// Frame `n`: `picture` says its size and its texels (red, green, blue), or why there is none of it. It is asked on a thread of its own: working out
+/// the colours of a large picture in HDR takes longer than a frame, too.
+pub(super) fn give(n: u64, picture: impl FnOnce() -> Result<([u32; 2], Vec<u8>), String> + Send + 'static) {
     let paths: Vec<_> = {
         let mut all = wishes();
         all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, w.path.clone()).1).collect()
     };
     // (Packing it takes longer than a frame.)
     let write = move || {
-        let file = picture.map(|(size, texels)| png(size, &texels));
+        let file = picture().map(|(size, texels)| png(size, &texels));
         for path in paths {
             let done = file.as_ref().map_err(Clone::clone).and_then(|file| std::fs::write(&path, file).map_err(|e| e.to_string()));
             if let Some(w) = wishes().iter_mut().find(|w| w.path == path && w.taken) {
@@ -103,8 +119,9 @@ mod tests {
         assert_eq!((want(&two), want(&nowhere)), (from, from));
         assert!(!wanted(from - 1) && wanted(from) && wanted(from + 9));
         let texels: Vec<u8> = (0..3 * 5 * 4).map(|i| i * 4).collect();
-        give(from - 1, Err("nobody waits for this one".into()));
-        give(from + 1, Ok(([5, 4], texels.clone())));
+        give(from - 1, || Err("nobody waits for this one".into()));
+        let picture = texels.clone();
+        give(from + 1, || Ok(([5, 4], picture)));
         assert!(!wanted(from + 9), "it is taken once");
         let wait = |path: &Path| (0..2000).find_map(|_| there(path).or_else(|| (std::thread::sleep(std::time::Duration::from_millis(5)), None).1)).unwrap();
         assert_eq!((wait(&one), wait(&two)), (Ok(()), Ok(())));
@@ -129,7 +146,7 @@ mod tests {
         assert_eq!(rows, want);
         // A frame there is no picture of.
         let from = want_again(&one);
-        give(from, Err("no such format".into()));
+        give(from, || Err("no such format".into()));
         assert_eq!(wait(&one), Err("no such format".into()));
         std::fs::remove_dir_all(&folder).unwrap();
     }

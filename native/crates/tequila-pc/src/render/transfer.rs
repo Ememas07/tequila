@@ -450,6 +450,9 @@ impl Recorder {
         let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
         self.leave(&sides);
         self.worked = true;
+        if done.is_ok() {
+            crate::player::photos::rows_go_to(to, pitch, rows);
+        }
         done
     }
 

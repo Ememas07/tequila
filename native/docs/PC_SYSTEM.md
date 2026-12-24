@@ -131,6 +131,8 @@ which the game handles everywhere, and the log says once who asked:
 
     the game asks for a service there is none of: +55dce7c, asked at +5a75f9e
 
+One object it does find: the one for screenshots, which Photo Mode asks for (`player/photos.rs`). Its pictures go to `Pictures\Grand Theft Auto VI`.
+
 **The online service's library is part of the exe** (+0x55EA000 to +0x5640000, with its own HTTP client). It is begun by one call (+0x55EA1B0), whose
 answer the game does not look at. That call does nothing here. Everything else in the library checks whether it was begun and says that it was not;
 the game takes that as "no service". With it go the calls that made up more than half of the services' traffic.

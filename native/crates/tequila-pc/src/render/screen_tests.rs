@@ -552,3 +552,14 @@ fn dlss_makes_pictures_between_those_of_a_window() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+#[test]
+fn a_photo_in_hdr_keeps_what_is_brighter_than_white() {
+    // 100, 400 and 1000 nits, as the scale has them; white is 100.
+    let greys = [520u32, 668, 769].map(|c| (c << 20 | c << 10 | c).to_le_bytes()).concat();
+    let shot = Shot { size: [3, 1], format: DXGI_FORMAT_R10G10B10A2_UNORM, pitch: 12, rows: greys, white: 100.0 };
+    let of = |bend| Asked::texels(&shot, bend).unwrap().1.chunks(3).map(|t| t[0]).collect::<Vec<_>>();
+    assert!(of(false).iter().all(|&c| c >= 254), "all of it white");
+    let bent = of(true);
+    assert!(bent[0] > 200 && bent[0] < bent[1] && bent[1] < bent[2] && bent[2] < 255, "{bent:?}");
+}

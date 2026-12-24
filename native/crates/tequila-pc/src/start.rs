@@ -206,6 +206,7 @@ fn set_up() -> Result<Option<usize>, String> {
         update_check::start();
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
+        player::photos::install(base);
         system::install(title::BUILD, base, game)?;
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();

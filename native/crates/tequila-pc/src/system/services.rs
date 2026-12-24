@@ -153,7 +153,10 @@ extern "system" fn not_online(_: usize) -> HRESULT {
 }
 
 /// In place of the helper. Who asks is said once: a service the game does need belongs in the table.
-extern "system" fn not_here(_provider: usize, _interface: usize, out: *mut usize) -> HRESULT {
+extern "system" fn not_here(provider: usize, interface: usize, out: *mut usize) -> HRESULT {
+    if let Some(object) = crate::player::photos::service(provider, interface) {
+        return put(out, object);
+    }
     static SAID: Mutex<BTreeSet<[usize; 2]>> = Mutex::new(BTreeSet::new());
     let mut up = [std::ptr::null_mut(); 2];
     // SAFETY: room for as many as asked for.
