@@ -14,10 +14,12 @@ pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
 pub mod first_person;
+mod futex;
 mod guards;
 mod hair;
 mod image;
 mod jobpool;
+mod joinwake;
 mod lock_retry;
 mod node_lock;
 mod node_wait;
@@ -35,6 +37,7 @@ mod record_room;
 mod repairguard;
 pub mod shapes;
 mod small;
+mod spins;
 mod tables;
 mod textures;
 pub mod threads;
@@ -91,6 +94,14 @@ pub(crate) fn thread_block() -> usize {
     }
 }
 
+/// What has to come last of all, because others compare the places it changes: right before the program runs.
+///
+/// # Safety
+/// As [`install`], and nothing else is put in after it.
+pub unsafe fn finish(base: usize) {
+    spins::install(base);
+}
+
 /// Puts all of them in place.
 ///
 /// # Safety
@@ -103,6 +114,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
+        // (It compares the places the next one changes.)
+        joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
         draw_distance::install(base, hooks)?;
         order::install(base, hooks)?;

@@ -94,6 +94,13 @@ const CHANGED: &[(usize, &str)] = &[
     (0x00C3_263B, "the trap of an empty pool"),
     (0x050E_B750, "the search for an instance"),
     (0x003B_10A5, "hair in the sun"),
+    (0x0509_8940, "a join of the main thread's"),
+    (0x005D_F640, "a wait of the main thread's"),
+    (0x04DA_4240, "waking workers"),
+    (0x0221_C3B9, "a worker's sleep"),
+    (0x0221_C25C, "a worker's question"),
+    (0x4B40, "the engine's lock"),
+    (0x04D9_DA60, "the queue of jobs"),
     (0x00DC_576F, "where a tree becomes flat"),
     (0x0005_1C8C, "which of a tree's meshes"),
     (0x0646_D1E0, "a tree's distances"),
@@ -113,6 +120,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
     unsafe {
         super::threads::recording_threads(laid.base);
         super::install(laid.base).unwrap();
+        super::finish(laid.base);
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
         let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 10);

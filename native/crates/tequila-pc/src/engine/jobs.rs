@@ -390,23 +390,33 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
     }
 }
 
-/// The engine's own, and what it took.
-unsafe extern "system" fn sleep(event: usize) -> u32 {
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
+/// A worker sleeps at `event`, and what it took.
+pub(super) fn slept<R>(event: usize, sleep: impl FnOnce() -> R) -> R {
+    let answer = sleep();
     let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
     count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
     answer
 }
 
-/// The engine's own, and what it took.
-unsafe extern "system" fn wake(event: usize) -> i32 {
+/// The worker at `event` is woken, and what it took.
+pub(super) fn woke<R>(event: usize, wake: impl FnOnce() -> R) -> R {
     let begun = ticks();
     woken(event).store(begun, Relaxed);
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) };
+    let answer = wake();
     count([(What::Woke, 1), (What::Waking, ticks().saturating_sub(begun))]);
     answer
+}
+
+/// The engine's own.
+unsafe extern "system" fn sleep(event: usize) -> u32 {
+    // SAFETY: the function this stands in for, with its argument.
+    slept(event, || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) })
+}
+
+/// The engine's own.
+unsafe extern "system" fn wake(event: usize) -> i32 {
+    // SAFETY: the function this stands in for, with its argument.
+    woke(event, || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) })
 }
 
 /// # Safety
@@ -421,7 +431,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
+    // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
+    let at_a_word = super::futex::install(crate::title::BUILD, base);
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
+        if at_a_word && call.at != ASKS.at {
+            continue;
+        }
         engines.store(base + call.to, Release);
         // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
         unsafe { larp_loader::call_site(base + call.at, &call.is, ours) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", call.at))?;
