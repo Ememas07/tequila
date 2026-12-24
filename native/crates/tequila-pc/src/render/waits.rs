@@ -196,6 +196,16 @@ mod tests {
     }
 
     #[test]
+    fn shader_reads_of_indices_and_arguments_count_on_both_sides() {
+        for (stage, access, shader) in [(INDEX_INPUT, 4, VERTEX), (VERTEX, 1, VERTEX), (INDIRECT, NUMBERS, COMPUTE)] {
+            let before = Wait::of([stage, COMPUTE], [access, WRITTEN]).unwrap();
+            assert_eq!((before.sync[0], before.access[0]), (stage | shader, access | READ));
+            let after = Wait::of([COMPUTE, ALL], [WRITTEN, access]).unwrap();
+            assert_eq!((after.sync[1], after.access[1]), (ALL, access | READ));
+        }
+    }
+
+    #[test]
     fn waits_of_one_place_become_few_and_none_is_lost() {
         let mut all = Waits::default();
         let one = Wait::of([COMPUTE, COMPUTE], [WRITTEN, READ]).unwrap();
