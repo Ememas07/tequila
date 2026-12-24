@@ -60,7 +60,7 @@ pub(super) fn waited(window: usize) -> Option<Duration> {
 }
 
 /// The refresh of the screen a window is on.
-fn refresh_of(window: usize) -> Option<Duration> {
+pub(super) fn refresh_of(window: usize) -> Option<Duration> {
     use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
     // SAFETY: plain questions into structures that say how large they are.
     let hertz = unsafe {
