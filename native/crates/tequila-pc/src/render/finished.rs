@@ -13,7 +13,8 @@ use std::sync::{Mutex, PoisonError};
 use super::compiled::{HEAD, Name};
 use super::driver::Place;
 
-const TAG: &[u8; 8] = b"HPCDONE1";
+/// (What the first kind named was not always there: [`super::driver::without_its_own`].)
+const TAG: &[u8; 8] = b"HPCDONE2";
 const EACH: usize = size_of::<Name>();
 
 /// See the module.

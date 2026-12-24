@@ -504,7 +504,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   first 16,000 of that order and 139 among the first 64,000.
 
 The driver keeps something of its own besides, in files that belong to the path of the program, too (`NVIDIA\DXCache`). It can be told not to
-(`ShaderCacheControl`) only where Windows is set up for developers; the start's line says which (`driver.rs`). It opens its file at the first pipeline it has
+(`ShaderCacheControl`) only where Windows is set up for developers; the start's line says which (`driver.rs`). (Only the driver's own is switched off
+there, never Windows' file for it. Until 12-24 both were, so in developer mode no finished code was kept and every pipeline took 35 ms in play.) It opens its file at the first pipeline it has
 to compile itself, and reads it whole. With one of 4 GB, which is what compiling everything once left, the game stood still for 2.3 seconds in the
 middle of play and had 3.6 GB less memory from then on; and it is of no use to us, as the table says. Hence:
 
