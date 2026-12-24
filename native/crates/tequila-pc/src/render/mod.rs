@@ -84,6 +84,7 @@ pub(crate) mod mapper;
 mod meshtrim;
 mod met;
 mod objects;
+mod overlap;
 mod on256;
 pub(crate) mod idle;
 mod pace;

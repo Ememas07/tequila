@@ -334,7 +334,7 @@ mod tests {
     fn work_beside_other_work_is_told_from_work_alone() {
         let span = |queue, from, to| Span { from, to, queue };
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
-        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0], 70 + 10 + 20));
+        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
@@ -350,7 +350,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

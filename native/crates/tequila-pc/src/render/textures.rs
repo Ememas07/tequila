@@ -1033,6 +1033,11 @@ impl Textures {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
     }
 
+    /// The one with this number.
+    pub(super) fn numbered(&self, id: u32) -> Option<Arc<Tex>> {
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().find(|t| t.id == id).cloned()
+    }
+
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum()

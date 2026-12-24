@@ -16,6 +16,7 @@ use windows::core::Interface;
 
 use super::dlss_inputs::{self, Masks, Numbers, says};
 use super::{fsr, xess};
+use super::overlap;
 use super::passes::{Is, turn};
 use super::recorder::Recorder;
 use super::raw;
@@ -764,6 +765,89 @@ const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
 
+/// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
+fn rays_guides(
+    renderer: &super::recorder::Renderer,
+    list: &ID3D12GraphicsCommandList7,
+    found: &rr::Found,
+    (color, masks, planes, inverted): (&Arc<super::textures::Tex>, &[Option<Arc<super::textures::Tex>>; 2], [f32; 2], bool),
+    render: [u32; 2],
+    jitter: [f32; 2],
+) -> Result<rr::Guides, String> {
+    let beside = rr::Beside { color, masks: masks.each_ref().map(Option::as_ref), planes, inverted };
+    let guides = rr::guides(&renderer.device, list, found, render, &beside)?;
+    let depth = found.depth.view_format(0, false, 0).map(|f| (&found.depth.resource, DXGI_FORMAT(f as i32)));
+    if let Some(depth) = depth {
+        let [.., facing, far] = guides.seen();
+        raw::distance(&renderer.device, list, facing, (depth, found.depth.id), far, (found.view.as_ref(), jitter), render, renderer.space.frames())?;
+    }
+    Ok(guides)
+}
+
+/// So many pictures in a row Ray Reconstruction made before it runs beside the next frame: by then it is as it stays.
+const STEADY: u32 = 8;
+
+/// What the library is told of a picture.
+struct Told<'a> {
+    color: &'a ID3D12Resource,
+    depth: &'a ID3D12Resource,
+    vectors: &'a ID3D12Resource,
+    exposure: Option<&'a ID3D12Resource>,
+    mask: Option<&'a ID3D12Resource>,
+    out: &'a ID3D12Resource,
+    render: [u32; 2],
+    numbers: &'a Numbers,
+    reset: bool,
+}
+
+/// Records a picture of the feature's; the answer of the library.
+fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) -> Result<(), String> {
+    let map = Map(f.params as *mut Params);
+    let or_none = |t: Option<&ID3D12Resource>| t.map_or(std::ptr::null_mut(), |t| t.as_raw());
+    map.resource(c"Color", told.color.as_raw());
+    map.resource(c"Output", told.out.as_raw());
+    map.resource(c"Depth", told.depth.as_raw());
+    map.resource(c"MotionVectors", told.vectors.as_raw());
+    map.resource(c"ExposureTexture", or_none(told.exposure));
+    map.resource(c"DLSS.Input.Bias.Current.Color.Mask", or_none(told.mask));
+    let numbers = told.numbers;
+    for (name, value) in [
+        (c"Jitter.Offset.X", numbers.jitter[0]),
+        (c"Jitter.Offset.Y", numbers.jitter[1]),
+        (c"MV.Scale.X", numbers.vectors_scale[0]),
+        (c"MV.Scale.Y", numbers.vectors_scale[1]),
+        (c"Sharpness", 0.0),
+        (c"DLSS.Pre.Exposure", numbers.before_exposure),
+        (c"DLSS.Exposure.Scale", 1.0),
+        (c"FrameTimeDeltaInMsec", numbers.milliseconds),
+    ] {
+        map.f32(name, value);
+    }
+    map.i32(c"Reset", i32::from(told.reset));
+    map.u32(c"DLSS.Render.Subrect.Dimensions.Width", told.render[0]);
+    map.u32(c"DLSS.Render.Subrect.Dimensions.Height", told.render[1]);
+    // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
+    let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
+    if !well(said) {
+        return Err(format!("the library refuses a picture ({said:#x})"));
+    }
+    LAST_MODEL.store(f.accepted, Relaxed);
+    Ok(())
+}
+
+/// What Ray Reconstruction is told on top of that.
+fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let map = Map(f.params as *mut Params);
+    let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
+    names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+    map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+    // (It reads them during the call.)
+    let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
+    map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
+    map.pointer(c"ViewToClipMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.1.as_ptr().cast()));
+    evaluate()
+}
+
 fn once(why: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
@@ -895,6 +979,94 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
     let area = if vectors_at_output { output } else { render };
+    // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
+    let goes_on = asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
+    let beside = found.as_ref().filter(|_| goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
+    overlap::lives(beside.is_some());
+    if let Some(((found, f), ngx)) = beside {
+        let known = overlap::known();
+        let twins = known.all();
+        let mut used = used.clone();
+        used.extend(twins.iter().map(|t| t.0.clone()));
+        used.sort_by_key(|t| t.id);
+        used.dedup_by_key(|t| t.id);
+        // First what goes by textures the next frame draws anew, on the engine's queue.
+        let mut made = Err("no list to be had".to_owned());
+        // SAFETY: the caller's.
+        unsafe {
+            r.aside(&used, |list| {
+                let _one = held(&ONE);
+                sweep(ngx);
+                let clean = dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+                made = rays_guides(&renderer, list, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter).map(|guides| (clean, guides));
+                inputs = super::generate::copied(list, &depth, &vectors, said);
+                neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
+                twins.iter().for_each(|(tex, twin)| overlap::copy(list, tex, &twin.twin));
+            });
+        }
+        if let Some(inputs) = inputs.take() {
+            super::generate::recorded(r.last(), inputs);
+        }
+        if let Some(inputs) = neural.take() {
+            super::neural::recorded(r.last(), inputs);
+        }
+        let made = made.and_then(|(clean, guides)| {
+            // (Of the engine's own textures it reads copies too, once it was seen that the next frame waited for one.)
+            let mut reads = Vec::new();
+            let mut seen = |tex: &Arc<super::textures::Tex>, ours: Option<&ID3D12Resource>| {
+                let copy = ours.or_else(|| known.twin(tex.id, overlap::RAYS).filter(|t| !t.late).map(|t| &t.twin)).cloned();
+                copy.unwrap_or_else(|| {
+                    reads.push(tex.id);
+                    tex.resource.clone()
+                })
+            };
+            let (color, depth, vectors) = (seen(&color, clean[0].as_ref()), seen(&depth, None), seen(&vectors, clean[1].as_ref()));
+            let exposure = exposure.as_ref().map(|t| seen(t, None));
+            let mut done = Err("no list to be had".to_owned());
+            let record = |list: &ID3D12GraphicsCommandList7| {
+                let _one = held(&ONE);
+                let between = sharpen::between(&renderer.device, &out, output);
+                turn(list, &out.resource, Is::Home, Is::Written);
+                if let Some(between) = &between {
+                    turn(list, between, Is::Home, Is::Written);
+                }
+                let told = Told {
+                    color: &color,
+                    depth: &depth,
+                    vectors: &vectors,
+                    exposure: exposure.as_ref(),
+                    mask: guides.mask.as_ref(),
+                    out: between.as_ref().unwrap_or(&out.resource),
+                    render,
+                    numbers: &numbers,
+                    reset: false,
+                };
+                done = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
+                match &between {
+                    Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                    Some(between) => turn(list, between, Is::Written, Is::Home),
+                    None => {}
+                }
+                turn(list, &out.resource, Is::Written, Is::Home);
+            };
+            // SAFETY: the caller's.
+            unsafe { r.alone(&reads, &[out.id], twins.into_iter().map(|t| t.1).collect(), record) };
+            done
+        });
+        match made {
+            Ok(()) => {
+                rr::made();
+                raw::made(true);
+                raw_shadows::took(true, renderer.space.frames());
+                asked.steady += 1;
+                if asked.steady.is_multiple_of(300) && !keeps_both() {
+                    leave(asked.feature.take());
+                }
+                return Ok(());
+            }
+            Err(why) => once(&format!("beside the next frame: {why}")),
+        }
+    }
     let record = |list: &ID3D12GraphicsCommandList7| {
         if let Some(context) = &mut asked.other {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
@@ -957,59 +1129,28 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         let clean = if plainly { [None, None] } else { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) };
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
-            let map = Map(f.params as *mut Params);
-            map.resource(c"Color", clean[0].as_ref().unwrap_or(&color.resource).as_raw());
-            map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
-            map.resource(c"Depth", depth.resource.as_raw());
-            map.resource(c"MotionVectors", clean[1].as_ref().unwrap_or(&vectors.resource).as_raw());
-            map.resource(c"ExposureTexture", exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.resource.as_raw()));
-            map.resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.map_or(std::ptr::null_mut(), |m| m.as_raw()));
-            for (name, value) in [
-                (c"Jitter.Offset.X", jitter[0]),
-                (c"Jitter.Offset.Y", jitter[1]),
-                (c"MV.Scale.X", numbers.vectors_scale[0]),
-                (c"MV.Scale.Y", numbers.vectors_scale[1]),
-                (c"Sharpness", 0.0),
-                (c"DLSS.Pre.Exposure", numbers.before_exposure),
-                (c"DLSS.Exposure.Scale", 1.0),
-                (c"FrameTimeDeltaInMsec", numbers.milliseconds),
-            ] {
-                map.f32(name, value);
-            }
-            map.i32(c"Reset", i32::from(reset || fresh));
-            map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
-            let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
-            if !well(said) {
-                return Err(format!("the library refuses a picture ({said:#x})"));
-            }
-            LAST_MODEL.store(f.accepted, Relaxed);
-            Ok(())
+            let told = Told {
+                color: clean[0].as_ref().unwrap_or(&color.resource),
+                depth: &depth.resource,
+                vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
+                exposure: exposure.as_ref().map(|t| &t.resource),
+                mask,
+                out: between.as_ref().unwrap_or(&out.resource),
+                render,
+                numbers: &numbers,
+                reset: reset || fresh,
+            };
+            tell(ngx, list, f, &told)
         };
         done = (|| {
             if let Some(found) = &found {
                 let made = (|| {
-                    let beside = rr::Beside { color: &color, masks: masks.each_ref().map(Option::as_ref), planes, inverted: asked.flags & DEPTH_INVERTED != 0 };
-                    let guides = rr::guides(&renderer.device, list, found, render, &beside)?;
-                    let depth = found.depth.view_format(0, false, 0).map(|f| (&found.depth.resource, DXGI_FORMAT(f as i32)));
-                    if let Some(depth) = depth {
-                        let [.., facing, far] = guides.seen();
-                        raw::distance(&renderer.device, list, facing, (depth, found.depth.id), far, (found.view.as_ref(), jitter), render, renderer.space.frames())?;
-                    }
+                    let guides = rays_guides(&renderer, list, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter)?;
                     if asked.rays.is_none() {
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
-                    let map = Map(f.params as *mut Params);
-                    let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
-                    names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
-                    map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
-                    // (It reads them during the call.)
-                    let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
-                    map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
-                    map.pointer(c"ViewToClipMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.1.as_ptr().cast()));
-                    make(f, asked.last != Some(true) || raw::begins(), guides.mask.as_ref())
+                    tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask.as_ref()))
                 })();
                 match made {
                     Ok(()) => {

@@ -371,7 +371,10 @@ impl Recorder {
         None
     }
 
-    fn passes<'a>(&self) -> Option<&'a Passes> {
+    fn passes<'a>(&mut self) -> Option<&'a Passes> {
+        if let Some(touch) = self.touch() {
+            touch.ours = true;
+        }
         let r = self.shared();
         let make = || Passes::new(&r.device).inspect_err(|e| tracing::warn!("light estimate: none: {e}")).ok();
         r.estimate.passes.get_or_init(make).as_ref()

@@ -666,7 +666,7 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
-With generated pictures, with neural rendering beside the engine's frame and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
+With generated pictures, with neural rendering beside the engine's frame, with Ray Reconstruction (see below) and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
 
@@ -676,6 +676,24 @@ computing while the card draws the next frame. They get the same inputs in the s
 frame is begun before the last but one is through. It needs the window's own queue. AMD's generator and Intel's keep to the engine's queue, and so does
 neural rendering without generated pictures while Frame Warp is on, which has to turn its picture last. `LARP_PC_RENDER_BESIDE=0`: all on the engine's queue; `normal`: without
 the higher rank. With `LARP_PC_RENDER_NAMES=1` pipelines carry their programs' names in a profiler.
+
+**The end of a frame beside the next one** (`overlap.rs`; the queues in `submit.rs`). Ray Reconstruction takes 6 ms of a frame at 4K on an RTX 4080 and only computes, and
+what the engine does behind it (exposure, bloom, the interface) is about 2 ms more. The engine has sent the next frame's lists by then, but on one queue they
+wait. So Ray Reconstruction runs on a queue for computing, and what follows it up to the present on a second one for graphics, the window's; the engine's own queue
+goes on with the next frame at once, which begins with culling and geometry. No picture is held back: each frame's end still comes behind all of its beginning, in the same order.
+
+* **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
+  that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
+  (views looked up by numbers of the program's own) waits too, so what is not known costs time and is never wrong.
+* **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found while playing: the
+  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A texture of one texel that the end writes and the next frame reads (the exposure)
+  is read as it was before.
+* **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
+* **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
+  eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
+
+The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=0`: all on the engine's queue; `says`: the log has
+every reason to wait there is, with the list it is in.
 
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), a pixel is the mean of what is under it, as light. Beside an interface that
@@ -863,6 +881,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |

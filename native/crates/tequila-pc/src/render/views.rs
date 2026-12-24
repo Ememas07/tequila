@@ -45,6 +45,8 @@ use crate::title::get;
 
 /// Slots of the title's records (`view_heap_layout.hlsli`: the numbers are built into the programs).
 pub(crate) const TITLE: u32 = 606_782;
+/// Beside the length of a buffer view: it is one for writing.
+const UNORDERED: u32 = 1 << 31;
 /// A view of nothing.
 pub(crate) const NULL: u32 = 606_782;
 /// The first 2 GiB of the title's space as one raw view: the arena, whose pieces are named by their address in the table's word.
@@ -384,6 +386,10 @@ pub(crate) struct Views {
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
+    /// How many bytes a slot's buffer view shows (0: it shows none; constants do not count), and the number of the texture of ours it shows (0: none).
+    /// For [`super::overlap`].
+    len_of: Box<[AtomicU32]>,
+    texture_of: Box<[AtomicU32]>,
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
     told: Box<[AtomicU64]>,
     places: Places,
@@ -447,6 +453,8 @@ impl Views {
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            len_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            texture_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
@@ -572,6 +580,7 @@ impl Views {
         self.strides.put(slot, stride);
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
+        self.len_of[at].store(0, Relaxed);
         self.short_of[at].store(short, Relaxed);
         self.shift_of[at].store((shift / 4) as u8, Release);
         if slot < TITLE {
@@ -632,6 +641,39 @@ impl Views {
     #[inline]
     pub(crate) fn va(&self, slot: u32) -> u64 {
         self.va_of[slot as usize].load(Relaxed)
+    }
+    /// The number of the texture of ours the slot shows (0: none).
+    #[inline]
+    pub(super) fn texture_in(&self, slot: u32) -> u32 {
+        self.texture_of[slot as usize].load(Relaxed)
+    }
+    /// The bytes of the slot's buffer view: the card's address and how many (0: it is none, or shows constants); and whether it is one for writing.
+    #[inline]
+    pub(super) fn bytes_in(&self, slot: u32) -> (u64, u64, bool) {
+        let len = self.len_of[slot as usize].load(Relaxed);
+        (self.va(slot), u64::from(len & !UNORDERED), len & UNORDERED != 0)
+    }
+    /// Shows a copy of the texture `tex` in a slot of the ring the way the engine's record shows the texture: the view's words. `None`: that is not to
+    /// be had.
+    ///
+    /// # Safety
+    /// As [`Self::record`].
+    pub(super) unsafe fn copy_shown(&self, slot: u32, record: u64, tex: &Tex, copy: &ID3D12Resource) -> Option<[u32; 10]> {
+        // SAFETY: the caller's.
+        let words = match unsafe { self.read(record) }? {
+            Says::Shader { desc, .. } => desc,
+            Says::Placed { unordered: false, desc, .. } => Some(desc[..10].try_into().expect("ten")),
+            _ => return None,
+        };
+        // (Of a depth texture the first plane alone is copied.)
+        let (words, _) = tex.view(words.as_ref(), false).filter(|(_, part)| part.plane == 0)?;
+        self.turn(slot, None);
+        self.texture(slot, copy, Some(&words), false);
+        Some(words)
+    }
+    /// Where the card finds a slot's view, to be written until the lists that use it are sent.
+    pub(super) fn place(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.seen.at(slot)
     }
     /// Where the words of a ready table of the engine's that begins at a persistent record lie in the tables' buffer, in bytes.
     #[inline]
@@ -705,6 +747,8 @@ impl Views {
             }
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        let len = (u64::from(count) * element).min(u64::from(!UNORDERED)) as u32;
+        self.len_of[slot as usize].store(len | if v.unordered { UNORDERED } else { 0 }, Relaxed);
         true
     }
 
@@ -765,6 +809,8 @@ impl Views {
     /// Shows constants of ours in a slot of the ring.
     pub(crate) fn copied(&self, slot: u32, va: u64, size: u32) {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
+        self.len_of[slot as usize].store(0, Relaxed);
+        self.texture_of[slot as usize].store(0, Relaxed);
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
     }
@@ -846,6 +892,10 @@ impl Views {
 
     /// The slot shows something else from now on: what it showed goes when no list reads it. Its turn.
     fn turn(&self, slot: u32, keep: Option<Keep>) -> u32 {
+        let of = if let Some(Keep::Ours(t)) = &keep { t.id } else { 0 };
+        if let Some(texture) = self.texture_of.get(slot as usize) {
+            texture.store(of, Relaxed);
+        }
         // (A draw's view is gone before any texture it can show.)
         if Self::of_ring(slot) {
             return 0;

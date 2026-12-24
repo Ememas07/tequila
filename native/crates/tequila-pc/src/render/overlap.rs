@@ -1,0 +1,674 @@
+//! The end of a frame beside the beginning of the next (`docs/PC_RENDER.md`, "The end of a frame beside the next one").
+//!
+//! Ray Reconstruction takes a fifth of a frame and only computes, on units that drawing the next frame's surfaces leaves mostly idle. The engine's queue
+//! would wait for it: what comes behind it needs its picture. So it runs on a queue for dispatches, and what the engine records behind it up to the
+//! present runs on the window's queue, while the engine's queue goes on with the next frame.
+//!
+//! **Nothing may tell the difference.** The engine reckons with one queue that does one thing after the other. So each list says what it read and wrote
+//! ([`Touch`]), and the first of the next frame that would write what the end reads, or read or write what it writes, waits for the end
+//! ([`super::submit`]). A list that does not say it waits as well.
+//!
+//! **Twins.** The next frame begins with the depth, which the end of this one reads: with that alone it would wait at once. What stood in the way is
+//! remembered (the texture, and the program at the end that reads it), and from then on such a texture is copied just before the end begins, and that
+//! program reads the copy. Of a texture with a single number, the exposure, it is the other way round: the end writes it, and the next frame's early
+//! programs read the copy, the exposure of one frame before. (The eye takes some hundred frames to get used to other light.) Whether the copy is what
+//! the program is to read is known when its list goes to the card. If not, the view is written anew then and shows the texture itself.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::textures::{Tex, Textures, as_desc};
+use crate::d3d::err;
+
+/// So much memory of the card for copies, and so many.
+const ROOM: u64 = 128 << 20;
+const MANY: usize = 16;
+/// From so many bytes on a view shows a whole heap of the engine's: what a program writes there has a place of its own, apart from the constants of the
+/// frame before.
+const WIDE: u64 = 16 << 20;
+/// An address alone does not say how much a program reads there.
+pub(super) const UNSAID: u64 = 1 << 16;
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn asked() -> &'static str {
+    static ASKED: OnceLock<String> = OnceLock::new();
+    ASKED.get_or_init(|| std::env::var("LARP_PC_RENDER_OVERLAP").unwrap_or_default().trim().to_ascii_lowercase())
+}
+
+/// `LARP_PC_RENDER_OVERLAP=0`: the engine's queue does it all.
+fn allowed() -> bool {
+    !matches!(asked(), "0" | "off" | "false" | "no")
+}
+
+/// `LARP_PC_RENDER_OVERLAP=says`: the log has all that stands between the end of a frame and the next, not only what came first.
+pub(super) fn says() -> bool {
+    asked() == "says"
+}
+
+/// Whether the player's settings are such that it is worth it: Ray Reconstruction, and nothing that is made beside the next frame already.
+pub(super) fn wanted() -> bool {
+    allowed() && super::rr::on() && !super::neural::asked() && super::generate::asked().0 == 0
+}
+
+/// Lists are to say what they touch.
+#[inline]
+pub(super) fn watches() -> bool {
+    wanted() && !super::listing::on()
+}
+
+/// The last frame's end ran beside this one: programs may read copies.
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn live() -> bool {
+    LIVE.load(Relaxed)
+}
+
+pub(super) fn lives(on: bool) {
+    LIVE.store(on, Relaxed);
+}
+
+/// The window's buffers belong to the queue the end runs on: else there is no end beside the next frame.
+static READY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn ready() -> bool {
+    READY.load(Relaxed)
+}
+
+pub(super) fn is_ready(on: bool) {
+    READY.store(on, Relaxed);
+}
+
+/// The queue the end runs on, which is the window's.
+static QUEUE: Mutex<Option<(usize, ID3D12CommandQueue)>> = Mutex::new(None);
+
+pub(super) fn has_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    *held(&QUEUE) = Some((device.as_raw() as usize, queue.clone()));
+}
+
+pub(super) fn queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    held(&QUEUE).as_ref().filter(|q| allowed() && q.0 == device.as_raw() as usize).map(|q| q.1.clone())
+}
+
+// ---------------------------------------------------------------------------
+// What a list touches
+// ---------------------------------------------------------------------------
+
+/// Ray Reconstruction, among the programs that read textures.
+pub(super) const RAYS: u64 = 1;
+
+/// What reads a texture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum By {
+    /// A program, by a view it is given: that can show a copy.
+    View(u64),
+    /// A program that is given the view's number in a table.
+    Word(u64),
+    /// Draws are tested against it.
+    Test,
+    /// It is copied, or shown.
+    Copy,
+    /// Work of our own.
+    Ours,
+}
+
+/// A view of a copy that a program was given in place of the texture.
+pub(super) struct Instead {
+    pub(super) tex: Arc<Tex>,
+    pub(super) twin: Arc<Twin>,
+    pub(super) program: u64,
+    /// Where the view is, and how it shows the texture.
+    pub(super) at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    pub(super) words: [u32; 10],
+}
+
+// SAFETY: a place in a heap of ours, and a texture.
+unsafe impl Send for Instead {}
+
+impl Instead {
+    /// The view shows the texture itself after all. (Lists read it when they run: tables of ours may change until then.)
+    fn shows_itself(&self, device: &ID3D12Device) {
+        let desc = as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&self.words);
+        // SAFETY: a view of a live texture in our own heap, in a place no list that was sent reads.
+        unsafe { device.CreateShaderResourceView(&self.tex.resource, Some(&desc), self.at) };
+    }
+}
+
+/// Bytes on the card, from and to, and the program that is at them.
+pub(super) type Bytes = [u64; 3];
+
+/// What a list reads and writes, as far as another queue has to know. (Not the constants: each frame has its own. Nor textures of the files.)
+#[derive(Default)]
+pub(crate) struct Touch {
+    /// Textures by their numbers.
+    pub(super) reads: Vec<(u32, By)>,
+    pub(super) writes: Vec<u32>,
+    pub(super) bytes_read: Vec<Bytes>,
+    pub(super) bytes_written: Vec<Bytes>,
+    /// Who is at it (0: nobody's program).
+    pub(super) program: u64,
+    pub(super) instead: Vec<Instead>,
+    /// Work of our own is in it, whose textures nobody tells of.
+    pub(super) ours: bool,
+    /// A program looks views up by numbers of its own.
+    pub(super) looks_up: bool,
+    /// Tables whose views are noted, each for the programs that asked.
+    pub(super) stamps: HashSet<(u64, usize)>,
+    /// The copies made just before it, if it is the one the end begins with.
+    pub(super) copied: Vec<Arc<Twin>>,
+}
+
+impl Touch {
+    pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
+        if va != 0 && len != 0 {
+            let all = if written { &mut self.bytes_written } else { &mut self.bytes_read };
+            // (Draws in a row use the same ones.)
+            if all.last() != Some(&[va, va + len, self.program]) {
+                all.push([va, va + len, self.program]);
+            }
+        }
+    }
+
+    pub(super) fn reads(&mut self, texture: u32, by: By) {
+        if !self.reads.ends_with(&[(texture, by)]) {
+            self.reads.push((texture, by));
+        }
+    }
+}
+
+/// Why a list has to wait for the end.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(super) enum Why {
+    /// It did not say what it touches, or the end did not.
+    Unsaid,
+    /// Something of our own.
+    Ours,
+    /// It writes a texture that is read at the end.
+    Writes { texture: u32, by: By },
+    /// It reads a texture the end writes.
+    Reads { texture: u32, by: By },
+    /// Both write the texture.
+    Both { texture: u32 },
+    /// Bytes at this address, so many: `last` is at them in the end, and `program` in the list at so many.
+    Bytes { at: u64, len: u64, last: u64, program: u64, of: u64 },
+    /// The end writes a texture, or bytes, and nobody was seen to read that yet: it may be somebody who does not say so.
+    Unread { texture: u32, at: u64 },
+    /// Structures for rays.
+    Structures,
+}
+
+/// What the end of a frame touches, for those who come behind it.
+#[derive(Default)]
+pub(super) struct End {
+    reads: HashMap<u32, Vec<By>>,
+    writes: HashSet<u32>,
+    bytes_read: Vec<Bytes>,
+    bytes_written: Vec<Bytes>,
+    unsaid: bool,
+    pub(super) traces: bool,
+    /// Copies that were made for it, by their places in memory.
+    copied: HashSet<usize>,
+    /// What was written since it was over.
+    since: HashSet<u32>,
+    /// What ends wrote so far, by texture and by address: whether somebody was seen to read it.
+    textures_seen: HashMap<u32, bool>,
+    bytes_seen: HashMap<u64, bool>,
+}
+
+/// Which side of the present a list is on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Side {
+    /// It is of the end.
+    End,
+    /// It comes after an end that ran beside.
+    After,
+    /// Neither: nothing runs beside anything, or it is on another queue.
+    Neither,
+}
+
+fn meet(a: Bytes, b: Bytes) -> bool {
+    a[0] < b[1] && b[0] < a[1]
+}
+
+impl End {
+    pub(super) fn begin(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+        self.bytes_read.clear();
+        self.bytes_written.clear();
+        self.copied.clear();
+        self.since.clear();
+        (self.unsaid, self.traces) = (false, false);
+    }
+
+    pub(super) fn copied(&mut self, twins: &[Arc<Twin>]) {
+        self.copied.extend(twins.iter().map(|t| Arc::as_ptr(t) as usize));
+    }
+
+    /// Views of copies that are not what the list is to read show the texture itself from now on; and the list says so. How many.
+    pub(super) fn sorts_out(&self, device: &ID3D12Device, touch: &mut Touch, side: Side) -> u64 {
+        let mut anew = 0;
+        for i in std::mem::take(&mut touch.instead) {
+            let id = i.tex.id;
+            let of_now = self.copied.contains(&(Arc::as_ptr(&i.twin) as usize))
+                && !touch.writes.contains(&id)
+                && match side {
+                    Side::End => !i.twin.late && !self.writes.contains(&id),
+                    Side::After => i.twin.late && !self.since.contains(&id),
+                    Side::Neither => false,
+                };
+            if !of_now {
+                i.shows_itself(device);
+                touch.reads(id, By::View(i.program));
+                anew += 1;
+            }
+        }
+        anew
+    }
+
+    /// A list behind the end wrote these.
+    pub(super) fn wrote_since(&mut self, touch: Option<&Touch>) {
+        self.since.extend(touch.iter().flat_map(|t| &t.writes));
+        self.sees(touch);
+    }
+
+    /// Of what ends write, the list reads some.
+    fn sees(&mut self, touch: Option<&Touch>) {
+        let Some(t) = touch else { return };
+        for (texture, _) in &t.reads {
+            if let Some(seen) = self.textures_seen.get_mut(texture) {
+                *seen = true;
+            }
+        }
+        for (at, seen) in self.bytes_seen.iter_mut().filter(|(_, seen)| !**seen) {
+            *seen = t.bytes_read.iter().any(|r| r[0] <= *at && *at < r[1]);
+        }
+    }
+
+    /// What the end writes that nobody was seen to read so far. (Then the next frame waits: a program may find it by numbers in its material.)
+    pub(super) fn unread(&mut self) -> Vec<Why> {
+        // (Textures come and go.)
+        if self.textures_seen.len() > 1024 || self.bytes_seen.len() > 1024 {
+            self.textures_seen.clear();
+            self.bytes_seen.clear();
+        }
+        let mut whys = Vec::new();
+        for &texture in &self.writes {
+            let seen = self.textures_seen.entry(texture).or_insert(self.reads.contains_key(&texture));
+            if !*seen {
+                whys.push(Why::Unread { texture, at: 0 });
+            }
+        }
+        for w in &self.bytes_written {
+            let seen = self.bytes_seen.entry(w[0]).or_insert_with(|| self.bytes_read.iter().any(|r| r[0] <= w[0] && w[0] < r[1]));
+            if !*seen {
+                whys.push(Why::Unread { texture: 0, at: w[0] });
+            }
+        }
+        whys
+    }
+
+    pub(super) fn add(&mut self, touch: Option<&Touch>) {
+        self.sees(touch);
+        let Some(t) = touch.filter(|t| !t.looks_up) else {
+            self.unsaid = true;
+            return;
+        };
+        // (Work of our own at the end is on textures that nobody else has, or that the present tells of.)
+        for &(texture, by) in &t.reads {
+            let of = self.reads.entry(texture).or_default();
+            if !of.contains(&by) {
+                of.push(by);
+            }
+        }
+        self.writes.extend(&t.writes);
+        self.bytes_read.extend(&t.bytes_read);
+        self.bytes_written.extend(&t.bytes_written);
+    }
+
+    pub(super) fn read(&mut self, texture: u32) {
+        self.reads.entry(texture).or_default().push(By::Copy);
+    }
+
+    pub(super) fn is_unsaid(&self) -> bool {
+        self.unsaid
+    }
+
+    /// All that stands between the end and a list that would run beside it.
+    pub(super) fn meets(&self, touch: Option<&Touch>) -> Vec<Why> {
+        let Some(t) = touch.filter(|t| !self.unsaid && !t.looks_up) else { return vec![Why::Unsaid] };
+        let mut whys = Vec::new();
+        if t.ours {
+            whys.push(Why::Ours);
+        }
+        for &texture in &t.writes {
+            if self.writes.contains(&texture) {
+                whys.push(Why::Both { texture });
+            } else if let Some(all) = self.reads.get(&texture) {
+                whys.extend(all.iter().map(|&by| Why::Writes { texture, by }));
+            }
+        }
+        whys.extend(t.reads.iter().filter(|(texture, _)| self.writes.contains(texture)).map(|&(texture, by)| Why::Reads { texture, by }));
+        for w in &t.bytes_written {
+            if let Some(met) = self.bytes_written.iter().chain(&self.bytes_read).find(|e| meet(**e, *w)) {
+                whys.push(Why::Bytes { at: met[0], len: met[1] - met[0], last: met[2], program: w[2], of: w[1] - w[0] });
+            }
+        }
+        for r in t.bytes_read.iter().filter(|r| r[1] - r[0] < WIDE) {
+            if let Some(met) = self.bytes_written.iter().find(|e| meet(**e, *r)) {
+                whys.push(Why::Bytes { at: met[0], len: met[1] - met[0], last: met[2], program: r[2], of: r[1] - r[0] });
+            }
+        }
+        whys
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copies
+// ---------------------------------------------------------------------------
+
+pub(super) struct Twin {
+    pub(super) of: Weak<Tex>,
+    pub(super) twin: ID3D12Resource,
+    bytes: u64,
+    /// The next frame's programs read it, not the end's.
+    pub(super) late: bool,
+}
+
+/// The copies there are, and who reads them. Made anew when something is added.
+#[derive(Default)]
+pub(super) struct Known {
+    pub(super) twins: HashMap<u32, Arc<Twin>>,
+    readers: HashSet<(u32, u64)>,
+}
+
+impl Known {
+    pub(super) fn twin(&self, texture: u32, program: u64) -> Option<&Arc<Twin>> {
+        self.twins.get(&texture).filter(|_| self.readers.contains(&(texture, program)))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.twins.is_empty()
+    }
+
+    /// Those whose textures there are.
+    pub(super) fn all(&self) -> Vec<(Arc<Tex>, Arc<Twin>)> {
+        self.twins.values().filter_map(|t| Some((t.of.upgrade()?, t.clone()))).collect()
+    }
+}
+
+static KNOWN: RwLock<Option<Arc<Known>>> = RwLock::new(None);
+static VERSION: AtomicU64 = AtomicU64::new(1);
+/// What is to be added, by whoever records next.
+static MET: Mutex<Vec<(u32, u64, bool)>> = Mutex::new(Vec::new());
+static ANY: AtomicBool = AtomicBool::new(false);
+/// What there is no copy of to be had.
+static NEVER: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
+
+pub(super) fn known() -> Arc<Known> {
+    KNOWN.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// The copies as of now, if they are others than those of `version`.
+#[inline]
+pub(super) fn known_since(version: &mut u64) -> Option<Arc<Known>> {
+    let now = VERSION.load(Acquire);
+    (std::mem::replace(version, now) != now).then(known)
+}
+
+/// These stood in the way: from now on there are copies, if that is what helps with all of them.
+pub(super) fn learn(whys: &[Why]) -> bool {
+    let of = |why: &Why| match *why {
+        Why::Writes { texture, by: By::View(program) } => Some((texture, program, false)),
+        Why::Reads { texture, by: By::View(program) } => Some((texture, program, true)),
+        _ => None,
+    };
+    let Some(all) = whys.iter().map(of).collect::<Option<Vec<_>>>() else { return false };
+    let never = held(&NEVER);
+    if all.iter().any(|(t, p, _)| never.as_ref().is_some_and(|n| n.contains(&(*t, *p)))) {
+        return false;
+    }
+    drop(never);
+    held(&MET).extend(all);
+    ANY.store(true, Release);
+    true
+}
+
+/// Makes the copies that were found missing. (Called where lists begin.)
+#[inline]
+pub(super) fn settle(device: &ID3D12Device, textures: &Textures) {
+    if ANY.load(Acquire) {
+        add(device, textures);
+    }
+}
+
+#[cold]
+fn add(device: &ID3D12Device, textures: &Textures) {
+    let mut known = KNOWN.write().unwrap_or_else(|e| e.into_inner());
+    if !ANY.swap(false, AcqRel) {
+        return;
+    }
+    let met = std::mem::take(&mut *held(&MET));
+    let before = known.take().unwrap_or_default();
+    // (Those of textures that are gone go with them.)
+    let twins: HashMap<_, _> = before.twins.iter().filter(|(_, t)| t.of.strong_count() > 0).map(|(id, t)| (*id, t.clone())).collect();
+    let readers = before.readers.iter().filter(|r| twins.contains_key(&r.0)).copied().collect();
+    let mut now = Known { twins, readers };
+    for (texture, program, late) in met {
+        match one(device, textures, &now, texture, late) {
+            Ok(twin) => {
+                now.twins.entry(texture).or_insert_with(|| {
+                    tracing::info!(
+                        "PC renderer: {} is copied for the end of the frame ({} bytes, read by {program:016x}{})",
+                        twin.of.upgrade().map_or_else(String::new, |t| format!("texture {} of {}x{}", t.id, t.title.width, t.title.height)),
+                        twin.bytes,
+                        if late { " in the next frame" } else { "" }
+                    );
+                    twin
+                });
+                now.readers.insert((texture, program));
+            }
+            Err(why) => {
+                tracing::info!("PC renderer: the end of a frame waits for texture {texture}, which {program:016x} reads: {why}");
+                held(&NEVER).get_or_insert_default().insert((texture, program));
+            }
+        }
+    }
+    *known = Some(Arc::new(now));
+    VERSION.fetch_add(1, AcqRel);
+}
+
+fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, late: bool) -> Result<Arc<Twin>, String> {
+    if let Some(there) = now.twins.get(&texture) {
+        return if there.late == late { Ok(there.clone()) } else { Err("both ends read it".into()) };
+    }
+    let tex = textures.numbered(texture).ok_or("it is gone")?;
+    // SAFETY: plain queries.
+    let (desc, info) = unsafe {
+        let desc = tex.resource.GetDesc();
+        (desc, device.GetResourceAllocationInfo(0, &[desc]))
+    };
+    if late && (desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels) != (1, 1, 1, 1) {
+        return Err("a frame later it is another picture".into());
+    }
+    if desc.SampleDesc.Count != 1 || desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Err("of its kind there are no copies".into());
+    }
+    let bytes = info.SizeInBytes;
+    if now.twins.len() >= MANY || now.twins.values().map(|t| t.bytes).sum::<u64>() + bytes > ROOM {
+        return Err(format!("no room for {bytes} bytes more"));
+    }
+    Ok(Arc::new(Twin { of: Arc::downgrade(&tex), twin: like(device, &tex)?, bytes, late }))
+}
+
+/// A texture like the other, at home.
+fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
+    let device: ID3D12Device10 = device.cast().map_err(err("a device with layouts"))?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: a plain query, a description made of its answer, and a plain creation.
+    unsafe {
+        let d = other.resource.GetDesc();
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension,
+            Alignment: 0,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: d.Flags,
+            ..Default::default()
+        };
+        let casts: Vec<_> = other.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let casts = (!casts.is_empty()).then_some(&casts[..]);
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, casts, &mut made)
+            .map_err(err("a copy of a texture"))?;
+        made.ok_or_else(|| "no copy of a texture".into())
+    }
+}
+
+/// Copies the first plane of a texture into its twin; both are at home. (Nobody is given a view of another plane.)
+pub(super) fn copy(list: &ID3D12GraphicsCommandList7, tex: &Tex, twin: &ID3D12Resource) {
+    // SAFETY: a plain query.
+    let desc = unsafe { twin.GetDesc() };
+    let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    for part in 0..u32::from(desc.MipLevels) * layers {
+        let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: it is there for the call; nobody counts it.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part },
+        };
+        // SAFETY: an open list of ours; two textures of one kind.
+        unsafe { list.CopyTextureRegion(&place(twin), 0, 0, 0, &place(&tex.resource), None) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The log's line
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub(super) struct Counts {
+    pub(super) ends: AtomicU64,
+    /// Nobody waited; the end was over by itself.
+    pub(super) free: AtomicU64,
+    pub(super) waited: AtomicU64,
+    pub(super) unsaid: AtomicU64,
+    pub(super) shown_anew: AtomicU64,
+    whys: Mutex<HashMap<String, u64>>,
+    /// All reasons there are: how often, and in which list behind the present (the first, and all of them together).
+    all: Mutex<HashMap<String, [u64; 3]>>,
+}
+
+impl Counts {
+    pub(super) fn waits(&self, whys: &[Why]) {
+        self.waited.fetch_add(1, Relaxed);
+        let mut all = held(&self.whys);
+        if let Some(why) = whys.iter().find(|w| !matches!(w, Why::Writes { .. } | Why::Reads { .. })).or(whys.first()) {
+            let why = format!("{why:x?}");
+            if all.len() < 64 || all.contains_key(&why) {
+                *all.entry(why).or_default() += 1;
+            }
+        }
+    }
+
+    /// The `nth` list behind the present could not have run beside the end.
+    pub(super) fn meets(&self, whys: &[Why], nth: u64) {
+        let mut all = held(&self.all);
+        for why in whys {
+            let of = all.entry(format!("{why:x?}")).or_insert([0, u64::MAX, 0]);
+            *of = [of[0] + 1, of[1].min(nth), of[2] + nth];
+        }
+    }
+
+    /// For the log, the first ones first.
+    pub(super) fn all(&self) -> Vec<String> {
+        let all = std::mem::take(&mut *held(&self.all));
+        let mut all: Vec<_> = all.into_iter().filter(|(_, n)| n[0] > 9).collect();
+        all.sort_by_key(|(_, n)| n[2] / n[0]);
+        all.iter().map(|(why, [n, first, sum])| format!("list {} ({first} at the earliest), {n} times: {why}", sum / n)).collect()
+    }
+
+    pub(super) fn line(&self) -> Option<String> {
+        let n = |v: &AtomicU64| v.load(Relaxed);
+        if n(&self.ends) == 0 {
+            return None;
+        }
+        let mut whys: Vec<_> = held(&self.whys).iter().map(|(w, n)| (*n, w.clone())).collect();
+        whys.sort_unstable_by(|a, b| b.cmp(a));
+        whys.truncate(6);
+        Some(format!(
+            "; the end of {} frames ran beside the next one: a list waited for it {} times (most often {whys:?}), {} times it was over by then; {} ends that did not say what they \
+             touch, {} views of copies that showed the texture after all",
+            n(&self.ends),
+            n(&self.waited),
+            n(&self.free),
+            n(&self.unsaid),
+            n(&self.shown_anew),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::By::View;
+    use super::*;
+
+    fn touch(reads: &[(u32, By)], writes: &[u32], read: &[Bytes], written: &[Bytes]) -> Touch {
+        Touch { reads: reads.to_vec(), writes: writes.to_vec(), bytes_read: read.to_vec(), bytes_written: written.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_list_waits_for_what_the_end_reads_or_writes_and_for_nothing_else() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(6, View(0x53bf)), (6, View(0x7aff)), (14, By::Test)], &[414], &[[0x1000, 0x1100, 8]], &[[0x2000, 0x2010, 9]])));
+        let meets = |t: &Touch| end.meets(Some(t));
+        assert_eq!(meets(&touch(&[(6, View(1)), (14, By::Copy)], &[7], &[[0x1000, 0x1100, 0]], &[[0x1100, 0x1200, 0], [0x2010, 0x2020, 0]])), [], "both may read, and neighbours do not meet");
+        assert_eq!(meets(&touch(&[], &[6], &[], &[])), [Why::Writes { texture: 6, by: View(0x53bf) }, Why::Writes { texture: 6, by: View(0x7aff) }]);
+        assert_eq!(meets(&touch(&[(414, View(0x6a62))], &[], &[], &[])), [Why::Reads { texture: 414, by: View(0x6a62) }]);
+        assert_eq!(meets(&touch(&[], &[414], &[], &[])), [Why::Both { texture: 414 }]);
+        assert_eq!(meets(&touch(&[], &[], &[], &[[0x10f0, 0x1200, 5]])), [Why::Bytes { at: 0x1000, len: 0x100, last: 8, program: 5, of: 0x110 }]);
+        assert_eq!(meets(&touch(&[], &[], &[[0x200f, 0x2020, 6]], &[])), [Why::Bytes { at: 0x2000, len: 0x10, last: 9, program: 6, of: 0x11 }]);
+        assert_eq!(meets(&Touch { ours: true, ..Default::default() }), [Why::Ours]);
+        assert_eq!(end.meets(None), [Why::Unsaid]);
+        end.add(None);
+        assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
+        end.begin();
+        assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
+    }
+
+    #[test]
+    fn what_the_end_writes_has_to_have_been_read_by_somebody_who_says_so() {
+        let mut end = End::default();
+        let round = |end: &mut End| {
+            end.begin();
+            end.add(Some(&touch(&[], &[5, 6], &[], &[[0x1000, 0x2000, 1]])));
+            end.add(Some(&touch(&[(5, View(1))], &[], &[], &[])));
+            end.unread()
+        };
+        assert_eq!(round(&mut end), [Why::Unread { texture: 6, at: 0 }, Why::Unread { texture: 0, at: 0x1000 }]);
+        end.wrote_since(Some(&touch(&[(6, By::Word(3))], &[], &[], &[])));
+        assert_eq!(round(&mut end), [Why::Unread { texture: 0, at: 0x1000 }]);
+        end.wrote_since(Some(&touch(&[], &[], &[[0x800, 0x1010, 4]], &[])));
+        assert_eq!(round(&mut end), []);
+    }
+
+    #[test]
+    fn only_what_copies_help_with_is_learned() {
+        assert!(!learn(&[Why::Unsaid]));
+        assert!(!learn(&[Why::Writes { texture: 1, by: View(2) }, Why::Both { texture: 3 }]));
+        assert!(!learn(&[Why::Writes { texture: 1, by: By::Test }]), "nobody has a view to change");
+    }
+}
