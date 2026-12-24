@@ -402,6 +402,52 @@ fn a_dispatch_reads_everything_the_engine_bound() {
     }
 }
 
+/// A list of rays or tiles with more groups than the card runs in a row: every group runs once, and numbers nobody meant run nothing.
+#[test]
+fn a_long_dispatch_runs_in_parts() {
+    const COUNTS: &str = "
+        cbuffer W : register(b0) { uint first; };
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main(uint3 g : SV_GroupID) {
+            uint n = g.x + first;
+            o.InterlockedAdd(0, 1);
+            o.InterlockedAdd(4, n);
+            o.InterlockedMax(8, n);
+        }";
+    let Some(code) = compiled("cs_6_6", COUNTS) else { return };
+    let data = Data { stage: COMPUTE, words: vec![[0, 0, 6 + 0x104, 0]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("parts", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8; 4]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let sum = |n: u32| (0..n).fold(0u32, u32::wrapping_add);
+    for (n, in_parts) in [(5u32, 0), (65_535, 0), (65_536, 1), (259_200, 1)] {
+        d.write(RESULTS, &[0; 3]);
+        d.write(HIGH + 0x40, &[n, 1, 1]);
+        let before = d.count(|c| &c.in_parts);
+        unsafe { d.rec.dispatch([n, 1, 1], None) };
+        assert_eq!(d.results(3), [n, sum(n), n - 1], "{n} groups");
+        d.rec.tell();
+        assert_eq!(d.count(|c| &c.in_parts), before + in_parts);
+        // (Nobody knows how many this program has: it always goes in parts.)
+        d.write(RESULTS, &[0; 3]);
+        unsafe { d.rec.dispatch([0; 3], Some(HIGH + 0x40)) };
+        assert_eq!(d.results(3), [n, sum(n), n - 1], "{n} groups by the card's numbers");
+    }
+    for never in [[u32::MAX; 3], [0, 1, 1], [70_000, 70_000, 1], [2_000_000, 1, 1]] {
+        d.write(RESULTS, &[0; 3]);
+        d.write(HIGH + 0x40, &never);
+        unsafe { d.rec.dispatch([0; 3], Some(HIGH + 0x40)) };
+        let most = if never[0] == 2_000_000 { 65_535 } else { 0 };
+        assert_eq!(d.results(1), [most], "{never:?}");
+    }
+    d.quiet();
+}
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let data = Data {
         stage: COMPUTE,

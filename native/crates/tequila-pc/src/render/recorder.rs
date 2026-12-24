@@ -33,6 +33,7 @@ use super::crash;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::pipelines::{Made, Rectangles};
+use super::parts::{self, PART, Parts};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
@@ -159,6 +160,7 @@ pub(crate) struct Renderer {
     queries: Queries,
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
+    parts: Parts,
     nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
@@ -202,6 +204,8 @@ counts! {
     draws,
     dispatches,
     indirect,
+    /// Dispatches that went to the card in parts ([`super::parts`]).
+    in_parts,
     clears,
     /// Those of a depth or stencil through a view that only tests it: nothing is cleared.
     kept,
@@ -282,6 +286,7 @@ impl Renderer {
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
+            parts: Parts::new(device)?,
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -417,12 +422,13 @@ impl Renderer {
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
-            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
+            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's; {} dispatches in parts), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
              their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} kept, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
             n(&c.dispatches),
             n(&c.indirect),
+            n(&c.in_parts),
             n(&c.clears),
             n(&c.kept),
             n(&c.copies),
@@ -600,6 +606,8 @@ pub(crate) struct Recorder {
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
     ring: (u64, u32),
+    /// The first group of the part of a dispatch that is recorded now ([`super::parts`]).
+    first_group: u32,
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
 }
@@ -665,6 +673,7 @@ impl Recorder {
             asking: Vec::new(),
             piece: (0, PIECE),
             ring: (0, BLOCK),
+            first_group: 0,
             bench: None,
         })
     }
@@ -1117,6 +1126,18 @@ impl Recorder {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
+            let mut parts = parts::of(&made.plan, self.hashes()[0], indirect.is_none().then_some(groups[0]));
+            let mut cut = None;
+            if parts > 1
+                && let Some(address) = indirect
+            {
+                // (What wrote the numbers is over before they are read here.)
+                self.tracker.emit(&list);
+                cut = self.cut(&list, address);
+                if cut.is_none() {
+                    parts = 1;
+                }
+            }
             if !self.arguments(&list, pipe, made, 0) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
@@ -1133,6 +1154,21 @@ impl Recorder {
             }
             let began = slow::begins();
             match indirect {
+                _ if parts > 1 => {
+                    for part in 0..parts {
+                        self.first_group = part * PART;
+                        if part > 0 {
+                            self.arguments(&list, pipe, made, 0);
+                        }
+                        match cut {
+                            Some(at) => list.ExecuteIndirect(&r.signatures[2], 1, &r.parts.numbers, Parts::place(at, part), None, 0),
+                            None => list.Dispatch((groups[0] - self.first_group).min(PART), groups[1], groups[2]),
+                        }
+                    }
+                    self.first_group = 0;
+                    self.tally.in_parts += 1;
+                    self.tally.indirect += u64::from(cut.is_some());
+                }
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
                     if !self.indirect(&list, 2, address) {
@@ -1178,6 +1214,19 @@ impl Recorder {
                 format!("draws {names} to [{}]", to.join(" "))
             });
         }
+    }
+
+    /// Cuts the numbers of groups at a title address into parts: where those lie. The arguments of the engine's dispatch come after it.
+    unsafe fn cut(&mut self, list: &ID3D12GraphicsCommandList7, address: u64) -> Option<u64> {
+        let r = self.shared();
+        let address = r.space.title_address(address);
+        self.reach("arguments of the card's", address, 12);
+        let (buffer, at) = r.space.place(address)?;
+        // SAFETY: a live buffer; the caller's list.
+        let cut = unsafe { r.parts.cut(list, buffer.GetGPUVirtualAddress() + at) };
+        self.state = 0;
+        self.sets[1].anew(0);
+        Some(cut)
     }
 
     unsafe fn indirect(&mut self, list: &ID3D12GraphicsCommandList7, kind: usize, address: u64) -> bool {
@@ -2048,7 +2097,8 @@ impl Recorder {
                             0
                         }
                     },
-                    Source::Zero | Source::FirstGroupX => 0,
+                    Source::Zero => 0,
+                    Source::FirstGroupX => self.first_group,
                     Source::Address { slot, entry, high } => {
                         let at = roots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
                         if high { (at >> 32) as u32 } else { at as u32 }

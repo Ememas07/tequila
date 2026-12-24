@@ -77,6 +77,7 @@ mod objects;
 mod on256;
 pub(crate) mod idle;
 mod pace;
+mod parts;
 mod passes;
 pub mod pictures;
 mod present;
