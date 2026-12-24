@@ -251,7 +251,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "الأصلي يشغّل اللعبة كبرنامج Windows يُنشأ من نسختك الخاصة، ويستغرق التشغيل الأول عدة دقائق. الكلاسيكي يشغّل نسخة الجهاز المنزلي. إذا تعذّر تشغيل الأصلي يبدأ الكلاسيكي.",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "الأصلي: برنامج Windows يُنشأ من نسختك من اللعبة. الكلاسيكي: نسخة الجهاز المنزلي.",
   "No effect with the native engine.": "لا تأثير له مع المحرك الأصلي.",
-  "With the native engine only the worker count applies.": "مع المحرك الأصلي يُطبَّق عدد العمال فقط.",
   "For the classic engine. The native one prepares itself before play.": "للمحرك الكلاسيكي. الأصلي يجهّز نفسه قبل اللعب.",
   "Native version": "النسخة الأصلية",
   "Files missing": "ملفات مفقودة",

@@ -32,9 +32,9 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
 | DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | yes | the package beside `tequila.exe` or the folder named; the library says itself whether the card can |
 | Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | |
-| CPU Profile | the two below | workers only | Row says so. `LARP_CORES` works natively too, but the launcher does not set it for either |
+| CPU Profile | the two below | yes | `LARP_CORES` works natively too, but the launcher does not set it for either |
 | Subrender Workers | `LARP_SUBRENDER_WORKERS` | yes, 5 up to what the game allows, and `auto` | |
-| Async Compute Queue | `LARP_ASYNC_COMPUTE` | own way | the game's own row in F10 (`async_compute_enabled`). Row says so |
+| Async Compute Queue | `LARP_ASYNC_COMPUTE` | yes | off: the engine's compute work runs on queues of the card's graphics kind. The game's own row in F10 (`async_compute_enabled`) decides whether the engine puts work there at all |
 | Lazy Pipeline Compilation | `LARP_LAZY_PIPELINES` | no | not needed: a developer's switch. Row says so |
 | Performance Overlay | `LARP_PERF_OVERLAY` | yes | |
 | Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
@@ -43,7 +43,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
-| DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes; without it 20 GB, classic 256 | |
+| DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes | without it 256 GB, as in classic; what was not used for longest goes first |
 | MFG-Unlocker, its file | `LARP_MFG_UNLOCKER` | yes | |
 | Shader replacements | `LARP_SHADER_REPLACE` | the folder: no; `0`: yes | a folder of translated programs has nothing to replace here. `0` and `LARP_SHADER_REPLACE_SKIP` run the game's own programs instead of Tequila's. Row says so |
 
@@ -58,7 +58,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | neural rendering's library, `dlss-nr-compat` beside `tequila.exe` | yes | no variable: both look there |
 | `LARP_XESS_FG` | not needed | it hands the choice made in `settings.ini` to the classic engine; Native reads `frame_generator` itself |
 | `LARP_RT` | not needed | the launcher always says `hardware`; off is `ray_tracing` in the menu |
-| `LARP_OVERLAY_THEME` | the waiting window of a first start only | the menu has a style of its own (`menu_style.ini`) |
+| `LARP_OVERLAY_THEME` | yes | the waiting window of a first start, F9 and F10 |
 | `LARP_D3D12_DRED` | yes | after a lost device: `hw` for Classic, `faults` for Native |
 
 ## settings.ini
