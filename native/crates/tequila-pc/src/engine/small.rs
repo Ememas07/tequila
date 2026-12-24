@@ -90,7 +90,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             .map_err(|e| format!("the engine: the textures' levels at +{:#x}: {e}", band.rva))?;
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
         // turn. (Found by SASKOMANDO: SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0.)
-        super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
+        if larp_core::switch::on("LARP_TURN_LIMIT") {
+            tracing::info!("the engine: its limit for the camera's turn between two frames is left (LARP_TURN_LIMIT)");
+        } else {
+            super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
+        }
         reflections(base)?;
         super::change(base, probes::LIMIT_READ, &probes::HAS, &probes::GETS, "how far apart the light's probes are")?;
     }

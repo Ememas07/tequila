@@ -29,7 +29,7 @@ pub(crate) mod order;
 pub mod placement;
 mod poolfull;
 #[cfg(test)]
-mod program_tests;
+pub(crate) mod program_tests;
 pub mod rain;
 mod rain_range;
 mod ranges;

@@ -4,12 +4,12 @@
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 
 /// A program laid out in memory, for good (what is put into it stays reachable).
-pub(super) struct Laid {
+pub(crate) struct Laid {
     pub(super) info: larp_pe::ImageInfo,
     pub base: usize,
 }
 
-pub(super) fn lay_out() -> Laid {
+pub(crate) fn lay_out() -> Laid {
     let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
     assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
     laid_out(&file)

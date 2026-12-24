@@ -243,6 +243,12 @@ pieces cannot be opened as one. So no block of the shared heap may cross from on
 pages of the card's elsewhere.
 Memory that came from somewhere else is still opened by its address, no more of it than somebody asks for; the log counts those, and there are none.
 
+**The pool of what is streamed** is 6.09 GiB by the engine's will, as on the console. On a card with 14 GiB or more it begins with 8 GiB, from 19.5 GiB on
+with 12, so that a way back does not read the same textures again; while a new scene is refused memory it grows by 32 MiB a frame as long as the card and the
+PC have room, and it shrinks again when it is quiet or the card is full (`pool_size.rs`, from Tequila's `pager.rs`, with its switches
+`LARP_STREAM_POOL_12G=0`, `LARP_STREAM_POOL_16G_CAP=0` and `LARP_STREAM_BUDGET_MB`). The engine counts the free pages in 16 bits with a sign, so its job for
+textures is told of 2 GiB at the most. The log says "streamed memory: a pool of ... MiB in the place of the engine's".
+
 **Streamed resources.** The engine asks for a resource's chunks all at once and gives them back when it likes, in pieces if it likes: a chunk
 of 64 KiB may come back as 13 parts of 4 KiB and later 3 more. So the pool counts parts, not chunks. What is under 61,442 bytes shares a page with others
 of its side (processor or card), everything else gets pages of its own in blocks of a power of two. 256 MiB of what came back stays filled with

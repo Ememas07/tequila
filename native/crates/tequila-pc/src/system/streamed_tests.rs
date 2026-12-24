@@ -245,8 +245,8 @@ fn runs_of_slots() {
 #[test]
 fn budgets_shrink_with_the_target() {
     let mb = |n: u64| n << 20;
-    assert_eq!(lowered(mb(1000), mb(2500), mb(5000)), mb(500));
-    assert_eq!(lowered(mb(1), mb(1), mb(3)), 0x5_0000);
+    assert_eq!(part_of(mb(1000), mb(2500), mb(5000)), mb(500));
+    assert_eq!(part_of(mb(1), mb(1), mb(3)), 0x5_0000);
 }
 
 /// Lists of all kinds come and go in any order: nobody has what somebody else has, and in the end nothing is in use.

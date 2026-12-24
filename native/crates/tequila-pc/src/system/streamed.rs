@@ -318,6 +318,7 @@ impl Pool {
         let yes = self.figures.used.load(Relaxed).saturating_add(bytes) <= self.figures.budget.load(Relaxed);
         if !yes {
             self.figures.starved.store(1, Relaxed);
+            super::pool_size::refused();
             self.counts.over_budget += 1;
         }
         yes
@@ -540,6 +541,9 @@ static ASKED: OnceLock<Asked> = OnceLock::new();
 
 /// What the pool has to know from others.
 pub struct Asked {
+    /// How large the pool is to be by the player's will, and how much memory the card has. ([`super::pool_size`].)
+    pub asked: Option<u64>,
+    pub card: u64,
     /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`lowered`].)
     pub target: Option<u64>,
     /// Whether something is being read into these bytes.
@@ -551,7 +555,7 @@ fn pool() -> Option<MutexGuard<'static, Pool>> {
 }
 
 /// A budget of the engine's for one kind of thing, when it is to aim for `target` instead of the `pool` it has.
-fn lowered(share: u64, target: u64, pool: u64) -> u64 {
+fn part_of(share: u64, target: u64, pool: u64) -> u64 {
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
 }
 
@@ -578,18 +582,43 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let starved = AtomicU8::from_ptr(word(place::STARVED).cast());
         let figures = Figures { used: figure(place::USED), most: figure(place::MOST), budget: figure(place::BUDGET), starved };
         let asked = ASKED.get();
-        let budget = figures.budget.load(Relaxed);
+        let own = figures.budget.load(Relaxed);
+        let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));
+        let shares = |target: u64, pool: u64| {
+            for i in 0..10 {
+                let share = figure(place::SHARES + 8 * i);
+                share.store(part_of(share.load(Relaxed), target, pool), Relaxed);
+            }
+        };
+        if budget > own {
+            shares(budget, own);
+            figures.budget.store(budget, Relaxed);
+            tracing::info!("streamed memory: a pool of {} MiB in the place of the engine's {} MiB, for the card has room", budget >> 20, own >> 20);
+        }
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
         if let Some(target) = asked.and_then(|asked| asked.target).filter(|&target| target < budget) {
-            for i in 0..10 {
-                let share = figure(place::SHARES + 8 * i);
-                share.store(lowered(share.load(Relaxed), target, budget), Relaxed);
-            }
+            shares(target, budget);
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
+    }
+}
+
+/// Whether the pool is larger than so many bytes now.
+pub(super) fn larger_than(bytes: u64) -> bool {
+    // SAFETY: a figure of the engine's, which it reads and writes word by word too.
+    super::base() != 0 && unsafe { AtomicU64::from_ptr((super::base() + place::BUDGET) as *mut u64) }.load(Relaxed) > bytes
+}
+
+/// A frame is over. (If somebody is at the pool just now, the next one is early enough.)
+pub(super) fn frame() {
+    let Some(pool) = POOL.get().and_then(|pool| pool.try_lock().ok()) else { return };
+    let now = pool.figures.budget.load(Relaxed);
+    let next = super::pool_size::frame(now, pool.figures.used.load(Relaxed));
+    if next != now {
+        pool.figures.budget.store(next, Relaxed);
     }
 }
 

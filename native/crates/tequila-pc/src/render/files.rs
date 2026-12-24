@@ -1189,6 +1189,10 @@ impl Files {
         let (beside, _) = self.card.memory_beside();
         let mut books = self.books();
         let kept = books.store.kept_bytes;
+        // (What nobody shows is no reason to stream less.)
+        if let Some((budget, used)) = budget {
+            crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(RESERVE));
+        }
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
             budget.saturating_sub(RESERVE).saturating_sub(others).saturating_sub(beside)
@@ -1285,6 +1289,7 @@ impl Files {
     }
 
     pub(crate) fn frame(&self) {
+        crate::system::pool_frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
         {
