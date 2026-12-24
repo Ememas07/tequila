@@ -5,7 +5,9 @@
 //! * **16-bit depth with stencil** (118, and 119 and 120 for its two halves) is no format of D3D12. The 32-bit ones stand in: compute
 //!   programs of the engine's write both halves of such a texture, and what a card copies into a depth texture from another one is only this
 //!   depth and no 24-bit one (`textures.rs`). The engine keeps the kind of light of each texel there as a depth and draws where it is equal:
-//!   both sides are the same product of the same whole number, so they are equal bit for bit. The shadows of lamps and headlights are drawn
+//!   both sides are the same product of the same whole number, so they are equal bit for bit. Other programs make the number of it again, and cut
+//!   what is behind the point: a 24-bit depth gives 3.99994 for 4, and the program of the distant windows' lights then finds no window (Tequila's
+//!   classic renderer has such a depth, and shows all of them lit). The shadows of lamps and headlights are drawn
 //!   with a depth bias, in steps of the engine's format: [`depth_bias`].
 //! * **Formats a card may read and not draw to** ([`STAND_INS`]; NVIDIA's cards). The engine has full-screen targets in them, and a texture
 //!   of a format the card does not draw to cannot be made at all. Another format with the same channels, no less exact, stands in.
@@ -82,6 +84,18 @@ mod tests {
         }
         assert_eq!([118, 119, 120].map(|f| plain(DXGI_FORMAT(f)).0), [20, 21, 22]);
         assert_eq!(refusing.target(DXGI_FORMAT(118)), DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    }
+
+    /// The engine keeps a number as a depth, and its programs take it back by cutting. (Its numbers are small: a material's class, in thirties.)
+    #[test]
+    fn a_number_kept_as_a_depth_comes_back_as_it_was() {
+        let cut = |depth: f32| (depth * 65535.0) as u32;
+        // The product with the float nearest 1/65535 is how the engine makes the depth.
+        let kept = |n: u32| n as f32 * f32::from_bits(0x3780_0080);
+        assert!((0..=256).all(|n| cut(kept(n)) == n));
+        // A depth of 24 bits is not enough: the distant windows are 4.
+        let in_24_bits = |depth: f32| (f64::from(depth) * 16_777_215.0).round() / 16_777_215.0;
+        assert_eq!([4, 5, 30, 35].map(|n| cut(in_24_bits(kept(n)) as f32)), [3, 4, 29, 34]);
     }
 
     #[test]
