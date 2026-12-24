@@ -281,4 +281,6 @@ export default {
   "Use the folder found": "使用找到的資料夾",
   "This folder is not there: {0}": "此資料夾不存在：{0}",
   "This folder cannot be read: {0}. Windows says: {1}": "無法讀取此資料夾：{0}。Windows 訊息：{1}",
+  "Preparing the native version: step {0} of {1}, {2}%": "正在準備原生版：第 {0} 步，共 {1} 步，{2}%",
+  "Preparing · {0}%": "準備中 · {0}%",
 } satisfies Record<string, string>

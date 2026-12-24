@@ -281,4 +281,6 @@ export default {
   "Use the folder found": "Использовать найденную папку",
   "This folder is not there: {0}": "Этой папки нет: {0}",
   "This folder cannot be read: {0}. Windows says: {1}": "Не удаётся прочитать эту папку: {0}. Сообщение Windows: {1}",
+  "Preparing the native version: step {0} of {1}, {2}%": "Подготовка нативной версии: шаг {0} из {1}, {2} %",
+  "Preparing · {0}%": "Подготовка · {0} %",
 } satisfies Record<string, string>

@@ -281,4 +281,6 @@ export default {
   "Use the folder found": "찾은 폴더 사용",
   "This folder is not there: {0}": "이 폴더가 없습니다: {0}",
   "This folder cannot be read: {0}. Windows says: {1}": "이 폴더를 읽을 수 없습니다: {0}. Windows 메시지: {1}",
+  "Preparing the native version: step {0} of {1}, {2}%": "네이티브 버전 준비 중: {1}단계 중 {0}단계, {2}%",
+  "Preparing · {0}%": "준비 중 · {0}%",
 } satisfies Record<string, string>

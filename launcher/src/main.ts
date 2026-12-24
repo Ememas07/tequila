@@ -687,15 +687,31 @@ function observeRuntime(text: string): void {
 function resetLiveMetrics(kind: ProcessKind): void {
   Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
+  nativePreparation = null
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
     shaderPipelineSum = 0
   }
 }
 
+/** How far a native start is with what it makes before play (apps/larp/src/native/window.rs). */
+let nativePreparation: { step: string; steps: string; percent: number } | null = null
+
+/** That, while there is no game yet; nothing once all of it is made. */
+function preparationNow(): typeof nativePreparation {
+  const now = process?.active && process.message === NATIVE_STARTING ? nativePreparation : null
+  return now && (now.percent < 100 || now.step !== now.steps) ? now : null
+}
+
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
+    const step = text.match(/^PROGRESS \d+\/\d+ .*\(step (\d+) of (\d+)\), (\d+) %/)
+    if (step) {
+      nativePreparation = { step: step[1], steps: step[2], percent: Number(step[3]) }
+      updateTopbarLiveChip()
+      return
+    }
     observeRuntime(text)
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
@@ -801,8 +817,11 @@ function updateTopbarLiveChip(): void {
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        // (The first native start makes its files for several minutes before there is a game.)
-        label.textContent = process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
+        // (The first native start makes its files for some time before there is a game.)
+        const making = preparationNow()
+        label.textContent = making
+          ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
+          : process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -873,7 +892,8 @@ function updateChrome(): void {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        statusText.textContent = `Running · ${elapsed}`
+        const making = preparationNow()
+        statusText.textContent = making ? `Preparing · ${making.percent}%` : `Running · ${elapsed}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0

@@ -284,4 +284,6 @@ export default {
   "Use the folder found": "見つかったフォルダーを使う",
   "This folder is not there: {0}": "このフォルダーはありません: {0}",
   "This folder cannot be read: {0}. Windows says: {1}": "このフォルダーを読み取れません: {0}。Windowsのメッセージ: {1}",
+  "Preparing the native version: step {0} of {1}, {2}%": "ネイティブ版を準備中: 手順 {0}/{1}、{2}%",
+  "Preparing · {0}%": "準備中 · {0}%",
 } satisfies Record<string, string>

@@ -284,4 +284,6 @@ export default {
   "Use the folder found": "Usar a pasta encontrada",
   "This folder is not there: {0}": "Esta pasta não existe: {0}",
   "This folder cannot be read: {0}. Windows says: {1}": "Não é possível ler esta pasta: {0}. O Windows informa: {1}",
+  "Preparing the native version: step {0} of {1}, {2}%": "Preparando a versão nativa: etapa {0} de {1}, {2}%",
+  "Preparing · {0}%": "Preparando · {0}%",
 } satisfies Record<string, string>
