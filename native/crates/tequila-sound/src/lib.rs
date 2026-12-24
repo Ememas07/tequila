@@ -30,6 +30,7 @@ mod opus;
 mod program;
 mod record;
 mod reverb;
+mod scheduling;
 mod xma;
 
 pub use imports::imports;

@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Builds and packages the portable Windows x64 release (tequila.exe and tequila-launcher.exe).
+Builds and packages the portable Windows x64 release (tequila.exe, tequila-launcher.exe and the
+native version's own files in native\).
 .DESCRIPTION
 Both programs are built from the current checkout with a fresh build ID (commit + time) that is
 compiled into them (apps/larp/build.rs, launcher/src-tauri/build.rs). Before and after zipping,
@@ -10,8 +11,14 @@ or versions that disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+The native version (native/, a workspace of its own) is built into <TargetDir>\native.
+.PARAMETER D3D12Core
+Microsoft's D3D12Core.dll of the Agility SDK 1.620.2, with its LICENSE.txt beside it. It goes into
+native\D3D12 of the package, where the game's program looks for it. Defaults to
+TEQUILA_D3D12CORE, then D3D12\D3D12Core.dll in the checkout. Never downloaded here: the launcher's
+Runtimes page or scripts\get-runtimes.ps1 installs one.
 .PARAMETER SkipBuild
-Packages existing builds. Both must carry a build ID of the current commit, from the same run
+Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
 .PARAMETER SkipInstaller
 Builds only the portable package and removes any previous installer from dist.
@@ -23,6 +30,7 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -179,8 +187,33 @@ if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9a-z]+(\.[0-9a-z]+)*)?$' -or $mismatc
 $exe = Join-Path $TargetDir "$targetTriple\release\tequila.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\tequila-launcher.exe'
 
+# The native version: the library the game's program begins in, the tool that makes that program on
+# the player's PC, and Microsoft's Direct3D runtime. Nothing made from the game (render.pack,
+# native\tequila.exe) is ever packaged. The launcher's updater takes exactly these three
+# (launcher/src-tauri/src/native.rs, SHIPPED).
+$nativeTargetDir = Join-Path $TargetDir 'native'
+$nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
+$nativeBuilt = @('tequila_native.dll', 'tequila-native.exe')
+if (-not $D3D12Core) { $D3D12Core = Join-Path $repo 'D3D12\D3D12Core.dll' }
+$D3D12Core = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($D3D12Core)
+$d3d12License = Join-Path (Split-Path -Parent $D3D12Core) 'LICENSE.txt'
+foreach ($path in @($D3D12Core, $d3d12License)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Missing '$path'. Pass -D3D12Core with the D3D12Core.dll of the Agility SDK 1.620.2, its LICENSE.txt beside it."
+    }
+}
+# (the same file the launcher installs: launcher/src-tauri/src/runtimes.rs)
+if ((Get-FileHash -LiteralPath $D3D12Core -Algorithm SHA256).Hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
+    throw "'$D3D12Core' is not the D3D12Core.dll of the Agility SDK 1.620.2, which the native version asks Windows for."
+}
+$nativeFiles = [ordered]@{
+    'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
+    'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
+    'native/D3D12/D3D12Core.dll' = $D3D12Core
+}
+
 if ($SkipBuild) {
-    foreach ($path in @($exe, $launcherExe)) {
+    foreach ($path in @($exe, $launcherExe) + @($nativeFiles.Values)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
         }
@@ -223,8 +256,24 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile --config.strict-dep-builds=false }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
+    # The native version first: tequila.exe carries its two files too (apps/larp/build.rs), for
+    # players who get tequila.exe alone and for launchers whose updater does not know native\ yet.
+    Invoke-Build (Join-Path $repo 'native') @{
+        DXC = $dxc
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_TARGET_DIR = $nativeTargetDir
+        TEQUILA_BUILD_ID = $buildId
+    } { cargo build --release --locked -p tequila-game --target $targetTriple }
+    foreach ($name in $nativeBuilt) {
+        if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
+            throw "The native build made no $name in '$nativeOutput'."
+        }
+    }
+
     # tequila.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
+        TEQUILA_NATIVE_DIR = $nativeOutput
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
@@ -248,8 +297,13 @@ if ($SkipBuild) {
 
 Assert-BuildId 'tequila.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'tequila-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+# (The native library holds the ID as plain text, for its log.)
+$text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($nativeFiles['native/tequila_native.dll']))
+if ($text.IndexOf($buildId, [StringComparison]::Ordinal) -lt 0) {
+    throw "tequila_native.dll is not of build $buildId. Refusing to package a stale or foreign build."
+}
 $profileName = Split-Path -Leaf ([Environment]::GetFolderPath('UserProfile'))
-foreach ($path in @($exe, $launcherExe)) {
+foreach ($path in @($exe, $launcherExe) + @($nativeBuilt | ForEach-Object { Join-Path $nativeOutput $_ })) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($path))
     if ($text.IndexOf("\Users\$profileName\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
         Write-Warning "'$path' still holds a path below this Windows account's folder."
@@ -365,7 +419,8 @@ $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 $rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE)\.txt$'
+    'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
@@ -377,6 +432,8 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
+    'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -398,6 +455,16 @@ if (Test-Path -LiteralPath $release) {
                         if ($variant.PSIsContainer -or ($variant.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                             "nvidia-od/$($variant.Name)" -ne $shadowVariant) {
                             throw "Move '$($variant.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
+                if ($item.Name -eq 'native' -and $file.Name -eq 'D3D12' -and
+                    $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($runtime in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($runtime.PSIsContainer -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $runtime.Name -ne 'D3D12Core.dll') {
+                            throw "Move '$($runtime.FullName)' out of the release folder before rebuilding."
                         }
                     }
                     continue
@@ -433,6 +500,11 @@ try {
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
+    Copy-Item -LiteralPath $d3d12License -Destination (Join-Path $payload 'licenses/D3D12-LICENSE.txt')
+    New-Item -ItemType Directory -Path (Join-Path $payload 'native/D3D12') | Out-Null
+    foreach ($name in $nativeFiles.Keys) {
+        Copy-Item -LiteralPath $nativeFiles[$name] -Destination (Join-Path $payload $name)
+    }
     if ($shaderFiles.Contains($shadowVariant)) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/nvidia-od') | Out-Null
     }
@@ -448,7 +520,8 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('tequila.exe', 'tequila-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('tequila.exe', 'tequila-launcher.exe') + @($nativeFiles.Keys) + @($copies.Keys) +
+        @('licenses/D3D12-LICENSE.txt') +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -477,6 +550,14 @@ try {
             finally { $stream.Dispose() }
             if ($actual -ne (Get-FileHash -LiteralPath $shaderFiles[$name].FullName -Algorithm SHA256).Hash) {
                 throw "Zipped shader-replace/$name differs from its build output."
+            }
+        }
+        foreach ($name in $nativeFiles.Keys) {
+            $stream = $entries[$name].Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($actual -ne (Get-FileHash -LiteralPath $nativeFiles[$name] -Algorithm SHA256).Hash) {
+                throw "Zipped $name differs from its build output."
             }
         }
         foreach ($name in @('tequila.exe', 'tequila-launcher.exe')) {
@@ -516,6 +597,16 @@ try {
         foreach ($sub in $extraDirs) {
             $deletes += 'RMDir "$INSTDIR\shader-replace\' + $sub + '"'
         }
+        # What native starts made from the player's game, gigabytes of it, is no use without
+        # TEQUILA (the launcher's list: launcher/src-tauri/src/native.rs, MADE and WORK).
+        foreach ($made in @('render.pack', 'render.pack.from', 'render.pack.missing.txt', 'render.pipelines',
+                'render.pipelines.from', 'tequila.exe', 'prepared.txt', 'preparing.lock', 'preparing.stop',
+                'render.pack*.part', 'render.pipelines*.part', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+            $deletes += 'Delete "$INSTDIR\native\' + $made + '"'
+        }
+        $deletes += 'RMDir /r "$INSTDIR\native\making"'
+        $deletes += 'RMDir "$INSTDIR\native\D3D12"'
+        $deletes += 'RMDir "$INSTDIR\native"'
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
             & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi

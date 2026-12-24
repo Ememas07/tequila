@@ -146,8 +146,13 @@ fn sleep(time: Duration) {
             return;
         }
     }
+    sleep_to(until, AWAKE);
+}
+
+/// Sleeps until then; the last `awake` of it the thread does not sleep.
+pub(super) fn sleep_to(until: Instant, awake: Duration) {
     let time = until.saturating_duration_since(Instant::now());
-    if let Some(most) = time.checked_sub(AWAKE) {
+    if let Some(most) = time.checked_sub(awake) {
         std::thread::sleep(most);
     }
     while Instant::now() < until {

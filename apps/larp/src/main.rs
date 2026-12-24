@@ -14,6 +14,7 @@ mod inspect;
 mod jobpool;
 mod mips;
 mod mods;
+mod native;
 mod pieces;
 mod poolfix;
 mod poolfull;
@@ -377,6 +378,23 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the native version's list of the game's pipelines from those this
+    /// PC's sessions wrote (`native/docs/PC_SYSTEM.md`); a start does this by itself.
+    #[command(hide = true)]
+    PipelineList {
+        out: PathBuf,
+        /// The lists to take (default: those in the cache).
+        from: Vec<PathBuf>,
+        /// The title's executable, for the shadow maps' other sizes.
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Compare what is made with this list.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Make a list for a build to carry (`TEQUILA_NATIVE_LIST`).
+        #[arg(long, requires = "from")]
+        carry: bool,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -404,6 +422,14 @@ include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
 
 fn main() -> Result<()> {
     let purge_delay = tune_mimalloc_purge_delay();
+    // Parts of a native start in processes of their own (`native`).
+    if let Some(code) = native::helper() {
+        std::process::exit(code);
+    }
+    // The native version, left for the classic one: the start it came from goes on.
+    let Some(arguments) = native::arguments() else {
+        return Ok(());
+    };
     larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
     larp_gpu::pipeline::set_post_warmup(|| {
         let _ = larp_core::ram_hooks::run_post_warmup_once();
@@ -442,7 +468,7 @@ fn main() -> Result<()> {
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::try_parse().unwrap_or_else(|error| {
+    let cli = Cli::try_parse_from(arguments).unwrap_or_else(|error| {
         larp_core::logging::flush();
         error.exit()
     });
@@ -512,14 +538,31 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                let run = native::Run {
+                    game: &exe,
+                    series_s: matches!(console, Console::SeriesS),
+                    stream_budget,
+                    card_budget,
+                    arguments: &title_args,
+                };
+                if let native::Start::Over(code) = native::start(&run) {
+                    larp_core::logging::flush();
+                    std::process::exit(code);
+                }
+                // A title that relaunched itself: the old process must be gone first.
+                larp_hle::modules::lifecycle::wait_for_previous();
+                native::alone_with_the_saves(&exe)?;
+                // Mods load before the title is mapped and started, as LarpCity's do.
                 // Also covers unlisted resolutions with the ultrawide toggle off.
                 larp_ultrawide::defer_until_image_ready();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
+        Command::PipelineList { out, from, game, against, carry } => {
+            native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
         Command::Nvprofile => {

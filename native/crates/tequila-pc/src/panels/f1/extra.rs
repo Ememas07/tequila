@@ -55,13 +55,13 @@ const SHOWN_HIDDEN: &[(&str, &str)] = &[("1", "look.value.shown"), ("0", "look.v
 /// Darner's stages of a renderer switch (F1 > Advanced): 2 first, its default.
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "look.advanced.stage_off")];
 
-/// MAP KEY SPEED's values (`LARP_KEY_STICK_MENU`): the default (0.5) first.
+/// MAP KEY SPEED's values (`LARP_KEY_STICK_MENU`): the default (1, as in Tequila) first.
 pub const MAP_KEY_SPEEDS: &[(&str, &str)] = &[
-    ("", "look.map_key_speed.default"),
+    ("", "look.map_key_speed.full"),
     ("0.25", "0.25"),
     ("0.4", "0.4"),
+    ("0.5", "0.5"),
     ("0.75", "0.75"),
-    ("1", "look.map_key_speed.full"),
 ];
 
 /// KEY PRESS STRENGTH's values for LT and RT (`gameinput::strength`, percent): every
@@ -503,8 +503,8 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "record_side", store: Store::Menu, values: OFF_ON, first: Some("LARP_RECORD_SIDE") },
     // F1 > Display and info > Achievements: off, none are kept or shown and the
     // pause menu has no Achievements entry (`crate::panels::f1::base::achievements::enabled`), from the next start.
-    Start { key: "achievements", store: Store::Menu, values: ON_OFF, first: Some("LARP_ACHIEVEMENTS") },
-    Start { key: "pause_entries", store: Store::Menu, values: ON_OFF, first: Some("LARP_PAUSE_ENTRIES") },
+    Start { key: "achievements", store: Store::Menu, values: OFF_ON, first: Some("LARP_ACHIEVEMENTS") },
+    Start { key: "pause_entries", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAUSE_ENTRIES") },
     // F1 > Display and info > Screenshots: where the screenshot key saves
     // (`crate::panels::f1::base::modules::display`, read at each shot).
     Start {
@@ -1163,9 +1163,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::render::generate::rest_in_cutscenes(value == "1");
         return;
     }
-    if o.key == "engine" {
-        super::base::engine::choose(value);
-    }
     if live_row(o.key) {
         set_live_row(s, o, to);
         tracing::info!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
@@ -1206,7 +1203,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     if o.key == "haptics_gain" {
-        if let Ok(db) = value.parse::<f32>() {
+        // (By itself it follows what else the player has: only a choice of theirs is said.)
+        if to != default_of(o)
+            && let Ok(db) = value.parse::<f32>()
+        {
             crate::panels::f1::base::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         tracing::info!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
@@ -1371,8 +1371,8 @@ fn restart_with(switch: Option<&str>, forget: Option<&str>) -> bool {
 /// [`restart_with`], and with `profile` the new start plays as that profile.
 fn restart_full(switch: Option<&str>, forget: Option<&str>, profile: Option<&str>) -> bool {
     let Ok(own) = std::env::current_exe() else { return false };
-    let exe = super::base::engine::program(own);
-    let mut cmd = std::process::Command::new(exe);
+    // (This way to run the game stays the one: which it is, the launcher says.)
+    let mut cmd = std::process::Command::new(own);
     cmd.args(std::env::args_os().skip(1));
     if let Some(forget) = forget {
         cmd.env_remove(forget);

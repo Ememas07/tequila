@@ -1,4 +1,4 @@
-//! Compiles our own HLSL (`shaders/replace` of Darner) for the programs we wrote ourselves, so that a player's PC needs no compiler.
+//! Compiles our own HLSL (`shaders/replace`) for the programs we wrote ourselves, so that a player's PC needs no compiler.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[path = "dxc_path.rs"]
 #[allow(dead_code, reason = "Darner's own build uses all of it")]
 mod dxc_path;
+
+// The replacements the classic version ships no more, each with its reason: `RETIRED`.
+include!("../larp-gpu/src/retired_shaders.rs");
 
 fn dxc() -> PathBuf {
     let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
@@ -23,49 +26,66 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, Some(ext.as_str()), Path::is_file).unwrap_or_else(|| name.into())
 }
 
+/// The files beside a program that say what it binds (`shaders/replace/README.md`).
+const BESIDE: [&str; 6] = ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+
+/// The programs of folder `of`: `<16 hex digits>.<stage>`, and the source.
+fn sources(of: &Path) -> Vec<(String, PathBuf)> {
+    let mut all: Vec<_> = std::fs::read_dir(of)
+        .unwrap_or_else(|e| panic!("{}: {e}", of.display()))
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".hlsl")?.to_owned(), e.path())))
+        .filter(|(name, _)| !RETIRED.contains(&&**name))
+        .collect();
+    all.sort();
+    all
+}
+
+fn profile(name: &str) -> &'static str {
+    match name.split_once('.').filter(|(hash, _)| hash.len() == 16 && u64::from_str_radix(hash, 16).is_ok()) {
+        Some((_, "compute")) => "cs_6_6",
+        Some((_, "pixel")) => "ps_6_6",
+        Some((_, "vertex")) => "vs_6_6",
+        Some((_, "mesh")) => "ms_6_6",
+        _ => panic!("{name}.hlsl: not named <16 hex digits>.<stage>.hlsl"),
+    }
+}
+
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    // (Asked at run time: with one target folder for several checkouts `env!` may name another of them.)
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dxc = dxc();
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed=../larp-gpu/src/retired_shaders.rs");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DXC");
-    // (`<hash>.<stage>.hlsl` alone: `.rooted.hlsl` is for lists behind root views, which this port has not.)
-    let mut sources: Vec<(String, PathBuf)> = std::fs::read_dir(&root)
-        .expect("shaders/replace")
-        .flatten()
-        .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".hlsl")?.to_owned(), e.path())))
-        .filter(|(name, _)| name.split('.').count() == 2)
-        .collect();
-    sources.sort();
-    // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<(String, &Path, bool)> = sources.iter().map(|(name, from)| (name.clone(), &**from, false)).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| (format!("{name}.tabled"), &**from, true)));
+    let (usual, raw) = (sources(&root), sources(&root.join("raw")));
+    // Where each goes, and its source.
+    let mut jobs: Vec<(PathBuf, &str, &Path)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from)).collect();
+    jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from)));
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some((name, from, tabled)) = jobs.get(next.fetch_add(1, Relaxed)) {
-                    let profile = match name.split('.').nth(1).expect("two parts") {
-                        "compute" => "cs_6_6",
-                        "pixel" => "ps_6_6",
-                        "vertex" => "vs_6_6",
-                        "mesh" => "ms_6_6",
-                        other => panic!("{name}: stage {other}"),
-                    };
-                    let to = out.join(format!("{name}.dxil"));
-                    // (What Darner's ray programs count for its log: nobody binds a place for that here.)
+                while let Some((to, name, from)) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    // What the ray programs count for the classic version's log: nobody binds a place for that here.
                     let text = std::fs::read_to_string(from).expect("a source");
-                    let kept: String = text.lines().filter(|l| !l.trim_start().starts_with("rt_counts.") && !l.contains("rt_counts : register(u252")).map(|l| l.to_owned() + "\n").collect();
-                    let source = out.join(format!("{name}.hlsl"));
-                    std::fs::write(&source, kept).expect("a source without its counts");
+                    let counts = |l: &str| l.trim_start().starts_with("rt_counts.") || l.contains("rt_counts : register(u252");
+                    let mut source = from.to_path_buf();
+                    if text.lines().any(counts) {
+                        source = to.with_extension("hlsl");
+                        let kept: String = text.lines().filter(|l| !counts(l)).map(|l| l.to_owned() + "\n").collect();
+                        std::fs::write(&source, kept).expect("a source without its counts");
+                    }
+                    // (As `apps/larp/build.rs` compiles them.)
                     let run = Command::new(&dxc)
-                        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLARP_VIEW_HEAP_SIZE=1000000u"])
-                        .args(tabled.then_some("-DLARP_PACK_TABLES"))
+                        .args(["-nologo", "-T", profile(name), "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
                         .arg("-I")
-                        .arg(&root)
+                        .arg(from.parent().expect("a folder"))
                         .arg(&source)
                         .arg("-Fo")
-                        .arg(&to)
+                        .arg(to)
                         .output();
                     match run {
                         Ok(run) if run.status.success() => {}
@@ -79,19 +99,21 @@ fn main() {
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "our programs:\n{}", failed.join("\n"));
     let mut list = String::from("pub(crate) static OURS: &[Ours] = &[\n");
-    for (name, _) in &sources {
+    for (name, _) in &usual {
         let (hash, stage) = name.split_once('.').expect("two parts");
-        // (The form with its views at registers, where the program has one.)
-        let tabled = match root.join(format!("{name}.tabled")).is_file() {
-            true => format!("Some(include_bytes!({:?}))", out.join(format!("{name}.tabled.dxil"))),
-            false => "None".to_owned(),
-        };
-        let text = |kind: &str| {
-            let at = root.join(format!("{name}.{kind}"));
-            if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() }
-        };
         let code = out.join(format!("{name}.dxil"));
-        list += &format!("Ours {{ hash: 0x{hash}, stage: {stage:?}, code: include_bytes!({code:?}), views: {}, interface: {}, tabled: {tabled}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
+        list += &format!("Ours {{ hash: 0x{hash}, stage: {stage:?}, code: include_bytes!({code:?})");
+        for kind in BESIDE {
+            let at = root.join(format!("{name}.{kind}"));
+            let text = if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() };
+            list += &format!(", {kind}: {text}");
+        }
+        list += " },\n";
+    }
+    list += "];\npub(crate) static RAW: &[(u64, &[u8])] = &[\n";
+    for (name, _) in &raw {
+        let hash = name.strip_suffix(".compute").expect("a raw version is of a compute program");
+        list += &format!("(0x{hash}, include_bytes!({:?})),\n", out.join(format!("{name}.raw.dxil")));
     }
     list += "];\n";
     std::fs::write(out.join("ours.rs"), list).expect("the list of our programs");

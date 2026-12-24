@@ -6,7 +6,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::feedback::{Feedback, Motors};
 use crate::joined::{MotorTarget, motor_updates};
-use crate::{pads, playstation, sdl};
+use crate::{pads, playstation, sdl, xbox_led};
 
 /// What the pads were told, or are to be told.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -65,14 +65,23 @@ fn tell(target: MotorTarget, motors: Motors) {
 pub(crate) fn start() {
     let telling = std::thread::Builder::new().name("input: rumble".into()).spawn(|| {
         let mut told = Wanted::default();
+        let mut accent = xbox_led::Accent::default();
         loop {
+            let moving = accent.tick(told.motors);
             let next = {
                 let mut wanted = wanted();
                 while *wanted == told {
+                    if moving {
+                        wanted = CHANGED.wait_timeout(wanted, xbox_led::PERIOD).unwrap_or_else(PoisonError::into_inner).0;
+                        break;
+                    }
                     wanted = CHANGED.wait(wanted).unwrap_or_else(PoisonError::into_inner);
                 }
                 wanted.clone()
             };
+            if next == told {
+                continue;
+            }
             motor_updates(&told.targets, &next.targets, next.motors, tell);
             told = next;
         }

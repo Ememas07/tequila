@@ -39,6 +39,7 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
+  engine: string
   console: string
   resolution: string
   skipIntro: boolean
@@ -253,6 +254,16 @@ export interface BindingsPayload {
   path: string
   exists: boolean
   bindings: Bindings
+}
+
+export interface NativeState {
+  folder: string
+  missing: string[]
+  running: boolean
+  made: boolean
+  madeBytes: number
+  pipelineBytes: number
+  freeBytes: number | null
 }
 
 export interface SetupCheck {

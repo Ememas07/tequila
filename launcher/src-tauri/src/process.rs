@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
+    native,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -60,6 +61,8 @@ pub struct Line {
 struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
+    /// The native game, which goes on after `tequila.exe` has started it.
+    native: Option<native::Game>,
     cancelled: bool,
 }
 
@@ -272,6 +275,7 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
 /// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_ENGINE",
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
@@ -511,6 +515,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if kind == Kind::Shaders {
         return Ok(child);
     }
+    child.env("LARP_ENGINE", &launch.engine);
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -699,6 +704,133 @@ struct RunReport {
     fault: Vec<String>,
     /// Only the terminal host D3D12 failure from this process.
     removal_reason: Option<u32>,
+    /// The native version's word for a lost graphics device, which names no code.
+    lost: bool,
+    /// Why the native game says it cannot start.
+    cannot: Option<String>,
+}
+
+/// What a run's own lines say of how it ended.
+#[derive(Default)]
+struct Findings {
+    unknown_prepare: bool,
+    panic: Option<String>,
+    fault: Vec<String>,
+    removal_reason: Option<u32>,
+    lost: bool,
+    cannot: Option<String>,
+}
+
+impl Findings {
+    fn read(&mut self, text: &str) {
+        let lower = text.to_ascii_lowercase();
+        if self.removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
+            self.removal_reason = host_removal_reason(&lower);
+        }
+        if self.panic.is_none()
+            && let Some(at) = lower.find("panicked at ")
+        {
+            self.panic = Some(text[at..].trim().to_owned());
+        }
+        if (self.fault.is_empty() && lower.contains("larp: unhandled exception"))
+            || (!self.fault.is_empty() && self.fault.len() < 4 && lower.trim_start().starts_with("title said:"))
+        {
+            self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
+        }
+        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode"))
+            && (lower.contains("unrecognized subcommand")
+                || lower.contains("unknown command")
+                || lower.contains("unexpected argument")
+                || lower.contains("unknown subcommand"));
+    }
+
+    /// A line of the native game's log.
+    fn read_native(&mut self, text: &str) {
+        self.read(text);
+        self.lost |= text.contains("host GPU device removed");
+        if let Some((_, why)) = text.split_once("the game cannot start: ") {
+            self.cannot = Some(why.trim().to_owned());
+        }
+    }
+
+    fn report(self, exit: ExitStatus) -> RunReport {
+        RunReport {
+            exit,
+            unknown_prepare: self.unknown_prepare,
+            compatibility_mode: false,
+            panic: self.panic,
+            fault: self.fault,
+            removal_reason: self.removal_reason,
+            lost: self.lost,
+            cannot: self.cannot,
+        }
+    }
+}
+
+/// New lines of the native game's log. The game may start itself again, with a log of its own.
+struct Tail {
+    first: PathBuf,
+    path: PathBuf,
+    at: u64,
+    rest: Vec<u8>,
+}
+
+impl Tail {
+    fn of(first: &Path) -> Self {
+        Self { first: first.to_owned(), path: first.to_owned(), at: 0, rest: Vec::new() }
+    }
+
+    fn lines(&mut self) -> Vec<Line> {
+        let mut lines = self.more();
+        if lines.is_empty() {
+            let now = native::current_log(&self.first);
+            if now != self.path {
+                (self.path, self.at, self.rest) = (now, 0, Vec::new());
+                lines = self.more();
+            }
+        }
+        lines
+    }
+
+    fn more(&mut self) -> Vec<Line> {
+        use std::io::{Seek, SeekFrom};
+        let mut new = Vec::new();
+        let read = File::open(&self.path).and_then(|mut file| {
+            file.seek(SeekFrom::Start(self.at))?;
+            file.take(1 << 20).read_to_end(&mut new)
+        });
+        self.at += read.unwrap_or(0) as u64;
+        self.rest.extend(new);
+        let Some(end) = self.rest.iter().rposition(|&b| b == b'\n') else { return Vec::new() };
+        let whole: Vec<u8> = self.rest.drain(..=end).collect();
+        String::from_utf8_lossy(&whole)
+            .lines()
+            .map(|text| Line { source: "stdout", text: text.trim_end().to_owned() })
+            .collect()
+    }
+}
+
+/// A Play of the native version: `tequila.exe` makes and starts the game's program, and may be gone before it.
+struct Follow {
+    folder: PathBuf,
+    tail: Tail,
+    findings: Findings,
+    looked: Option<Instant>,
+    /// The classic version runs after all.
+    classic: bool,
+}
+
+impl Follow {
+    fn of(config: &Config, first: &Command) -> Option<Self> {
+        let folder = native::chosen(config).then(|| native::folder(&config.paths.larp_exe))??;
+        let log = first
+            .get_envs()
+            .find(|(key, _)| *key == "LARP_LOG_FILE")
+            .and_then(|(_, value)| value.map(Into::into))
+            .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
+        let log = native::log_beside(Path::new(&log));
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false })
+    }
 }
 
 struct Output {
@@ -740,7 +872,14 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                let helpers = native::helpers_of(child.id());
                 child.kill().context("Stopping tequila.exe")?;
+                for helper in helpers {
+                    let _ = helper.stop();
+                }
+            }
+            if let Some(game) = &active.native {
+                game.stop().context("Stopping the native game")?;
             }
         }
         Ok(())
@@ -760,9 +899,12 @@ impl Runner {
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
+        ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
+        let logs = base.join("logs");
+        fs::create_dir_all(&logs)?;
         let mut details = false;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
@@ -771,6 +913,14 @@ impl Runner {
                 || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
             let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
             details = crash_details(&mut first, lost, off, chosen);
+            if native::chosen(&config) {
+                let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+                first.envs(native::environment(&config, &logs, inherited));
+                if details {
+                    // (What of it costs the native version next to nothing.)
+                    first.env("LARP_D3D12_DRED", "faults");
+                }
+            }
             *self.last_env.lock().unwrap() = first
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -782,8 +932,6 @@ impl Runner {
                 })
                 .collect();
         }
-        let logs = base.join("logs");
-        fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -803,6 +951,7 @@ impl Runner {
         *active = Active {
             kind: Some(kind),
             child: None,
+            native: None,
             cancelled: false,
         };
         drop(active);
@@ -820,7 +969,7 @@ impl Runner {
             let result = runner.run(first, &config, &root, &mut output);
             if kind == Kind::Play
                 && let Ok(report) = &result
-                && lost_device(report.removal_reason, report.exit.code())
+                && (report.lost || lost_device(report.removal_reason, report.exit.code()))
             {
                 DEVICE_LOST.store(true, Ordering::Relaxed);
             }
@@ -875,6 +1024,10 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        let follow = (kind == Kind::Play).then(|| Follow::of(config, &first)).flatten();
+        if let Some(follow) = &follow {
+            native::put_logs_away(&follow.tail.first);
+        }
         match kind {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
@@ -891,7 +1044,7 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
-        let report = self.execute(first, output)?;
+        let report = self.execute(first, follow, output)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
             && !self.active.lock().unwrap().cancelled
@@ -900,7 +1053,7 @@ impl Runner {
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
-                return self.execute(recheck, output);
+                return self.execute(recheck, None, output);
             }
         }
         if kind == Kind::Shaders
@@ -921,14 +1074,100 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .args(prepare_args(&config.launch.prepare_mode));
-            let mut report = self.execute(fallback, output)?;
+            let mut report = self.execute(fallback, None, output)?;
             report.compatibility_mode = true;
             return Ok(report);
         }
         Ok(report)
     }
 
-    fn execute(&self, mut command: Command, output: &mut Output) -> Result<RunReport> {
+    /// Looks for the native game, once a second, and notes it as what runs.
+    fn look(&self, follow: &mut Follow, starter: u32, output: &mut Output) {
+        if follow.classic || follow.looked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        follow.looked = Some(Instant::now());
+        let mut active = self.active.lock().unwrap();
+        if let Some(game) = &active.native {
+            if !matches!(game.ended(), Ok(Some(_))) {
+                return;
+            }
+            // It ended at its start, and `tequila.exe` is still there to go on without it.
+            active.native = None;
+            follow.findings = Findings::default();
+        }
+        let pid = match native::game(Some(&follow.folder)) {
+            Some(game) if active.cancelled => {
+                let _ = game.stop();
+                return;
+            }
+            Some(game) => {
+                let pid = game.pid;
+                active.native = Some(game);
+                pid
+            }
+            None if crate::game_state::runs_classic(starter) => {
+                follow.classic = true;
+                starter
+            }
+            None => return,
+        };
+        drop(active);
+        output
+            .app
+            .state::<crate::Launcher>()
+            .discord
+            .set_process_state(Some(Kind::Play), Some(pid));
+        output.message(if follow.classic {
+            "The native version did not start: playing the classic one"
+        } else {
+            "Game running"
+        });
+    }
+
+    /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
+    fn follow(&self, mut follow: Follow, starter: u32, exit: ExitStatus, output: &mut Output) -> Result<Option<RunReport>> {
+        let mut last = exit;
+        let mut followed = false;
+        loop {
+            follow.looked = None;
+            if self.active.lock().unwrap().native.is_none() {
+                self.look(&mut follow, starter, output);
+                if followed && self.active.lock().unwrap().native.is_some() {
+                    // (What the one before said is not how this one ends.)
+                    follow.findings = Findings::default();
+                }
+            }
+            loop {
+                let ended = match &self.active.lock().unwrap().native {
+                    None => return Ok(followed.then(|| follow.findings.report(last))),
+                    Some(game) => game.ended().context("Watching the native game")?,
+                };
+                // (After it has ended, all it still wrote.)
+                loop {
+                    let lines = follow.tail.lines();
+                    for line in &lines {
+                        follow.findings.read_native(&line.text);
+                    }
+                    if !lines.is_empty() {
+                        output.lines(&lines);
+                    }
+                    if ended.is_none() || lines.is_empty() {
+                        break;
+                    }
+                }
+                if let Some(ended) = ended {
+                    (last, followed) = (ended, true);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            // It may have started itself again: the new one waits for the end of this one.
+            self.active.lock().unwrap().native = None;
+        }
+    }
+
+    fn execute(&self, mut command: Command, mut follow: Option<Follow>, output: &mut Output) -> Result<RunReport> {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting tequila.exe")?;
@@ -944,7 +1183,9 @@ impl Runner {
             .discord
             .set_process_state(Some(output.status.kind), Some(child_pid));
 
-        if output.status.kind == Kind::Play {
+        if follow.is_some() {
+            output.message("Starting the native version");
+        } else if output.status.kind == Kind::Play {
             output.message("Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
@@ -955,10 +1196,7 @@ impl Runner {
         let error_send = send.clone();
         thread::spawn(move || read_lines(stdout, "stdout", send));
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
-        let mut unknown_prepare = false;
-        let mut panic: Option<String> = None;
-        let mut fault: Vec<String> = Vec::new();
-        let mut removal_reason = None;
+        let mut findings = Findings::default();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -981,27 +1219,9 @@ impl Runner {
             }
             let mut update = None;
             for line in &lines {
-                let lower = line.text.to_ascii_lowercase();
-                if removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
-                    removal_reason = host_removal_reason(&lower);
-                }
-                if panic.is_none()
-                    && let Some(at) = lower.find("panicked at ")
-                {
-                    panic = Some(line.text[at..].trim().to_owned());
-                }
-                if (fault.is_empty() && lower.contains("larp: unhandled exception"))
-                    || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
-                {
-                    fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
-                }
-                unknown_prepare |= (lower.contains("prepare-shaders")
-                    || lower.contains("--prepare-mode"))
-                    && (lower.contains("unrecognized subcommand")
-                        || lower.contains("unknown command")
-                        || lower.contains("unexpected argument")
-                        || lower.contains("unknown subcommand"));
+                findings.read(&line.text);
                 if output.status.kind == Kind::Shaders {
+                    let lower = line.text.to_ascii_lowercase();
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -1016,6 +1236,19 @@ impl Runner {
             }
             if let Some(message) = update {
                 output.message(message);
+            }
+            if let Some(follow) = &mut follow
+                && exit.is_none()
+            {
+                self.look(follow, child_pid, output);
+                // (Both write to one console: the game's lines come as they are written.)
+                let lines = if follow.classic { Vec::new() } else { follow.tail.lines() };
+                for line in &lines {
+                    follow.findings.read_native(&line.text);
+                }
+                if !lines.is_empty() {
+                    output.lines(&lines);
+                }
             }
             if exit.is_none() {
                 exit = self
@@ -1038,14 +1271,14 @@ impl Runner {
             }
         }
         self.active.lock().unwrap().child = None;
-        Ok(RunReport {
-            exit: exit.unwrap(),
-            unknown_prepare,
-            compatibility_mode: false,
-            panic,
-            fault,
-            removal_reason,
-        })
+        let exit = exit.unwrap();
+        if let Some(follow) = follow
+            && !follow.classic
+            && let Some(report) = self.follow(follow, child_pid, exit, output)?
+        {
+            return Ok(report);
+        }
+        Ok(findings.report(exit))
     }
 }
 
@@ -1079,6 +1312,12 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if let Some(reason) = report.removal_reason {
         return removal_message(reason, report.exit.code());
+    }
+    if report.lost {
+        return "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.".into();
+    }
+    if let Some(why) = &report.cannot {
+        return format!("The native version cannot start: {why}");
     }
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
@@ -1252,6 +1491,117 @@ mod tests {
         let env = overlay_theme_env(&config::Theme::default());
         assert!(env.starts_with("sunset;"), "{env}");
         assert!(env.contains("bg=#07142b") && env.contains("accent=#ff74be"), "{env}");
+    }
+
+    #[test]
+    fn the_engine_reaches_tequila_only_for_play_and_keeps_the_classic_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.game_dir = root.into();
+        cfg.paths.larp_exe = root.join("tequila.exe");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.data_dir = root.join("data");
+        let engine = |cfg: &Config, kind| {
+            let cmd = prepare_command(cfg, root, kind).unwrap();
+            cmd.get_envs().find(|(k, _)| *k == "LARP_ENGINE").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(config::DEFAULT_ENGINE));
+        let classic = prepare_command(&cfg, root, Kind::Play).unwrap();
+        assert!(Follow::of(&cfg, &classic).is_none());
+        for name in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+            cfg.launch.engine = name.into();
+            assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(name));
+            assert_eq!(engine(&cfg, Kind::Shaders), None);
+        }
+        cfg.launch.engine = config::ENGINE_NATIVE.into();
+        let mut native = prepare_command(&cfg, root, Kind::Play).unwrap();
+        assert!(native.get_args().eq(classic.get_args()));
+        native.env("LARP_LOG_FILE", root.join("tequila.log"));
+        let follow = Follow::of(&cfg, &native).unwrap();
+        assert_eq!(follow.folder, root.join("native"));
+        assert_eq!(follow.tail.first, root.join("tequila-native.log"));
+    }
+
+    /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When
+    /// this fails, the native version has learned one: its row there has to go, and the table in
+    /// docs/notes/native-launcher-options.md to change.
+    #[test]
+    fn options_noted_as_classic_only_are_not_read_by_native() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
+        let crates = repo.join("native/crates");
+        if !crates.is_dir() {
+            return;
+        }
+        let mut sources = String::new();
+        let mut folders = vec![crates];
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    sources.push_str(&fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        for (option, variable) in [
+            ("asyncCompute", "LARP_ASYNC_COMPUTE"),
+            ("lazyPipelines", "LARP_LAZY_PIPELINES"),
+            ("keptMipsMb", "LARP_KEPT_MIPS_MB"),
+            ("texturePolicy", "LARP_TEXTURE_POLICY"),
+            ("quadPrewarm", "LARP_QUAD_PREWARM"),
+            ("rainBarriers", "LARP_RAIN_BARRIERS"),
+            ("dlssInt8", "LARP_DLSS_INT8"),
+            ("ultrawide", "LARP_ULTRAWIDE"),
+            ("xboxLed", "LARP_XBOX_LED"),
+            ("dsSpeaker", "LARP_DS_SPEAKER"),
+            ("dsSpeakerGainDb", "LARP_DS_SPEAKER_GAIN_DB"),
+            ("dsPoliceRadio", "LARP_DS_POLICE_RADIO"),
+            ("dsPs5Feel", "LARP_DS_PS5_FEEL"),
+            ("dsHapticsLog", "LARP_HAPTICS_LOG"),
+            ("shaderReplace", "LARP_SHADER_REPLACE"),
+        ] {
+            let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
+            let read = sources.contains(&format!("\"{variable}\""));
+            assert_eq!(noted, !read, "{option} ({variable}): noted in controls.ts {noted}, read by native {read}");
+        }
+    }
+
+    #[test]
+    fn the_native_log_is_read_as_it_grows_and_over_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("tequila-native.log");
+        let mut tail = Tail::of(&first);
+        let text = |lines: Vec<Line>| lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        assert!(tail.lines().is_empty());
+        let mut log = File::create(&first).unwrap();
+        log.write_all(b"one\r\ntw").unwrap();
+        assert_eq!(text(tail.lines()), ["one"]);
+        log.write_all(b"o\nthree\n").unwrap();
+        assert_eq!(text(tail.lines()), ["two", "three"]);
+        let again = temp.path().join("tequila-native-again2.log");
+        fs::write(&again, "four\n").unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        File::options().write(true).open(&again).unwrap().set_modified(later).unwrap();
+        assert_eq!(text(tail.lines()), ["four"]);
+        assert!(tail.lines().is_empty());
+    }
+
+    #[test]
+    fn what_the_native_log_says_decides_the_message() {
+        let mut lost = Findings::default();
+        lost.read_native("ERROR host GPU device removed; the card's device is gone: hung");
+        let exit = command("cmd.exe").args(["/c", "exit 1"]).status().unwrap();
+        let report = lost.report(exit);
+        assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new("")).contains("stopped answering"));
+        let mut cannot = Findings::default();
+        cannot.read_native("ERROR tequila: the game cannot start: no render.pack ");
+        let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""));
+        assert_eq!(message, "The native version cannot start: no render.pack");
     }
 
     #[test]

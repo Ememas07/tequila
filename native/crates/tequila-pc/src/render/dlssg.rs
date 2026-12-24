@@ -108,13 +108,41 @@ pub(super) struct Work<'a> {
     pub(super) field: Option<&'a ID3D12Resource>,
 }
 
+/// Where the engine has drawn its interface into the picture: without being told, the model bends it with the scene.
+/// (The present's side tells of it, `screen_generated.rs`: until that has such a picture nobody makes one of these.)
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct DrawnOver<'a> {
+    /// The same picture without it, of the same size and format.
+    pub(super) without: &'a ID3D12Resource,
+    /// How much of each pixel it covers, in red, of the picture's size.
+    pub(super) cover: Option<&'a ID3D12Resource>,
+}
+
+/// `LARP_FG_HUDLESS`, `LARP_FG_UI_ALPHA`: whether the model is told of either.
+fn tells() -> [bool; 2] {
+    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ["LARP_FG_HUDLESS", "LARP_FG_UI_ALPHA"].map(super::dlss_inputs::says))
+}
+
 impl Work<'_> {
-    /// Records all of them.
+    /// Records all of them; the picture has no interface in it.
     ///
     /// # Safety
     /// `list` is open; all textures lie for it as the library wants them (what it reads for shaders to read, what it writes for them to write), and
     /// live, as does the feature, until the list has run.
     pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe { self.record_with(list, None) }
+    }
+
+    /// The same for a picture that may have the interface in it.
+    ///
+    /// # Safety
+    /// As [`Work::record`]; the interface's textures are read too.
+    pub(super) unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList7, interface: Option<DrawnOver>) -> Result<(), String> {
+        let [hudless, covers] = tells();
+        let interface = interface.filter(|_| hudless);
         let ngx = NGX.get().ok_or("the driver's part is not there")?;
         let map = Map(self.feature.params as *mut Params);
         let (said, view) = (&self.inputs.said, self.view);
@@ -125,8 +153,19 @@ impl Work<'_> {
         for (name, texture) in [(c"DLSSG.Backbuffer", self.picture), (c"DLSSG.MVecs", &self.inputs.copies.vectors), (c"DLSSG.Depth", &self.inputs.copies.depth)] {
             map.resource(name, texture.as_raw());
         }
-        for name in [c"DLSSG.HUDLess", c"DLSSG.UI", c"DLSSG.UIAlpha", c"DLSSG.OutputReal", c"DLSSG.OutputDisableInterpolation"] {
+        for name in [c"DLSSG.UI", c"DLSSG.OutputReal", c"DLSSG.OutputDisableInterpolation"] {
             map.resource(name, std::ptr::null_mut());
+        }
+        let cover = interface.and_then(|i| i.cover).filter(|_| covers);
+        for (texture, [name, x, y, w, h]) in [
+            (interface.map(|i| i.without), [c"DLSSG.HUDLess", c"DLSSG.HUDLessSubrectBaseX", c"DLSSG.HUDLessSubrectBaseY", c"DLSSG.HUDLessSubrectWidth", c"DLSSG.HUDLessSubrectHeight"]),
+            (cover, [c"DLSSG.UIAlpha", c"DLSSG.UIAlphaSubrectBaseX", c"DLSSG.UIAlphaSubrectBaseY", c"DLSSG.UIAlphaSubrectWidth", c"DLSSG.UIAlphaSubrectHeight"]),
+        ] {
+            map.resource(name, texture.map_or(std::ptr::null_mut(), |t| t.as_raw()));
+            let [width, height] = if texture.is_some() { self.feature.of.size } else { [0; 2] };
+            for (name, value) in [(x, 0), (y, 0), (w, width), (h, height)] {
+                map.u32(name, value);
+            }
         }
         map.resource(c"DLSSG.BidirectionalDistortionField", self.field.map_or(std::ptr::null_mut(), |f| f.as_raw()));
         for (name, matrix) in [
@@ -205,5 +244,50 @@ impl Work<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::generate::{Copies, Lie, M4, Said, turn};
+    use super::super::passes::texture;
+    use super::super::testgpu::Gpu;
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    #[ignore = "needs a card and a driver that have it, and NVIDIA's files"]
+    fn the_library_makes_pictures_between_two_with_the_interface_in_them_or_not() {
+        let gpu = Gpu::get().expect("a card");
+        println!("{:?}", super::super::dlss::prepare(&gpu.device, &super::super::nvidia_files::folders()));
+        let (size, render) = ([3840, 2160], [2560, 1440]);
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let of = |size, format| texture(&gpu.device, size, format).unwrap();
+        let [picture, without, into] = [(); 3].map(|()| of(size, format));
+        let cover = of(size, DXGI_FORMAT_R8_UNORM);
+        let copies = std::sync::Arc::new(Copies::for_tests(of(render, DXGI_FORMAT_R32_FLOAT), of(render, DXGI_FORMAT_R16G16_FLOAT)));
+        let said =
+            Said { render, vectors_size: render, vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: false, planes: [0.1, 1000.0], fov: 1.0, inverted: true, vectors_jittered: false };
+        let same: M4 = std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
+        let view = View { to_world: same, from_world: same, to_clip: same, from_clip: same, near: 0.1, far: 1000.0, fov: 1.0, aspect: 16.0 / 9.0 };
+        let inputs = Inputs { copies, said, view: None, consumed: Default::default() };
+        let mut feature = Err(String::new());
+        gpu.run(|l| feature = Feature::new(l, For { size, format, render }));
+        let feature = feature.expect("a feature");
+        let into = [into];
+        for (i, interface) in [None, Some((&without, None)), Some((&without, Some(&cover))), None].into_iter().enumerate() {
+            let work = Work { feature: &feature, picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: &view, reset: i == 0, bright: true, field: None };
+            let reads = [&picture, &without, &cover, &inputs.copies.depth, &inputs.copies.vectors];
+            let mut done = Err(String::new());
+            // SAFETY: an open list; all live until it has run.
+            gpu.run(|l| unsafe {
+                turn(l, &reads, Lie::Home, Lie::Read);
+                turn(l, &[&into[0]], Lie::Home, Lie::Written);
+                done = work.record_with(l, interface.map(|(without, cover)| DrawnOver { without, cover }));
+                turn(l, &[&into[0]], Lie::Written, Lie::Home);
+                turn(l, &reads, Lie::Read, Lie::Home);
+            });
+            done.expect("a picture");
+        }
     }
 }

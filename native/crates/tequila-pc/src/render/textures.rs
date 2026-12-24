@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{HSTRING, Interface};
 
+use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
@@ -579,7 +580,7 @@ impl Textures {
             Ok(r)
         };
         let mut used = format;
-        let mut made = create(format, flags, &casts);
+        let mut made = card::again(|| create(format, flags, &casts), super::files_card::empties);
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();

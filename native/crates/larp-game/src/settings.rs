@@ -98,7 +98,7 @@ pub enum Target {
     Darkening,
     /// Something of the light ([`Light`]).
     Light(Light),
-    /// What is added to the texture level of every sampler of surfaces: levels, or one of [`MIP_AUTO`] and [`MIP_AUTO_SOFT`].
+    /// What is added to the texture level of every sampler of surfaces: levels, or one of [`MIP_AUTO`], [`MIP_AUTO_SOFT`] and [`MIP_STABLE`].
     MipBias,
     /// Which weathers come: 0 as the title has it, 1 with rain that falls, 2 every type in turn.
     WeatherLook,
@@ -162,6 +162,10 @@ pub enum Ours {
     CutsceneBars,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
+    /// The light of the finished picture on a screen in HDR, times this.
+    HdrBrightness,
+    /// The most nits the title makes a picture for, whatever the screen says (0: what that says).
+    HdrPeak,
 }
 
 impl Target {
@@ -178,7 +182,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
-            Target::DlssPreset => Some("m, k at native"),
+            Target::DlssPreset => Some("m, k on RTX 20 and 30"),
             Target::RrPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -195,7 +199,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
             Target::Light(of) => Some(of.usual()),
-            Target::MipBias => Some("off"),
+            Target::MipBias => Some("stable"),
             Target::WeatherLook => Some("game"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -267,6 +271,8 @@ impl Ours {
             Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
             Ours::PreloadWorkers => "auto",
+            Ours::HdrBrightness => "1.00x",
+            Ours::HdrPeak => "Display",
             Ours::ScreenshotFolder => "tequila",
             Ours::SpeakerVolume => "100%",
             Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
@@ -339,6 +345,8 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// As auto-soft, but only where the title has not asked for finer levels itself.
+pub const MIP_STABLE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -552,6 +560,7 @@ const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 3
 
 const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
+    c("stable", MIP_STABLE),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
     c("-3", -3.0),
@@ -1306,7 +1315,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160, where the engine draws the interface into the picture itself.",
+        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160 with LARP_UI_PLANE_4K=0, where the engine draws the interface into the picture itself.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -1492,7 +1501,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "mip_bias",
         page: Page::Picture,
         label: "Texture LOD bias",
-        about: "Below 0 surfaces are sharper and may flicker. Auto follows the upscaler's render size; auto-soft is one level less.",
+        about: "Below 0 surfaces are sharper and may flicker. Stable follows the upscaler's render size where the title has not asked for sharper ones itself; auto goes one level further than the render size, auto-soft does not.",
         target: Target::MipBias,
         choices: MIP_BIASES,
         when: When::Start("the title makes its samplers when it starts"),
@@ -1548,6 +1557,57 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
     },
+    // (Tequila has these two in its menu only, for as long as the game runs.)
+    ours(
+        "hdr_brightness_multiplier",
+        "HDR Brightness Multiplier",
+        "Scale HDR scene exposure from 0.25x to 4x. HUD brightness stays the same.",
+        Ours::HdrBrightness,
+        &[
+            c("0.25x", 0.25),
+            c("0.50x", 0.5),
+            c("0.75x", 0.75),
+            c("0.875x", 0.875),
+            c("1.00x", 1.0),
+            c("1.125x", 1.125),
+            c("1.25x", 1.25),
+            c("1.50x", 1.5),
+            c("1.75x", 1.75),
+            c("2.00x", 2.0),
+            c("2.50x", 2.5),
+            c("3.00x", 3.0),
+            c("3.50x", 3.5),
+            c("4.00x", 4.0),
+        ],
+        When::Now,
+        Some("LARP_HDR_BRIGHTNESS"),
+    ),
+    ours(
+        "hdr_peak_nits",
+        "HDR Peak Nits",
+        "The brightest the game makes its HDR picture for. Display follows the peak the screen reports.",
+        Ours::HdrPeak,
+        &[
+            c("Display", 0.0),
+            c("400", 400.0),
+            c("500", 500.0),
+            c("600", 600.0),
+            c("700", 700.0),
+            c("800", 800.0),
+            c("900", 900.0),
+            c("1000", 1000.0),
+            c("1200", 1200.0),
+            c("1400", 1400.0),
+            c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("2000", 2000.0),
+            c("3000", 3000.0),
+            c("4000", 4000.0),
+            c("10000", 10000.0),
+        ],
+        When::Start("the title is told of the screen once"),
+        Some("LARP_HDR_PEAK_NITS"),
+    ),
     ours(
         "adapter",
         "Graphics card",

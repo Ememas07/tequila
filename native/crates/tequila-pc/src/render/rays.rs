@@ -641,7 +641,8 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
-    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
+    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
+    /// instances.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
@@ -660,7 +661,9 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
+        // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
+        // given it, or the very one it builds, has every ray miss everything.)
+        self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 

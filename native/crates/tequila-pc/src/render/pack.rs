@@ -12,6 +12,7 @@
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose.
+//! Forms 80 to 95 are whole programs with bindings of their own, for a setting that wants a program otherwise ([`Pack::second`]).
 use std::cmp::Ordering;
 use std::fs::File;
 use std::ops::Deref;
@@ -38,6 +39,14 @@ const STAGES: [Stage; 5] = [Stage::Quad, Stage::Vertex, Stage::Pixel, Stage::Com
 const USUAL: u8 = 0;
 /// One half of a mesh and pixel pair joined with each other.
 const JOINED: u8 = 2;
+/// The forms a setting puts in the place of the usual one. `native/docs/MAKING_THE_PACK.md` has which program has which.
+const SECOND: std::ops::RangeInclusive<u8> = 80..=95;
+/// Hands Ray Reconstruction the reflection rays raw: for Max Ray Tracing.
+pub const REFLECTIONS: u8 = 80;
+/// Hands Ray Reconstruction the shadow rays raw: for `LARP_RAW_SHADOWS`.
+pub const RAW_SHADOWS: u8 = 81;
+/// The title's own program where the usual form is one of ours.
+pub const TITLES: u8 = 82;
 
 /// The file in memory, for as long as anything of it is in use.
 struct Map {
@@ -186,13 +195,26 @@ impl Pack {
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
+        let bindings = self.bindings(entry)?;
+        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+    }
+
+    /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
+    /// form does. None where the pack has no such form, `Err` where its binding data does not read.
+    #[allow(dead_code)] // for the settings that want one
+    pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
+        let entry = self.entry((hash, stage, form)).filter(|_| SECOND.contains(&form))?;
+        Some(self.bindings(entry).map(|bindings| Program { code: self.code(entry), bindings }))
+    }
+
+    fn bindings(&self, entry: &Entry) -> Result<Arc<Bindings>, String> {
+        let (hash, stage) = (entry.hash, entry.stage);
         let bindings = entry.read.get_or_init(|| {
             let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
-        let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
-        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+        bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -209,6 +231,12 @@ impl Pack {
     #[cfg(test)]
     pub(crate) fn joined_keys(&self, stage: Stage) -> impl Iterator<Item = u64> + '_ {
         self.programs.iter().filter(move |e| e.form == JOINED && e.stage == stage).map(|e| e.hash)
+    }
+
+    /// Its second forms.
+    #[cfg(test)]
+    pub(crate) fn seconds(&self) -> impl Iterator<Item = (u64, Stage, u8)> + '_ {
+        self.programs.iter().filter(|e| SECOND.contains(&e.form)).map(|e| (e.hash, e.stage, e.form))
     }
 
     /// The programs it has as they are.
@@ -251,7 +279,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if form == USUAL || form == JOINED {
+        if form == USUAL || form == JOINED || SECOND.contains(&form) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -340,6 +368,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_second_form_has_bindings_of_its_own() {
+        let words = |n| Data::of(PIXEL).with_words(n).written();
+        let programs = [(7, 2, 0, words(3), b"usual".to_vec()), (7, 2, 16, vec![], b"skipped".to_vec()), (7, 2, REFLECTIONS, words(6), b"raw".to_vec())];
+        let pack = pack("second", &programs);
+        let raw = pack.second(7, Stage::Pixel, REFLECTIONS).unwrap().unwrap();
+        assert_eq!((&raw.code[..], raw.bindings.word_count()), (&b"raw"[..], 8));
+        assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], pack.programs().count(), pack.seconds().count()), (&b"usual"[..], 1, 1));
+        assert!([USUAL, 16, TITLES].iter().all(|&form| pack.second(7, Stage::Pixel, form).is_none()));
+    }
+
+    #[test]
     fn a_program_of_a_folder_runs_in_the_place_of_the_packs() {
         let folder = std::env::temp_dir().join(format!("tequila_pc_render_others_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -402,6 +441,15 @@ pub(crate) mod tests {
                     *count.entry(stage).or_insert(0) += 1;
                 }
                 Err(e) => refused.push(e),
+            }
+        }
+        for (hash, stage, form) in pack.seconds() {
+            match pack.second(hash, stage, form).unwrap() {
+                Ok(p) => {
+                    assert!(super::super::rootsig::build(&[(stage, &p.bindings)], false).is_ok(), "{hash:016x}, form {form}");
+                    println!("second form {form}: {hash:016x} {}, {} bytes", name(stage), p.code.len());
+                }
+                Err(e) => refused.push(format!("form {form}: {e}")),
             }
         }
         println!("opened in {opened:?}, all read after {:?}: {count:?}; refused: {refused:?}", began.elapsed());

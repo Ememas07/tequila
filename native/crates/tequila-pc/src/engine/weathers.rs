@@ -36,10 +36,15 @@ fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("this table's")).collect()
 }
 
+/// Whether the player wants it.
+pub(super) fn in_turn() -> bool {
+    crate::settings::wanted(Target::WeatherLook) == Some(2.0)
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    if crate::settings::wanted(Target::WeatherLook) != Some(2.0) {
+    if !in_turn() {
         return Ok(());
     }
     if super::weather::asked() {

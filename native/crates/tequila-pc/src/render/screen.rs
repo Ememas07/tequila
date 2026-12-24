@@ -10,7 +10,7 @@
 //! The window is the engine's own ([`crate::system`] makes it); [`frames`] counts what it shows, and [`pictures`] of it are for whoever asks.
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -25,7 +25,7 @@ use super::laid::Wanted;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, hdr, pictures, reflex, refresh, warp};
+use super::{frames, hdr, pictures, reflex, refresh, tickhold, warp};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -79,6 +79,11 @@ pub(crate) struct Screen(Arc<Mutex<State>>);
 struct State {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// The one the window's buffers belong to, if that is not the engine's: a present waits for all that its queue was given before, and with pictures
+    /// between the engine's that is a good part of the next frame. From Tequila's `crates/larp-gpu/src/present_queue.rs` (GPL-3.0-or-later).
+    presents: Option<ID3D12CommandQueue>,
+    /// Whether there should be one.
+    apart: fn() -> bool,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
     /// The window for pictures of a size, once there is one.
@@ -114,6 +119,8 @@ impl Screen {
         Ok(Screen(Arc::new(Mutex::new(State {
             device: device.clone(),
             queue,
+            presents: None,
+            apart: presents_apart,
             textures,
             shots,
             window,
@@ -153,8 +160,7 @@ impl Screen {
             // (A device that is gone does not come back.)
             // SAFETY: a plain query.
             if unsafe { s.device.GetDeviceRemovedReason() }.is_err() {
-                super::neural::lost();
-                system::lost(&format!("a present: {why}{}", super::crash::told(&s.device)));
+                super::crash::ended(&s.device, &format!("a present: {why}"));
             }
             note(&mut s.whys, why);
         }
@@ -163,16 +169,17 @@ impl Screen {
     pub(crate) fn line(&self) -> String {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
-            let white = if c.white > 0.0 { format!(", in HDR with white at {} nits", c.white) } else { String::new() };
+            let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
         format!(
-            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
+            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{}",
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
             s.air.all.len(),
-            s.whys
+            s.whys,
+            Some(hdr::status()).filter(|t| !t.is_empty()).map(|t| format!("; HDR: {t}")).unwrap_or_default()
         )
     }
 }
@@ -196,7 +203,34 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with Frame Warp and on cards with less than 10 GB.
+fn presents_apart() -> bool {
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    let said = SAID.get_or_init(|| {
+        let said = std::env::var("LARP_PRESENT_QUEUE").ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+        said.map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+    });
+    // (Asked for, not made now: in films there may be none, and the window is not to change with each of them.)
+    said.unwrap_or_else(|| super::generate::asked().0 > 0 || warp::wanted() || super::card::get().is_some_and(|c| c.memory < 10 << 30))
+}
+
+/// A queue for the window that goes before the engine's.
+fn quick(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+    // SAFETY: a plain creation.
+    let queue = unsafe { device.CreateCommandQueue(&desc) };
+    match &queue {
+        Ok(_) => tracing::info!("PC renderer: the window has a queue of its own"),
+        Err(e) => tracing::warn!("PC renderer: the window has no queue of its own: {e}"),
+    }
+    queue.ok()
+}
+
 impl State {
+    fn settle(&mut self) -> Result<(), String> {
+        self.air.settle(&self.queue, self.presents.as_ref())
+    }
+
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
         let frame = frames::so_far() + 1;
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
@@ -214,7 +248,10 @@ impl State {
         let (picture, format) = texture(&planes[under])?;
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        // (Also when nobody is to see it.)
+        let apart = planes.len() > 1;
         let size = [picture.title.width as u32, picture.title.height];
+        super::parts::shows(size);
         let shown = hdr::buffers(format);
         // (While it is put away, a window has no size: it keeps the one it had.)
         self.inside = window::inside().or(self.inside);
@@ -222,12 +259,20 @@ impl State {
         let canvas = Canvas::of(meant, self.inside);
         let picture_is = size;
         let size = canvas.size;
+        let wanted = (self.apart)();
+        if self.chain.is_some() && wanted != self.presents.is_some() {
+            // (Buffers stay with the queue they were made for.)
+            self.catch_up()?;
+            self.settle()?;
+            self.chain = None;
+        }
         let window = match &self.chain {
             Some(chain) => chain.window,
             None => {
                 let window = (self.window)(meant).ok_or("there is no window")?;
                 window::shows(meant);
-                self.chain = Some(Chain::new(&self.device, &self.queue, window, size, shown)?);
+                self.presents = if wanted { quick(&self.device) } else { None };
+                self.chain = Some(Chain::new(&self.device, self.presents.as_ref().unwrap_or(&self.queue), window, size, shown)?);
                 window
             }
         };
@@ -240,16 +285,12 @@ impl State {
         self.catch_up()?;
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, shown) {
-            self.air.settle(&self.queue)?;
+            self.air.settle(&self.queue, self.presents.as_ref())?;
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
-        // (The player may change it while the game runs: the setting `hdr_paper_white`.)
-        if chain.white > 0.0 {
-            chain.white = hdr::white();
-        }
         let panes = (self.over)(size);
-        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
+        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
         if self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
@@ -258,6 +299,7 @@ impl State {
         }
         let chain = self.chain.as_ref().ok_or("there is no window")?;
         let n = self.air.open(&self.device)?;
+        let done = self.air.done(self.presents.is_some());
         let flight = &mut self.air.all[n];
         let list = flight.list.clone();
         // SAFETY: a plain query.
@@ -272,24 +314,25 @@ impl State {
                     flight.keeps.push(Box::new(worked.0.clone()));
                     Some(worked)
                 }
-                None => super::neural::over(&self.device, &list, &picture.resource, bright.then_some(chain.white), &mut flight.keeps),
+                None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let turned = if self.generated.on() {
                 None
             } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
+                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps)
             };
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white,
+                white: chain.white(),
+                shines: hdr::laid_as_light(chain.bright, picture_is),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
             for pane in &panes {
-                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
+                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
+                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
                 // (The picture is shown without it, then.)
                 if let Err(why) = laid {
                     note(&mut self.whys, format!("a panel: {why}"));
@@ -309,15 +352,29 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
-        self.air.fly(n, &self.queue)?;
+        let sent = Instant::now();
+        match &self.presents {
+            None => self.air.fly(n, &self.queue, false)?,
+            Some(presents) => {
+                // The engine's picture is finished before this reads it, and what the engine draws next comes behind this.
+                self.air.after_engine(&self.queue, presents)?;
+                self.air.fly(n, presents, true)?;
+                self.air.after_window(&self.queue)?;
+            }
+        }
+        let number = tickhold::sent(&self.queue, sent);
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
-            self.air.settle(&self.queue)?;
-            let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
+            self.air.settle(&self.queue, self.presents.as_ref())?;
+            let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
         let marked = reflex::present_begin();
+        tickhold::presented(marked, number);
+        tickhold::synced_to(refresh::waited(chain.window));
+        let began = Instant::now();
         let done = chain.present(self.generated.on());
+        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
         reflex::present_end(marked);
         done?;
         frames::given(false);
@@ -330,7 +387,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         // (Nothing goes while the card has it. Of a device that is gone nobody has anything.)
-        let _ = self.air.settle(&self.queue);
+        let _ = self.settle();
     }
 }
 
@@ -514,51 +571,87 @@ impl Sheet {
 struct Flight {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    /// The signal behind it, and whether the window's own queue has it.
     until: u64,
+    apart: bool,
     pictures: Vec<Arc<Tex>>,
     keeps: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// The present's lists.
 struct Air {
-    fence: ID3D12Fence,
+    /// Of the engine's queue, and of the window's own. The numbers rise over both.
+    fences: [ID3D12Fence; 2],
     n: u64,
+    /// The last number each was given.
+    last: [u64; 2],
     all: Vec<Flight>,
 }
 
 impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
-        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"))?;
-        Ok(Air { fence, n: 0, all: Vec::new() })
+        let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
+        Ok(Air { fences: [fence()?, fence()?], n: 0, last: [0; 2], all: Vec::new() })
+    }
+
+    /// The last number one of the queues has come to.
+    fn done(&self, apart: bool) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fences[usize::from(apart)].GetCompletedValue() }
+    }
+
+    /// `window`, its own queue, goes on when the engine's is through with all it was given so far.
+    fn after_engine(&mut self, engine: &ID3D12CommandQueue, window: &ID3D12CommandQueue) -> Result<(), String> {
+        let n = self.signal(engine, false)?;
+        // SAFETY: a fence of ours.
+        unsafe { window.Wait(&self.fences[0], n) }.map_err(err("one queue behind the other"))
+    }
+
+    /// `next`, the engine's queue, goes on when the window's own is through with our last list there. (Not with the present behind it: that may wait for
+    /// the screen.)
+    fn after_window(&self, next: &ID3D12CommandQueue) -> Result<(), String> {
+        // SAFETY: a fence of ours.
+        unsafe { next.Wait(&self.fences[1], self.last[1]) }.map_err(err("one queue behind the other"))
+    }
+
+    fn signal(&mut self, queue: &ID3D12CommandQueue, apart: bool) -> Result<u64, String> {
+        self.n += 1;
+        self.last[usize::from(apart)] = self.n;
+        // SAFETY: a fence of ours.
+        unsafe { queue.Signal(&self.fences[usize::from(apart)], self.n) }.map_err(err("a present"))?;
+        Ok(self.n)
     }
 
     /// Until the card has come to `n`.
-    fn wait(&self, n: u64) -> Result<(), String> {
+    fn wait(&self, n: u64, apart: bool) -> Result<(), String> {
+        let fence = &self.fences[usize::from(apart)];
         // SAFETY: a fence of ours. (Without an event the call itself waits.)
         unsafe {
-            if self.fence.GetCompletedValue() < n {
-                self.fence.SetEventOnCompletion(n, Default::default()).map_err(err("a present"))?;
+            if fence.GetCompletedValue() < n {
+                fence.SetEventOnCompletion(n, Default::default()).map_err(err("a present"))?;
             }
         }
         Ok(())
     }
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
-    fn settle(&mut self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.n += 1;
-        // SAFETY: a fence of ours.
-        unsafe { queue.Signal(&self.fence, self.n) }.map_err(err("a present"))?;
-        self.wait(self.n)
+    fn settle(&mut self, queue: &ID3D12CommandQueue, presents: Option<&ID3D12CommandQueue>) -> Result<(), String> {
+        for (queue, apart) in [(Some(queue), false), (presents, true)] {
+            if let Some(queue) = queue {
+                let n = self.signal(queue, apart)?;
+                self.wait(n, apart)?;
+            }
+        }
+        Ok(())
     }
 
     /// An open list: its place.
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
-        // SAFETY: a plain query.
-        let done = unsafe { self.fence.GetCompletedValue() };
+        let done = [self.done(false), self.done(true)];
         let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);
         let i = match oldest {
-            Some(i) if self.all[i].until <= done || self.all.len() >= IN_THE_AIR => i,
+            Some(i) if self.all[i].until <= done[usize::from(self.all[i].apart)] || self.all.len() >= IN_THE_AIR => i,
             _ => {
                 // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
                 let (allocator, list) = unsafe {
@@ -569,11 +662,11 @@ impl Air {
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
-                self.all.push(Flight { allocator, list, until: 0, pictures: Vec::new(), keeps: Vec::new() });
+                self.all.push(Flight { allocator, list, until: 0, apart: false, pictures: Vec::new(), keeps: Vec::new() });
                 self.all.len() - 1
             }
         };
-        self.wait(self.all[i].until)?;
+        self.wait(self.all[i].until, self.all[i].apart)?;
         let f = &mut self.all[i];
         f.pictures.clear();
         f.keeps.clear();
@@ -585,17 +678,16 @@ impl Air {
         Ok(i)
     }
 
-    /// The list at `i` goes to the card.
-    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// The list at `i` goes to the card. `apart`: `queue` is the window's own.
+    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, apart: bool) -> Result<(), String> {
         let f = &mut self.all[i];
-        self.n += 1;
-        f.until = self.n;
+        (f.until, f.apart) = (self.n + 1, apart);
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
             queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
-            queue.Signal(&self.fence, self.n).map_err(err("a present"))
         }
+        self.signal(queue, apart).map(drop)
     }
 }
 
@@ -612,8 +704,8 @@ struct Chain {
     tears: bool,
     views: ID3D12DescriptorHeap,
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
-    /// As [`Laid::white`].
-    white: f32,
+    /// It shows HDR10.
+    bright: bool,
 }
 
 impl Chain {
@@ -644,7 +736,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), bright: false }
         };
         chain.take(device)?;
         tracing::info!(
@@ -671,7 +763,7 @@ impl Chain {
                 self.targets.push((buffer, view));
             }
         }
-        self.white = hdr::dress(&self.swap);
+        self.bright = hdr::dress(&self.swap, self.format);
         Ok(())
     }
 
@@ -684,6 +776,11 @@ impl Chain {
         self.take(device)?;
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
         Ok(())
+    }
+
+    /// As [`Laid::white`], as the player has it now.
+    fn white(&self) -> f32 {
+        if self.bright { hdr::white() } else { 0.0 }
     }
 
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
@@ -731,6 +828,8 @@ struct Laid<'a> {
     over: Option<Part<'a>>,
     /// On a screen in HDR: how bright white is that nobody made for it (nits). 0: the screen is none.
     white: f32,
+    /// On a screen in HDR: the interface is laid over the picture as light, its white so bright ([`hdr::laid_as_light`]).
+    shines: Option<f32>,
 }
 
 struct Pass {
@@ -748,7 +847,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 15, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 17, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -881,6 +980,9 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
+        const UNDER_IS_BRIGHT: u32 = 8;
+        const OVER_IS_BRIGHT: u32 = 16;
+        const IN_LIGHT: u32 = 32;
         let pipeline = self.pipeline(device, format, false)?;
         let slot = 2 * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
@@ -900,11 +1002,19 @@ impl Pass {
             }
             let bright = laid.white > 0.0;
             let mut what = 0;
-            if bright && !laid.under.bright {
-                what |= UNDER_IS_PLAIN;
-            }
+            what |= match laid.under.bright {
+                false if bright => UNDER_IS_PLAIN,
+                true if !bright => UNDER_IS_BRIGHT,
+                _ => 0,
+            };
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED
+                    | match over.bright {
+                        false if bright && laid.shines.is_some() => IN_LIGHT,
+                        false if bright => OVER_IS_PLAIN,
+                        true if !bright => OVER_IS_BRIGHT,
+                        _ => 0,
+                    };
             }
             let wanted = (self.wanted)();
             let size = canvas.picture;
@@ -920,8 +1030,9 @@ impl Pass {
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
+            let times = wanted.times() * if bright { hdr::brightness() } else { 1.0 };
             let constants =
-                [slot, slot + 1, what, laid.white.to_bits(), width, height, wanted.times().to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits()];
+                [slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits()];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
@@ -949,26 +1060,39 @@ impl Shots for Asked {
     }
 
     fn take(&self, frame: u64, shot: Shot) {
+        let bend = pictures::photo(frame);
+        pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+}
+
+impl Asked {
+    fn texels(shot: &Shot, bend: bool) -> Result<([u32; 2], Vec<u8>), String> {
         let [width, height] = shot.size.map(|n| n as usize);
         let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
-        let texels = plain(&shot).map(|rows| {
+        let texels = ordinary(shot, bend).map(|rows| {
             let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
             rows.flat_map(|t| order.map(|c| t[c])).collect()
         });
         let why = || format!("a picture of format {} is not written down", shot.format.0);
-        pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
+        texels.map(|texels| (shot.size, texels)).ok_or_else(why)
     }
 }
 
 /// The picture with eight bits a colour, as an ordinary screen would show it.
+#[cfg(test)]
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
+    ordinary(shot, false)
+}
+
+/// The same; `bend`: what is brighter than white in HDR still differs, for which the brighter half gives way.
+fn ordinary(shot: &Shot, bend: bool) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
             let word = |w: &[u8]| {
                 let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                 let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
+                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white), bend) } else { c }.map(|c| (c * 255.0).round() as u8);
                 [r, g, b, 255]
             };
             Some(shot.rows.chunks_exact(4).flat_map(word).collect())
@@ -977,15 +1101,21 @@ fn plain(shot: &Shot) -> Option<Vec<u8>> {
     }
 }
 
-/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white.
-fn dimmed(c: [f64; 3], white: f64) -> [f64; 3] {
+/// Light of a picture in HDR, 1 being white, for one that has no more than that: as it is up to half of it, then bent. (Tequila's, `larp-gpu/src/capture.rs`.)
+fn bent(light: f64) -> f64 {
+    const KNEE: f64 = 0.5;
+    if light <= KNEE { light } else { KNEE + (1.0 - KNEE) * (light - KNEE) / (1.0 - 2.0 * KNEE + light) }
+}
+
+/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white, unless they are to `bend`.
+fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
     let nits = c.map(|c| {
         let p = c.powf(1.0 / 78.84375);
         10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
     });
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
-    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).clamp(0.0, 1.0).powf(1.0 / 2.2))
+    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).max(0.0)).map(|light| if bend { bent(light) } else { light }.min(1.0).powf(1.0 / 2.2))
 }
 
 #[cfg(test)]

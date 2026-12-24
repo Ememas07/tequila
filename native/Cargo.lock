@@ -157,6 +157,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-modman"
+version = "0.6.0"
+
+[[package]]
 name = "larp-opus"
 version = "0.1.0"
 dependencies = [
@@ -380,6 +384,7 @@ dependencies = [
  "larp-core",
  "larp-game",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "tracing",
  "windows",
@@ -406,6 +411,7 @@ dependencies = [
  "larp-formats",
  "larp-game",
  "larp-loader",
+ "larp-modman",
  "larp-pe",
  "memchr",
  "tequila-input",

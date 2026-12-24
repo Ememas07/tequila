@@ -10,7 +10,7 @@ use larp_pe::layout::{self, dir, read_u32};
 use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 
 /// Our library, beside the program, and the function of it the program begins with.
-pub const LIBRARY: &str = "tequila_game.dll";
+pub const LIBRARY: &str = "tequila_native.dll";
 pub const START: &str = "tequila_start";
 
 /// Libraries Windows has too, but which only ours may answer: the network (the game stays on this computer) and the gamepads.

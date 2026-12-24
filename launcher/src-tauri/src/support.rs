@@ -9,7 +9,7 @@ use std::{fmt::Write as _, fs, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::{config::Config, hardware::Hardware};
+use crate::{config::Config, hardware::Hardware, native};
 
 pub const LOG_TAIL_LINES: usize = 300;
 /// How much of the end of `launcher.log` is read (it holds many sessions).
@@ -21,6 +21,11 @@ const PERIODIC: usize = 10;
 const MOST_WARNINGS: usize = 80;
 /// The most key lines (settings changes and the like) listed.
 const MOST_KEY_LINES: usize = 120;
+/// The most lines at the end of each native log, and of the list of what its pack lacks.
+/// (`launcher.log` has the last native game's lines too.)
+const NATIVE_TAIL_LINES: usize = 100;
+/// The most native logs, newest first.
+const MOST_NATIVE_LOGS: usize = 4;
 /// Lines longer than this are cut in the summary.
 const LINE_CUT: usize = 400;
 const SESSION_START: &str = "[launcher] Play \u{2022} ";
@@ -475,12 +480,17 @@ pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
     let _ = writeln!(s, "== LARP_* inherited from the environment ==");
     write_env(&mut s, inputs.inherited_env, "None.");
 
-    match &inputs.log {
+    write_log(&mut s, inputs.log_name, inputs.log.as_ref(), LOG_TAIL_LINES);
+    anonymizer.clean(&s) + "\n"
+}
+
+fn write_log(s: &mut String, name: &str, log: Option<&LogDigest>, tail_lines: usize) {
+    match log {
         Some(log) if log.lines > 0 => {
             let _ = writeln!(
                 s,
-                "== {}: last game session ({} lines) ==",
-                inputs.log_name, log.lines
+                "== {name}: last game session ({} lines) ==",
+                log.lines
             );
             for line in &log.key_lines {
                 let _ = writeln!(s, "{line}");
@@ -500,17 +510,51 @@ pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
             let _ = writeln!(s);
             let _ = writeln!(
                 s,
-                "== {} (last {LOG_TAIL_LINES} lines; {} periodic counter lines left out) ==",
-                inputs.log_name, log.periodic_left_out
+                "== {name} (last {tail_lines} lines; {} periodic counter lines left out) ==",
+                log.periodic_left_out
             );
             let _ = writeln!(s, "{}", log.tail);
         }
         _ => {
-            let _ = writeln!(s, "== {} ==", inputs.log_name);
+            let _ = writeln!(s, "== {name} ==");
             let _ = writeln!(s, "No session log found.");
         }
     }
-    anonymizer.clean(&s) + "\n"
+}
+
+/// The native version: which of its files are there and how large, its logs, and what its pack lacks. Never a file
+/// made from the game's, only that list of names. `None`: there is nothing of it.
+fn native_section(config: &Config, logs: &Path) -> Option<String> {
+    let folder = native::folder(&config.paths.larp_exe)?;
+    // (A log the player asked for elsewhere has the native ones beside it.)
+    let start_log = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map_or_else(|| logs.join(native::START_LOG), Into::into);
+    let found = native::logs(&native::log_beside(&start_log));
+    if !native::chosen(config) && !folder.is_dir() && found.is_empty() {
+        return None;
+    }
+    let mut s = String::new();
+    let _ = writeln!(s, "\n== Native version ==");
+    if let Ok(state) = native::state(config) {
+        let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".into(), gib);
+        let _ = writeln!(s, "Chosen: {}", if native::chosen(config) { "yes" } else { "no" });
+        let _ = writeln!(s, "Files missing: {}", if state.missing.is_empty() { "none".into() } else { state.missing.join(", ") });
+        let _ = writeln!(s, "Pack made: {}", if state.made { "yes" } else { "no" });
+        let _ = writeln!(s, "Made files: {}, pipelines: {}", gib(state.made_bytes), gib(state.pipeline_bytes));
+        let _ = writeln!(s, "Free: {} (native folder), {} (cache)", free(state.free_bytes), free(state.cache_free_bytes));
+    }
+    let list = read_end(&folder.join(native::MISSING_LIST));
+    let lines: Vec<&str> = list.iter().flat_map(|text| text.lines()).collect();
+    let _ = writeln!(s, "\n== {} ({} lines, the first {NATIVE_TAIL_LINES}) ==", native::MISSING_LIST, lines.len());
+    match lines.is_empty() {
+        true => _ = writeln!(s, "None."),
+        false => lines.iter().take(NATIVE_TAIL_LINES).for_each(|line| _ = writeln!(s, "{}", cut(line))),
+    }
+    for log in found.into_iter().take(MOST_NATIVE_LOGS) {
+        let name = log.file_name().unwrap_or_default().to_string_lossy();
+        let _ = writeln!(s);
+        write_log(&mut s, &name, read_end(&log).map(|text| digest(&text, NATIVE_TAIL_LINES)).as_ref(), NATIVE_TAIL_LINES);
+    }
+    Some(s)
 }
 
 fn write_env(s: &mut String, env: &[(String, String)], empty: &str) {
@@ -580,7 +624,10 @@ pub fn collect(
         log: read_end(&logs.join("launcher.log")).map(|log| digest(&log, LOG_TAIL_LINES)),
     };
     let anonymizer = Anonymizer::from_env();
-    let text = build(&inputs, &anonymizer);
+    let mut text = build(&inputs, &anonymizer);
+    if let Some(native) = config.as_ref().and_then(|config| native_section(config, &logs)) {
+        text += &(anonymizer.clean(&native) + "\n");
+    }
     fs::create_dir_all(&logs).context("Creating the logs folder")?;
     let path = logs.join("support-bundle.txt");
     fs::write(&path, &text).context("Saving support-bundle.txt")?;
@@ -594,6 +641,28 @@ mod tests {
 
     fn anon() -> Anonymizer {
         Anonymizer::new(Some(r"C:\Users\Jane.Doe"), Some("Jane.Doe"))
+    }
+
+    #[test]
+    fn the_native_version_is_told_by_its_logs_and_never_by_its_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut config = Config::default();
+        config.paths.larp_exe = temp.path().join("tequila.exe");
+        assert!(native_section(&config, &logs).is_none());
+        let folder = temp.path().join("native");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("render.pack"), b"OF-THE-GAME\n").unwrap();
+        fs::write(folder.join(native::MISSING_LIST), "0123456789abcdef pixel\n").unwrap();
+        fs::write(logs.join("tequila-native.log"), "2026-12-24T01:00:00.000000Z  INFO x: everything is in place; the game begins\n2026-12-24T01:00:01.000000Z ERROR x: gone\n").unwrap();
+        fs::write(logs.join("tequila-native-again2.log"), "2026-12-24T01:00:00.000000Z  INFO x: a second time\n").unwrap();
+        fs::write(logs.join("tequila-native-pipelines.log"), "2026-12-24T01:00:00.000000Z  INFO x: compiled 12\n").unwrap();
+        let text = native_section(&config, &logs).unwrap();
+        for part in ["Pack made: yes", "0123456789abcdef pixel", "the game begins", "a second time", "compiled 12", "1x 2026-12-24T01:00:01.000000Z ERROR"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("OF-THE-GAME"));
     }
 
     #[test]

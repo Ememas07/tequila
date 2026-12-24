@@ -1,6 +1,7 @@
 //! The menu's page "Controls": the mouse, the keyboard and what keys do (`crates/larp-hle/src/settings/menu.rs`, there from VODKA and
 //! larp-more-better, GPL-3.0-or-later). All of it is kept in `bindings.ini` by [`tequila_input::mnk`].
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use tequila_input::{AutoCenterMode, mnk};
 use tequila_overlay::overlay::{Band, Panel, Tone};
@@ -23,6 +24,7 @@ pub(super) enum Control {
     Wheel,
     Layout,
     Prompts,
+    Pad(Pad),
     Bind(usize),
     Reset,
 }
@@ -30,7 +32,80 @@ pub(super) enum Control {
 pub(super) fn all() -> Vec<Control> {
     use Control::*;
     let binds = (0..mnk::CONTROLS.len()).map(Bind);
-    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts].into_iter().chain(binds).chain([Reset]).collect()
+    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts].into_iter().chain(self::Pad::ALL.map(Pad)).chain(binds).chain([Reset]).collect()
+}
+
+/// What a pad does, for as long as the game runs: the launcher keeps these. (`larp-hle` `gameinput.rs`, `PadControl`, there from VODKA and
+/// larp-more-better, GPL-3.0-or-later; the speaker is this program's.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pad {
+    OtherLight,
+    LightBar,
+    Triggers,
+    Speaker,
+}
+
+/// Which choice each has.
+static AT: [AtomicUsize; 4] = [const { AtomicUsize::new(NOT_YET) }; 4];
+const NOT_YET: usize = usize::MAX;
+const LAUNCH: &str = "launch default";
+
+impl Pad {
+    const ALL: [Self; 4] = [Self::OtherLight, Self::LightBar, Self::Triggers, Self::Speaker];
+
+    fn words(self) -> &'static [&'static str] {
+        match self {
+            Self::OtherLight => &[LAUNCH, "auto", "dynamic", "off", "blue", "magenta", "red", "amber", "white"],
+            Self::LightBar => &[LAUNCH, "dynamic", "off", "blue", "magenta", "red", "amber", "white"],
+            Self::Triggers => &["strong", "medium", "weak", "off"],
+            Self::Speaker => &["-24", "-18", "-12", "-9", "-6", "-3", "0", "3", "6", "9", "12", "18", "24"],
+        }
+    }
+
+    fn said(self, word: &str) -> String {
+        match (self, word) {
+            (Self::Speaker, "0") => "0 dB".into(),
+            (Self::Speaker, _) if word.starts_with('-') => format!("{word} dB"),
+            (Self::Speaker, _) => format!("+{word} dB"),
+            _ => word.into(),
+        }
+    }
+
+    /// What the launcher said at the start.
+    fn began(self) -> Option<String> {
+        let name = match self {
+            Self::OtherLight => "LARP_XBOX_LED",
+            Self::LightBar => "LARP_DS_LIGHTBAR",
+            Self::Triggers => "LARP_DS_TRIGGER_STRENGTH",
+            Self::Speaker => "LARP_DS_SPEAKER_GAIN_DB",
+        };
+        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty())
+    }
+
+    fn at(self) -> usize {
+        match (AT[self as usize].load(Relaxed), self) {
+            (NOT_YET, Self::OtherLight | Self::LightBar) => 0,
+            (NOT_YET, Self::Triggers) => self.began().and_then(|w| self.words().iter().position(|&of| of == w)).unwrap_or(0),
+            (NOT_YET, Self::Speaker) => {
+                let is = self.began().and_then(|w| w.parse::<f32>().ok()).filter(|db| db.is_finite()).unwrap_or(0.0);
+                let far = |n: &usize| (self.words()[*n].parse::<f32>().unwrap_or(0.0) - is).abs();
+                (0..self.words().len()).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
+            }
+            (at, _) => at,
+        }
+    }
+
+    fn choose(self, n: usize) {
+        let Some(&word) = self.words().get(n) else { return };
+        AT[self as usize].store(n, Relaxed);
+        let light = |usual: &str| if word == LAUNCH { self.began().unwrap_or_else(|| usual.to_owned()) } else { word.to_owned() };
+        match self {
+            Self::OtherLight => tequila_input::set_other_light(&light("auto")),
+            Self::LightBar => tequila_input::set_lightbar(&light("dynamic")),
+            Self::Triggers => tequila_input::set_trigger_strength(tequila_input::TriggerRow::Both, word),
+            Self::Speaker => tequila_input::set_speaker_gain_db(word.parse().unwrap_or(0.0)),
+        }
+    }
 }
 
 /// A control waits for its new key.
@@ -95,6 +170,7 @@ impl Control {
                 let is = mnk::prompt_mode();
                 (mnk::PromptMode::ALL.iter().map(|m| m.as_str().into()).collect(), mnk::PromptMode::ALL.iter().position(|&m| m == is).unwrap_or(0))
             }
+            Self::Pad(pad) => (pad.words().iter().map(|&w| pad.said(w)).collect(), pad.at()),
             Self::Bind(_) | Self::Reset => (Vec::new(), 0),
         }
     }
@@ -117,6 +193,10 @@ impl Control {
             Self::Wheel => said("WheelWeaponSwitch", on_off(on), mnk::set_wheel_weapon_switch_enabled(on)),
             Self::Layout => said("AutoPadLayout", on_off(on), mnk::set_auto_pad_layout(on)),
             Self::Prompts => said("Prompts", mnk::PromptMode::ALL[n].as_str(), mnk::set_prompt_mode(mnk::PromptMode::ALL[n])),
+            Self::Pad(pad) => {
+                pad.choose(n);
+                String::new()
+            }
             Self::Bind(_) | Self::Reset => String::new(),
         }
     }
@@ -149,6 +229,14 @@ impl Control {
             Self::Wheel => ("Wheel weapon switch", "now", "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected)."),
             Self::Layout => ("Automatic controller layout", "now", "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped."),
             Self::Prompts => ("Button prompts", "next start", "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation."),
+            Self::Pad(Pad::OtherLight) => (
+                "Other controllers LED",
+                "now",
+                "Auto runs Xbox Guide and GameSir/PadLights RGB when no DualSense is detected. Dynamic/color overrides always run.",
+            ),
+            Self::Pad(Pad::LightBar) => ("PlayStation light bar", "now", "Dynamic follows game effects. Launch default restores the original light bar setting."),
+            Self::Pad(Pad::Triggers) => ("DualSense trigger strength", "now", "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects."),
+            Self::Pad(Pad::Speaker) => ("DualSense speaker volume", "now", "How much louder the controller's speaker is than the game's own mix."),
             Self::Bind(i) => (mnk::CONTROLS[i].label, "rebind", mnk::CONTROLS[i].about),
             Self::Reset => ("Reset controls to defaults", "now", "Restore all default Mouse & Keyboard settings and bindings in bindings.ini."),
         };
@@ -169,7 +257,7 @@ impl Menu {
                 self.edit = Some((e + 1) % n);
             } else if act & CONFIRM != 0 {
                 self.edit = None;
-                self.note = Some(control.choose(e));
+                self.note = Some(control.choose(e)).filter(|said| !said.is_empty());
             } else if act & BACK != 0 {
                 self.edit = None;
             }
@@ -179,7 +267,7 @@ impl Menu {
             return;
         }
         if act & CONFIRM != 0 {
-            if !mnk::enabled() {
+            if !mnk::enabled() && !matches!(control, Control::Pad(_)) {
                 self.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".into());
                 return;
             }
@@ -272,6 +360,7 @@ impl Menu {
         rows.extend(wrapped(list[at].view().3, ABOUT_ROWS, Tone::Text));
         let (effect, tone) = match list[at] {
             _ if self.rebind.is_some() => ("Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned(), Tone::Later),
+            Control::Pad(_) => ("Applies until the game closes. The launcher keeps this choice for every start.".to_owned(), Tone::Now),
             Control::Bind(i) => (format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text), Tone::Now),
             _ => ("Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned(), Tone::Now),
         };

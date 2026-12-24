@@ -75,7 +75,47 @@ export interface LaunchFieldMeta {
 
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
+/** Rows the native version of the game does not read (docs/notes/native-launcher-options.md). A launcher test
+ *  (`options_noted_as_classic_only_are_not_read_by_native`) fails once it reads one of the launch options here. */
+const noNativeEffect = 'No effect with the native engine.'
+export const nativeNotes: Record<string, string> = {
+  asyncCompute: noNativeEffect,
+  lazyPipelines: noNativeEffect,
+  keptMipsMb: noNativeEffect,
+  texturePolicy: noNativeEffect,
+  quadPrewarm: noNativeEffect,
+  rainBarriers: noNativeEffect,
+  dlssInt8: noNativeEffect,
+  useMfgUnlocker: noNativeEffect,
+  mfgUnlocker: noNativeEffect,
+  ultrawide: noNativeEffect,
+  xboxLed: noNativeEffect,
+  dsSpeaker: noNativeEffect,
+  dsSpeakerGainDb: noNativeEffect,
+  dsPoliceRadio: noNativeEffect,
+  dsPs5Feel: noNativeEffect,
+  dsHapticsLog: noNativeEffect,
+  shaderReplace: noNativeEffect,
+  cpuProfile: 'With the native engine only the worker count applies.',
+  prepareMode: 'For the classic engine. The native one prepares itself before play.',
+  // settings.ini
+  beer_rr: noNativeEffect,
+  hdr_black_level: noNativeEffect,
+  hdr_brightness: noNativeEffect,
+  hdr_peak_brightness: noNativeEffect,
+  perf_alerts: noNativeEffect,
+  rain_fix: noNativeEffect,
+  rr_mode: noNativeEffect,
+}
+
 export const launchFields: LaunchFieldMeta[] = [
+  {
+    key: 'engine',
+    label: 'Game engine',
+    description: 'Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.',
+    control: 'segmented',
+    choices: [['native', 'Native'], ['classic', 'Classic']],
+  },
   {
     key: 'texturePolicy',
     label: 'Texture streaming policy (experimental)',
@@ -544,7 +584,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

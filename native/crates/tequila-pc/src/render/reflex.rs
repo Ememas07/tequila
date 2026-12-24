@@ -8,6 +8,11 @@
 //! * the engine's thread that draws takes it from there as it begins ([`posting`]), and puts it into a queue;
 //! * the thread that feeds the card takes the oldest as its frame begins ([`submit_begin`]), and the present after that carries it.
 //!
+//! With the mode on the tick is held by us as a rule and not by the driver ([`super::tickhold`]), whose own mode is off then: its sleep has no margin,
+//! and with it on a present stands until the card is nearly done. The markers go on. The driver has the ticks where the screen's refresh holds the
+//! presents, where more than one picture is generated to a frame, and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver
+//! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
+//!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -77,6 +82,9 @@ struct Api {
 const OFF: u8 = 0;
 const ON: u8 = 1;
 const BOOST: u8 = 2;
+/// Beside the mode in [`GIVEN`]: we hold the ticks, and the clocks are kept up.
+const OWN: u8 = 4;
+const LIFTED: u8 = 8;
 /// The driver has not been told anything yet.
 const NOTHING: u8 = u8::MAX;
 
@@ -85,6 +93,57 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(ON);
 static GIVEN: AtomicU8 = AtomicU8::new(NOTHING);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIFT: AtomicBool = AtomicBool::new(false);
+
+/// The card is to stay at its highest clocks whatever it has to do, or no longer ([`super::cardawake`]). The driver hears of it at the engine's next
+/// tick or frame.
+pub(super) fn lift(awake: bool) {
+    LIFT.store(awake, Relaxed);
+}
+
+/// Who holds the ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    Auto,
+    Driver,
+    Nobody,
+    Hold,
+}
+
+fn holder() -> Holder {
+    static HOLDER: OnceLock<Holder> = OnceLock::new();
+    *HOLDER.get_or_init(|| held_by(&std::env::var("LARP_SL_REFLEX_SLEEP").unwrap_or_default()))
+}
+
+fn held_by(value: &str) -> Holder {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "always" => Holder::Driver,
+        "0" | "off" | "false" => Holder::Nobody,
+        "hold" => Holder::Hold,
+        _ => Holder::Auto,
+    }
+}
+
+/// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
+/// presents.
+fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool) -> bool {
+    let wanted = match holder {
+        Holder::Auto => each == 0 || each == 1 && useful,
+        Holder::Hold => true,
+        Holder::Driver | Holder::Nobody => false,
+    };
+    wanted && !refresh && !given_up
+}
+
+/// What the driver should have been told.
+fn meant() -> u8 {
+    let mode = WANTED.load(Relaxed);
+    let own = || {
+        let each = super::generate::wanted().unwrap_or(0);
+        own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up())
+    };
+    mode | if mode != OFF && own() { OWN } else { 0 } | if LIFT.load(Relaxed) { LIFTED } else { 0 }
+}
 
 /// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: on. Any thread, any time: the engine's next thread that comes by
 /// tells the driver.
@@ -94,7 +153,7 @@ pub(crate) fn set(value: Option<f64>) {
 
 /// The mode the driver is in, by the same numbers.
 pub(super) fn now() -> u8 {
-    if ACTIVE.load(Relaxed) { GIVEN.load(Relaxed) } else { OFF }
+    if ACTIVE.load(Relaxed) { GIVEN.load(Relaxed) & (ON | BOOST) } else { OFF }
 }
 
 fn mode(value: Option<f64>) -> u8 {
@@ -107,7 +166,7 @@ fn mode(value: Option<f64>) -> u8 {
 }
 
 fn api() -> Option<&'static Api> {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = meant();
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
@@ -121,8 +180,9 @@ fn give(wanted: u8) {
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
-    let on = wanted != OFF;
-    let api = if on { Some(API.get_or_init(load)) } else { API.get() };
+    let on = wanted & (ON | BOOST) != OFF;
+    let (own, lifted) = (wanted & OWN != 0, wanted & LIFTED != 0);
+    let api = if on || lifted { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
         Some(Err(why)) => {
@@ -132,11 +192,12 @@ fn give(wanted: u8) {
             false
         }
         Some(Ok(api)) => {
-            let boost = wanted == BOOST;
+            let boost = wanted & BOOST != 0;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
-                low_latency: on.into(),
-                boost: boost.into(),
+                low_latency: (on && !own).into(),
+                // (The clocks do not ask for the low latency mode.)
+                boost: (boost || lifted).into(),
                 least_us: 0,
                 markers: 1,
                 least_queue_time: 0,
@@ -147,7 +208,9 @@ fn give(wanted: u8) {
             if answer != 0 {
                 tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}");
             } else {
-                tracing::info!("Reflex: low latency mode {}", if boost { "on, with boost" } else if on { "on" } else { "off" });
+                let holds = if !on { "" } else if own { "; we hold the ticks" } else { "; the driver holds the ticks" };
+                let clocks = if lifted { "; the card's clocks are kept up while next to nothing is drawn" } else { "" };
+                tracing::info!("Reflex: low latency mode {}{holds}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
             }
             on && answer == 0
         }
@@ -198,6 +261,8 @@ fn number() -> u64 {
 static TICK: AtomicU64 = AtomicU64::new(0);
 static TURNED: AtomicU64 = AtomicU64::new(0);
 static BUILT: AtomicU64 = AtomicU64::new(0);
+/// The frame whose simulation the driver was told is over.
+static ENDED: AtomicU64 = AtomicU64::new(0);
 /// See [`frame`].
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
@@ -259,24 +324,36 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 
 fn tick_begins() {
     let Some(api) = api() else { return };
-    let began = Instant::now();
-    // SAFETY: the renderer's device.
-    let answer = unsafe { (api.sleep)(api.device as *mut c_void) };
-    let slept = began.elapsed().as_micros() as u64;
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(slept, Relaxed);
-    COUNTS[2].fetch_max(slept, Relaxed);
-    COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
+    let own = GIVEN.load(Relaxed) & OWN != 0;
+    let mut slept = 0;
+    if !own && holder() != Holder::Nobody {
+        let began = Instant::now();
+        // SAFETY: the renderer's device.
+        let answer = unsafe { (api.sleep)(api.device as *mut c_void) };
+        slept = began.elapsed().as_micros() as u64;
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(slept, Relaxed);
+        COUNTS[2].fetch_max(slept, Relaxed);
+        COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
+    }
     let frame = number();
+    super::tickhold::tick(frame, own, slept);
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
 
 fn tick_ends() {
     let frame = TICK.swap(0, Relaxed);
-    if let Some(api) = api().filter(|_| frame != 0) {
+    if let Some(api) = api().filter(|_| frame != 0 && ENDED.load(Relaxed) != frame) {
         mark(api, frame, Kind::SimulationEnd);
     }
+}
+
+/// `LARP_REFLEX_SIM_END=flip` (the default) or `tick`: a frame's simulation ends for the driver as it is built, not as its tick returns, which first
+/// waits for the thread that draws to take the frame.
+fn ends_built() -> bool {
+    static BUILT: OnceLock<bool> = OnceLock::new();
+    *BUILT.get_or_init(|| !std::env::var("LARP_REFLEX_SIM_END").is_ok_and(|v| v.trim().eq_ignore_ascii_case("tick")))
 }
 
 /// The frame heaps turn: the tick has built its frame. (Outside of a tick, and at its second turn, nothing.)
@@ -284,6 +361,13 @@ pub(super) fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && TURNED.swap(frame, Relaxed) != frame {
         BUILT.store(frame, Relaxed);
+        if let Some(api) = API.get().and_then(|api| api.as_ref().ok()).filter(|_| ACTIVE.load(Relaxed)) {
+            if ends_built() {
+                ENDED.store(frame, Relaxed);
+                mark(api, frame, Kind::SimulationEnd);
+            }
+            super::tickhold::built(frame);
+        }
     }
 }
 
@@ -318,7 +402,7 @@ pub(super) fn line() -> Option<String> {
     ACTIVE.load(Relaxed).then(|| {
         let each = slept as f64 / 1000.0 / sleeps.max(1) as f64;
         format!(
-            "Reflex: {sleeps} sleeps before a tick, {each:.1} ms each, the longest {:.1} ms; {ticked} presents with a tick's number, {own} with one of their own; {refused} calls refused",
+            "Reflex: {sleeps} sleeps of the driver's before a tick, {each:.1} ms each, the longest {:.1} ms; {ticked} presents with a tick's number, {own} with one of their own; {refused} calls refused",
             longest as f64 / 1000.0
         )
     })
@@ -348,6 +432,9 @@ extern "system" fn posting(token: u64) -> u64 {
     let built = BUILT.swap(0, Relaxed);
     if token == 0 && ACTIVE.load(Relaxed) {
         submitting().post(built);
+        if built != 0 {
+            super::tickhold::taken(built);
+        }
     }
     original(token)
 }
@@ -379,6 +466,16 @@ mod tests {
     #[test]
     fn the_setting_has_three_values_and_is_on_by_itself() {
         assert_eq!([None, Some(0.0), Some(1.0), Some(2.0)].map(mode), [ON, OFF, ON, BOOST]);
+    }
+
+    #[test]
+    fn the_ticks_are_ours_but_where_something_else_holds_the_presents() {
+        let auto = |each, useful, refresh, given_up| own_hold(Holder::Auto, each, useful, refresh, given_up);
+        assert!(auto(0, false, false, false) && auto(1, true, false, false));
+        // Lent to the driver for a moment; more pictures to a frame; a screen's refresh; it gave up.
+        assert!(!auto(1, false, false, false) && !auto(3, true, false, false) && !auto(0, true, true, false) && !auto(0, true, false, true));
+        assert_eq!(["", "1", "0", "hold", "what"].map(held_by), [Holder::Auto, Holder::Driver, Holder::Nobody, Holder::Hold, Holder::Auto]);
+        assert!(own_hold(Holder::Hold, 3, false, false, false) && !own_hold(Holder::Driver, 0, true, false, false));
     }
 
     #[test]

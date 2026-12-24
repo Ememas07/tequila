@@ -1,7 +1,8 @@
 //! Read-only inspection of a running `tequila.exe` process for Discord Rich Presence.
 //!
 //! All offsets below are for retail build `1.0.2.1` (`b99f876b`) and are only read
-//! after confirming the target process maps `larp-image-b99f876b*.dll`.
+//! after confirming the target process maps `larp-image-b99f876b*.dll`, or is the native
+//! program (`native.rs`), which is made from that build only.
 //! No memory is ever written to the game process.
 
 use std::{
@@ -348,8 +349,13 @@ mod win {
         let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
         while ok != 0 {
             let name = utf16_z_to_string(&entry.sz_exe_file).to_ascii_lowercase();
-            if matches!(name.as_str(), "tequila.exe" | "vodka.exe" | "larp.exe") {
-                return Some(entry.th32_process_id);
+            // (Not a `tequila.exe` that only prepares the native version, nor its program at that work.)
+            let pid = entry.th32_process_id;
+            if matches!(name.as_str(), "tequila.exe" | "vodka.exe" | "larp.exe")
+                && !crate::native::is_native_process(pid)
+                && !crate::native::is_helper_process(pid)
+            {
+                return Some(pid);
             }
             ok = unsafe { Process32NextW(snap.0, &mut entry) };
         }
@@ -387,6 +393,11 @@ mod win {
             sz_exe_path: [0; 260],
         };
         let mut ok = unsafe { Module32FirstW(snap.0, &mut entry) };
+        // The native program is made from the game's of that build alone, which it keeps whole at its
+        // start: the offsets hold in the program itself, the first module.
+        if ok != 0 && crate::native::is_native_process(pid) {
+            return Some(entry.mod_base_addr as usize as u64);
+        }
         while ok != 0 {
             let name = utf16_z_to_string(&entry.sz_module).to_ascii_lowercase();
             if name.starts_with("larp-image-b99f876b") {
@@ -675,9 +686,15 @@ mod win {
         Some(base)
     }
 
+    /// Whether the console's game is loaded in the process.
+    pub fn runs_classic(pid: u32) -> bool {
+        !crate::native::is_native_process(pid) && find_image_base(pid).is_some()
+    }
+
     pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         let pid = preferred_pid
             .filter(|&p| process_start_time(p).is_some())
+            .or_else(|| crate::native::game(None).map(|game| game.pid))
             .or_else(find_game_pid)?;
         let started_at = process_start_time(pid).unwrap_or_else(super::now_unix_secs);
         let base_snapshot = GameSnapshot {
@@ -766,7 +783,13 @@ mod win {
     pub fn sample(_preferred_pid: Option<u32>, _regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         None
     }
+
+    pub fn runs_classic(_pid: u32) -> bool {
+        false
+    }
 }
+
+pub use win::runs_classic;
 
 /// The running game, if one is. Its memory is read for what the player is
 /// doing only with `regions`.

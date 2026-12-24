@@ -89,7 +89,7 @@ fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
         "rr_preset" => return PICTURE_PAGE,
-        "exposure" => return HDR_FX_PAGE,
+        "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
     }
     if !SETTINGS[..TEQUILAS].iter().any(|s| s.key == def.key) {
@@ -107,10 +107,10 @@ fn page_of(def: &Setting) -> usize {
     }
 }
 
-/// The options on a page. (Two that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
+/// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("rr_preset", "ray_reconstruction"), ("exposure", "hdr_paper_white")] {
+    for (key, after) in [("rr_preset", "ray_reconstruction"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -178,11 +178,11 @@ fn when_said(when: When) -> String {
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") && !render::hdr::on() {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits") && !render::hdr::on() {
         return "No effect while HDR10 is inactive.".into();
     }
     match def.target {
-        Target::Hdr if o.pick.is_some_and(|i| def.choices[i].value == 1.0) && !render::hdr::on() => "HDR10 is inactive: the log says why, or it waits for the next start.".into(),
+        Target::Hdr => render::hdr::status(),
         Target::Upscaler => upscaler(o),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
@@ -199,6 +199,7 @@ fn upscaler(o: &Shown) -> String {
         Who::Own => "the game's own",
         Who::Dlss => "DLSS",
         Who::Fsr => "FSR",
+        Who::Xess => "XeSS",
     };
     let wants = o.pick.map(|i| o.def.choices[i].text);
     let same = wants.is_none_or(|w| w.eq_ignore_ascii_case(is) || (w == "off" && is == "the game's own"));

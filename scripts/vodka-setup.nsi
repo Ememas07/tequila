@@ -99,7 +99,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; Remove only files/folders installed by VODKA (preserve user files if any)
+  ; Remove only files/folders installed by VODKA (preserve user files if any), and what
+  ; the native version made in native\ from the game's files. Saves and settings stay.
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"

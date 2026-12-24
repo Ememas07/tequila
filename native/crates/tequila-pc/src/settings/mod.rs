@@ -130,6 +130,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             text.parse().ok().filter(|n| (0.0..=16.0).contains(n))
         }
         Target::Ours(Ours::SpeakerVolume) => part(text, 0.0, 8.0),
+        Target::Ours(Ours::HdrBrightness) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| n.clamp(0.25, 4.0)),
+        // (The least the title is told of is 100.)
+        Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
         Target::FrameWarpReach => text.trim_end_matches('°').trim().parse().ok().filter(|v| (0.5..=15.0).contains(v)),
@@ -423,6 +426,8 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             // (Before the engine is there its code is not known yet: `install` asks again.)
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
+        Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
         Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
     }
 }
@@ -508,7 +513,7 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
         // (The interface is as wide as such a picture.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
-        Target::HudScale => (width, height) == (3840, 2160),
+        Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -673,6 +678,12 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+/// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
+fn tell_distance(opts: &[Opt], scale: Option<f64>) {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale");
+    engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
@@ -696,7 +707,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
         }
-        want_distance(&s.opts);
+        tell_distance(&s.opts, scale);
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
             let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
@@ -711,7 +722,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
 }
 
 /// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
-/// itself: the memory for both is measured for that ([`engine::budget`]).
+/// itself and there is no room for both: the memory is measured for that ([`engine::budget`]).
 ///
 /// # Safety
 /// As for [`applying`].
@@ -721,7 +732,14 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
+        // (A size the engine kept itself is not measured for yet.)
+        if output == (3840, 2160)
+            && let Some(&base) = BASE.get()
+            && let Err(why) = engine::budget::fit(base, output.0, output.1)
+        {
+            tracing::warn!("{why}");
+        }
+        if output == (3840, 2160) && !engine::budget::has_room_apart() {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
             block.put(OWN, Kind::Bool, 1.0);
@@ -777,6 +795,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     // (An upscaler is no setting of the engine's; what fits it is.)
     let larger = changed.contains(&"upscaler");
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    tell_distance(&s.opts, scale);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
@@ -786,21 +805,12 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
     }
-    want_distance(&s.opts);
     given.join(", ")
-}
-
-/// How far things keep their detail, if the player has a say in it: [`late::hold_distance`] sees to it that this counts.
-fn want_distance(opts: &[Opt]) {
-    let scale = opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
-    let distance = opts.iter().find(|o| o.def.key == "lod_scale");
-    late::want_distance(distance.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
 }
 
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
-    late::hold_distance();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -944,11 +954,6 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         for (f, ours, original) in ours {
             larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original).map_err(|e| format!("settings: the engine's at +{:#x}: {e}", f.rva))?;
         }
-    }
-    // (Before the engine has a number there of its own nothing is written: it is asked for only from its first settings on.)
-    if let Some(at) = engine::places()?.lod_scale {
-        // SAFETY: the place in the program of this build.
-        unsafe { late::distance_is_at(base + at) };
     }
     engine::cutscene_bars::show(wanted(Target::Ours(Ours::CutsceneBars)) != Some(0.0));
     Ok(())
@@ -1256,6 +1261,6 @@ mod tests {
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
-        assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+        assert!(in_vain(Target::HudScale, (3840, 2160)) != engine::budget::apart() && !in_vain(Target::HudScale, (2560, 1440)));
     }
 }

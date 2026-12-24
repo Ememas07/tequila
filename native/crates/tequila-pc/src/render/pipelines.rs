@@ -38,7 +38,7 @@ use super::bindings::Bindings;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
-use super::formats::{Formats, plain};
+use super::formats::{Formats, depth_bias, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
@@ -316,6 +316,8 @@ pub struct Stats {
 pub struct Pipelines {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
+    /// What was ever drawn with stays, however much that is; what goes was only made ahead ([`Self::drawn_stay`]).
+    drawn: bool,
     /// So many states stay ([`KEPT`]).
     most: usize,
 }
@@ -408,7 +410,7 @@ impl Pipelines {
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, drawn: false, most: KEPT })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -416,6 +418,13 @@ impl Pipelines {
         if let Some(finished) = finished {
             let _ = self.shared.finished.set(finished);
         }
+        self
+    }
+
+    /// Whether a state a draw ever wanted is taken away. A PC with memory enough keeps those: one that comes back is made from disk, but a draw waits for
+    /// it. (Tequila lets none go by itself either: `LARP_COLD_PSO_EVICT`.)
+    pub(crate) fn drawn_stay(mut self, on: bool) -> Self {
+        self.drawn = on;
         self
     }
 
@@ -544,7 +553,7 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|&(last, _)| last <= until && (last == 0 || !self.drawn)).collect();
         idle.sort_unstable();
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
@@ -690,6 +699,7 @@ impl Shared {
             inputs: g.inputs.iter().map(|i| Input { format: plain(i.format), ..i.clone() }).collect(),
             topology: if matches!(g.topology, TOPOLOGY_RECTANGLES | TOPOLOGY_QUADS) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 } else { g.topology },
             targets,
+            rasterizer: D3D12_RASTERIZER_DESC { DepthBias: depth_bias(g.depth_format, g.rasterizer.DepthBias), ..g.rasterizer },
             depth_format: plain(g.depth_format),
             ..g.clone()
         }
@@ -1190,6 +1200,8 @@ pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
         ForcedSampleCount,
         ConservativeRaster,
     } = *rasterizer;
+    // (In our steps: what is on disk of a pipeline with another bias is not this one's.)
+    let DepthBias = depth_bias(*depth_format, DepthBias);
     w(&[FillMode.0, CullMode.0, FrontCounterClockwise.0, DepthBias, DepthClipEnable.0, MultisampleEnable.0, AntialiasedLineEnable.0, ConservativeRaster.0].map(|v| v as u32));
     w(&[DepthBiasClamp.to_bits(), SlopeScaledDepthBias.to_bits(), ForcedSampleCount]);
     let D3D12_DEPTH_STENCIL_DESC1 { DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, StencilReadMask, StencilWriteMask, FrontFace, BackFace, DepthBoundsTestEnable } = *depth;
@@ -1545,6 +1557,20 @@ pub(crate) mod tests {
         // Four are too many, and three of them nobody's any more. The new one stays.
         turns(STAYS - 1, true);
         assert_eq!(there(), [0, 1, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn with_room_for_them_what_was_drawn_with_stays() {
+        let (Some(device), Some(pack)) = (device(), small_pack("stays")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(1).drawn_stay(true);
+        let all = [0, 1, 2, 3].map(|sample_mask| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() }), false));
+        assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        // SAFETY: nothing here has a state in a list.
+        let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        turns(1);
+        assert!(all[..3].iter().all(|m| pipelines.want(m)));
+        turns(3 * STAYS);
+        assert_eq!(all.each_ref().map(|m| m.state().is_some()), [true, true, true, false]);
     }
 
     thread_local! {
@@ -1909,6 +1935,11 @@ pub(crate) mod tests {
                 assert_eq!(card.draw(&pipelines.get(p, true), *is_mesh, word(mask)), want, "mask {mask:04b}");
             }
         }
+        // A bias in steps of the engine's 16-bit depth is as many of those on the card.
+        let mut g = depth_alone();
+        g.rasterizer.DepthBias = depth_bias(DXGI_FORMAT(118), 4);
+        let near = |from| if from == (Source::Constant { slot: 1, dword: 3 }) { 0.75f32.to_bits() } else { 0 };
+        assert_eq!(card.draw(&pipelines.get(&described(V_TRIANGLE, None, g), false), false, near), [[0.75 + 4.0 / 65536.0; 4]; 4]);
         assert_eq!(complaints(&device), Vec::<String>::new());
     }
 

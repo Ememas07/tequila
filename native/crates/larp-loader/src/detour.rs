@@ -265,7 +265,41 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: as this function's contract.
+    unsafe { retarget(target, old, CALL_REL32, hook) }
+}
+
+/// Makes the direct jump at `target` (the five bytes `old`: `E9` and a
+/// 32-bit displacement) jump to `hook` in place of the code it named. It is
+/// for a tail jump: the function that jumps has taken its frame down, so
+/// `hook` is entered with the return address of that function's caller on
+/// the stack and returns there, as the jump's destination would.
+/// On an error the code is as it was.
+/// (From larp-more-better v0.8.1, GPL-3.0-or-later.)
+///
+/// # Safety
+/// `target` is a tail jump in mapped code whose bytes are `old`; `hook` has
+/// the signature of its destination, may run on every thread that takes the
+/// jump and lives as long as the process; no thread is executing those bytes
+/// (they go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: as this function's contract.
+    unsafe { retarget(target, old, JMP_REL32, hook) }
+}
+
+/// `call rel32`.
+const CALL_REL32: u8 = 0xE8;
+/// `jmp rel32`.
+const JMP_REL32: u8 = 0xE9;
+
+/// Aims the five-byte branch `old` at `target`, which must start with
+/// `opcode`, at `hook`. Nothing is written if it is another instruction or
+/// not the code at `target`.
+///
+/// # Safety
+/// As [`call_site`] and [`jmp_site`].
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +307,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

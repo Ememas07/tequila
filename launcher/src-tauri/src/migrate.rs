@@ -507,6 +507,7 @@ pub fn import_from_vodka(
 
         // Merge launch options with TEQUILA's safety invariants
         let mut launch = vcfg.launch;
+        launch.engine = current_config.launch.engine.clone();
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();

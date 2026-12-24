@@ -148,6 +148,18 @@ impl All {
     }
 }
 
+/// Makes the program for pictures of this kind before one needs it.
+pub(super) fn ahead(device: &ID3D12Device, hdr: bool) {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    let kind = Kind::now();
+    let which = 2 * kind as usize + usize::from(hdr);
+    if strength() > 0.0 && all.passes[which].is_none() {
+        // (If it fails, the first picture says so.)
+        all.passes[which] = Pass::new(device, PROGRAMS[which], constants(kind, strength(), [1, 1], hdr).len() as u32, 1, 1).ok();
+    }
+}
+
 /// Sharpens what [`between`] gave out, which shaders have just written, into `out`, which they write next. It is at home afterwards.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, out: &Tex, size: [u32; 2], hdr: bool) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());

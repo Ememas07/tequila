@@ -34,6 +34,8 @@ struct Frame {
     /// One of its pictures was shown.
     begun: bool,
     panes: Vec<Arc<Pane>>,
+    /// What made them, for [`tickhold`].
+    number: u64,
 }
 
 #[derive(Default)]
@@ -71,6 +73,8 @@ pub(super) struct Engines<'a> {
     pub(super) picture: &'a Arc<Tex>,
     pub(super) bright: bool,
     pub(super) over: Option<&'a (Arc<Tex>, DXGI_FORMAT, bool)>,
+    /// The interface is not in the picture.
+    pub(super) apart: bool,
     pub(super) size: [u32; 2],
     /// Where it lies in the window.
     pub(super) canvas: Canvas,
@@ -82,8 +86,7 @@ pub(super) struct Engines<'a> {
 fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
     while let Some(screen) = screen.upgrade() {
         let mut s = lock(&screen);
-        // SAFETY: a plain query.
-        let done = unsafe { s.air.fence.GetCompletedValue() };
+        let done = s.air.done(s.presents.is_some());
         let now = Instant::now();
         let sleeps = match s.generated.pace.next() {
             None => Duration::from_millis(500),
@@ -202,8 +205,8 @@ impl State {
             }
         };
         let reset = inputs.said.reset || earlier.is_none();
-        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright && self.chain.as_ref().is_some_and(|c| c.white > 0.0);
-        let bright_white = self.chain.as_ref().filter(|_| of.bright).map(|c| c.white);
+        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
+        let bright_white = of.bright.then(hdr::first_white);
         let n = self.air.open(&self.device)?;
         let list = self.air.all[n].list.clone();
         // SAFETY: an open list of ours; the engine's picture is at home and kept with the list.
@@ -219,7 +222,7 @@ impl State {
         }
         let mut keeps = warp::Keeps::new();
         let turned = warp::Picture { texture: &pictures.real, size: of.size, format: of.format };
-        let field = self.warp.before_generated(&self.device, &list, turned, &inputs, &view, reset, &mut keeps);
+        let field = self.warp.before_generated(&self.device, &list, turned, &inputs, &view, reset, of.apart, &mut keeps);
         let feature = match self.generated.feature.clone().filter(|f| f.of == made_for) {
             Some(feature) => Ok(feature),
             None => Feature::new(&list, made_for).map(Arc::new),
@@ -244,14 +247,22 @@ impl State {
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
         flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
         flight.keeps.append(&mut keeps);
-        self.air.fly(n, &self.queue)?;
+        // (What the window still reads of the last frame's pictures comes first.)
+        if self.presents.is_some() {
+            self.air.after_window(&self.queue)?;
+        }
+        self.air.fly(n, &self.queue, false)?;
+        if let Some(presents) = &self.presents {
+            self.air.after_engine(&self.queue, presents)?;
+        }
+        let number = tickhold::sent(&self.queue, now);
         let g = &mut self.generated;
         g.worked = worked;
         match feature {
             Ok(feature) => g.feature = Some(feature),
             Err(_) => g.refused = Some(made_for),
         }
-        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec() });
+        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number });
         if let Err(why) = done {
             if field.is_some() {
                 // (It may be what DLSS does not take: the next goes without.)
@@ -311,26 +322,31 @@ impl State {
         // SAFETY: a plain query.
         let (buffer, view) = &chain.targets[unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize];
         let over = pictures.over.as_ref().zip(pictures.of.3).map(|(t, (_, format))| Part { texture: t, format, bright: frame.over_bright });
-        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white };
+        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright, pictures.of.0) };
         // SAFETY: an open list of ours; the buffer, our pictures (kept with the list) and the panels' sheets live until it has run.
         unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);
             self.pass.draw(&self.device, &list, n as u32, *view, frame.canvas, pictures.of.0, chain.format, &laid)?;
             for pane in &frame.panes {
-                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white)) {
+                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.done(self.presents.is_some()));
+                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white())) {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
             barrier(&list, buffer, Use::Target, Use::Shown);
         }
         self.air.all[n].keeps.push(Box::new(pictures.clone()));
-        self.air.fly(n, &self.queue)?;
+        self.air.fly(n, self.presents.as_ref().unwrap_or(&self.queue), self.presents.is_some())?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
         let first = one == One::Generated(0) || one == One::Real && !frame.begun;
+        // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)
         let marked = if first { reflex::present_begin() } else { 0 };
+        tickhold::presented(marked, frame.number);
+        tickhold::synced_to(None);
+        let began = Instant::now();
         let done = chain.present(true);
+        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
         reflex::present_end(marked);
         done?;
         if let Some(frame) = &mut self.generated.frame {

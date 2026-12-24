@@ -4,7 +4,6 @@
 //! `LARP_SCREENSHOT_DIR`: `darner` (its folder `screenshots`), `pictures`, `captures`, or a folder; without it the setting `screenshot_folder` says it.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -74,17 +73,47 @@ pub(crate) fn take() {
     }
 }
 
+/// Photo Mode takes one of the next picture shown, as `path`; nobody waits for it, and it is said when it is there.
+pub(crate) fn photo(path: PathBuf) {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    if let Err(e) = std::fs::create_dir_all(folder) {
+        tracing::warn!("photo: {}: {e}", folder.display());
+    }
+    pictures::want_next(&path);
+    let work = move || {
+        match written(&path) {
+            Ok(()) => {
+                let profile = std::env::var_os("USERPROFILE").unwrap_or_default();
+                let short = path.strip_prefix(&profile).unwrap_or(&path);
+                panels::notice("Photo saved", short.to_string_lossy());
+            }
+            Err(why) => {
+                tracing::warn!("photo: {why}");
+                panels::notice("Photo", format!("not saved: {why}"));
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("pc-photo".into()).spawn(work) {
+        tracing::warn!("photo: {e}");
+    }
+}
+
 fn taken() -> Result<PathBuf, String> {
     let folder = folder().ok_or("there is no folder for it")?;
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let path = name(&folder, &time()).ok_or("every name for it is taken")?;
     pictures::want(&path);
+    written(&path).map(|()| path)
+}
+
+/// Waits until the picture that was asked for is there.
+fn written(path: &Path) -> Result<(), String> {
     let every = Duration::from_millis(20);
     for _ in 0..WAITS.as_millis() / every.as_millis() {
-        if let Some(done) = pictures::there(&path) {
+        if let Some(done) = pictures::there(path) {
             done?;
             tracing::info!("screenshot: {}", path.display());
-            return Ok(path);
+            return Ok(());
         }
         std::thread::sleep(every);
     }

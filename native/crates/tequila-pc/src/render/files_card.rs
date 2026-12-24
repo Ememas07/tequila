@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::core::Interface;
 
+use super::card;
 use super::decode::{self, family, members, pc_format, typeless};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
@@ -395,6 +396,15 @@ pub(super) struct Counts {
 }
 
 /// See the module.
+static THE_FILES: OnceLock<Weak<Card>> = OnceLock::new();
+
+/// The files' heaps with nothing in them go back to the card at once: memory was refused to somebody.
+pub(super) fn empties() {
+    if let Some(card) = THE_FILES.get().and_then(Weak::upgrade) {
+        card.empties();
+    }
+}
+
 pub(super) struct Card {
     device: ID3D12Device10,
     queue: ID3D12CommandQueue,
@@ -439,7 +449,7 @@ impl Card {
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
-            Ok(Arc::new(Card {
+            let card = Arc::new(Card {
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
@@ -456,7 +466,9 @@ impl Card {
                 failures: Mutex::default(),
                 counts: Counts::default(),
                 device: device.cast().map_err(err("the device is no ID3D12Device10"))?,
-            }))
+            });
+            let _ = THE_FILES.set(Arc::downgrade(&card));
+            Ok(card)
         }
     }
 
@@ -507,7 +519,11 @@ impl Card {
         let heap = match ordinary {
             Some(heap) => Some(heap),
             None => {
-                let heap = make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }).map_err(err("a heap for textures"))?;
+                let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
+                let heap = card::again(of_the_card, || {
+                    heaps.iter_mut().flatten().filter(|h| h.as_ref().is_some_and(|h| h.empty.is_some())).for_each(|h| *h = None);
+                });
+                let heap = heap.map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);
                 heap
             }
@@ -528,6 +544,14 @@ impl Card {
             }
         };
         Ok((heap, Place { kind, heap: n, at, bytes }))
+    }
+
+    fn empties(&self) {
+        // (Whoever has them now may be the one that waits for memory.)
+        let Ok(mut heaps) = self.heaps.try_lock() else { return };
+        let gone: Vec<_> = heaps.iter_mut().flatten().filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
+        drop(heaps);
+        drop(gone);
     }
 
     fn give(&self, p: Place) {

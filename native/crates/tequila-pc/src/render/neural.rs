@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::decode::typeless;
+use super::dlss_inputs::says;
 use super::dlss::{GetParams, Map, Ngx, ONE, held, slot, well};
 use super::generate::{self, Copies, Lie, Said, plain, texture, turn};
 use super::neural_direct::{self, Direct};
@@ -88,7 +89,19 @@ pub(crate) struct Options {
     pub(crate) ui: bool,
 }
 
-pub(crate) const DEFAULTS: Options = Options { preset: 0, style: 1, intensity: 1.0, tone: 1.0, structure: 1.0, skin: -1.0, mask: false, ui: false };
+/// As Tequila gives them (`crates/larp-gpu/src/dlss/nr.rs`).
+pub(crate) const DEFAULTS: Options = Options { preset: 0, style: 0, intensity: 1.0, tone: 0.0, structure: 1.0, skin: -1.0, mask: true, ui: true };
+impl Options {
+    /// The model wants them when it is made and for every picture.
+    fn tell(&self, map: Map) {
+        let levels =
+            [(c"DLSSNR.Intensity", self.intensity), (c"DLSSNR.LocalToneStrength", self.tone), (c"DLSSNR.LocalStructureStrength", self.structure), (c"DLSSNR.SkinStructureStrength", self.skin)];
+        levels.into_iter().for_each(|(name, value)| map.f32(name, value));
+        let choices = [(c"DLSSNR.Style", self.style), (c"DLSSNR.UseAutoMask", self.mask.into()), (c"DLSSNR.UICorrection", self.ui.into())];
+        choices.into_iter().for_each(|(name, value)| map.u32(name, value));
+    }
+}
+
 static OPTIONS: Mutex<Options> = Mutex::new(DEFAULTS);
 
 /// They count from the next frame on. (With another preset the model is made anew.)
@@ -382,11 +395,10 @@ impl Feature {
         for name in [c"Height", c"OutHeight", c"DLSSNR.Height", c"DLSSNR.InputHeight", c"DLSSNR.OutputHeight", c"DLSSNR.Output.Height"] {
             map.u32(name, height);
         }
-        for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"DLSSNR.Upscaling", 0), (c"DLSSNR.Hint.Render.Preset", preset)] {
+        for (name, value) in [(c"DLSSNR.Enabled", 1), (c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"DLSSNR.Hint.Render.Preset", preset)] {
             map.u32(name, value);
         }
-        map.f32(c"DLSSNR.Scale", 1.0);
-        map.f32(c"DLSSNR.ScalingRatio", 1.0);
+        held(&OPTIONS).tell(map);
         let mut handle = std::ptr::null_mut();
         // SAFETY: an open list of ours, the parameters just filled, a place for the answer.
         let said = unsafe {
@@ -411,9 +423,10 @@ impl Feature {
         let _one = held(&ONE);
         let map = Map(self.params as *mut c_void);
         let said = &inputs.said;
-        // (The library's names are those of frame generation: the picture as shown is its back buffer. As its colour it gets the same one.)
-        let parts: [(&ID3D12Resource, [u32; 2], [&CStr; 5]); 5] = [
-            (color, size, names!("Backbuffer")),
+        for name in [c"DLSSNR.Backbuffer", c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha"] {
+            map.resource(name, std::ptr::null_mut());
+        }
+        let parts: [(&ID3D12Resource, [u32; 2], [&CStr; 5]); 4] = [
             (color, size, names!("Color")),
             (out, size, names!("Output")),
             (&inputs.copies.depth, said.render, names!("Depth")),
@@ -425,16 +438,11 @@ impl Feature {
                 map.u32(name, value);
             }
         }
-        let how = *held(&OPTIONS);
+        held(&OPTIONS).tell(map);
         let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
         for (name, value) in [
             (c"DLSSNR.MVecScaleX", or_one(said.vectors_scale[0])),
             (c"DLSSNR.MVecScaleY", or_one(said.vectors_scale[1])),
-            (c"DLSSNR.ScalingRatio", size[0] as f32 / said.render[0].max(1) as f32),
-            (c"DLSSNR.Intensity", how.intensity),
-            (c"DLSSNR.LocalToneStrength", how.tone),
-            (c"DLSSNR.LocalStructureStrength", how.structure),
-            (c"DLSSNR.SkinStructureStrength", how.skin),
         ] {
             map.f32(name, value);
         }
@@ -442,9 +450,6 @@ impl Feature {
             (c"DLSSNR.Enabled", 1),
             (c"DLSSNR.Reset", reset.into()),
             (c"DLSSNR.DepthInverted", said.inverted.into()),
-            (c"DLSSNR.Style", how.style),
-            (c"DLSSNR.UseAutoMask", how.mask.into()),
-            (c"DLSSNR.UICorrection", how.ui.into()),
         ] {
             map.u32(name, value);
         }
@@ -525,9 +530,99 @@ fn seen_as(format: u32, hdr: bool) -> Option<DXGI_FORMAT> {
     (!hdr || plain == DXGI_FORMAT_R10G10B10A2_UNORM).then_some(plain)
 }
 
-/// The size the model works at: even numbers.
+/// The size the model works at: even numbers, and no fewer than it takes.
 fn worked_at(size: [u32; 2], part: f32) -> [u32; 2] {
-    if part >= 1.0 { size } else { size.map(|n| ((n as f32 * part / 2.0).round() as u32 * 2).clamp(2, n.max(2))) }
+    if part >= 1.0 { size } else { size.map(|n| ((n as f32 * part / 2.0).round() as u32 * 2).clamp(64.min(n), n)) }
+}
+
+/// The part of the size that counts: the player's once it has stood for a moment. (Each other one has the model made anew.)
+struct Settles {
+    counts: f32,
+    wish: Option<(f32, Instant)>,
+}
+
+impl Settles {
+    fn to(&mut self, asked: f32, now: Instant) -> f32 {
+        const STANDS: Duration = Duration::from_millis(250);
+        match self.wish {
+            _ if asked == self.counts => self.wish = None,
+            Some((value, since)) if value == asked => {
+                if now.saturating_duration_since(since) >= STANDS {
+                    (self.counts, self.wish) = (value, None);
+                }
+            }
+            _ => self.wish = Some((asked, now)),
+        }
+        self.counts
+    }
+}
+
+// ---- Where the card's memory is short ----------------------------------------------------------------------------------------------------------
+
+/// `LARP_NR_GUARDRAILS`: the model gives its memory back while the card has too little. (All of this from Tequila's `nr.rs`; the pressure of
+/// its pool of textures has no like here.)
+fn guarded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_NR_GUARDRAILS"))
+}
+
+/// Over its room by so much for so many frames in a row, or by much more once, and the model goes. (To open the phone takes some for a moment.)
+const SLACK: u64 = 64 << 20;
+const STRAINED: u32 = 12;
+const FAR_OVER: u64 = 256 << 20;
+/// It comes back when so much more than it needs has been free for so many frames: fewer if the card is not short at all, more if it was far over,
+/// or if the model had just come back.
+const SPARE: u64 = 256 << 20;
+const ROOMY_FRAMES: u32 = 75;
+const FRAMES: u32 = 120;
+const SLOW_FRAMES: u32 = 300;
+const JUST: u64 = 1800;
+
+struct Pause {
+    good: u32,
+    roomy: u32,
+    slow: bool,
+}
+
+struct Room {
+    frame: u64,
+    strained: u32,
+    pause: Option<Pause>,
+    back: Option<u64>,
+}
+
+impl Room {
+    const NEW: Room = Room { frame: 0, strained: 0, pause: None, back: None };
+
+    /// Whether the model has to do without this frame. `there`: it is made. `memory`: what is used and how much may be; `need`: what it takes itself.
+    fn lacks(&mut self, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
+        self.frame += 1;
+        let over = |by: u64| memory.is_some_and(|[used, room]| room != 0 && used > room + by);
+        self.strained = if over(SLACK) { self.strained + 1 } else { 0 };
+        let Some(pause) = &mut self.pause else {
+            // (Never for its own memory; one that is not made yet begins only where there is room.)
+            if !(if there { over(FAR_OVER) || self.strained >= STRAINED } else { over(0) }) {
+                return false;
+            }
+            let again = self.back.is_some_and(|at| self.frame - at <= JUST);
+            self.pause = Some(Pause { good: 0, roomy: 0, slow: over(FAR_OVER) || again });
+            return true;
+        };
+        let good = !there && memory.is_some_and(|[used, room]| used + need + SPARE <= room);
+        pause.good = if good { pause.good + 1 } else { 0 };
+        pause.roomy = if good && roomy { pause.roomy + 1 } else { 0 };
+        if if pause.slow { pause.good >= SLOW_FRAMES } else { pause.roomy >= ROOMY_FRAMES || pause.good >= FRAMES } {
+            (self.pause, self.back) = (None, Some(self.frame));
+            return false;
+        }
+        true
+    }
+}
+
+/// What the textures around the model take.
+fn needs(key: &Key) -> u64 {
+    let of = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    4 * of(key.size) + 8 * of(key.work)
 }
 
 /// What it is made for. Anything else, and it is made anew.
@@ -554,11 +649,68 @@ struct Session {
     /// When the model last worked.
     last: Option<Instant>,
     told: Told,
+    settles: Settles,
+    room: Room,
+    ahead: Ahead,
     #[cfg(test)]
     worked: u32,
 }
 
-static SESSION: Mutex<Session> = Mutex::new(Session { made: None, refused: None, last: None, told: Told { last: String::new(), waits: None }, #[cfg(test)] worked: 0 });
+/// Making it takes a third of a second, for which the first frame of the world would wait. So while there is nothing to work on (a menu, a load)
+/// but the engine has begun with its upscaler, a thread makes it for the picture that was shown for so many frames, if the card has room to spare.
+/// `LARP_NR_AHEAD=0` leaves it to that frame.
+const AHEAD_AFTER: u32 = 60;
+const AHEAD_ROOM: u64 = 2 << 30;
+
+struct Ahead {
+    seen: Option<Key>,
+    frames: u32,
+    /// Once for each time it is switched on.
+    decided: Option<u64>,
+    /// A thread is at it.
+    busy: bool,
+}
+
+impl Ahead {
+    const NEW: Ahead = Ahead { seen: None, frames: 0, decided: None, busy: false };
+
+    /// A frame without anything to work on. Whether to make it now.
+    fn due(&mut self, key: Key) -> bool {
+        if self.busy || self.decided == Some(key.epoch) {
+            return false;
+        }
+        if self.seen != Some(key) {
+            (self.seen, self.frames) = (Some(key), 0);
+        }
+        self.frames += 1;
+        let due = self.frames >= AHEAD_AFTER;
+        if due {
+            self.decided = Some(key.epoch);
+        }
+        due
+    }
+}
+
+/// On a thread of its own.
+fn make_ahead(device: &ID3D12Device, key: Key, seen: DXGI_FORMAT) {
+    let began = Instant::now();
+    let made = super::dlss::on_a_list_of_ours(device, |list| make(device, list, key, seen));
+    let mut s = held(&SESSION);
+    s.ahead.busy = false;
+    // (What nobody wants any more goes; the card is through with it.)
+    if !ASKED.load(Relaxed) || EPOCH.load(Relaxed) != key.epoch || s.made.is_some() || s.room.pause.is_some() {
+        return;
+    }
+    match made {
+        Ok(made) => {
+            s.made = Some(Arc::new(made));
+            tracing::info!("neural rendering: made ahead in {:?}", began.elapsed());
+        }
+        Err(why) => s.refuse(key, &why),
+    }
+}
+
+static SESSION: Mutex<Session> = Mutex::new(Session { made: None, refused: None, last: None, told: Told { last: String::new(), waits: None }, settles: Settles { counts: 1.0, wish: None }, room: Room::NEW, ahead: Ahead::NEW, #[cfg(test)] worked: 0 });
 
 /// What the log has heard: each state once, when it begins.
 struct Told {
@@ -606,28 +758,33 @@ impl Session {
     }
 
     fn make(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen: DXGI_FORMAT) -> Result<Arc<Made>, String> {
-        let &(ngx, able) = CORE.get().ok_or("there is no NGX")?;
-        // (NGX has no views in a typeless texture's own format.)
-        let between = if key.hdr || key.work != key.size || typeless(key.format) {
-            Some([written(device, key.work, PROXY)?, written(device, key.work, PROXY)?])
-        } else {
-            None
-        };
-        let out = written(device, key.size, seen)?;
-        let feature = Feature::new(ngx, None, list, key.work).or_else(|said| {
-            if !neural_direct::wanted() {
-                return Err(why_not(able, ngx, &said));
-            }
-            let direct = neural_direct::get(device, darners()).and_then(|direct| Feature::new(ngx, Some(direct), list, key.work));
-            direct.map_err(|why| format!("{}; past NGX: {why}", why_not(able, ngx, &said)))
-        })?;
-        WORKED.store(true, Relaxed);
-        let made = Arc::new(Made { key, feature, between, out });
+        let made = Arc::new(make(device, list, key, seen)?);
         self.made = Some(made.clone());
         (self.refused, self.last) = (None, None);
-        tracing::info!("neural rendering: made for a picture of {:?} (format {}{}), the model works at {:?}", key.size, key.format, if key.hdr { ", HDR10" } else { "" }, key.work);
         Ok(made)
     }
+}
+
+/// All it takes for such a picture; `list` is open.
+fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen: DXGI_FORMAT) -> Result<Made, String> {
+    let &(ngx, able) = CORE.get().ok_or("there is no NGX")?;
+    // (NGX has no views in a typeless texture's own format.)
+    let between = if key.hdr || key.work != key.size || typeless(key.format) {
+        Some([written(device, key.work, PROXY)?, written(device, key.work, PROXY)?])
+    } else {
+        None
+    };
+    let out = written(device, key.size, seen)?;
+    let feature = Feature::new(ngx, None, list, key.work).or_else(|said| {
+        if !neural_direct::wanted() {
+            return Err(why_not(able, ngx, &said));
+        }
+        let direct = neural_direct::get(device, darners()).and_then(|direct| Feature::new(ngx, Some(direct), list, key.work));
+        direct.map_err(|why| format!("{}; past NGX: {why}", why_not(able, ngx, &said)))
+    })?;
+    WORKED.store(true, Relaxed);
+    tracing::info!("neural rendering: made for a picture of {:?} (format {}{}), the model works at {:?}", key.size, key.format, if key.hdr { ", HDR10" } else { "" }, key.work);
+    Ok(Made { key, feature, between, out })
 }
 
 fn bridge(device: &ID3D12Device) -> Result<&'static Bridge, String> {
@@ -671,10 +828,13 @@ pub(super) unsafe fn over(
     // SAFETY: a plain question about a live texture.
     let desc = unsafe { picture.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
+    let part = f32::from_bits(PART.load(Relaxed));
+    // (Nothing is made yet: nothing would be made for nothing.)
+    let part = if s.made.is_none() { s.settles = Settles { counts: part, wish: None }; part } else { s.settles.to(part, Instant::now()) };
     let key = Key {
         epoch: EPOCH.load(Relaxed),
         size,
-        work: worked_at(size, f32::from_bits(PART.load(Relaxed))),
+        work: worked_at(size, part),
         format: desc.Format.0 as u32,
         hdr: white.is_some(),
     };
@@ -686,14 +846,33 @@ pub(super) unsafe fn over(
         s.refuse(key, &format!("it does not take a picture of format {}", key.format));
         return None;
     };
+    if guarded() {
+        let there = s.made.is_some();
+        if s.room.lacks(there, super::card::memory_used(), needs(&key), !super::card::short()) {
+            // (Lists on their way keep what they use.)
+            (s.made, s.last) = (None, None);
+            s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
+            return None;
+        }
+    }
     let Some(inputs) = inputs else {
         // (A menu, a film, a load; or the engine's own upscaler, which names neither.)
         if s.last.is_some_and(|last| last.elapsed() > IDLE) {
             (s.made, s.last) = (None, None);
         }
         s.say("waits for a frame with depth and movements (they come with DLSS or FSR as the upscaler)", false);
+        static AHEAD: OnceLock<bool> = OnceLock::new();
+        if s.made.is_none() && *AHEAD.get_or_init(|| says("LARP_NR_AHEAD")) && super::dlss::has_context() && s.ahead.due(key) {
+            let free = super::card::memory_used().is_some_and(|[used, room]| used + AHEAD_ROOM <= room);
+            let device = device.clone();
+            s.ahead.busy = free && std::thread::Builder::new().name("neural ahead".into()).spawn(move || make_ahead(&device, key, seen)).is_ok();
+        }
         return None;
     };
+    // (It is there in a moment: this frame is shown without it.)
+    if s.ahead.busy && s.made.is_none() {
+        return None;
+    }
     let made = match s.made.clone().filter(|made| made.key == key) {
         Some(made) => Ok(made),
         None => {

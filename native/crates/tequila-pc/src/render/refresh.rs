@@ -35,6 +35,46 @@ pub(super) fn interval() -> u32 {
     }
 }
 
+/// Presents are held to the screen's refreshes now, so that how long one takes says nothing of the card.
+pub(super) fn holds() -> bool {
+    PACE.load(Relaxed) != 0 || interval() != 0 && !super::tickhold::roomy()
+}
+
+/// How long the refreshes are that a present of this window waits for (none: it waits for none, or nobody knows).
+pub(super) fn waited(window: usize) -> Option<Duration> {
+    static LAST: Mutex<Option<(Instant, usize, Option<Duration>)>> = Mutex::new(None);
+    let refreshes = interval();
+    if refreshes == 0 {
+        return None;
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let one = match *last {
+        Some((when, of, one)) if of == window && when.elapsed() < Duration::from_secs(5) => one,
+        _ => {
+            let one = refresh_of(window);
+            *last = Some((Instant::now(), window, one));
+            one
+        }
+    };
+    one.map(|one| one * refreshes)
+}
+
+/// The refresh of the screen a window is on.
+pub(super) fn refresh_of(window: usize) -> Option<Duration> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
+    // SAFETY: plain questions into structures that say how large they are.
+    let hertz = unsafe {
+        let mut screen: MONITORINFOEXW = std::mem::zeroed();
+        screen.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        let monitor = MonitorFromWindow(window as *mut _, MONITOR_DEFAULTTONEAREST);
+        (GetMonitorInfoW(monitor, (&raw mut screen).cast()) != 0 && EnumDisplaySettingsW(screen.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0).then_some(mode.dmDisplayFrequency)
+    };
+    // (0 and 1 stand for a rate nobody set.)
+    hertz.filter(|&hertz| hertz > 1).map(|hertz| Duration::from_secs(1) / hertz)
+}
+
 /// How even it is to be, and has been.
 #[derive(Debug, Default)]
 struct Count {

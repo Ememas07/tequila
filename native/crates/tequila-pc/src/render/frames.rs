@@ -28,7 +28,83 @@ pub(crate) fn most() -> Option<u32> {
     if super::idle::rests() {
         return Some(super::idle::RATE);
     }
-    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+    let said = Some(MOST.load(Relaxed)).filter(|&n| n > 0);
+    [said, caps::shown(), caps::behind()].into_iter().flatten().min()
+}
+
+/// Limits from Tequila's `crates/larp-gpu/src/pacing.rs` (GPL-3.0-or-later). Both are off unless somebody asks.
+mod caps {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// What `LARP_FRAME_CAP` asks for, of all pictures shown, the generated ones too.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Shown {
+        /// So many thousandths a second.
+        Fixed(u32),
+        /// Somewhat below the screen's refresh, so that one of variable refresh follows.
+        Auto,
+    }
+
+    pub(super) fn asks(said: &str) -> Result<Option<Shown>, ()> {
+        let said = said.trim();
+        if said.is_empty() || said.eq_ignore_ascii_case("off") {
+            return Ok(None);
+        }
+        if said.eq_ignore_ascii_case("auto") {
+            return Ok(Some(Shown::Auto));
+        }
+        let rate: f64 = said.parse().map_err(|_| ())?;
+        if (10.0..=1000.0).contains(&rate) { Ok(Some(Shown::Fixed((rate * 1000.0).round() as u32))) } else { Err(()) }
+    }
+
+    /// The engine's own frames a second, when each comes with `each` generated ones. (Whole ones, and never more than was asked for.)
+    pub(super) fn own(asked: Shown, refresh: Option<Duration>, each: u32) -> Option<u32> {
+        let shown = match asked {
+            Shown::Fixed(thousandths) => f64::from(thousandths) / 1000.0,
+            Shown::Auto => {
+                let hz = 1.0 / refresh.filter(|r| !r.is_zero())?.as_secs_f64();
+                hz - hz * hz / 3600.0
+            }
+        };
+        Some((shown / f64::from(each + 1) + 1e-6).floor() as u32).filter(|&n| n > 0)
+    }
+
+    pub(super) fn shown() -> Option<u32> {
+        static ASKED: OnceLock<Option<Shown>> = OnceLock::new();
+        static REFRESH: Mutex<Option<(Instant, Option<Duration>)>> = Mutex::new(None);
+        let asked = (*ASKED.get_or_init(|| {
+            let said = std::env::var("LARP_FRAME_CAP").unwrap_or_default();
+            asks(&said).unwrap_or_else(|()| {
+                tracing::warn!("frame cap: LARP_FRAME_CAP={said:?} is not off, auto or a rate of 10 to 1000: there is none");
+                None
+            })
+        }))?;
+        let refresh = (asked == Shown::Auto).then(|| {
+            // (Windows is asked once a second: the window may be on another screen.)
+            let mut known = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
+            if known.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+                *known = Some((Instant::now(), crate::system::window::handle().and_then(super::super::refresh::refresh_of)));
+            }
+            known.and_then(|(_, refresh)| refresh)
+        });
+        own(asked, refresh.flatten(), super::super::generate::wanted().unwrap_or(0))
+    }
+
+    /// `LARP_UNFOCUSED_FPS`: so many while another program's window is in front.
+    pub(super) fn behind() -> Option<u32> {
+        static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+        let asked = (*ASKED.get_or_init(|| std::env::var("LARP_UNFOCUSED_FPS").ok()?.trim().parse().ok().filter(|fps| (1..=1000).contains(fps))))?;
+        (!in_front()).then_some(asked)
+    }
+
+    fn in_front() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut of = 0;
+        // SAFETY: plain questions.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut of)) };
+        of == std::process::id()
+    }
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -63,10 +139,12 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
+    let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
+    if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(Instant::now);
     }
+    super::cardawake::frame(of_it);
 }
 
 /// How many the window has shown.
@@ -372,6 +450,12 @@ mod tests {
         assert!(world_drawn());
         limit(Some(75));
         assert_eq!(most(), Some(75));
+        use caps::{Shown::*, asks, own};
+        assert_eq!([asks(""), asks(" off "), asks("AUTO"), asks("117.5"), asks("5"), asks("NaN"), asks("fast")], [Ok(None), Ok(None), Ok(Some(Auto)), Ok(Some(Fixed(117_500))), Err(()), Err(()), Err(())]);
+        assert_eq!([own(Fixed(120_000), None, 1), own(Fixed(117_500), None, 1), own(Fixed(60_000), None, 0)], [Some(60), Some(58), Some(60)]);
+        // 144 Hz: 138.2 shown.
+        let screen = Some(Duration::from_secs_f64(1.0 / 144.0));
+        assert_eq!([own(Auto, screen, 0), own(Auto, screen, 1), own(Auto, None, 1)], [Some(138), Some(69), None]);
         limit(None);
         assert_eq!(most(), None);
     }

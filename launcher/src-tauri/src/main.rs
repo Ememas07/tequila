@@ -9,6 +9,7 @@ mod game_state;
 mod hardware;
 mod migrate;
 mod mods;
+mod native;
 mod pcsetup;
 #[cfg(windows)]
 mod platform {
@@ -279,6 +280,7 @@ fn runtime_operation(
         !state.runner.busy(),
         "Stop the current LARP operation before installing runtimes"
     );
+    ensure!(!native::running(), native::RUNNING);
     let root = process::runtime_dir(exe)?;
     action(&root)?;
     Ok(runtimes::list(Some(&root)))
@@ -343,6 +345,10 @@ async fn install_update(
                 !state.runner.busy(),
                 "Stop TEQUILA before installing an update"
             );
+            ensure!(!native::running(), native::RUNNING);
+            if let Some(folder) = native::folder(&larp_exe) {
+                native::stop_later(&folder)?;
+            }
             updater::install_and_restart(&app, &state.base, &larp_exe)
         })())
     })
@@ -385,6 +391,31 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 }
 
 #[tauri::command]
+async fn native_state(config: Config) -> Reply<native::State> {
+    async_runtime::spawn_blocking(move || reply(native::state(&config)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Deletes what the native version made from the game's files. Returns the bytes freed.
+#[tauri::command]
+async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            ensure!(!state.runner.busy(), "Stop TEQUILA before deleting its files");
+            native::clean(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
     pcsetup::find_saves(&data_dir, extra.as_deref())
 }
@@ -404,6 +435,8 @@ fn with_saves<T>(state: &Launcher, access: SaveAccess, action: impl FnOnce() -> 
         .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
     if matches!(access, SaveAccess::Replace) {
         ensure!(!state.runner.busy(), "Stop TEQUILA before replacing saves");
+        // (Also one that an earlier launcher started.)
+        ensure!(!native::running(), native::RUNNING);
     }
     action()
 }
@@ -709,6 +742,8 @@ fn main() {
             open_discord_regions,
             pc_checks,
             pc_fix,
+            native_state,
+            clean_native,
             find_saves,
             import_saves,
             discover_external_saves,

@@ -182,6 +182,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "zlib-rs",
+]
+
+[[package]]
 name = "generator"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -224,12 +233,14 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "flate2",
  "larp-core",
  "larp-game",
  "larp-gpu",
  "larp-hle",
  "larp-loader",
  "larp-modman",
+ "larp-pack",
  "larp-pe",
  "larp-recomp",
  "larp-shader",
@@ -239,6 +250,8 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]

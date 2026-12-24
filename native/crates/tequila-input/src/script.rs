@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! <when> <what> [menu]
-//! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//! <when>: <seconds>s since the process started | f<frame> (frames begun) |
+//!         +<seconds>s since the line was read
 //! menu:   a boot-screen or menu step, dropped once the world is drawn
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
@@ -22,6 +23,10 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, in the first frame at or after its moment; steps due in the same
 //! frame happen in file order. A bad line refuses the whole script.
+//!
+//! Lines appended while the game runs are played too (whole lines only;
+//! an appended part with a bad line is left out), so a harness can start
+//! its `+` steps once it has seen the world loaded, however long that took.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -49,6 +54,9 @@ const BUTTONS: [(&str, u32); 14] = [
 ];
 
 const PRESS: Duration = Duration::from_millis(150);
+
+/// How often the script's file is looked at for appended lines.
+const LOOK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
@@ -96,8 +104,14 @@ impl fmt::Display for What {
     }
 }
 
-fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+/// `read` is when the line was read, from the process's start.
+fn when(word: &str, read: Duration) -> Result<When, String> {
+    if let Some(later) = word.strip_prefix('+') {
+        match when(later, Duration::ZERO)? {
+            When::Seconds(at) if !later.starts_with('+') => Ok(When::Seconds(read.saturating_add(at))),
+            _ => Err(format!("bad time `{word}`")),
+        }
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
@@ -111,7 +125,7 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `+<seconds>s` or `f<frame>`)"))
     }
 }
 
@@ -157,8 +171,9 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+/// The steps of a script read at `read`, or the first bad line (from 1) and
+/// what is wrong.
+fn parse(text: &str, read: Duration) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
@@ -170,15 +185,32 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
             Some((&"menu", before)) => (before, true),
             _ => (rest, false),
         };
-        let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what, menu }));
+        let step = when(first, read).and_then(|when| what(rest).map(|what| Step { when, what, menu }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
 }
 
+/// The whole lines of `text` after its first `from` bytes, and where they
+/// end. `None` when there are none yet.
+fn appended(text: &[u8], from: usize) -> Option<(&str, usize)> {
+    let rest = text.get(from..)?;
+    let end = rest.iter().rposition(|&b| b == b'\n')? + 1;
+    std::str::from_utf8(&rest[..end]).ok().map(|lines| (lines, from + end))
+}
+
+/// The script's file: how many of its bytes are played or pending, and when
+/// it is looked at next.
+struct Followed {
+    path: std::path::PathBuf,
+    read: usize,
+    look: Instant,
+}
+
 /// The script's pad.
 pub(super) struct Scripted {
     started: Instant,
+    file: Option<Followed>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -190,7 +222,28 @@ pub(super) struct Scripted {
 
 impl Scripted {
     fn new(started: Instant, steps: Vec<Step>) -> Self {
-        Self { started, pending: steps, buttons: 0, releases: Vec::new(), sticks: [None; 2], triggers: [None; 2] }
+        Self { started, file: None, pending: steps, buttons: 0, releases: Vec::new(), sticks: [None; 2], triggers: [None; 2] }
+    }
+
+    /// Takes the lines appended to the file since the last look.
+    fn follow(&mut self, now: Instant) {
+        let Some(file) = self.file.as_mut().filter(|file| now >= file.look) else {
+            return;
+        };
+        file.look = now + LOOK;
+        if std::fs::metadata(&file.path).map_or(0, |m| m.len()) <= file.read as u64 {
+            return;
+        }
+        let Ok(text) = std::fs::read(&file.path) else { return };
+        let Some((lines, read)) = appended(&text, file.read) else { return };
+        file.read = read;
+        match parse(lines, now.saturating_duration_since(self.started)) {
+            Ok(steps) => {
+                tracing::info!(steps = steps.len(), "input script: appended steps taken");
+                self.pending.extend(steps);
+            }
+            Err((line, e)) => tracing::warn!(line, "input script: appended steps left out: {e}"),
+        }
     }
 
     /// Brings the script up to `now`, frame `frame`, the world drawn or not:
@@ -204,6 +257,7 @@ impl Scripted {
             }
             !due
         });
+        self.follow(now);
         if self.pending.is_empty() {
             return;
         }
@@ -316,16 +370,18 @@ pub(super) fn load() -> Option<Scripted> {
             return None;
         }
     };
-    match parse(&text) {
+    let started = process_start();
+    match parse(&text, started.elapsed()) {
         Ok(steps) => {
-            let started = process_start();
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 "input script: played on pad slot 0, which is connected from now on"
             );
-            Some(Scripted::new(started, steps))
+            let mut script = Scripted::new(started, steps);
+            script.file = Some(Followed { path, read: text.len(), look: Instant::now() });
+            Some(script)
         }
         Err((line, e)) => {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
@@ -336,7 +392,7 @@ pub(super) fn load() -> Option<Scripted> {
 
 #[cfg(test)]
 pub(crate) fn from_text(text: &str) -> Scripted {
-    Scripted::new(Instant::now(), parse(text).unwrap())
+    Scripted::new(Instant::now(), parse(text, Duration::ZERO).unwrap())
 }
 
 #[cfg(test)]
@@ -355,7 +411,7 @@ f130 stick l 0 0
 
     #[test]
     fn a_script_is_read() {
-        let steps = parse(SCRIPT).unwrap();
+        let steps = parse(SCRIPT, Duration::ZERO).unwrap();
         let ms = Duration::from_millis;
         assert_eq!(steps[0], Step { when: When::Seconds(ms(1000)), what: What::Press(A, ms(200)), menu: true });
         assert_eq!(steps[1], Step { when: When::Seconds(ms(2500)), what: What::Down(RIGHT_SHOULDER), menu: false });
@@ -363,14 +419,14 @@ f130 stick l 0 0
         assert_eq!(steps[3].what, What::Trigger(1, 1.0));
         assert_eq!(steps.len(), 6);
         for (bad, line) in [("5s press Q", 1), ("\n5 press A", 2), ("5s stick l 2 0", 1), ("f1 press A 0", 1), ("f1", 1)] {
-            assert_eq!(parse(bad).unwrap_err().0, line, "{bad:?}");
+            assert_eq!(parse(bad, Duration::ZERO).unwrap_err().0, line, "{bad:?}");
         }
     }
 
     #[test]
     fn a_script_plays_on_top_of_the_pad_but_never_over_a_hand() {
         let begun = Instant::now();
-        let mut script = Scripted::new(begun, parse(SCRIPT).unwrap());
+        let mut script = Scripted::new(begun, parse(SCRIPT, Duration::ZERO).unwrap());
         // (A worn stick that does not come quite to its rest is no hand.)
         let held = PadState { buttons: B, left_x: -0.2, right_x: 0.25, right_trigger: 0.1, ..PadState::default() };
         let mut at = |ms, frame| {
@@ -394,12 +450,48 @@ f130 stick l 0 0
     fn a_short_press_shows_in_a_long_frame_and_menu_steps_end_with_the_world() {
         let begun = Instant::now();
         let ms = Duration::from_millis;
-        let mut script = Scripted::new(begun, parse("1s press A 20\n2s press B 20 menu\n3s press X menu").unwrap());
+        let mut script = Scripted::new(begun, parse("1s press A 20\n2s press B 20 menu\n3s press X menu", Duration::ZERO).unwrap());
         script.advance(begun + ms(1500), 1, false);
         assert_eq!(script.buttons, A);
         script.advance(begun + ms(2600), 2, false);
         assert_eq!(script.buttons, B);
         script.advance(begun + ms(3300), 3, true);
         assert_eq!((script.buttons, script.pending.len()), (0, 0));
+    }
+
+    #[test]
+    fn later_steps_count_from_when_they_are_read() {
+        let steps = parse("+1.5s press A\n2s down B\n", Duration::from_secs(60)).unwrap();
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_millis(61_500)));
+        assert_eq!(steps[1].when, When::Seconds(Duration::from_secs(2)));
+        for bad in ["++1s", "+f3", "+", "+-1s"] {
+            assert!(when(bad, Duration::ZERO).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_whole_appended_lines_are_taken() {
+        let text = b"1s press A\n+0s press B\n+1s pre";
+        assert_eq!(appended(text, 11), Some(("+0s press B\n", 23)));
+        assert_eq!(appended(text, 23), None);
+        assert_eq!(appended(text, 99), None);
+    }
+
+    #[test]
+    fn lines_appended_while_it_plays_are_played() {
+        let path = std::env::temp_dir().join(format!("tequila-input-script-{}.txt", std::process::id()));
+        std::fs::write(&path, "1s press A 20\n").unwrap();
+        let begun = Instant::now();
+        let ms = Duration::from_millis;
+        let mut script = Scripted::new(begun, parse("1s press A 20\n", Duration::ZERO).unwrap());
+        script.file = Some(Followed { path: path.clone(), read: 14, look: begun });
+        script.advance(begun + ms(1000), 1, false);
+        assert_eq!(script.buttons, A);
+        std::fs::write(&path, "1s press A 20\n+0.5s down B\n+1s do").unwrap();
+        script.advance(begun + ms(2000), 2, true);
+        assert_eq!((script.buttons, script.pending.len()), (0, 1));
+        script.advance(begun + ms(2500), 3, true);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((script.buttons, script.pending.len()), (B, 0));
     }
 }

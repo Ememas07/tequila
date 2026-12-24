@@ -18,7 +18,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "style",
         "NR Style",
-        "The look variant (0 to 3) NVIDIA's model applies. Preset picks the model, Style picks how its result looks, and Intensity decides how much of it you get. Tequila has no names for the four; compare them standing still in a bright scene and keep the one you like. Default: 1.",
+        "The look variant (0 to 3) NVIDIA's model applies. Preset picks the model, Style picks how its result looks, and Intensity decides how much of it you get. Tequila has no names for the four; compare them standing still in a bright scene and keep the one you like. Default: 0.",
     ),
     (
         "intensity",
@@ -28,7 +28,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "tone",
         "NR Local Tone",
-        "How much the model may lighten or darken parts of the picture area by area to balance contrast, for example a face in shadow next to a bright window. Higher gives more even, punchier lighting; lower keeps the game's own lighting. At 0% no local tone changes are made. Default: 100%.",
+        "How much the model may lighten or darken parts of the picture area by area to balance contrast, for example a face in shadow next to a bright window. Higher gives more even, punchier lighting; lower keeps the game's own lighting. At 0% no local tone changes are made. Default: 0%.",
     ),
     (
         "structure",
@@ -43,12 +43,12 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "mask",
         "NR Automatic Mask",
-        "Asks the model to work out for itself where its effect belongs in the picture, instead of treating every pixel the same. Try it if parts of the picture look processed that should not be. If you see odd patches or edges that flicker, turn it off. Default: Off.",
+        "Asks the model to work out for itself where its effect belongs in the picture, instead of treating every pixel the same. Try it if parts of the picture look processed that should not be. If you see odd patches or edges that flicker, turn it off. Default: On.",
     ),
     (
         "ui",
         "NR UI Correction",
-        "Tells the model the picture contains interface (HUD, menus, subtitles) so it tries to keep that from being altered. Turn it on if text or icons look warped, smeared or shimmering with DLSS 5 on. Default: Off.",
+        "Tells the model the picture contains interface (HUD, menus, subtitles) so it tries to keep that from being altered. Without it text or icons may look warped, smeared or shimmering with DLSS 5 on. Default: On.",
     ),
 ];
 pub(super) fn rows() -> impl Iterator<Item = &'static str> {

@@ -11,7 +11,7 @@ pub(super) const SIZE: u32 = crate::panels::awards::ICON_SIDE;
 
 /// The pictures, by index (id - 1): built in first, then the folder.
 pub(super) fn load() -> Vec<Option<Vec<u8>>> {
-    let folder = super::file().map(|f| f.with_file_name("icons"));
+    let folder = super::beside("icons");
     let mut found = 0;
     let icons: Vec<Option<Vec<u8>>> = (0..super::WORTH.len())
         .map(|i| {
@@ -30,7 +30,7 @@ pub(super) fn load() -> Vec<Option<Vec<u8>>> {
 /// The page's background, as width, height and BGR pixels: built in first, then the file.
 pub(super) fn background() -> Option<(u32, u32, Vec<u8>)> {
     let picture = EMBEDDED_BACKGROUND.and_then(|bytes| decode_sized(Source::Bytes(bytes), None).ok()).or_else(|| {
-        let path = super::file()?.with_file_name("background.png");
+        let path = super::beside("background.png")?;
         path.is_file().then(|| decode_sized(Source::File(&path), None).ok()).flatten()
     });
     let Some((w, h, bgra)) = picture else {
