@@ -20,7 +20,7 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{Pipelines, kept_here};
+use super::pipelines::{KEPT, Pipelines, kept_here};
 use super::prepare;
 use super::programs::Programs;
 use super::recorder::Renderer;
@@ -96,7 +96,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
+    let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);

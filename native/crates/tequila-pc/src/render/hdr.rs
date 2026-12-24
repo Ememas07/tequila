@@ -4,8 +4,12 @@
 //! the player wants it (`hdr`) and Windows has HDR on for the screen the window is on; Windows' own switch is only read. From then on the window's
 //! buffers have ten bits a colour in PQ over BT.2020, for as long as the program runs: what the engine makes for an ordinary screen is brought there by
 //! the present's shader. From Darner's `hdr.rs` (GPL-3.0-or-later).
+//!
+//! Windows or the screen may refuse those buffers all the same. Then the window is an ordinary one, what the engine makes for a bright screen is brought
+//! to it by the same shader, and [`status`] says why, as in Tequila (`crates/larp-gpu/src/hdr.rs`, from which the refusal and the title's own white are;
+//! the interface laid as light is from its `planes.rs`).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -49,25 +53,51 @@ fn told() -> Option<[f32; 3]> {
     TOLD.get().copied().flatten()
 }
 
+/// What became of the window's buffers.
+static WINDOW: AtomicU8 = AtomicU8::new(NOT_YET);
+const NOT_YET: u8 = 0;
+const SHOWS: u8 = 1;
+const REFUSED: u8 = 2;
+
 /// Whether the window shows it.
 pub(super) fn on() -> bool {
-    told().is_some()
+    told().is_some() && WINDOW.load(Relaxed) != REFUSED
+}
+
+/// How it stands, for whoever shows it; empty: there is nothing to say.
+pub(crate) fn status() -> String {
+    said(WINDOW.load(Relaxed), WANTED.load(Relaxed), TOLD.get().map(Option::is_some), white())
+}
+
+fn said(window: u8, wanted: bool, told: Option<bool>, white: f32) -> String {
+    match (window, told) {
+        (SHOWS, _) => format!("Active: HDR10 (paper white {white:.0} nits)."),
+        (REFUSED, _) => "The display refused HDR10 (running SDR). Restart to try again.".into(),
+        (_, Some(false)) if wanted => "Windows HDR was off when the game started. Turn it on, then restart the game.".into(),
+        _ => String::new(),
+    }
 }
 
 /// The format of the window's buffers for a picture of `format`.
 pub(super) fn buffers(format: DXGI_FORMAT) -> DXGI_FORMAT {
-    if told().is_some() { DXGI_FORMAT_R10G10B10A2_UNORM } else { format }
+    if on() { DXGI_FORMAT_R10G10B10A2_UNORM } else { format }
 }
 
-/// Tells Windows what is in the window's new buffers. How bright white is there that nobody made for such a screen (nits); 0: they are ordinary ones.
-pub(super) fn dress(swap: &IDXGISwapChain3) -> f32 {
-    let Some(range) = told() else { return 0.0 };
+/// Tells Windows what is in the window's new buffers: whether that is HDR10. A refusal counts until the program ends.
+pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
+    let Some(range) = told().filter(|_| on() && format == DXGI_FORMAT_R10G10B10A2_UNORM) else { return false };
     // SAFETY: plain calls on the window's buffers; the description lives for the call.
     unsafe {
-        if let Err(e) = swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-            tracing::warn!("HDR: the window does not take its colours: {e}; they will look wrong until `hdr` is off");
-            return 0.0;
+        // (One failure that passes must not decide it for the whole run.)
+        let take = || swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        if let Err(e) = take().or_else(|_| take()) {
+            tracing::warn!("HDR: the window does not take its colours: {e}; the picture is shown as on an ordinary screen until the next start");
+            WINDOW.store(REFUSED, Relaxed);
+            // (What it had may be left from before.)
+            let _ = swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            return false;
         }
+        WINDOW.store(SHOWS, Relaxed);
         let of = metadata(range);
         let bytes = std::slice::from_raw_parts((&raw const of).cast::<u8>(), size_of_val(&of));
         // (Without it the screen goes by what it is itself.)
@@ -75,9 +105,8 @@ pub(super) fn dress(swap: &IDXGISwapChain3) -> f32 {
             tracing::warn!("HDR: Windows is not told how bright the picture gets: {e}");
         }
     }
-    let white = white();
-    tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {white} nits");
-    white
+    tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
+    true
 }
 
 fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -95,9 +124,65 @@ fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
-/// `LARP_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits.
-fn white() -> f32 {
-    nits(std::env::var("LARP_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0).unwrap_or(150.0)
+/// How many nits of a picture made for a screen in HDR an ordinary one shows as white (BT.2408's reference white).
+pub(super) const ORDINARY: f32 = 203.0;
+
+/// `LARP_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits. Read for each present: a menu may set it while the game runs.
+fn white_asked() -> Option<f32> {
+    nits(std::env::var("LARP_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0)
+}
+
+pub(super) fn white() -> f32 {
+    white_asked().unwrap_or(150.0)
+}
+
+/// The one of the first frame. Neural rendering keeps it: what it sees must not change with the interface's.
+pub(super) fn first_white() -> f32 {
+    static FIRST: OnceLock<f32> = OnceLock::new();
+    *FIRST.get_or_init(white)
+}
+
+/// `LARP_HDR_BRIGHTNESS`: what the light of the engine's picture is multiplied by on a screen in HDR, 0.25 to 4; 1 by itself.
+pub(super) fn brightness() -> f32 {
+    static ASKED: OnceLock<f32> = OnceLock::new();
+    *ASKED.get_or_init(|| nits(std::env::var("LARP_HDR_BRIGHTNESS").ok().as_deref(), 0.25, 4.0).unwrap_or(1.0))
+}
+
+/// Where the engine keeps how bright white in its interface is on a screen in HDR, in nits: it works that out from the brightest, the brightness and the
+/// black level in its settings, within 70 to 1200 (Tequila's `apps/larp/src/hooks.rs`, INTERFACE_WHITE; only this build of the program is started).
+const TITLE_WHITE: usize = 0x916_2C5C;
+
+fn title_white() -> Option<f32> {
+    let at = super::hooks::base()? + TITLE_WHITE;
+    // SAFETY: an aligned number in the data of the program, which stays mapped.
+    let nits = unsafe { (at as *const u32).read_volatile() };
+    (70..=1200).contains(&nits).then_some(nits as f32)
+}
+
+/// `LARP_HDR_UI_LIGHT` (by itself for a picture of 3840x2160; 1: for all; 0: for none): the interface is laid over the picture as light, which is how the
+/// engine does it where the interface has no picture of its own. How bright its white is then: as asked for, else as the engine has it, else 150 nits.
+/// None: its colours are mixed as the numbers the screen gets, as they are at the other sizes.
+pub(super) fn laid_as_light(shows: bool, size: [u32; 2]) -> Option<f32> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| yes_or_no(&std::env::var("LARP_HDR_UI_LIGHT").ok()?));
+    if !shows || !asked.unwrap_or(size == [3840, 2160]) {
+        return None;
+    }
+    let (wish, title) = (white_asked(), title_white());
+    let white = wish.or(title).unwrap_or(150.0);
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.swap(white.to_bits(), Relaxed) != white.to_bits() {
+        tracing::info!("HDR: the interface is laid over the picture as light, its white at {white} nits (asked for: {wish:?}, the engine's own: {title:?})");
+    }
+    Some(white)
+}
+
+fn yes_or_no(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn nits(text: Option<&str>, least: f32, most: f32) -> Option<f32> {
@@ -110,7 +195,10 @@ fn range(screen: &DXGI_OUTPUT_DESC1) -> Result<[f32; 3], String> {
         return Err(format!("HDR is not on in Windows for the screen the window is on (its colours are of kind {})", screen.ColorSpace.0));
     }
     let most = nits(std::env::var("LARP_HDR_MAX_NITS").ok().as_deref(), 200.0, 10_000.0);
-    Ok(usable([screen.MinLuminance, screen.MaxLuminance, screen.MaxFullFrameLuminance], most))
+    // The brightest the picture gets, whatever the screen can do; 0: what that can.
+    let peak = std::env::var("LARP_HDR_PEAK_NITS").ok();
+    let peak = nits(peak.as_deref(), 0.0, 10_000.0).filter(|&n| n > 0.0).map(|n| n.max(100.0));
+    Ok(usable([screen.MinLuminance, screen.MaxLuminance, screen.MaxFullFrameLuminance], peak.or(most)))
 }
 
 /// Some screens leave these out, or say what cannot be: 0.001 and 1000 nits stand for that. `wish`: the brightest, as the player has it.
@@ -208,6 +296,15 @@ mod tests {
         let of = metadata([0.005, 1000.0, 400.0]);
         assert_eq!((of.MaxMasteringLuminance, of.MinMasteringLuminance, of.MaxContentLightLevel, of.MaxFrameAverageLightLevel), (1000, 50, 1000, 400));
         assert_eq!((of.RedPrimary, of.WhitePoint), ([35400, 14600], [15635, 16450]));
+    }
+
+    #[test]
+    fn a_menu_is_told_how_it_stands() {
+        assert!(said(SHOWS, true, Some(true), 200.0).contains("200 nits"));
+        assert!(said(REFUSED, true, Some(true), 200.0).contains("refused"));
+        assert!(said(NOT_YET, true, Some(false), 200.0).contains("Windows HDR was off"));
+        assert_eq!([said(NOT_YET, false, Some(false), 200.0), said(NOT_YET, true, None, 200.0)], ["", ""]);
+        assert_eq!([" ON ", "0", "auto"].map(yes_or_no), [Some(true), Some(false), None]);
     }
 
     #[test]

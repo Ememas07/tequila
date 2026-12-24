@@ -102,9 +102,38 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+/// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
+static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
+    IS_SHORT.store(refused || memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+}
+
+/// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses, all others give back theirs in the
+/// next frames, and it is tried once more. From Tequila's `crates/larp-gpu/src/cardmem/commit.rs` (GPL-3.0-or-later); `LARP_COMMIT_GIVE_BACK=0`: once is
+/// enough.
+pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give: impl FnOnce()) -> windows::core::Result<T> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    // (No memory; the same of Windows; no more that Windows could promise.)
+    const NONE: [u32; 3] = [0x8007_000e, 0x8007_0008, 0x8007_05af];
+    let first = make();
+    let Err(why) = &first else { return first };
+    let on = || *ON.get_or_init(|| !std::env::var("LARP_COMMIT_GIVE_BACK").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")));
+    if !NONE.contains(&(why.code().0 as u32)) || !on() {
+        return first;
+    }
+    *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + KEPT);
+    IS_SHORT.store(true, Relaxed);
+    give();
+    let second = make();
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        let memory = memory().map_or(String::new(), |memory| format!("; {}", memory_line(memory)));
+        tracing::warn!("PC renderer: memory was refused ({why}); tried once more: {}{memory}", if second.is_ok() { "there" } else { "refused again" });
+    }
+    second
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -239,7 +268,7 @@ fn watched() {
             let mut record: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             match D3D12GetDebugInterface(&mut record) {
                 Ok(()) => record.iter().for_each(|r| {
-                    if crash::on() {
+                    if crash::crumbs() {
                         r.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     }
                     r.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -347,6 +376,23 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_that_is_refused_is_asked_for_once_more() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        let tries = |errors: &[windows::core::HRESULT]| {
+            let (mut n, mut gave) = (0, 0);
+            let made = again(|| { n += 1; errors.get(n - 1).map_or(Ok(n), |e| Err((*e).into())) }, || gave += 1);
+            (made.ok(), n, gave)
+        };
+        assert_eq!(tries(&[]), (Some(1), 1, 0));
+        assert_eq!(tries(&[E_INVALIDARG]), (None, 1, 0));
+        assert_eq!(tries(&[E_OUTOFMEMORY]), (Some(2), 2, 1));
+        assert!(short());
+        assert_eq!(tries(&[E_OUTOFMEMORY, E_OUTOFMEMORY]), (None, 2, 1));
+        *REFUSED.lock().unwrap() = None;
+        look();
+    }
 
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {

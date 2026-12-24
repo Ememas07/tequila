@@ -23,10 +23,14 @@ cbuffer C : register(b0) {
     float beside;
     // How much lighter its dark parts get, on an ordinary screen (from Darner's planes.rs, GPL-3.0-or-later).
     float lift;
+    // On an ordinary screen: how many nits of a picture made for one in HDR are its white.
+    float ordinary;
+    // On a screen in HDR, for an interface laid over the picture as light (`IN_LIGHT`): how bright its white is (nits).
+    float shines;
 };
 SamplerState stretch : register(s0);
 
-static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4;
+static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -42,14 +46,32 @@ float3 nits_of(float3 c) {
     return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
 }
 
-float4 brought(float4 c, float white) {
-    float covers = saturate(c.a);
-    float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
-    float3 wide = float3(
+float3 widened(float3 l) {
+    return float3(
         dot(l, float3(0.6274039, 0.3292830, 0.0433131)),
         dot(l, float3(0.0690973, 0.9195404, 0.0113623)),
         dot(l, float3(0.0163914, 0.0880133, 0.8955953)));
-    return float4(pq(wide * white) * covers, covers);
+}
+
+float4 brought(float4 c, float white) {
+    float covers = saturate(c.a);
+    float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
+    return float4(pq(widened(l) * white) * covers, covers);
+}
+
+// The other way: what is made for a screen in HDR, on an ordinary one. (Windows or the screen refused HDR after the engine was told of it.) What is
+// brighter than three quarters of white nears it, in its own colour.
+float4 back(float4 c) {
+    float covers = saturate(c.a);
+    float3 l = nits_of(c.rgb / max(covers, 1e-4)) / ordinary;
+    l = max(float3(
+        dot(l, float3(1.6604910, -0.5876411, -0.0728499)),
+        dot(l, float3(-0.1245505, 1.1328999, -0.0083494)),
+        dot(l, float3(-0.0181508, -0.1005789, 1.1187297))), 0.0);
+    float most = max(l.r, max(l.g, l.b));
+    if (most > 0.75)
+        l *= (1.0 - 0.25 * exp((0.75 - most) * 4.0)) / most;
+    return float4(pow(saturate(l), 1.0 / 2.2) * covers, covers);
 }
 
 // The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
@@ -107,9 +129,11 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
     if (any(at < 0.0) || any(at >= size))
         return float4(0.0, 0.0, 0.0, 1.0);
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
-    float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
+    float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 ? !(what & UNDER_IS_PLAIN) : (what & UNDER_IS_BRIGHT) != 0), 1.0);
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
+    if (what & UNDER_IS_BRIGHT)
+        c = back(c);
     if (times != 1.0)
         c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * times) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * times), 1.0 / 2.2);
     if (lift > 0.0 && !(white > 0.0)) {
@@ -122,8 +146,16 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
             c.rgb = 0.0;
         float4 i = interface_at(laid, at / size);
+        if (what & IN_LIGHT) {
+            // (As the engine lays it over a picture itself: from Tequila's planes.rs. Where there is nothing of it the picture stays to the bit.)
+            if (any(i != 0.0))
+                c.rgb = pq(widened(pow(saturate(i.rgb), 2.2)) * shines + (1.0 - pow(saturate(i.a), 0.65)) * nits_of(c.rgb));
+            return float4(c.rgb, 1.0);
+        }
         if (what & OVER_IS_PLAIN)
             i = brought(i, white);
+        if (what & OVER_IS_BRIGHT)
+            i = back(i);
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
     }
     return float4(c.rgb, 1.0);

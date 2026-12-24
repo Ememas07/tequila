@@ -5,7 +5,8 @@
 //! copy, in a folder DLSS's is looked for in) takes the picture, its depth and both cameras, and turns it. A turn brings a strip into view that was not
 //! drawn: it shows the picture's edge mirrored, which `shaders/warp_edges.hlsl` lays around it before.
 //!
-//! The interface is no part of the picture and stays where it is, except where the engine draws it into the picture (3840x2160).
+//! The interface is no part of the picture and stays where it is. A picture the engine drew it into (`LARP_UI_PLANE_4K=0`) is not turned: the
+//! interface would swim with it.
 //!
 //! A frame's depth and camera come from [`generate`], as those for generated pictures do. With DLSS making those, the engine's picture is turned before
 //! they are made, about the eye alone, and DLSS is told of the turn by a field of where everything went. From Darner's `dlss/framewarp.rs`
@@ -57,7 +58,9 @@ pub(crate) fn ask(on: bool) {
 
 /// How far it may turn a picture, in degrees; none: as usual.
 pub(crate) fn ask_reach(degrees: Option<f64>) {
-    let reach = degrees.map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
+    // (`LARP_FRAME_WARP_MAX_DEG` goes before the menu's, as in Tequila.)
+    let said = std::env::var("LARP_FRAME_WARP_MAX_DEG").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let reach = said.or(degrees).map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
     if REACH.swap(reach.to_bits(), Relaxed) != reach.to_bits() {
         tracing::info!("Frame Warp: at most {reach}° from here on");
     }
@@ -169,6 +172,8 @@ enum Now {
     Learns,
     /// Nothing says how the picture was seen.
     NoFrame,
+    /// The interface is in the picture.
+    Within,
 }
 
 static NOW: AtomicU8 = AtomicU8::new(Now::Ready as u8);
@@ -194,13 +199,14 @@ pub(crate) fn status() -> String {
     if GAVE_UP.load(Relaxed) {
         return "Off until the next start: the library failed (the log says how).".into();
     }
-    const WORDS: [&str; 6] = [
+    const WORDS: [&str; 7] = [
         "On: nothing to turn right now.",
         "",
         "Stands aside for this frame generation.",
         "Stands aside: DLSS frame generation refused what it needs, until the picture's size changes.",
         "Learns how far the mouse turns the camera.",
         "Waits for a frame of the game's world.",
+        "Stands aside: the interface is drawn into the picture.",
     ];
     let now = NOW.load(Relaxed);
     if now == Now::Turns as u8 {
@@ -485,9 +491,10 @@ pub(super) struct Warp {
 unsafe impl Send for Made {}
 
 impl Warp {
-    /// The picture the engine shows, turned: another one that is shown in its place, at home. None: it is shown as it is. `keeps` stays until the list has
-    /// run.
-    pub(super) fn shows(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, keeps: &mut Keeps) -> Option<ID3D12Resource> {
+    /// The picture the engine shows, turned: another one that is shown in its place, at home. None: it is shown as it is. `apart`: the interface is not in
+    /// it. `keeps` stays until the list has run.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shows(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, apart: bool, keeps: &mut Keeps) -> Option<ID3D12Resource> {
         if !wanted() {
             (self.made, self.shown) = (None, None);
             return None;
@@ -497,6 +504,10 @@ impl Warp {
             note(Now::NoFrame);
             return None;
         };
+        if !apart {
+            note(Now::Within);
+            return None;
+        }
         let to = foretold(&view, inputs.consumed, inputs.said.reset, false)?;
         let shown = match self.shown.take().filter(|s| (s.1, s.2) == (picture.size, picture.format)) {
             Some(shown) => shown,
@@ -524,6 +535,7 @@ impl Warp {
         inputs: &Inputs,
         view: &View,
         reset: bool,
+        apart: bool,
         keeps: &mut Keeps,
     ) -> Option<Field> {
         if !wanted() {
@@ -538,7 +550,12 @@ impl Warp {
             note(Now::FieldRefused);
             return None;
         }
-        let to = foretold(view, inputs.consumed, reset, t.field);
+        let to = if apart {
+            foretold(view, inputs.consumed, reset, t.field)
+        } else {
+            note(Now::Within);
+            None
+        };
         if !t.field {
             if let Some(to) = to {
                 self.turned(device, list, picture, inputs, view, &to, picture.texture, keeps);

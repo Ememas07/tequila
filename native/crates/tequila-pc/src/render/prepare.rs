@@ -56,6 +56,9 @@ const SEEN: u32 = 60_000;
 const LONG: Duration = Duration::from_secs(6);
 /// Until it says how much there is to do, the other process gives a sign of life within this time, or it is taken for one that hangs.
 const SILENT: Duration = Duration::from_secs(120);
+/// And later, while it has something to compile: so long without one more, and the driver does not come back from one. The game begins then, and what is
+/// missing is compiled when it is wanted. (Tequila's number, and its switch: `LARP_STARTUP_STALL_S`, in seconds; 0: it waits for ever.)
+const STANDS: Duration = Duration::from_secs(240);
 /// What a pipeline costs whose programs the driver has just had, as [`Pipelines::work`] counts.
 const AGAIN: u32 = 3;
 /// And one of which the first half is kept: so many times less than the whole.
@@ -382,6 +385,11 @@ pub(super) fn own_list(places: &Places) -> PathBuf {
     places.pipelines.join("pc").join(super::met::PIPELINES)
 }
 
+fn stands() -> Option<Duration> {
+    let seconds = std::env::var("LARP_STARTUP_STALL_S").ok().and_then(|v| v.trim().parse().ok());
+    seconds.map_or(Some(STANDS), |s| (s != 0).then_some(Duration::from_secs(s)))
+}
+
 /// Has another process compile ([`compile_everything`]). `look` gets how far it is, again and again, and says whether to go on. Then whether everything
 /// is finished that can be, and the files the driver and Windows have of it.
 fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
@@ -390,7 +398,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
-    let ((mut heard, mut last), mut stopped) = ((Instant::now(), Far::default()), None::<Instant>);
+    let ((mut still, mut last), mut stopped) = ((Duration::ZERO, Far::default()), None::<Instant>);
+    let (mut looked, stands) = (Instant::now(), stands());
     let ended = loop {
         match other.try_wait() {
             Ok(None) => {}
@@ -402,14 +411,22 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         }
         let far = sheet.far();
         if far != last {
-            (heard, last) = (Instant::now(), far);
+            (still, last) = (Duration::ZERO, far);
         }
         if !look(far) && stopped.is_none() {
             sheet.stop.store(1, Release);
             stopped = Some(Instant::now());
         }
+        // (One look counts for a second at the most: a PC that slept says nothing of the driver.)
+        let now = Instant::now();
+        still += (now - std::mem::replace(&mut looked, now)).min(Duration::from_secs(1));
         // (Later on one pipeline alone may take a slow processor longer than that, and there is a window to say so.)
-        let hangs = far.missing == 0 && heard.elapsed() > SILENT;
+        let hangs = far.missing == 0 && still > SILENT;
+        if far.missing > 0 && stands.is_some_and(|most| still > most) && stopped.is_none() {
+            tracing::warn!("PC renderer: no pipeline was finished for {} s ({} of {}): the game begins without the rest", still.as_secs(), far.made, far.missing);
+            sheet.stop.store(1, Release);
+            stopped = Some(now);
+        }
         if hangs || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
             let _ = other.kill();
         }

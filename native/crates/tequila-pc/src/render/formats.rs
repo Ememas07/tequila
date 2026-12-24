@@ -5,8 +5,8 @@
 //! * **16-bit depth with stencil** (118, and 119 and 120 for its two halves) is no format of D3D12. The 32-bit ones stand in: compute
 //!   programs of the engine's write both halves of such a texture, and what a card copies into a depth texture from another one is only this
 //!   depth and no 24-bit one (`textures.rs`). The engine keeps the kind of light of each texel there as a depth and draws where it is equal:
-//!   both sides are the same product of the same whole number, so they are equal bit for bit. A depth bias in whole steps would be another
-//!   one; the game has none with these.
+//!   both sides are the same product of the same whole number, so they are equal bit for bit. The shadows of lamps and headlights are drawn
+//!   with a depth bias, in steps of the engine's format: [`depth_bias`].
 //! * **Formats a card may read and not draw to** ([`STAND_INS`]; NVIDIA's cards). The engine has full-screen targets in them, and a texture
 //!   of a format the card does not draw to cannot be made at all. Another format with the same channels, no less exact, stands in.
 use windows::Win32::Graphics::Direct3D12::*;
@@ -47,6 +47,16 @@ impl Formats {
     }
 }
 
+/// A depth bias the engine gives in steps of its depth format, in steps of ours. One of 16 bits is 256 of a 32-bit depth between a half and
+/// one, where one step of those is 2^-24; nearer to zero ours are finer, and the bias is less than the engine's, never more. Tequila has the
+/// same number for the 24-bit depth it takes instead (`crates/larp-gpu/src/pipeline/host.rs`, adapted from larp-more-better v0.8.1 by Beer,
+/// GPL-3.0-or-later). `LARP_D16_BIAS=0`: the engine's number as it is.
+pub fn depth_bias(format: DXGI_FORMAT, bias: i32) -> i32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = || *ON.get_or_init(|| !matches!(std::env::var("LARP_D16_BIAS").as_deref().map(str::trim), Ok("0" | "off")));
+    if format.0 == 118 && bias != 0 && on() { bias.saturating_mul(256) } else { bias }
+}
+
 /// The format of anything else (depth, a texture that is only read, a vertex value) for the engine's `format`.
 pub fn plain(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format.0 {
@@ -72,6 +82,12 @@ mod tests {
         }
         assert_eq!([118, 119, 120].map(|f| plain(DXGI_FORMAT(f)).0), [20, 21, 22]);
         assert_eq!(refusing.target(DXGI_FORMAT(118)), DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    }
+
+    #[test]
+    fn a_bias_is_as_large_as_in_the_engines_depth() {
+        assert_eq!([-4, 0, 3, i32::MIN].map(|b| depth_bias(DXGI_FORMAT(118), b)), [-1024, 0, 768, i32::MIN]);
+        assert_eq!([40, 55, 20].map(|f| depth_bias(DXGI_FORMAT(f), -4)), [-4; 3]);
     }
 
     /// Whatever stands in is a format every card of D3D12 both draws to and writes.

@@ -71,10 +71,12 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
     }
 }
 
+/// How many pictures of [`panels`]' size there were, and the panels now.
+static ASKED: Mutex<(u32, Vec<Arc<Pane>>)> = Mutex::new((0, Vec::new()));
+
 /// Panels over pictures of 16 x 8, new ones with every fourth picture; none over others. (Pixels are drawn four at a time: the first one's edges go
 /// through such fours.)
 fn panels(size: [u32; 2]) -> Vec<Arc<Pane>> {
-    static ASKED: Mutex<(u32, Vec<Arc<Pane>>)> = Mutex::new((0, Vec::new()));
     if size != [16, 8] {
         return Vec::new();
     }
@@ -117,10 +119,45 @@ fn near(a: [i32; 3], b: [i32; 3], by: i32) -> bool {
 
 #[test]
 fn the_window_shows_the_picture_and_the_interface_over_it() {
+    shown_by(|| false);
+}
+
+/// The same with a queue for the window alone.
+#[test]
+fn a_window_with_its_own_queue_shows_the_same() {
+    shown_by(|| true);
+}
+
+/// The window changes over from one queue to the other and back, and nothing is lost.
+#[test]
+fn a_window_gets_its_own_queue_and_loses_it() {
+    static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    lock(&screen.0).apart = || APART.load(std::sync::atomic::Ordering::Relaxed);
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [64, 32], 28, |x, y| 0xff00_0000 | x << 8 | y);
+    for n in 0..8 {
+        APART.store(n / 2 % 2 == 1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a picture of the test's, there for the call.
+        unsafe { screen.show(1, &plane(&scene, 0)) };
+        let s = lock(&screen.0);
+        assert_eq!((s.presents.is_some(), s.shown), (n / 2 % 2 == 1, n + 1), "{:?}", s.whys);
+    }
+    assert!(lock(&every.0).iter().all(|shot| at(shot, 40, 20) == 0xff00_2814));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+fn shown_by(apart: fn() -> bool) {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
     let every = Every::default();
     let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, panels).unwrap();
+    lock(&screen.0).apart = apart;
+    *lock(&ASKED) = (0, Vec::new());
     // (The present draws on the queue itself: what fills the textures has to be there first, as the engine's lists are.)
     let (scene, over, large, unknown) = (0x100usize, 0x200usize, 0x300usize, 0x400usize);
     let picture = |x: u32, y: u32| 0xff00_0000 | x * 15 | y * 30 << 8 | (x ^ y) * 9 << 16;
@@ -203,7 +240,7 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     }
     let s = &mut *lock(&screen.0);
     assert!(s.air.all.len() <= IN_THE_AIR && s.shown == 4 * IN_THE_AIR as u64 + 1, "{} lists, {:?}", s.air.all.len(), s.whys);
-    s.air.settle(&s.queue).unwrap();
+    s.settle().unwrap();
     assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);
     assert_eq!(Arc::strong_count(&one), before.0, "its list ran, and was used again");
     let said = gpu.complaints();
@@ -247,6 +284,7 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
             under: Part { texture: &under.resource, format: DXGI_FORMAT(under.format as i32), bright },
             over: over.map(|o| Part { texture: &o.resource, format: DXGI_FORMAT(o.format as i32), bright: false }),
             white,
+            shines: SHINES.get(),
         };
         gpu.run(|l| {
             pass.draw(&gpu.device, l, 0, view, canvas, [under.title.width as u32, under.title.height], format, &laid).unwrap();
@@ -404,6 +442,71 @@ fn dark_parts_of_the_picture_are_lifted() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+thread_local!(static SHINES: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) });
+
+/// Ten bits to nits.
+fn light(c: i32) -> f64 {
+    let p = (f64::from(c) / 1023.0).powf(1.0 / 78.84375);
+    10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+}
+
+/// The interface over a picture in HDR as the engine itself lays it: light over light, of which the power 0.65 of its cover is kept back.
+#[test]
+fn an_interface_is_laid_over_a_bright_picture_as_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let scene = |x: u32, y: u32| 3 << 30 | (300 + x * 20) | (300 + y * 100) << 10 | 500 << 20;
+    // White, half a grey, black that covers half, nothing.
+    let colours = [0xffff_ffffu32, 0x8040_4040, 0x8000_0000, 0];
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, scene);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| *colours.get(x as usize).unwrap_or(&0));
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    SHINES.set(Some(300.0));
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+    SHINES.set(None);
+    for y in 0..4 {
+        for (x, c) in colours.iter().enumerate() {
+            let own = 300.0 * (f64::from(c & 255) / 255.0).powf(2.2);
+            let through = 1.0 - (f64::from(c >> 24) / 255.0).powf(0.65);
+            for (got, had) in ten(at(&shot, x as u32, y)).into_iter().zip(ten(scene(x as u32, y))) {
+                let want = own + through * light(had);
+                assert!((light(got - 2)..=light(got + 2)).contains(&want), "{x} {y}: {} for {want}", light(got));
+            }
+        }
+        assert_eq!(at(&shot, 9, y) & 0x3fff_ffff, scene(9, y) & 0x3fff_ffff, "nothing over it: to the bit");
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The screen refused HDR after the engine was told of it: its picture is brought to an ordinary one, dark, middle and bright in their order.
+#[test]
+fn a_bright_picture_is_shown_on_an_ordinary_screen() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |x, _| 3 << 30 | (x * 64) * 0x10_0401);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x == 15 { 0xff10_90e0 } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 0.0, &under, true, Some(&over));
+    let mut before = -1;
+    for x in 0..15 {
+        let l = light(x * 64) / f64::from(hdr::ORDINARY);
+        let l = if l > 0.75 { 1.0 - 0.25 * ((0.75 - l) * 4.0).exp() } else { l };
+        let want = (l.powf(1.0 / 2.2) * 1023.0).round() as i32;
+        let got = ten(at(&shot, x as u32, 1));
+        assert!(near(got, [want; 3], 3), "{x}: {got:?} for {want}");
+        assert!(got[0] >= before);
+        before = got[0];
+    }
+    assert!(near(ten(at(&shot, 15, 1)), [0xe0, 0x90, 0x10].map(|c| c * 1023 / 255), 1), "the interface is an ordinary one already");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// On a screen in HDR: the engine's picture is made for it, the interface is not.
 #[test]
 fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
@@ -446,7 +549,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
             let part = |t: &'static ID3D12Resource, format: u32, bright| Part { texture: t, format: DXGI_FORMAT(format as i32), bright };
             // (They outlive the call.)
             let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
-            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white };
+            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white, shines: None };
             pass.draw(&gpu.device, l, 0, view, Canvas::of(SIZE, None), SIZE, FORMAT, &laid).unwrap();
             barrier(l, &target, Use::Target, Use::CopiedFrom);
             read = Some(read_back(&gpu.device, l, &target).unwrap());

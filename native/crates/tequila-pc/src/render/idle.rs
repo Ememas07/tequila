@@ -32,6 +32,11 @@ pub(super) fn rests() -> bool {
     now
 }
 
+/// [`rests`] as it was found last.
+pub(super) fn resting() -> bool {
+    RESTS.load(Relaxed)
+}
+
 /// Somebody touches a pad, a key or the mouse. (Asked while it waits: at so few frames a second a press may be over before the next one.)
 pub(super) fn stirs() -> bool {
     RESTS.load(Relaxed) && tequila_input::stirs()

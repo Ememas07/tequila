@@ -38,6 +38,8 @@ use crate::d3d::err;
 pub(crate) const QUEUES: usize = 5;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
+/// How long whoever met it has to say that the device is gone, before the thread that follows the queues does.
+const ANOTHER: Duration = Duration::from_secs(2);
 
 /// How long [`Submission::still`] waits for the card, and for lists that are not sent yet: another thread may be about to.
 const THROUGH: Duration = Duration::from_millis(500);
@@ -313,8 +315,12 @@ impl Submission {
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let card = &self.cards[which];
+        let at = Instant::now();
         let mut g = lock(&card.going);
         self.flush(which, &mut g);
+        if which == 0 {
+            super::tickhold::sent(&card.queue, at);
+        }
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
@@ -375,10 +381,13 @@ impl Submission {
         loop {
             let done = self.land();
             if done.contains(&u64::MAX) {
-                if !std::mem::replace(&mut gone, true) {
-                    tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back");
+                if gone {
+                    // (No present may come any more to say it: the engine waits for what does not come back.)
+                    super::crash::ended(&self.device, "nothing that was sent to the card comes back");
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                gone = true;
+                tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back");
+                std::thread::sleep(ANOTHER);
                 continue;
             }
             let next = done.map(|d| d + 1);
