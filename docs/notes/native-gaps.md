@@ -27,7 +27,7 @@ The first one is on by default in the classic version.
 
 | What | Classic | Note |
 | --- | --- | --- |
-| Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: natively they are built in the engine's order, unless `LARP_T4_P78_BUILDS=1` asks for it |
+| Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: done, and off natively: they take 0.3 to 0.4 ms a frame there, and beside the graphics queue the frame was no shorter (24.86 ms against 24.95 at night, three runs and two). `LARP_T4_P78_BUILDS=1` asks for it |
 | A way around a fault of NVIDIA's driver under Wine | `LARP_WINE_NO_SPARSE`, **on there** | cannot be had: the engine's memory is one tiled buffer natively. Native was never tried there |
 | Hot functions of the engine written anew; trials of the clock, of spinning and ranks; data other than textures kept unpacked | off | not taken; why is in PARITY_FIXES.md |
 
