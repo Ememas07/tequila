@@ -36,6 +36,13 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// For tests that lay a title out in memory without starting it: what
+/// [`own_program`] would say of it.
+#[doc(hidden)]
+pub fn taken_for_own_program() {
+    own_program();
+}
+
 /// The title is the process's own program ([`crate::own_program`]): Windows
 /// gave it the first index, as its code counts on.
 pub(crate) fn own_program() {
