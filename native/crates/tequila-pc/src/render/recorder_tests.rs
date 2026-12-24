@@ -452,6 +452,7 @@ fn a_long_dispatch_runs_in_parts() {
         d.write(RESULTS, &[0; 3]);
         unsafe { d.rec.dispatch([0; 3], Some(HIGH + 0x40)) };
         assert_eq!(d.results(3), [n, sum(n), n - 1], "{n} groups by the card's numbers");
+        assert_eq!(d.count(|c| &c.in_parts), before + in_parts + 1, "the indirect numbers must go through the cutter");
     }
     for never in [[u32::MAX; 3], [0, 1, 1], [70_000, 70_000, 1], [2_000_000, 1, 1]] {
         d.write(RESULTS, &[0; 3]);
