@@ -364,7 +364,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
         Ours::KeepAwake => crate::system::comfort::keep_awake(value != Some(0.0)),
         Ours::PauseIdle => crate::render::idle::set(Duration::from_secs(value.unwrap_or(0.0) as u64)),
-        Ours::RecordSide => crate::system::hold_render_threads(value == Some(1.0)),
+        Ours::RecordSide => crate::system::hold_render_threads(value != Some(0.0)),
         Ours::SkipIntro => crate::system::skip_films(value.unwrap_or(0.0) as u8),
         Ours::SkipStart => tequila_input::answer_start_screen(value == Some(1.0)),
         Ours::SpeakerVolume => tequila_sound::set_echo(value.unwrap_or(1.0) as f32),

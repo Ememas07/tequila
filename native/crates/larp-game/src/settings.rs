@@ -244,12 +244,12 @@ impl Ours {
         match self {
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
-            Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
+            Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
             Ours::PreloadWorkers => "auto",
             Ours::ScreenshotFolder => "tequila",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
         }
     }
 }
@@ -1485,7 +1485,7 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "record_side",
         "Render thread priority boost",
-        "The threads that draw stand as high as the game's other workers. It can make the sound crackle.",
+        "The threads that draw go before the game's other workers. Off: as the game ranks them.",
         Ours::RecordSide,
         SWITCH,
         When::Start("the title makes its threads at start"),

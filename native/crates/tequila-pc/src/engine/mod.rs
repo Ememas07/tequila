@@ -26,6 +26,7 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod order;
+pub mod placement;
 mod poolfull;
 #[cfg(test)]
 mod program_tests;
@@ -102,6 +103,8 @@ pub(crate) fn thread_block() -> usize {
 pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
     spins::install(base);
     hotspots::install(base, info);
+    // (The thread this runs on is the one the program begins on.)
+    placement::in_front();
 }
 
 /// Puts all of them in place.

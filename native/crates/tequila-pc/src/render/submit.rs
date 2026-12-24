@@ -370,6 +370,7 @@ impl Submission {
     pub(crate) fn work(&self) {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+        crate::engine::placement::in_front();
         let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
         let mut gone = false;
         loop {
@@ -448,6 +449,7 @@ impl Submission {
     pub(crate) fn make_ready(&self) {
         // SAFETY: this thread's own.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        crate::engine::placement::in_front();
         while self.all_ready() {
             let mut more = lock(&self.more.0);
             while !std::mem::take(&mut *more) {
