@@ -140,6 +140,19 @@ fn what_was_not_used_goes_first() {
     assert_eq!([0, 1, 2, 3].map(|i| store.has(&key(i))), [false, false, true, true]);
 }
 
+/// On a disk with less free than is to stay nothing more is taken, and what is there stays as it is.
+#[test]
+fn a_disk_that_is_rather_full_is_left_alone() {
+    let folder = Folder::new("little");
+    let mut store = Store::open(&folder.0, 1 << 30).unwrap();
+    store.write(&[new(1, 1000)]).unwrap();
+    store.stays = u64::MAX / 2;
+    let size = || std::fs::metadata(folder.0.join("data.bin")).unwrap().len();
+    let had = size();
+    assert!(store.write(&[new(2, 1000)]).is_err() && store.full.load(Relaxed));
+    assert!(there(&store, 1, 1000) && !store.has(&key(2)) && size() == had);
+}
+
 #[test]
 fn the_place_for_the_next_ones() {
     let used = Used::new(1000);

@@ -502,7 +502,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_JOINED_TABLES` | docs/notes/whiskey-switches.tsv:37 | C/larp-shader/src/emit/lower.rs:14144 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:14144 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_KEEP_DRAWN_PIPELINES` | CHANGELOG.md:294 | CHANGELOG.md:294 | — | does not apply natively — retired, CHANGELOG.md:294 |
 | `LARP_KEEP_GRAPHICS_PIPELINES` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:301 | P/render/pipelines.rs:477 | own way — native keeps every state up to its bound, drawn or not. `0` does nothing in classic either. `LARP_PIPELINE_RELEASE` in F10 |
-| `LARP_KEEP_MIN_FREE_MB` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:309 | P/system/saves.rs:315 | same for the unpacked store — 4 GiB unset. The part for pipelines in memory is not needed, their number is bounded |
+| `LARP_KEEP_MIN_FREE_MB` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:309 | P/system/saves.rs:315 | differs on purpose: unset, the unpacked store leaves 40 GiB, pipelines on disk 4. The part for pipelines in memory is not needed, their number is bounded |
 | `LARP_KEEP_WORLD_LOAD` | CHANGELOG.md:294 | CHANGELOG.md:294 | — | does not apply natively — retired, CHANGELOG.md:294 |
 | `LARP_KEPT_MIPS_MB` | L/process.rs:624 | G/mips.rs:3797 | P/rows.rs:55 | does not apply natively — no classic retained mip pool |
 | `LARP_LATEWARP_PATH` | docs/frame-warp.md:25 | G/dlss.rs:1050 | P/render/nvidia_files.rs:31, P/render/warp.rs:105 | same — search path for the opt-in NGX backend. Supplying a DLL alone leaves Tequila's warp active |

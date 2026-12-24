@@ -342,6 +342,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | --- | --- | --- | --- |
 | The interface's own plane at 3840x2160 (`LARP_UI_PLANE_4K`) | off | on | Generated pictures and Frame Warp need the picture without the interface; classic copies it before the interface comes into it |
 | The lighting's recording job in parts (`LARP_LIGHTING_SPLIT`) | on | off | The longest job is first in line natively (`engine/order.rs`); `1` cuts it as classic does. Nobody has compared pictures of it yet |
+| Free room the unpacked textures leave on the disk (`LARP_KEEP_MIN_FREE_MB`) | 4 GiB | 40 GiB | A full system disk is worse than a slower load. With less free the store does not grow; it does not shrink either |
 | Rank of the mixer's threads (`LARP_AUDIO_MMCSS`) | as others | "Pro Audio" | No crackling when the processor is full; `0` is classic's |
 | A pipeline that is not there yet | a passing effect is left out for up to three seconds | the draw waits | See `LARP_PIPELINE_WAIT_MS` below |
 | Frame Generation's own interface input in HDR at 4K | not given | given | Follows from the first row |

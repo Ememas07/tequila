@@ -30,7 +30,7 @@ use zlib_rs::crc32::crc32;
 
 use super::files::File;
 use super::Patience;
-use super::saves::has_room;
+use super::saves::{has_room, stays};
 
 const LETTERS: &[u8; 16] = b"larp dstorage\0\0\0";
 /// How the two files are laid out.
@@ -47,6 +47,9 @@ const WAITING: usize = 64 << 20;
 
 /// With less than this it does not go on over what it has when the disk is full: it would be gone before it is of use.
 const WORTH: u64 = 1 << 30;
+/// So much of the disk stays free, if the player says nothing else (`LARP_KEEP_MIN_FREE_MB`). The classic version leaves 4 GiB, but the disk may be the one
+/// Windows is on, and a full one is worse than a texture that is unpacked again. (Tests write little, and to any disk.)
+const LEAVES: u64 = if cfg!(test) { 4 << 30 } else { 40 << 30 };
 /// How many bytes are given up together. (Of a small store a quarter.)
 const STRETCH: u64 = 256 << 20;
 
@@ -234,6 +237,8 @@ pub(super) struct Store {
     files: Mutex<Files>,
     /// So many bytes of data, and no more.
     most: u64,
+    /// So many bytes of the disk stay free of it.
+    stays: u64,
     /// So many it has.
     has: AtomicU64,
     /// The disk has no room for more.
@@ -353,6 +358,7 @@ impl Store {
             more: Condvar::new(),
             files: Mutex::new(Files { data, index, ends, until, laid }),
             most,
+            stays: stays(LEAVES),
             has: AtomicU64::new(has),
             full: AtomicBool::new(false),
             used,
@@ -460,7 +466,7 @@ impl Store {
     fn place(&self, files: &mut Files, all: u64) -> io::Result<Option<u64>> {
         let (at, last) = (files.ends[0], files.laid.end());
         // (What the file has already the disk has room for. Behind it, it has to have it now.)
-        let fits = |at: u64, until: u64| at + all <= until && (at + all <= last || has_room(&self.folder, at + all - last));
+        let fits = |at: u64, until: u64| at + all <= until && (at + all <= last || has_room(&self.folder, at + all - last, self.stays));
         if fits(at, files.until) {
             return Ok(Some(at));
         }

@@ -39,6 +39,7 @@ What is there, but not the same by default:
 | The interface's own plane at 3840x2160, `LARP_UI_PLANE_4K` | off | on: generated pictures and Frame Warp need the picture without it |
 | The recording of the lighting cut in parts, `LARP_LIGHTING_SPLIT` | on | off: the longest job is first in line |
 | Rank of the mixer's threads, `LARP_AUDIO_MMCSS` | as others | "Pro Audio" |
+| Free room the unpacked textures leave on the disk, `LARP_KEEP_MIN_FREE_MB` | 4 GiB | 40 GiB |
 | A draw whose pipeline is not there, `LARP_PIPELINE_WAIT_MS` | effects are left out for a while | the draw waits: what is missing comes from the disk within milliseconds |
 
 ## settings.ini
@@ -147,7 +148,7 @@ of cores, small cards.
 | --- | --- | --- | --- | --- |
 | `LARP_VRAM_TRIM`, `LARP_COPY_ADMIT_RESERVE_MB`, `LARP_FIRST_LOAD_HEADROOM_MB`, `LARP_SMALL_CARD_HEADROOM`, `LARP_ALIAS_SHARE`, `LARP_PLACE_MOVE` | what classic gives back when the card is full | own way | `LARP_CARD_BUDGET_MB` takes any number here too; what is given back is decided in `render/pool.rs`, `given_back.rs` | `larp-gpu/cardmem.rs` |
 | `LARP_KEPT_MIPS_MB`, `LARP_TEXTURE_POLICY`, `LARP_COMPACT_TEXTURES` and the others of `mips.rs` | classic's second place for texture levels | not needed | M: the engine's own streaming pool is as large as Tequila's (`LARP_STREAM_POOL_12G`, `_16G_CAP`) | `system/pool_size.rs`, `streamed.rs` |
-| `LARP_KEEP_MIN_FREE_MB` | how much of the disk stays free | same | 4 GiB, or as asked from 2 on | `system/saves.rs` (`stays`) |
+| `LARP_KEEP_MIN_FREE_MB` | how much of the disk stays free | **differs** | unset, the unpacked textures leave 40 GiB and not 4, on purpose; the pipelines leave 4 as in classic. What is asked for, from 2 GiB on, counts for both | `system/saves.rs` (`stays`), `store.rs` (`LEAVES`) |
 | `LARP_CACHE_MAX_GB` | a bound for shaders and pipelines on disk | not needed | no effect in classic either: `cache_space.rs` is called by nobody | `larp-gpu/cache_space.rs` |
 | `LARP_DSTORAGE_STORE_ZLIB`, `LARP_DSTORAGE_ZLIB_CAP_MB`, `LARP_DSTORAGE_CACHE_CHECK` | other data than textures kept unpacked on the disk | not taken | off by default: writing it costs more time than unpacking it again | `larp-hle/modules/dstorage/store.rs`, `system/store.rs` |
 | `LARP_DSTORAGE_SHIELD`, `_PREFETCH`, `_BARRIER_PRIO`, `_LOW_IO_PRIO`, `LARP_INFLATE_CACHE_MB` | rank of what a frame waits for, reading ahead, order, data kept unpacked in memory | same | the last but one is off by default | `system/shield.rs`, `ahead.rs`, `reads.rs`, `quiet.rs`, `warm.rs` |

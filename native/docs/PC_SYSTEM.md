@@ -305,8 +305,9 @@ never asked for.
 Unpacking a texture takes longer than reading it. `<cache>/dstorage/data.bin` and `index.bin` keep them as they are once unpacked, by file (name, size,
 time), place and format; both files begin with a sum over the unpacking code, and another sum empties them. The layout is that of the versions
 before, so their folders are still good. Data goes first and the entry behind it, each with a sum: a run that ends in the middle costs at most what it
-was writing. At most 256 GB, as in the classic version (`LARP_DSTORAGE_CACHE_GB`; 0 = none), and 4 GiB of the disk stay free (`LARP_KEEP_MIN_FREE_MB`,
-2048 or more). When it is full, or the disk is, the stretch of 256 MiB that nobody has read from for longest is written over; with
+was writing. At most 256 GB, as in the classic version (`LARP_DSTORAGE_CACHE_GB`; 0 = none), and 40 GiB of the disk stay free (`LARP_KEEP_MIN_FREE_MB`,
+2048 or more; the classic version leaves 4). With less than that free it does not grow, nor does it shrink; one of under 1 GiB takes nothing new then. When it
+is full, or the disk is, the stretch of 256 MiB that nobody has read from for longest is written over; with
 32 GB or less, or on a PC with 24 GiB of memory or less, a large texture is then only kept if a run unpacks it twice (`LARP_DSTORAGE_TWO_HIT`).
 
 ## The window
