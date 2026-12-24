@@ -116,6 +116,21 @@ fn beside(mut spans: Vec<Span>) -> ([u64; CARDS], u64) {
     (busy, both)
 }
 
+/// How often no queue had anything to do for at least so long, and how long in all: then the card waited for the processor. (Sorts them.)
+fn idle(spans: &mut [Span], least: u64) -> (u64, u64) {
+    spans.sort_unstable_by_key(|s| s.from);
+    let (mut until, mut times, mut ticks) = (spans.first().map_or(0, |s| s.from), 0, 0);
+    for s in spans {
+        let gap = s.from.saturating_sub(until);
+        if gap >= least.max(1) {
+            times += 1;
+            ticks += gap;
+        }
+        until = until.max(s.to);
+    }
+    (times, ticks)
+}
+
 #[derive(Default, Clone, Copy)]
 struct Queue {
     first: u64,
@@ -269,6 +284,9 @@ impl Clock {
             }
             text.push(';');
         }
+        // (What puts the picture on the screen has no clock: 0.35 ms at a frame's end.)
+        let (times, ticks) = idle(&mut s.spans, (self.rate / 2.0) as u64);
+        text.push_str(&format!(" no queue had work {times} times for 0.5 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
         let (busy, both) = beside(std::mem::take(&mut s.spans));
         if busy[1..].iter().any(|&b| b != 0) {
             let each: Vec<String> = busy.iter().map(|&b| format!("{:.2}", ms(b))).collect();
@@ -336,6 +354,16 @@ mod tests {
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
         assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
+    }
+
+    #[test]
+    fn the_card_waits_only_where_no_queue_works() {
+        let span = |queue, from, to| Span { from, to, queue };
+        // (Another queue fills the first gap; the next is 50 long; the last one is too short to count.)
+        let mut spans = [span(0, 1000, 1100), span(0, 1200, 1300), span(1, 1050, 1250), span(2, 1350, 1400), span(0, 1409, 1500)];
+        assert_eq!(idle(&mut spans, 10), (1, 50));
+        assert_eq!(idle(&mut spans, 9), (2, 59));
+        assert_eq!(idle(&mut [], 9), (0, 0));
     }
 
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report

@@ -769,7 +769,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
   whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
 * `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. With work on several queues it
-  also says how long each of them worked and how long the graphics queue did so beside another. `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
+  also says how long each of them worked and how long the graphics queue did so beside another. "No queue had work" counts the times
+  the card had nothing to do for half a millisecond or longer: it waited for the processor. `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
   last 1700 lists before each report to a file: queue, begin, end and length in microseconds, and what was in it.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
