@@ -35,10 +35,23 @@ not taken: the translation runs, and the maker says so. `577248728544d74b` is ta
 that wants waves wider than the card's not either. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
 version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
 
+### What the classic version decides at run time, or not at all
+
+* **The sun's tiles** (`2f03a2df10503cef`, `9991e29feaa26e3e`): with views in the root signature whole tiles of 16 x 16 lit pixels come out in shadow. The
+  classic version makes these pipelines from the translation with every view in the heap (`sun_tile_lean_compute_guard`); so does the maker, and ours for the
+  first is not taken.
+* **The sun's blocks**: the eight shadow kernels with a ray for each pixel (`1250dc0656b3c091`, `43ce3255529b200a`, `534b3645dd344ab2`, `813783478ebb80e6`,
+  `881646f629ed5b13`, `b1e1f8b58b12a8bb`, `e9c39e7efe3c508d`, `fb515ca95d694c18`) trace 8 x 4 pixels in a group, but write flags and the width of the penumbra for
+  8 x 8, so of two groups the last one won. For the pack they are compiled with `LARP_SUN_BLOCK`: one group traces both halves and writes once
+  (`shaders/replace/sun_block.hlsli`, after LarpSandwich Native by MochaMishu). The classic version has the same fault and is built without it; its code is
+  the same byte for byte.
+* **Pairs of lanes** for the tiled shadow programs (`TILED_SHADOW_PAIRS`) are the translator's default. `191ecaed66eea3b1` is ours; its translation (form 82)
+  is not of that list and may show its edges in blocks.
+
 ### Measured (2026-12-24, NVIDIA, 32 lanes)
 
 25,904 containers in 579 s with 14 threads and the validator; 1.09 GB. 12,067 pixel programs and as many with the quad mask, 2,192 vertex, 8,765 mesh and
-2,682 compute, 158 of them ours; 326 joined halves; 5, 11 and 151 of the second forms. The validator refuses none. 198 containers are not made: they hold
+2,682 compute, 157 of them ours; 326 joined halves; 5, 11 and 150 of the second forms. The validator refuses none. 198 containers are not made: they hold
 no program of a stage the renderer has. All 88,977 pipelines of a list recorded with the classic version get a root signature.
 
 ### Second forms (80 to 95)
@@ -51,7 +64,7 @@ stage of the usual form: `Pack::second(hash, stage, form)`.
 | 80 `REFLECTIONS` | `fd8393c7f4e0e3da` opaque, `049459e0c78e0d50` water, `11276d0c8bbe180a` water with screen reflections, `03e3e26783a5799b` cull, `f0c91b4d2578f5bf` material | Max Ray Tracing (`beer_rr`, `LARP_RR_RAW_TITLE=beer`), while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the sun's | `ffd9788ba9fec033`, `693d1d787d4a22eb`, `7ec122fc9eedf367`, `c256ba4a5ae07ebe`, `58eaf4a171102e0a` | `LARP_RAW_SHADOWS=sun` or `1`, while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the lamps' | `96ccb14ef981fd85`, `0e64f14fae060d04`, `002e93a6cc2aa355`, `dbdbf36298727135`, `b1eb5db361c10621`, `c07823591d4c66c0` | `LARP_RAW_SHADOWS=1`, while Ray Reconstruction upscales |
-| 82 `TITLES`, the title's own | all 141 compute and 10 pixel programs of `shaders/replace` that the pack takes, but for the seven named below | see below |
+| 82 `TITLES`, the title's own | all 140 compute and 10 pixel programs of `shaders/replace` that the pack takes, but for the seven named below | see below |
 
 * **80** is made with the keep mask `0x444`, the classic version's; another one (`LARP_RR_RAW_KEEP`, diagnostics alone) needs another pack. The five go
   together, and only with the passes the classic version adds around them (`larp-gpu/src/rrraw*`): alone they are a noisier picture. The stock form of

@@ -187,9 +187,17 @@ fn translated(container: &[u8], quad: bool, heap: bool) -> Result<HostShader, St
     guarded(|| if heap { emit::with_promote_cbvs_disabled(made) } else { made() }.map_err(|e| e.to_string()))
 }
 
+/// The sun shadow's tile programs, the depth pass and the classifier: with views of theirs in the root signature whole tiles of 16 x 16 lit pixels
+/// come out shadowed. The classic version runs them as translated, with every view looked up in the heap, and not ours (`larp-gpu`,
+/// `pipeline/host.rs`, `sun_tile_lean_compute_guard`).
+const SUN_TILES: [u64; 2] = [0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e];
+
 /// As the classic version chooses (`larp-gpu`, `pipeline.rs`, `unbounded_cbv`): a program that reads constants at places its code works out
 /// would read past them through a root view, which has no bound, so it has its views in the heap. And whether it is that.
 fn chosen(container: &[u8], quad: bool) -> Result<(HostShader, bool), String> {
+    if SUN_TILES.contains(&hash(container)) {
+        return translated(container, quad, true).map(|host| (host, true));
+    }
     let usual = translated(container, quad, false)?;
     if usual.unbounded_promoted_cbv().is_none() { Ok((usual, false)) } else { translated(container, quad, true).map(|host| (host, true)) }
 }
@@ -219,7 +227,7 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
         });
         out.push(raw.map_err(|why| missing(format!("its raw version: {why}"))));
     }
-    match ours::of(hash, native.stage).map(|own| replaced(own, container, &native)) {
+    match ours::of(hash, native.stage).filter(|_| !SUN_TILES.contains(&hash)).map(|own| replaced(own, container, &native)) {
         None => out.push(titles(stage, USUAL, None).map_err(missing)),
         Some(Ok(host)) => {
             let made = |code: Vec<u8>, bindings, form| Made { hash, stage, bindings, code, ours: true, form, note: None };

@@ -625,6 +625,8 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
+#include "sun_block.hlsli"
+
 void comp_main()
 {
     uint _81 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -713,7 +715,11 @@ void comp_main()
             uint _363;
             if (_351)
             {
+#ifdef LARP_SUN_BLOCK
+                sun_block_clear(uint2(_144, _146));
+#else
                 heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_132 >> 2u) * 4 + 0))), 999999u))[uint2(_144, _146)] = 0.0f.xxxx;
+#endif
                 _363 = 0u;
             }
             else
@@ -5915,9 +5921,17 @@ void comp_main()
                         }
                         float _15236 = asfloat((_200 ? (_7930 ? false : _8003) : (_7930 ? false : (_7991 && _8003))) ? _15167 : asuint((((1069547520u | _15167) & 2147483647u) == 0u) ? asfloat(1069547520u & _15167) : max(1.5f, asfloat(_15167))));
                         float _15237 = 0.02083333395421504974365234375f * _15236;
+#ifdef LARP_SUN_BLOCK
+                        uint block_flags = (((((0.0f == _15137) && _15163) ? 128u : 0u) | ((0u != _15080) ? 2u : 0u)) | ((_15163 && (1.0f == _15137)) ? 32u : 0u)) | _15215;
+#else
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_132 >> 2u) * 4 + 0))), 999999u))[uint2(_144, _146)] = asfloat((((((0.0f == _15137) && _15163) ? 128u : 0u) | ((0u != _15080) ? 2u : 0u)) | ((_15163 && (1.0f == _15137)) ? 32u : 0u)) | _15215).xxxx;
+#endif
                         float _15248 = asfloat(_15163 ? 0u : asuint((_15236 == 0.0f) ? 0.0f : _15237));
+#ifdef LARP_SUN_BLOCK
+                        sun_block_add(uint2(_144, _146), block_flags, _15137, _15237);
+#else
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((((_97 + 288u) >> 5u) << 2u)))), 999999u))[uint2(_144, _146)] = float4(_15248, asfloat(_15163 ? 0u : 1065353216u), _15248, _15248);
+#endif
                         _31755 = _15081;
                         _32260 = true;
                     }
@@ -11078,9 +11092,17 @@ void comp_main()
                         }
                         float _29853 = asfloat((_200 ? (_22568 ? false : _22639) : (_22568 ? false : (_22627 && _22639))) ? _29785 : asuint((((1069547520u | _29785) & 2147483647u) == 0u) ? asfloat(1069547520u & _29785) : max(1.5f, asfloat(_29785))));
                         float _29854 = 0.02083333395421504974365234375f * _29853;
+#ifdef LARP_SUN_BLOCK
+                        uint block_flags = (((((0.0f == _29756) && _29783) ? 128u : 0u) | ((0u != _29702) ? 2u : 0u)) | (((1.0f == _29756) && _29783) ? 32u : 0u)) | _29832;
+#else
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_132 >> 2u) * 4 + 0))), 999999u))[uint2(_144, _146)] = asfloat((((((0.0f == _29756) && _29783) ? 128u : 0u) | ((0u != _29702) ? 2u : 0u)) | (((1.0f == _29756) && _29783) ? 32u : 0u)) | _29832).xxxx;
+#endif
                         float _29864 = asfloat(_29783 ? 0u : asuint((_29853 == 0.0f) ? 0.0f : _29854));
+#ifdef LARP_SUN_BLOCK
+                        sun_block_add(uint2(_144, _146), block_flags, _29756, _29854);
+#else
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((((_97 + 288u) >> 5u) << 2u)))), 999999u))[uint2(_144, _146)] = float4(_29864, asfloat(_29783 ? 0u : 1065353216u), _29864, _29864);
+#endif
                     }
                     _32258 = _32257;
                 }
@@ -11107,7 +11129,24 @@ void comp_main()
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+#ifdef LARP_SUN_BLOCK
+    // The group of the upper half takes the lower one with it.
+    if ((stage_input.gl_WorkGroupID.y & 1u) != 0u)
+        return;
+    sun_block_start();
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
+    [loop] for (uint k = 0u; k < 2u; k++)
+    {
+        gl_WorkGroupID = stage_input.gl_WorkGroupID + uint3(0u, k, 0u);
+        rt_contribution = 0u;
+        rt_geometry = 0u;
+        rt_primitive = 0u;
+        comp_main();
+    }
+    sun_block_store(asuint(_58_m0[1u]).y + 288u);
+#else
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
+#endif
 }
