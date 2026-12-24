@@ -55,13 +55,13 @@ const SHOWN_HIDDEN: &[(&str, &str)] = &[("1", "look.value.shown"), ("0", "look.v
 /// Darner's stages of a renderer switch (F1 > Advanced): 2 first, its default.
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "look.advanced.stage_off")];
 
-/// MAP KEY SPEED's values (`LARP_KEY_STICK_MENU`): the default (0.5) first.
+/// MAP KEY SPEED's values (`LARP_KEY_STICK_MENU`): the default (1, as in Tequila) first.
 pub const MAP_KEY_SPEEDS: &[(&str, &str)] = &[
-    ("", "look.map_key_speed.default"),
+    ("", "look.map_key_speed.full"),
     ("0.25", "0.25"),
     ("0.4", "0.4"),
+    ("0.5", "0.5"),
     ("0.75", "0.75"),
-    ("1", "look.map_key_speed.full"),
 ];
 
 /// KEY PRESS STRENGTH's values for LT and RT (`gameinput::strength`, percent): every
