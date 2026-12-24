@@ -227,6 +227,25 @@ fn a_word_in_a_large_heap_is_looked_at_in_no_time() {
 }
 
 #[test]
+fn a_missing_tail_needs_a_wait_before_an_independent_list() {
+    let Some(b) = Bench::new() else { return };
+    let Order::Run(mut first) = b.copy(false, 0, 1) else { unreachable!() };
+    let Order::Run(mut last) = b.copy(false, 1, 2) else { unreachable!() };
+    first.name = 17;
+    first.leads = true;
+    last.behind = first.name;
+    b.s.go(0, vec![Order::Run(first)]);
+    b.s.forgotten(vec![Order::Run(last)]);
+    b.s.go(0, vec![b.copy(false, 0, 2)]);
+    assert_eq!(lock(&b.s.cards[0].going).group.len(), 3, "the missing end must run between the two");
+    let done = Arc::new(Word::default());
+    b.s.signal(0, &done, 1);
+    b.until("the batch", || done.now() == 1);
+    assert_eq!(lock(&b.s.free[0]).len(), 3);
+    b.quiet();
+}
+
+#[test]
 fn a_list_cannot_resume_a_split_that_was_thrown_away() {
     let Some(b) = Bench::new() else { return };
     let Order::Run(mut first) = b.copy(false, 0, 1) else { unreachable!() };
