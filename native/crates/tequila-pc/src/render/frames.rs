@@ -211,11 +211,45 @@ impl Given {
     }
 }
 
+/// How far apart the window was given its pictures since the log last said so, in microseconds.
+static STEPS: Mutex<Steps> = Mutex::new(Steps { last: None, all: Vec::new() });
+
+struct Steps {
+    last: Option<Instant>,
+    all: Vec<u32>,
+}
+
+impl Steps {
+    const MOST: usize = 1 << 13;
+
+    fn one(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now)
+            && self.all.len() < Self::MOST
+        {
+            self.all.push(now.saturating_duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+    }
+
+    /// The steps so far, and from here on new ones. How uneven they are says how much one differs from the one before it.
+    fn said(&mut self) -> Option<String> {
+        let mut all = std::mem::take(&mut self.all);
+        if all.len() < 8 {
+            return None;
+        }
+        let uneven = all.windows(2).map(|w| f64::from(w[0].abs_diff(w[1]))).sum::<f64>() / (all.len() - 1) as f64 / 1000.0;
+        all.sort_unstable();
+        let of = |part: usize| ms(all[(all.len() * part / 100).min(all.len() - 1)]);
+        Some(format!("a picture every {:.1} ms, 95 of 100 within {:.1}, 99 within {:.1}, the longest step {:.1}, one step to the next {uneven:.1} apart", of(50), of(95), of(99), of(100)))
+    }
+}
+
 /// The window was given a picture: one of the engine's, or a generated one between two of them.
 pub(super) fn given(generated: bool) {
     // (The panels count them as they come.)
     if generated { tequila_overlay::generated_frame() } else { tequila_overlay::frame(DRAWN.load(Relaxed)) }
-    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).one(Instant::now(), generated);
+    let now = Instant::now();
+    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).one(now, generated);
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner).one(now);
 }
 
 /// How many pictures it was given in the last second, the generated ones too (none: there were none of those).
@@ -256,6 +290,9 @@ pub(super) fn shown() {
         let memory = super::card::memory();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
+        if let Some(steps) = STEPS.lock().unwrap_or_else(PoisonError::into_inner).said().filter(|_| !all.is_empty()) {
+            tracing::info!("with the generated ones {steps}");
+        }
         slow.iter().for_each(|long| tracing::info!("{long}"));
         times_out(past.frames as usize);
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
@@ -440,6 +477,24 @@ mod tests {
         (0..200).for_each(|i| given.one(at(2000 + i * 10), i % 2 == 0));
         assert_eq!(given.rate(at(3990)), Some(100));
         assert_eq!(given.rate(at(9000)), None);
+    }
+
+    #[test]
+    fn how_evenly_pictures_come_is_said_and_begins_anew() {
+        let start = Instant::now();
+        let mut steps = Steps { last: None, all: Vec::new() };
+        assert_eq!(steps.said(), None);
+        // Steps of 10 and 20 ms in turn, and one of 100.
+        let mut at = start;
+        for i in 0..101u64 {
+            at += Duration::from_millis(if i == 50 { 100 } else { 10 + 10 * (i % 2) });
+            steps.one(at);
+        }
+        let said = steps.said().expect("a hundred steps");
+        assert!(said.contains("within 20.0, 99 within") && said.contains("the longest step 100.0") && said.contains("to the next 11.4 apart"), "{said}");
+        assert_eq!(steps.said(), None, "they were told");
+        steps.one(at + Duration::from_millis(5));
+        assert_eq!(steps.all, [5000], "the first step goes on from the last picture");
     }
 
     #[test]
