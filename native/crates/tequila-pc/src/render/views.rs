@@ -681,8 +681,7 @@ impl Views {
             Says::Placed { unordered: false, desc, .. } => Some(desc[..10].try_into().expect("ten")),
             _ => return None,
         };
-        // (Of a depth texture the first plane alone is copied.)
-        let (words, _) = tex.view(words.as_ref(), false).filter(|(_, part)| part.plane == 0)?;
+        let (words, _) = tex.view(words.as_ref(), false)?;
         self.turn(slot, None);
         self.texture(slot, copy, Some(&words), false);
         Some(words)
@@ -763,7 +762,8 @@ impl Views {
             }
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
-        let len = (u64::from(count) * element).min(u64::from(!UNORDERED)) as u32;
+        // (Not what the view shows past its end: that is nobody's, or its neighbour's.)
+        let len = v.own_bytes().min(u64::from(count) * element).min(u64::from(!UNORDERED)) as u32;
         self.len_of[slot as usize].store(len | if v.unordered { UNORDERED } else { 0 }, Relaxed);
         true
     }
@@ -1419,6 +1419,9 @@ impl Views {
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
             Some((words, part)) => {
                 let tex = tex.expect("it has a view");
+                if !unordered && !Self::of_ring(slot) {
+                    super::overlap::lasts(tex.id);
+                }
                 self.turn(slot, Some(Keep::Ours(tex.clone())));
                 self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
             }

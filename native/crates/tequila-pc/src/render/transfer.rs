@@ -410,9 +410,38 @@ impl Recorder {
         if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
         }
-        let written = self.r.textures.written();
+        let mut written = self.r.textures.written();
+        if overlap::live() && !listing::on() {
+            // (Those go first as well as in front: two may lie in the same memory, and these were written before.)
+            let [mut ahead, at_the_end] = overlap::at_an_end(written);
+            if !ahead.is_empty() {
+                self.end();
+                // SAFETY: as above.
+                if unsafe { self.begin() } {
+                    // SAFETY: as above.
+                    unsafe { self.barriers() };
+                    self.put_all_in_place(&ahead);
+                    if let Some(touch) = self.touch() {
+                        touch.rows = true;
+                    }
+                    self.end();
+                    ahead.clear();
+                }
+                // SAFETY: as above.
+                if at_the_end.is_empty() && ahead.is_empty() || !unsafe { self.begin() } {
+                    return;
+                }
+            }
+            ahead.extend(at_the_end);
+            written = ahead;
+        }
         // SAFETY: as above.
         unsafe { self.barriers() };
+        self.put_all_in_place(&written);
+    }
+
+    /// These textures go to where the title's processor reads them, in the open list.
+    fn put_all_in_place(&mut self, written: &[Arc<Tex>]) {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         if let Some(touch) = self.touch() {
             written.iter().for_each(|t| touch.reads(t.id, By::Copy));
@@ -420,7 +449,7 @@ impl Recorder {
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
-        for t in &written {
+        for t in written {
             self.worked |= self.put_in_place(&list, t, None);
             self.tracker.after_visit(t, Range::whole(t));
         }

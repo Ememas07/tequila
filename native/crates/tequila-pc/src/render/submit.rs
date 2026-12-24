@@ -206,6 +206,7 @@ struct End {
     words: HashSet<u64>,
     /// Lists of the engine's queue since then ([`overlap::says`]).
     nth: u64,
+    light: overlap::Light,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -378,6 +379,10 @@ impl Submission {
                                     continue;
                                 }
                             }
+                            if which == 0 && g.end && open.behind == 0 && open.leads.is_none() && self.goes_ahead(&mut g, &open) {
+                                self.runs_ahead(&mut g, open, list);
+                                continue;
+                            }
                             self.keeps_apart(which, &mut g, &mut open);
                             g.led = open.leads.map(|s| (open.name, s));
                             super::listing::ran(open.name, which);
@@ -529,6 +534,9 @@ impl Submission {
                 let _ = unsafe { card.queue.Wait(&self.cards[LAST].done, end.n) };
             }
         }
+        if overlap::ready() && open.touch.is_some() {
+            end.light.before(&self.device, &ours.queue);
+        }
         g.signalled += 1;
         let mut a = lock(&card.going);
         a.signalled += 1;
@@ -558,6 +566,56 @@ impl Submission {
         unsafe {
             let _ = card.queue.Signal(&card.done, n);
             let _ = self.cards[if g.end { LAST } else { 0 }].queue.Wait(&card.done, n);
+        }
+    }
+
+    /// The list only brings the title's processor textures that the end of the frame has nothing to do with.
+    fn goes_ahead(&self, g: &mut Going, open: &Open) -> bool {
+        g.led.is_none() && open.touch.as_deref().is_some_and(|t| t.rows && lock(&self.end).of.leaves_alone(t))
+    }
+
+    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write these textures early on. The end's queue tells the
+    /// processor of both.
+    fn runs_ahead(&self, g: &mut Going, open: Open, list: ID3D12CommandList) {
+        self.flush(0, g);
+        let card = &self.cards[0];
+        let _ = self.mapper.before(&card.queue);
+        g.signalled += 1;
+        let n = g.signalled;
+        super::listing::ran(open.name, 0);
+        labels::went("ahead", 0, open.name, n);
+        // SAFETY: a closed list of the queue's kind, which nobody records into before the card is through with it; fences that live as long as `self`.
+        // (If one of these fails the device is gone, and the next call says it.)
+        unsafe {
+            card.queue.ExecuteCommandLists(&[Some(list)]);
+            let _ = card.queue.Signal(&card.done, n);
+            let _ = self.cards[LAST].queue.Wait(&card.done, n);
+        }
+        self.counts.ran[0].fetch_add(1, Relaxed);
+        self.counts.calls[0].fetch_add(1, Relaxed);
+        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0 });
+    }
+
+    /// The list writes the light's measure: at the end of a frame into our own memory, if it can be ([`overlap::Light`]).
+    fn measures(&self, which: usize, g: &mut Going, end: &mut End, touch: &mut overlap::Touch, later: &overlap::Later) {
+        if which == 0 && g.end && end.light.leaves(&self.device, later) {
+            touch.bytes_written.retain(|w| w[0] != later.va);
+            return;
+        }
+        if which == 0 {
+            self.settles(g, end);
+        }
+        end.light.wrote(later);
+    }
+
+    /// What an end left in our own memory goes to its place now, on the queue the engine's lists go to.
+    fn settles(&self, g: &mut Going, end: &mut End) {
+        if end.light.is_pending() {
+            self.flush(0, g);
+            if !g.end && self.is_ahead(end, 0) {
+                self.waits_for_end(end, 0, g, &[]);
+            }
+            end.light.settles(&self.device, &self.cards[if g.end { LAST } else { 0 }].queue);
         }
     }
 
@@ -611,6 +669,11 @@ impl Submission {
             };
             self.overlaps.shown_anew.fetch_add(end.of.sorts_out(&self.device, touch, side), Relaxed);
         }
+        if let Some(touch) = open.touch.as_deref_mut()
+            && let Some(later) = touch.later.take()
+        {
+            self.measures(which, g, end, touch, &later);
+        }
         let ends = self.overlaps.ends.load(Relaxed);
         if of_end {
             // (An end is of the frame before the one it ends.)
@@ -658,6 +721,7 @@ impl Submission {
             return self.rejoin(&mut g);
         }
         let end = &mut *lock(&self.end);
+        end.of.tells();
         reads.iter().for_each(|&t| end.of.read(t));
         end.n = self.signals_last(end);
         end.waited = std::array::from_fn(|which| which == LAST);
@@ -681,6 +745,7 @@ impl Submission {
             return self.rejoin(&mut g);
         }
         let end = &mut *lock(&self.end);
+        self.settles(&mut g, end);
         if end.n != 0 && self.ahead(end) == 0 {
             end.n = 0;
             end.of.begin();

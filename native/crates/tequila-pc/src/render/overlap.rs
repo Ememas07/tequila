@@ -111,6 +111,30 @@ pub(super) fn watches() -> bool {
     wanted() && !super::listing::on()
 }
 
+/// Textures that a lasting view shows: a program can find its number in a material, and nobody would tell of it.
+static LASTING: RwLock<Option<HashSet<u32>>> = RwLock::new(None);
+
+pub(super) fn lasts(texture: u32) {
+    if !lasting(texture) {
+        LASTING.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(texture);
+    }
+}
+
+fn lasting(texture: u32) -> bool {
+    LASTING.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|l| l.contains(&texture))
+}
+
+/// A program is to read a copy that cannot be shown the way the texture is.
+#[cold]
+pub(super) fn cannot_show(texture: u32, program: u64, words: &str) {
+    static SAID: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
+    let mut said = held(&SAID);
+    let said = said.get_or_insert_default();
+    if said.len() < 64 && said.insert((texture, program)) {
+        tracing::info!("PC renderer: texture {texture} has a copy that {program:016x} cannot be shown: {words}");
+    }
+}
+
 /// The last frame's end ran beside this one: programs may read copies.
 static LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -156,8 +180,10 @@ pub(super) const RAYS: u64 = 1;
 pub(super) enum By {
     /// A program, by a view it is given: that can show a copy.
     View(u64),
-    /// A program that is given the view's number in a table.
+    /// A program that is given the view's number in a table: the number can be a copy's.
     Word(u64),
+    /// A program that is given the number of a view that shows the texture another way.
+    Half(u64),
     /// Draws are tested against it.
     Test,
     /// It is copied, or shown.
@@ -210,11 +236,24 @@ pub(crate) struct Touch {
     pub(super) stamps: HashSet<(u64, usize)>,
     /// The copies made just before it, if it is the one the end begins with.
     pub(super) copied: Vec<Arc<Twin>>,
+    /// It writes the light's measure ([`Light`]).
+    pub(super) later: Option<Later>,
+    /// All it does is to copy textures to where the title's processor reads them: [`End::leaves_alone`].
+    pub(super) rows: bool,
+}
+
+/// Where the engine's block for its frames' data lies on the card, and how long it is. What a frame has there is its own: the engine gives a place to
+/// another frame when the card is through with the first.
+static FRAMES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(super) fn frames_data(va: u64, len: u64) {
+    FRAMES[0].store(va, Relaxed);
+    FRAMES[1].store(len, Relaxed);
 }
 
 impl Touch {
     pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
-        if va != 0 && len != 0 {
+        if va != 0 && len != 0 && va.wrapping_sub(FRAMES[0].load(Relaxed)) >= FRAMES[1].load(Relaxed) {
             let all = if written { &mut self.bytes_written } else { &mut self.bytes_read };
             // (Draws in a row use the same ones.)
             if all.last() != Some(&[va, va + len, self.program]) {
@@ -339,7 +378,8 @@ impl End {
         }
     }
 
-    /// What the end writes that nobody was seen to read so far. (Then the next frame waits: a program may find it by numbers in its material.)
+    /// What the end writes that nobody was seen to read so far, though it has a view for good. (Then the next frame waits: a program may find it by
+    /// numbers in its material.)
     pub(super) fn unread(&mut self) -> Vec<Why> {
         // (Textures come and go.)
         if self.textures_seen.len() > 1024 || self.bytes_seen.len() > 1024 {
@@ -349,11 +389,12 @@ impl End {
         let mut whys = Vec::new();
         for &texture in &self.writes {
             let seen = self.textures_seen.entry(texture).or_insert(self.reads.contains_key(&texture));
-            if !*seen {
+            if !*seen && lasting(texture) {
                 whys.push(Why::Unread { texture, at: 0 });
             }
         }
-        for w in &self.bytes_written {
+        // (A word that says how far the card is is for the processor.)
+        for w in self.bytes_written.iter().filter(|w| w[2] != 0 || w[1] - w[0] > 8) {
             let seen = self.bytes_seen.entry(w[0]).or_insert_with(|| self.bytes_read.iter().any(|r| r[0] <= w[0] && w[0] < r[1]));
             if !*seen {
                 whys.push(Why::Unread { texture: 0, at: w[0] });
@@ -378,6 +419,17 @@ impl End {
         self.writes.extend(&t.writes);
         self.bytes_read.extend(&t.bytes_read);
         self.bytes_written.extend(&t.bytes_written);
+    }
+
+    /// The end neither reads nor writes what this list reads: it can go in front of the end.
+    pub(super) fn leaves_alone(&self, touch: &Touch) -> bool {
+        !self.unsaid && touch.reads.iter().all(|(t, _)| !self.writes.contains(t) && !self.reads.contains_key(t))
+    }
+
+    /// The frame's end is over: what it was at is known to those who record the next ([`at_an_end`]).
+    pub(super) fn tells(&self) {
+        let of_programs = self.reads.iter().filter(|(_, by)| by.iter().any(|by| *by != By::Copy)).map(|(t, _)| *t);
+        *AT_AN_END.write().unwrap_or_else(|e| e.into_inner()) = of_programs.chain(self.writes.iter().copied()).collect();
     }
 
     pub(super) fn read(&mut self, texture: u32) {
@@ -415,6 +467,184 @@ impl End {
         }
         whys
     }
+}
+
+/// What the last frame's end was at.
+static AT_AN_END: RwLock<Vec<u32>> = RwLock::new(Vec::new());
+
+/// Those of the textures that the end of a frame reads or writes, going by the last one, and the others in front of them.
+pub(super) fn at_an_end(textures: Vec<Arc<Tex>>) -> [Vec<Arc<Tex>>; 2] {
+    let at = AT_AN_END.read().unwrap_or_else(|e| e.into_inner());
+    let (at_it, others) = textures.into_iter().partition(|t| at.contains(&t.id));
+    [others, at_it]
+}
+
+// ---------------------------------------------------------------------------
+// The light's measure
+// ---------------------------------------------------------------------------
+
+/// The program that measures at the end of a frame how bright the next is to be shown: sixteen bytes. There are two places for them. It takes the last
+/// ones from one place, brings them closer to what the picture says and writes the other; the frame after that the other way round.
+pub(super) const MEASURES: u64 = 0x3fe8_21a8_916a_4564;
+const MEASURE: u64 = 16;
+
+/// Where a list writes the measure.
+pub(super) struct Later {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) from: u64,
+    /// The card's address, as in [`Bytes`].
+    pub(super) va: u64,
+    /// The view it writes through: its place in the run, and in the heap.
+    pub(super) place: u32,
+    pub(super) at: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: a place in a heap of ours, and a buffer.
+unsafe impl Send for Later {}
+
+/// A list with some copies, made where lists are sent.
+struct Small {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList7,
+    fence: ID3D12Fence,
+    n: u64,
+}
+
+/// Nearly every draw of the next frame can read the measure, and would wait for the end that writes it. So the end writes it into memory of ours, and
+/// just before the next end begins, when the frame's draws are through, it is brought to its place. Until then those draws find there what it had
+/// before. (As the title has it their measure is one frame newer than that of the lights, of everything behind them and of the frame's end, which all
+/// read the other place. Now it is one frame older than theirs. The eye takes some hundred frames to get used to other light, and where the picture
+/// changes at once no end runs beside the next frame.)
+#[derive(Default)]
+pub(super) struct Light {
+    own: Option<ID3D12Resource>,
+    places: [Option<(ID3D12Resource, u64, u64)>; 2],
+    /// Which place has the last one,
+    latest: usize,
+    /// or will have it: it lies in our own memory.
+    pending: bool,
+    /// An end is running that may leave it there.
+    ready: bool,
+    lists: Vec<Small>,
+}
+
+impl Light {
+    /// An end is about to begin, and this queue has done all that was in front of it.
+    pub(super) fn before(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        self.ready = false;
+        if self.places.iter().all(Option::is_some) {
+            self.ready = self.copies(device, queue).inspect_err(|why| tracing::error!("PC renderer: the light's measure: {why}")).is_ok();
+        }
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// The measure goes to its place now: behind what this queue did.
+    pub(super) fn settles(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        if self.pending
+            && let Err(why) = self.copies(device, queue)
+        {
+            tracing::error!("PC renderer: the light's measure: {why}");
+        }
+    }
+
+    /// A list of the end is about to go that writes it: into our own memory, if that is to be.
+    pub(super) fn leaves(&mut self, device: &ID3D12Device, later: &Later) -> bool {
+        let other = 1 - self.latest;
+        if !self.ready || self.places[other].as_ref().is_none_or(|p| p.2 != later.va) {
+            return false;
+        }
+        let Some(own) = &self.own else { return false };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT(39),
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (MEASURE / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: a view of a live buffer in our own heap, in a place no list that was sent reads.
+        unsafe { device.CreateUnorderedAccessView(own, None, Some(&desc), later.at) };
+        (self.latest, self.pending, self.ready) = (other, true, false);
+        true
+    }
+
+    /// The list writes it in its place.
+    pub(super) fn wrote(&mut self, later: &Later) {
+        let which = match self.places.iter().position(|p| p.as_ref().is_some_and(|p| p.2 == later.va)) {
+            Some(which) => which,
+            None => {
+                let which = 1 - self.latest;
+                self.places[which] = Some((later.buffer.clone(), later.from, later.va));
+                which
+            }
+        };
+        (self.latest, self.pending, self.ready) = (which, false, false);
+    }
+
+    fn copies(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        let own = match &self.own {
+            Some(own) => own.clone(),
+            None => {
+                let own = sixteen(device)?;
+                self.own = Some(own.clone());
+                own
+            }
+        };
+        if !self.pending {
+            return Ok(());
+        }
+        let Some(latest) = &self.places[self.latest] else { return Err("it has no place".into()) };
+        // SAFETY: a list of ours that the card is through with; ranges of sixteen bytes that the title's views showed; everything waits for everything.
+        unsafe {
+            let through = |s: &Small| s.fence.GetCompletedValue() >= s.n;
+            let i = match self.lists.iter().position(through) {
+                Some(i) => {
+                    self.lists[i].allocator.Reset().map_err(err("the allocator"))?;
+                    self.lists[i].list.Reset(&self.lists[i].allocator, None).map_err(err("the list"))?;
+                    i
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("an allocator"))?;
+                    let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("a list"))?;
+                    self.lists.push(Small { allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?, n: 0 });
+                    self.lists.len() - 1
+                }
+            };
+            let small = &mut self.lists[i];
+            super::rays::barrier(&small.list);
+            small.list.CopyBufferRegion(&latest.0, latest.1, &own, 0, MEASURE);
+            super::rays::barrier(&small.list);
+            small.list.Close().map_err(err("the list's end"))?;
+            queue.ExecuteCommandLists(&[Some(small.list.cast().map_err(err("the list"))?)]);
+            small.n += 1;
+            queue.Signal(&small.fence, small.n).map_err(err("a signal"))?;
+        }
+        self.pending = false;
+        Ok(())
+    }
+}
+
+fn sixteen(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+    let device: ID3D12Device10 = device.cast().map_err(err("a device with layouts"))?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut made) }
+        .map_err(err("memory for it"))?;
+    made.ok_or_else(|| "no memory for it".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +703,7 @@ pub(super) fn known_since(version: &mut u64) -> Option<Arc<Known>> {
 /// These stood in the way: from now on there are copies, if that is what helps with all of them.
 pub(super) fn learn(whys: &[Why]) -> bool {
     let of = |why: &Why| match *why {
-        Why::Writes { texture, by: By::View(program) } => Some((texture, program, false)),
+        Why::Writes { texture, by: By::View(program) | By::Word(program) } => Some((texture, program, false)),
         Why::Reads { texture, by: By::View(program) } => Some((texture, program, true)),
         _ => None,
     };
@@ -588,12 +818,12 @@ fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
     }
 }
 
-/// Copies the first plane of a texture into its twin; both are at home. (Nobody is given a view of another plane.)
+/// Copies a texture into its twin; both are at home.
 pub(super) fn copy(list: &ID3D12GraphicsCommandList7, tex: &Tex, twin: &ID3D12Resource) {
     // SAFETY: a plain query.
     let desc = unsafe { twin.GetDesc() };
     let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    for part in 0..u32::from(desc.MipLevels) * layers {
+    for part in 0..u32::from(desc.MipLevels) * layers * tex.planes {
         let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: it is there for the call; nobody counts it.
             pResource: unsafe { std::mem::transmute_copy(resource) },
@@ -702,17 +932,56 @@ mod tests {
     #[test]
     fn what_the_end_writes_has_to_have_been_read_by_somebody_who_says_so() {
         let mut end = End::default();
+        lasts(u32::MAX);
         let round = |end: &mut End| {
             end.begin();
-            end.add(Some(&touch(&[], &[5, 6], &[], &[[0x1000, 0x2000, 1]])));
+            end.add(Some(&touch(&[], &[5, u32::MAX, u32::MAX - 1], &[], &[[0x1000, 0x2000, 1]])));
             end.add(Some(&touch(&[(5, View(1))], &[], &[], &[])));
             end.unread()
         };
-        assert_eq!(round(&mut end), [Why::Unread { texture: 6, at: 0 }, Why::Unread { texture: 0, at: 0x1000 }]);
-        end.wrote_since(Some(&touch(&[(6, By::Word(3))], &[], &[], &[])));
+        assert_eq!(round(&mut end), [Why::Unread { texture: u32::MAX, at: 0 }, Why::Unread { texture: 0, at: 0x1000 }]);
+        end.wrote_since(Some(&touch(&[(u32::MAX, By::Word(3))], &[], &[], &[])));
         assert_eq!(round(&mut end), [Why::Unread { texture: 0, at: 0x1000 }]);
         end.wrote_since(Some(&touch(&[], &[], &[[0x800, 0x1010, 4]], &[])));
         assert_eq!(round(&mut end), []);
+    }
+
+    #[test]
+    fn the_light_is_brought_to_its_place_before_the_next_end() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let buffer = sixteen(&gpu.device).expect("a buffer");
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() };
+        // SAFETY: a plain creation and a plain question.
+        let heap: ID3D12DescriptorHeap = unsafe { gpu.device.CreateDescriptorHeap(&desc) }.expect("a heap");
+        let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let later = |from: u64| Later { buffer: buffer.clone(), from, va: 0x1000 + from, place: 0, at };
+        let has = || [0, 64].map(|from| gpu.read_buffer(&buffer, from, 16)[0]);
+        gpu.write_buffer(&buffer, 0, &[1; 16]);
+        gpu.write_buffer(&buffer, 64, &[2; 16]);
+        let mut light = Light::default();
+        // Both places have to be known.
+        light.before(&gpu.device, &gpu.queue);
+        assert!(!light.leaves(&gpu.device, &later(0)));
+        light.wrote(&later(0));
+        light.before(&gpu.device, &gpu.queue);
+        assert!(!light.leaves(&gpu.device, &later(64)));
+        light.wrote(&later(64));
+        assert_eq!(has(), [1, 2]);
+        // The end writes the third into our own memory: who reads its place meanwhile finds the first.
+        light.before(&gpu.device, &gpu.queue);
+        assert!(light.leaves(&gpu.device, &later(0)) && light.is_pending());
+        gpu.write_buffer(light.own.as_ref().expect("our own"), 0, &[3; 16]);
+        assert_eq!(has(), [1, 2]);
+        // The next end takes the third from there. It never leaves two in a row for one place.
+        light.before(&gpu.device, &gpu.queue);
+        assert_eq!(has(), [3, 2]);
+        assert!(!light.is_pending() && !light.leaves(&gpu.device, &later(0)) && light.leaves(&gpu.device, &later(64)));
+        gpu.write_buffer(light.own.as_ref().expect("our own"), 0, &[4; 16]);
+        // Without a next end it goes there all the same.
+        light.settles(&gpu.device, &gpu.queue);
+        assert_eq!((has(), light.is_pending()), ([3, 4], false));
+        assert!(!light.leaves(&gpu.device, &later(0)), "no end is running");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

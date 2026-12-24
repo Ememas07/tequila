@@ -1099,31 +1099,60 @@ impl Recorder {
         if texture == 0 {
             let (va, len, _) = r.views.bytes_in(slot);
             touch.bytes(va, len, unordered);
+            if unordered && touch.program == overlap::MEASURES && len == 16 && r.views.shift(slot) == 0 {
+                // SAFETY: the caller's.
+                return unsafe { self.measures(record, va, place) }.unwrap_or(slot);
+            }
             return slot;
         }
         if unordered {
             touch.writes.push(texture);
             return slot;
         }
-        let [compute, vertex, pixel] = self.hashes();
-        let program = compute.or(pixel).or(vertex).unwrap_or(0);
-        if !self.known.1.is_empty()
-            && overlap::live()
-            && record != 0
-            && let Some(twin) = self.known.1.twin(texture, program).cloned()
-            && let Some(tex) = twin.of.upgrade()
-        {
-            let to = self.ring_slots(1);
-            // SAFETY: the caller's: a record the engine wrote.
-            if let Some(words) = unsafe { r.views.copy_shown(to, record, &tex, &twin.twin) } {
-                given.push((place, overlap::Instead { tex, twin, program, at: r.views.place(to), words }));
-                return to;
-            }
+        let program = touch.program;
+        // SAFETY: the caller's.
+        if let Some((to, instead)) = unsafe { self.copy_for(program, texture, record) } {
+            given.push((place, instead));
+            return to;
         }
         if let Some(touch) = self.touch() {
             touch.reads(texture, By::View(program));
         }
         slot
+    }
+
+    /// The program writes the light's measure, at the engine's `record`, through a view of its own that can be turned to other memory until the list goes.
+    /// `None`: that is not to be had.
+    unsafe fn measures(&mut self, record: u64, va: u64, place: u32) -> Option<u32> {
+        let r = self.shared();
+        // SAFETY: the caller's: a record the engine wrote.
+        let (address, _) = (record != 0).then(|| unsafe { r.views.bytes_shown(record) }).flatten()?;
+        let (buffer, from) = r.space.place_of_any(address)?;
+        let to = self.ring_slots(1);
+        // SAFETY: as above.
+        if !unsafe { r.views.transient(to, record) } {
+            return None;
+        }
+        let at = r.views.place(to);
+        self.touch()?.later = Some(overlap::Later { buffer: buffer.clone(), from, va, place, at });
+        Some(to)
+    }
+
+    /// A new slot that shows the copy of a texture the program is to read, if there is one, the way the engine's `record` shows the texture.
+    unsafe fn copy_for(&mut self, program: u64, texture: u32, record: u64) -> Option<(u32, overlap::Instead)> {
+        if self.known.1.is_empty() || !overlap::live() || record == 0 {
+            return None;
+        }
+        let twin = self.known.1.twin(texture, program).cloned()?;
+        let tex = twin.of.upgrade()?;
+        let (r, to) = (self.shared(), self.ring_slots(1));
+        // SAFETY: the caller's: a record the engine wrote.
+        let Some(words) = (unsafe { r.views.copy_shown(to, record, &tex, &twin.twin) }) else {
+            // SAFETY: as above.
+            overlap::cannot_show(texture, program, &unsafe { r.views.read(record) }.map_or_else(String::new, |says| format!("{says:?}")));
+            return None;
+        };
+        Some((to, overlap::Instead { tex, twin, program, at: r.views.place(to), words }))
     }
 
     /// The number of the list begun last ([`Open::name`]).
@@ -2345,17 +2374,21 @@ impl Recorder {
     }
 
     /// A program is given the whole table. The views it takes by their numbers are among `numbers`; of all others it can only read bytes.
-    unsafe fn looks_up(&mut self, n: usize, i: usize, whose: usize, numbers: [&[(u8, u32)]; 2]) {
+    /// `copies`: the entries whose numbers are those of copies.
+    unsafe fn looks_up(&mut self, n: usize, i: usize, whose: usize, numbers: [&[(u8, u32)]; 2], copies: &[(u32, u32)]) {
         let (stamp, run, count) = (self.tables[n][i].stamp, self.tables[n][i].run, self.tables[n][i].cells.len() as u32);
         let Some(touch) = self.touch() else { return };
         if !touch.stamps.insert((stamp, whose)) {
             return;
         }
-        let by = By::Word(touch.program);
+        let program = touch.program;
         let r = self.shared();
         let notes = |touch: &mut Touch, entry: u32, slot: u32| {
-            let named = numbers.iter().any(|all| all.binary_search_by_key(&entry, |a| a.1).is_ok());
+            let [number, half] = numbers.map(|all| all.binary_search_by_key(&entry, |a| a.1).is_ok());
+            let named = number || half;
+            let by = if half { By::Half(program) } else { By::Word(program) };
             match r.views.texture_in(slot) {
+                _ if copies.iter().any(|c| c.0 == entry) => {}
                 0 => {
                     let (va, len, unordered) = r.views.bytes_in(slot);
                     touch.bytes(va, len, unordered && named);
@@ -2408,20 +2441,38 @@ impl Recorder {
             }
         }
         let run = self.tables[n][i].run;
-        if self.touch().is_some() {
+        // Entries that show a copy, and in which slots.
+        let mut copies: Vec<(u32, u32)> = Vec::new();
+        if let Some(program) = self.touch().map(|t| t.program) {
+            if !self.known.1.is_empty() && overlap::live() {
+                for &(_, e) in numbers.iter().filter(|&&(_, e)| e != u32::MAX && halves.binary_search(&(title_slot, e)).is_err()) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        let slot = self.slot_of(n, i, e);
+                        let (texture, record) = (r.views.texture_in(slot), self.cell(n, i, e).record);
+                        if texture != 0
+                            && let Some((to, instead)) = self.copy_for(program, texture, record)
+                            && let Some(touch) = self.touch()
+                        {
+                            touch.instead.push(instead);
+                            copies.push((e, to));
+                        }
+                    }
+                }
+            }
             // SAFETY: the caller's.
-            unsafe { self.looks_up(n, i, std::ptr::from_ref(plan) as usize, [numbers, halves]) };
+            unsafe { self.looks_up(n, i, std::ptr::from_ref(plan) as usize, [numbers, halves], &copies) };
         }
         let special = if run != NONE {
             !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
         } else {
             !halves.is_empty() || !numbers.is_empty()
         };
-        if run != NONE && !special {
+        if run != NONE && !special && copies.is_empty() {
             return Views::table(run, packed);
         }
         let whose = if special { std::ptr::from_ref(plan) as usize ^ halves.as_ptr() as usize } else { 0 };
-        if let Some(&(.., at)) = self.tables[n][i].words.iter().find(|w| w.0 == packed && w.1 == whose) {
+        if let Some(&(.., at)) = self.tables[n][i].words.iter().find(|w| w.0 == packed && w.1 == whose && copies.is_empty()) {
             return at;
         }
         // SAFETY: the caller's.
@@ -2438,7 +2489,9 @@ impl Recorder {
             let mut words = Vec::with_capacity(count as usize);
             for e in 0..count {
                 let c = self.cell(n, i, e);
-                let word = if halves.binary_search(&(title_slot, e)).is_ok() {
+                let word = if let Some(&(_, to)) = copies.iter().find(|c| c.0 == e) {
+                    r.views.slot_word(to, packed)
+                } else if halves.binary_search(&(title_slot, e)).is_ok() {
                     let twin = self.ring_slots(1);
                     if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
                 } else if numbers.binary_search(&(title_slot, e)).is_ok() {
@@ -2461,7 +2514,9 @@ impl Recorder {
             let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
             self.tally.table_words += u64::from(count);
-            self.tables[n][i].words.push((packed, whose, at));
+            if copies.is_empty() {
+                self.tables[n][i].words.push((packed, whose, at));
+            }
             at
         }
     }
@@ -2612,6 +2667,12 @@ impl Recorder {
             given.iter_mut().for_each(|(place, g)| g.at = r.views.place(first + *place));
             if let Some(touch) = self.touch() {
                 touch.instead.extend(given.into_iter().map(|g| g.1));
+            }
+        }
+        if unordered {
+            let r = self.shared();
+            if let Some(later) = self.touch().filter(|t| t.program == overlap::MEASURES).and_then(|t| t.later.as_mut()) {
+                later.at = r.views.place(first + later.place);
             }
         }
         (first, shifts)
