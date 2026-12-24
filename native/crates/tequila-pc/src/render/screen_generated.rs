@@ -147,7 +147,8 @@ impl State {
         generate::sweep();
         let (count, who) = generate::asked();
         let wanted = generate::wanted();
-        let each = wanted.clone().unwrap_or(0);
+        // (Intel's come from the window's own buffers: nothing of this is at work.)
+        let each = if generate::by_intel() { 0 } else { wanted.clone().unwrap_or(0) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {

@@ -31,6 +31,8 @@ fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Generator {
     Dlss,
+    /// Intel's, in the window's own buffers ([`super::xefg`]).
+    Xess,
     /// Another one the settings know and that is not here yet.
     Later(&'static str),
 }
@@ -54,7 +56,7 @@ pub fn ask_generator(who: Option<u32>) {
 fn generator() -> Generator {
     match WHO.load(Relaxed) {
         2 => Generator::Later("FSR"),
-        3 => Generator::Later("XeSS"),
+        3 => Generator::Xess,
         _ => Generator::Dlss,
     }
 }
@@ -97,8 +99,17 @@ pub(super) fn asked() -> (u32, Generator) {
     (ASKED.load(Relaxed), generator())
 }
 
+/// Intel's are asked for, and can be had: the window's buffers are to be its. (Also while none are made: it is not made anew for each cutscene.)
+pub(super) fn by_intel() -> bool {
+    ASKED.load(Relaxed) > 0 && generator() == Generator::Xess && super::xefg::why_not().is_none()
+}
+
 /// How many are made to each frame, or why none.
 pub(super) fn wanted() -> Result<u32, String> {
+    if ASKED.load(Relaxed) > 0 && generator() == Generator::Xess {
+        let resting = NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays();
+        return if resting { Ok(0) } else { allowed(asked(), &super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err)) };
+    }
     if let Some(why) = GAVE_UP.get() {
         return Err(why.clone());
     }
@@ -112,7 +123,7 @@ pub(super) fn wanted() -> Result<u32, String> {
 fn allowed((count, who): (u32, Generator), offered: &Result<u32, String>) -> Result<u32, String> {
     match who {
         _ if count == 0 => Ok(0),
-        Generator::Dlss => offered.clone().map(|most| count.min(most)),
+        Generator::Dlss | Generator::Xess => offered.clone().map(|most| count.min(most)),
         Generator::Later(name) => Err(format!("{name}'s is not in this program yet")),
     }
 }
@@ -388,6 +399,10 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
     }
     let copies = match copy(list, depth, vectors) {
         Ok(copies) => copies,
+        Err(why) if by_intel() => {
+            super::xefg::fails(&why);
+            return None;
+        }
         Err(why) => {
             give_up(why);
             return None;

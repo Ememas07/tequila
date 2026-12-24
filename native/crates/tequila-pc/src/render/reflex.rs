@@ -137,7 +137,8 @@ fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bo
 
 /// What the driver should have been told.
 fn meant() -> u8 {
-    let mode = WANTED.load(Relaxed);
+    // (Intel's generated pictures come with a latency library of their own.)
+    let mode = if super::generate::by_intel() { OFF } else { WANTED.load(Relaxed) };
     let own = || {
         let each = super::generate::wanted().unwrap_or(0);
         own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up())

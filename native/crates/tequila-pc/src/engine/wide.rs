@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+use windows_sys::Win32::System::Memory::VirtualAlloc;
 
 #[path = "wide_options.rs"]
 mod options;

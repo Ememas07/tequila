@@ -143,6 +143,7 @@ fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
     let none = Err("an old card".to_owned());
     assert_eq!(allowed((0, Generator::Dlss), &none), Ok(0));
     assert_eq!(allowed((1, Generator::Dlss), &none), none);
+    assert_eq!((allowed((3, Generator::Xess), &Ok(1)), allowed((1, Generator::Xess), &none)), (Ok(1), none));
     assert!(allowed((1, Generator::Later("FSR")), &Ok(3)).is_err());
 }
 
