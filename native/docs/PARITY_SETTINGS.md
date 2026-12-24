@@ -9,13 +9,13 @@ Paths below are relative to the repository. `C/` means `crates/`, `G/` means `cr
 * **Next start.** The choices in P/settings/mod.rs:45,75,250,615 keep the saved choice apart from the one in use. Neither confirming nor rolling back a restart-only choice queues work. Startup, preset loads and subsequent engine applies read the running values. Both menus use the same timing rule, including GI (P/panels/tequila/menu.rs:570,582 and P/panels/f1/base/settings.rs:769). HDR refusal keeps the saved request but withdraws HDR from the title and presents SDR (P/render/hdr.rs:54,93).
 * **During play.** DLSS generation promotes Reflex Off to On for the driver. Tequila's own warp is the default. VSync and the title's sync interval have separate jobs, and scaling mode writes only the title field. Launcher CPU profiles select both worker count and dispatch queue type. Custom mip offsets, DLSS numbers and Warp reach now follow classic parsing.
 * **XeSS stays live.** Classic needs a restart to change swap-chain ownership. Native takes one request per present, finishes the outstanding picture, fences the graphics and presentation queues, then releases and recreates the chain when ownership changes (P/render/screen.rs:272,279,292,691 and P/render/screen_generated.rs:234,239). The proxy can change its interpolation count per frame (P/render/xefg.rs:392). This is a code-level safety argument. No driver transition was run.
-* **F9.** The renderer supplies the VRAM policy threshold and separates active pipeline workers from queued jobs. Both layouts omit copy volume, per-pool estimates and Warp GPU time where there is no measurement.
+* **F9.** The renderer supplies the VRAM policy threshold and separates active pipeline workers from queued jobs. Both layouts omit copy volume and Warp GPU time where there is no measurement; what card memory is made of comes from the renderer's own counts.
 
 ## Remaining differences by player impact
 
 1. **Display and controls.** Native keeps a separate 4K interface plane for generation and Warp. It can change XeSS ownership and four screen effects during play. F10 describes the live timing. Hardware availability and device-loss recovery can still affect what runs.
-2. **Machine-specific options.** The unpacked cache defaults to 20 GiB versus 256 GiB. Prefetch, low-priority reads, the inflate cache, recording priority, in-world worker limits, free disk reserve, the WASAPI buffer floor and the Reflex driver cap lack their classic controls. Custom shader folders, RenoDX grading, tiled RCAS and smooth pacing can matter on affected systems.
-3. **Telemetry and diagnostics.** F9 has no per-pool ledger or independent GPU Warp timer. Classic capture, card times, culling and fence traces, hitch threshold, loop report and some pipeline controls remain different. Historical names without a reader need no port.
+2. **Machine-specific options.** Custom shader folders and the ways around faults of Wine stay classic's. What else was missing here is there since the branch `native/gaps`: the unpacked store's size and order, prefetch, low-priority reads, the memory for unpacked data, the numbers of workers, the free room on the disk, the driver's frame limit, tiled RCAS and smooth pacing. [PARITY_FIXES.md](PARITY_FIXES.md) has the switches that stay out, with the reason.
+3. **Telemetry and diagnostics.** Warp has no timer of its own in F9. The capture switches, card times, frame times and the bound for long frames work; traces of the emulation have nothing to trace. Historical names without a reader need no port.
 
 Earlier fixes for Auto recording workers, title async compute, opt-in guards and RR preset forwarding remain in `a8be04cd`, `8984eae5`, `99444437` and `b7cdc2ea`.
 
@@ -235,7 +235,7 @@ F9 is read-only apart from cycling Off → Simple → Full → Off. Native impor
 | `Cycle panel` | F9 | G/overlay/perf.rs:83 | P/panels/tequila/mod.rs:44 | same — preserves history when expanding |
 | `FPS and frame time` | F9 | G/overlay/tequila_perf.rs:1176 | N/tequila-overlay/src/lib.rs:71 | same — title frames and generated presents counted separately |
 | `Render and output size` | F9 | G/overlay/tequila_perf.rs:1232 | P/render/facts.rs:20 | same — from current upscaler and output |
-| `Upscaler and model` | F9 | G/overlay/tequila_perf.rs:1232 | P/render/facts.rs:23, P/render/dlss.rs:491,986 | differs — last accepted DLSS preset letter after successful evaluation, including fallback. Version absent |
+| `Upscaler and model` | F9 | G/overlay/tequila_perf.rs:1232 | P/render/facts.rs:24 | same — model letter or library version of the upscaler that made the last picture |
 | `Frame-time graph` | F9 | G/overlay/tequila_perf.rs:1282 | N/tequila-overlay/src/lib.rs:71 | same — shared frame history |
 | `1% low` | F9 | G/overlay/tequila_perf.rs:1327 | N/tequila-overlay/src/overlay.rs:14 | same — shared tail calculation |
 | `0.1% low` | F9 Full | G/overlay/tequila_perf.rs:1328 | N/tequila-overlay/src/overlay.rs:14 | same — shared tail calculation |
@@ -330,7 +330,7 @@ Names use the launcher configuration spelling for search. Paths and launch optio
 | `ds_haptics_gain_db` | Launcher Controls | L/config.rs:114, L/process.rs:606 | I/haptics.rs:322 | same — −24…+24 dB, applied at startup |
 | `ds_speaker_gain_db` | Launcher Controls | L/config.rs:115, L/process.rs:609 | I/haptics.rs:328 | same — −24…+24 dB, applied at startup |
 | `ds_haptics_log` | Launcher Controls | L/config.rs:116, L/process.rs:612 | I/haptics.rs:985 | same — off, applied at startup |
-| `dstorage_cache_gb` | Launcher Launch | L/config.rs:117, L/process.rs:637 | P/start.rs:135 | differs — unset 20 GiB in native vs 256 GiB BCPack in classic, zero disables |
+| `dstorage_cache_gb` | Launcher Launch | L/config.rs:117, L/process.rs:637 | P/start.rs:135 | same — 256 GiB unset, zero disables, least recently used first |
 | `use_mfg_unlocker` | Launcher Launch | L/config.rs:118, L/process.rs:485 | P/render/unlock.rs:53 | same — enabled by default when available and compatible, INT8 package takes precedence |
 | `mfg_unlocker` | Launcher Launch | L/config.rs:119, L/process.rs:485 | P/render/unlock.rs:53 | same — optional external unlocker path, subject to checks |
 | `theme.preset` | Launcher Appearance | L/config.rs:238, L/process.rs:242 | N/tequila-overlay/src/overlay.rs:20, A/native/window.rs:458 | same — shared Tequila overlay theme, additional F1 uses its own style |
@@ -376,7 +376,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_ASYNC_COMPUTE` | L/process.rs:575 | G/queues.rs:93 | P/render/submit.rs:232,247 | same — compute queues by default, direct queues and matching lists when off. Independent of the title async field |
 | `LARP_ASYNC_DEP_SCHED` | docs/notes/whiskey-switches.tsv:5 | docs/notes/whiskey-switches.tsv:5 | — | does not apply natively — no active classic reader found |
 | `LARP_ASYNC_NARROW_DEPS` | docs/notes/whiskey-switches.tsv:6 | docs/notes/whiskey-switches.tsv:6 | — | does not apply natively — no active classic reader found |
-| `LARP_AUDIO_DEVICE_MS` | docs/notes/native-patch-parity.md:168 | H/modules/audio/device.rs:84 | N/tequila-sound/src/endpoint.rs:188 | missing — shared WASAPI buffer floor up to 200 ms, distinct from decoder buffering |
+| `LARP_AUDIO_DEVICE_MS` | docs/notes/native-patch-parity.md:168 | H/modules/audio/device.rs:84 | — | not needed — the engine plays through ISpatialAudioClient, the classic stream this bounds is opened in none of 374 kept logs |
 | `LARP_BARRIER_BATCH` | docs/notes/whiskey-switches.tsv:104 | docs/notes/whiskey-switches.tsv:104 | — | does not apply natively — no active classic reader found |
 | `LARP_BG_ECORES` | CHANGELOG.md:422 | C/larp-core/src/thread_policy.rs:1751 | P/engine/placement.rs:260 | same — background placement policy with automatic, force and disable modes |
 | `LARP_BINDLESS_WIDE` | docs/notes/whiskey-switches.tsv:7 | C/larp-shader/src/emit/bitcode/opt.rs:9862 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:9862 | same — shared emitter at pack creation, no runtime toggle |
@@ -387,16 +387,16 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_BUNDLE_TABLE_SRVS` | docs/notes/whiskey-switches.tsv:11 | C/larp-shader/src/emit/abi.rs:582 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/abi.rs:582 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_BUS_TRACE` | docs/notes/whiskey-switches.tsv:106 | docs/notes/whiskey-switches.tsv:106 | — | does not apply natively — no active classic reader found |
 | `LARP_CACHE_DIR` | L/process.rs:385 | C/larp-core/src/config.rs:28 | N/larp-core/src/config.rs:28 | same — derived cache root passed to the child |
-| `LARP_CAPTURE` | docs/visual-regression.md:12 | G/capture.rs:18 | P/render/screen.rs:1 | missing — output directory, automatic captures at powers of two. Native screenshots lack this capture control |
-| `LARP_CAPTURE_FRAMES` | docs/visual-regression.md:20 | G/capture.rs:45 | P/render/screen.rs:1 | missing — frame list or triggered burst length, one by default. Native screenshots lack this capture control |
-| `LARP_CAPTURE_FULLRES` | docs/visual-regression.md:13 | G/capture.rs:31 | P/render/screen.rs:1 | missing — full resolution, nonempty except 0. Native screenshots lack this capture control |
+| `LARP_CAPTURE` | docs/visual-regression.md:12 | G/capture.rs:18 | P/render/capture.rs:1 | same — folder, pictures at powers of two, the file `now` in it asks for one |
+| `LARP_CAPTURE_FRAMES` | docs/visual-regression.md:20 | G/capture.rs:45 | P/render/capture.rs:2 | same — list of frames, or how many the file `now` asks for |
+| `LARP_CAPTURE_FULLRES` | docs/visual-regression.md:13 | G/capture.rs:31 | P/render/capture.rs:2 | same — else half the size |
 | `LARP_CAPTURE_ROUTE_EVERY` | docs/notes/whiskey-switches.tsv:107 | docs/notes/whiskey-switches.tsv:107 | — | does not apply natively — no active classic reader found |
-| `LARP_CAPTURE_SCENE` | docs/visual-regression.md:9 | G/capture.rs:26 | P/render/screen.rs:1 | missing — read the scene plane, nonempty except 0. Native screenshots lack this capture control |
+| `LARP_CAPTURE_SCENE` | docs/visual-regression.md:9 | G/capture.rs:26 | P/render/capture.rs:7 | not needed — native always reads what the window is about to show |
 | `LARP_CAPTURE_UHD_TARGETS` | docs/notes/whiskey-switches.tsv:12 | docs/notes/whiskey-switches.tsv:12 | — | does not apply natively — no active classic reader found |
-| `LARP_CAPTURE_WORLD` | docs/visual-regression.md:14 | G/capture.rs:226 | P/render/screen.rs:1 | missing — presence enables the world timeline. Native screenshots lack this capture control |
-| `LARP_CAPTURE_WORLD_EVERY` | docs/visual-regression.md:15 | G/capture.rs:261 | P/render/screen.rs:1 | missing — positive timeline stride, default eight frames. Native screenshots lack this capture control |
+| `LARP_CAPTURE_WORLD` | docs/visual-regression.md:14 | G/capture.rs:226 | P/render/capture.rs:3 | same |
+| `LARP_CAPTURE_WORLD_EVERY` | docs/visual-regression.md:15 | G/capture.rs:261 | P/render/capture.rs:4 | same — eight unset |
 | `LARP_CARD_BUDGET_MB` | L/native.rs:151 | L/process.rs:647 | P/rows.rs:111 | differs — native accepts arbitrary positive u32 MiB, classic CLI allows larger u64 values. Zero restores automatic |
-| `LARP_CARD_TIMES` | docs/cpu-replay.md:52 | G/cardzones.rs:131 | P/render/facts.rs:1 | missing — GPU time report by category |
+| `LARP_CARD_TIMES` | docs/cpu-replay.md:52 | G/cardzones.rs:131 | P/render/clock.rs:178 | same — the report has native kinds, `LARP_PC_RENDER_TIMES` says more |
 | `LARP_CARD_TIMES_FILE` | docs/notes/whiskey-switches.tsv:13 | docs/notes/whiskey-switches.tsv:13 | — | does not apply natively — no active classic reader found |
 | `LARP_COALESCE_LIST_BARRIERS` | docs/notes/whiskey-switches.tsv:14 | G/barriers.rs:2467 | P/rows.rs:56 | does not apply natively — classic list translation and submission path absent |
 | `LARP_COLD_PSO_EVICT` | docs/notes/native-patch-parity.md:312 | G/pipeline/created.rs:1238 | P/render/start.rs:113 | same — opt-in release of cold pipelines in each renderer |
@@ -404,7 +404,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_CONSOLE` | L/native.rs:148 | L/process.rs:644 | P/start.rs:124 | same — Series S or X, new profiles choose X on 12 GB class cards and above |
 | `LARP_CREATED_SHADERS` | docs/notes/whiskey-switches.tsv:15 | docs/notes/whiskey-switches.tsv:15 | — | does not apply natively — no active classic reader found |
 | `LARP_CROWD_DENSITY` | C/larp-game/src/settings.rs:999 | C/larp-game/src/settings.rs:999, H/settings.rs:297 | N/larp-game/src/settings.rs:1024, P/settings/mod.rs:120 | same — 0–1.5 or percent |
-| `LARP_CULL_TRACE` | CHANGELOG.md:304 | G/culltrace.rs:39 | P/render/facts.rs:1 | missing — classic culling trace |
+| `LARP_CULL_TRACE` | CHANGELOG.md:304 | G/culltrace.rs:39 | — | not needed — a trace of the emulated culling chain |
 | `LARP_CUT_BATCH` | docs/notes/whiskey-switches.tsv:16 | docs/notes/whiskey-switches.tsv:16 | — | does not apply natively — no active classic reader found |
 | `LARP_CUT_PSO_PRELOAD` | docs/notes/whiskey-switches.tsv:17 | G/pipeline/make.rs:2431 | A/native/prepare.rs:1 | does not apply natively — classic on-demand pipeline or translation step replaced by pack preparation |
 | `LARP_CUT_TRACE` | docs/notes/whiskey-switches.tsv:18 | docs/notes/whiskey-switches.tsv:18 | — | does not apply natively — no active classic reader found |
@@ -427,10 +427,10 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_DRAWN_LEDGER` | docs/notes/whiskey-switches.tsv:111 | docs/notes/whiskey-switches.tsv:111 | — | does not apply natively — no active classic reader found |
 | `LARP_DRAW_SCALE` | C/larp-game/src/settings.rs:989 | C/larp-game/src/settings.rs:989, H/settings.rs:297 | N/larp-game/src/settings.rs:1014, P/settings/mod.rs:120 | same — 0.2–1.5 or percent |
 | `LARP_DRIVER_THREADS` | docs/notes/native-larpsandwich.md:10 | docs/notes/native-larpsandwich.md:10 | P/render/driver.rs:266 | differs — native-only driver thread policy, 0 disables |
-| `LARP_DSTORAGE_CACHE_GB` | L/process.rs:637 | H/modules/dstorage/store.rs:438 | P/start.rs:135 | differs — unset 20 GiB in native vs 256 GiB BCPack in classic, zero disables |
-| `LARP_DSTORAGE_LOW_IO_PRIO` | CHANGELOG.md:107 | H/modules/dstorage.rs:350 | P/system/store.rs:1 | missing — low I/O priority for bulk reads, default off, suppressed under Wine |
+| `LARP_DSTORAGE_CACHE_GB` | L/process.rs:637 | H/modules/dstorage/store.rs:438 | P/start.rs:135 | same — 256 GiB unset, zero disables, least recently used first |
+| `LARP_DSTORAGE_LOW_IO_PRIO` | CHANGELOG.md:107 | H/modules/dstorage.rs:350 | P/system/quiet.rs:15 | same — off unset, not for what is waited for or textures, not under Wine |
 | `LARP_DSTORAGE_POOL` | docs/notes/whiskey-switches.tsv:112 | docs/notes/whiskey-switches.tsv:112 | — | does not apply natively — no active classic reader found |
-| `LARP_DSTORAGE_PREFETCH` | docs/RECOMMENDED_CONFIG.md:17 | H/modules/dstorage.rs:1176 | P/system/store.rs:1 | missing — classic DirectStorage prefetch is on unless 0/off/false, no matching native control |
+| `LARP_DSTORAGE_PREFETCH` | docs/RECOMMENDED_CONFIG.md:17 | H/modules/dstorage.rs:1176 | P/system/ahead.rs:7 | same — on unless 0, off or false |
 | `LARP_DS_HAPTICS` | L/process.rs:594 | H/modules/gameinput/haptics.rs:949 | I/haptics.rs:958 | same — on, applied at startup |
 | `LARP_DS_LIGHTBAR` | L/process.rs:618 | H/modules/gameinput/xbox_led.rs:72 | I/xbox_led.rs:72 | same — dynamic, off or five colors, applied at startup |
 | `LARP_DS_POLICE_RADIO` | L/process.rs:600 | H/modules/gameinput/haptics.rs:1027 | I/haptics.rs:996 | same — on, applied at startup |
@@ -447,7 +447,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_EXEC_CLEANUP` | docs/notes/whiskey-switches.tsv:24 | C/larp-shader/src/emit/bitcode/opt.rs:2380 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:2380 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_EXEC_EDGES` | docs/notes/whiskey-switches.tsv:25 | C/larp-shader/src/emit/bitcode/opt.rs:9486 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:9486 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_F1_FAST_SCAN` | CHANGELOG.md:114 | C/larp-shader/src/emit/mod.rs:2875 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/mod.rs:2875 | same — shared emitter at pack creation, no runtime toggle |
-| `LARP_FENCE_PATHS` | CHANGELOG.md:332 | G/host.rs:8910 | P/render/facts.rs:1 | missing — fence path diagnostic |
+| `LARP_FENCE_PATHS` | CHANGELOG.md:332 | G/host.rs:8910 | — | not needed — counts paths of the emulated fences |
 | `LARP_FG_COMPACT` | docs/notes/whiskey-switches.tsv:27 | docs/notes/whiskey-switches.tsv:27 | — | does not apply natively — no active classic reader found |
 | `LARP_FG_HITCH_RESET` | docs/notes/native-patch-parity.md:240 | G/dlssfg.rs:2540 | P/render/generate.rs:616 | same — opt-in stall reset for generated frames |
 | `LARP_FINITE_BLOOM` | docs/RECOMMENDED_CONFIG.md:19 | C/larp-shader/src/emit/lower.rs:595 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:595 | same — shared emitter at pack creation, no runtime toggle |
@@ -459,7 +459,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_FRAME_GENERATION_EVEN` | docs/notes/native-larpsandwich.md:12 | docs/notes/native-larpsandwich.md:12 | P/render/generate.rs:681 | differs — native spacing enabled by default, 0 disables. No classic switch found |
 | `LARP_FRAME_GENERATOR` | C/larp-game/src/settings.rs:863 | C/larp-game/src/settings.rs:863, H/settings.rs:297 | P/settings/mod.rs:170,421 | same — DLSS, FSR, XeSS or 1–3. See the live XeSS exception above |
 | `LARP_FRAME_RATE` | C/larp-game/src/settings.rs:741 | C/larp-game/src/settings.rs:741, H/settings.rs:297 | N/larp-game/src/settings.rs:766, P/settings/mod.rs:120 | same — integer 1–1000 |
-| `LARP_FRAME_TIMES` | docs/TEQUILA_v0.3.0_REPORT.md:118 | G/host.rs:21289 | P/render/facts.rs:1 | missing — per-frame timing diagnostic |
+| `LARP_FRAME_TIMES` | docs/TEQUILA_v0.3.0_REPORT.md:118 | G/host.rs:21289 | P/render/frames.rs:266 | same — one line for each report in the named file |
 | `LARP_FRAME_WARP_BACKEND` | Environment · G/framewarp.rs:50 | G/framewarp.rs:238 | P/render/warp.rs:105,116 | same — only ngx requests NVIDIA’s library, otherwise Tequila’s programs |
 | `LARP_FRAME_WARP_EDGE_PAD` | docs/frame-warp.md:11 | G/framewarp.rs:475 | P/render/warp.rs:119 | same — 96 pixels, numeric 0–256 rounded down to 8 |
 | `LARP_FRAME_WARP_FG_FIELD` | docs/frame-warp.md:13 | G/framewarp.rs:456 | P/render/warp.rs:118 | same — DLSS-G displacement field on unless disabled |
@@ -493,16 +493,16 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_HEAP_SCAN_ONCE` | docs/notes/whiskey-switches.tsv:117 | docs/notes/whiskey-switches.tsv:117 | — | does not apply natively — no active classic reader found |
 | `LARP_HEAP_SCAN_SHADOW_CACHE` | docs/notes/whiskey-switches.tsv:118 | docs/notes/whiskey-switches.tsv:118 | — | does not apply natively — no active classic reader found |
 | `LARP_HEAT_HAZE` | C/larp-game/src/settings.rs:979 | C/larp-game/src/settings.rs:979, H/settings.rs:297 | N/larp-game/src/settings.rs:1004, P/settings/mod.rs:120 | same — startup override for heat_haze |
-| `LARP_HITCH_MS` | docs/RECOMMENDED_CONFIG.md:32 | A/hooks.rs:1647 | P/render/facts.rs:1 | missing — hook timing warning at 65 ms by default, zero disables |
+| `LARP_HITCH_MS` | docs/RECOMMENDED_CONFIG.md:32 | A/hooks.rs:1647 | P/render/slow.rs:231 | same — 50 ms unset, zero never. Native names what held the frame up |
 | `LARP_INDIRECT_HEADROOM` | CHANGELOG.md:292 | G/indirect.rs:613 | P/rows.rs:56 | does not apply natively — classic list translation and submission path absent |
 | `LARP_INDIRECT_WARM` | docs/notes/whiskey-switches.tsv:119 | docs/notes/whiskey-switches.tsv:119 | — | does not apply natively — no active classic reader found |
-| `LARP_INFLATE_CACHE_MB` | CHANGELOG.md:408 | H/modules/dstorage/inflate_cache.rs:241 | P/system/store.rs:1 | missing — separate in-memory zlib cache, 0 to 2048 MiB. Classic chooses 0/192/256/768 by RAM |
+| `LARP_INFLATE_CACHE_MB` | CHANGELOG.md:408 | H/modules/dstorage/inflate_cache.rs:241 | P/system/warm.rs:4 | same — 0 to 2048, by the size of memory unset |
 | `LARP_INPUT_CASTS` | docs/notes/whiskey-switches.tsv:36 | C/larp-shader/src/emit/bitcode/opt.rs:9823 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:9823 | same — shared emitter at pack creation, no runtime toggle |
-| `LARP_IN_WORLD_PIPELINE_WORKERS` | CHANGELOG.md:425 | G/pipeline/make.rs:3899 | P/render/start.rs:44 | missing — classic in-world worker cap, minimum one. Native has no such override |
+| `LARP_IN_WORLD_PIPELINE_WORKERS` | CHANGELOG.md:425 | G/pipeline/make.rs:3899 | P/render/pipelines.rs:139 | same — `LARP_IN_PLAY_WORKERS` too. Unset at most six natively |
 | `LARP_JOINED_TABLES` | docs/notes/whiskey-switches.tsv:37 | C/larp-shader/src/emit/lower.rs:14144 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:14144 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_KEEP_DRAWN_PIPELINES` | CHANGELOG.md:294 | CHANGELOG.md:294 | — | does not apply natively — retired, CHANGELOG.md:294 |
-| `LARP_KEEP_GRAPHICS_PIPELINES` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:301 | P/rows.rs:126 | differs — only a comment in native menu template. Native pipeline_release is a separate control |
-| `LARP_KEEP_MIN_FREE_MB` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:309 | A/native.rs:69, A/native.rs:598 | missing — classic retention and unpacked store floor, distinct from the fixed 4 GiB native preparation reserve |
+| `LARP_KEEP_GRAPHICS_PIPELINES` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:301 | P/render/pipelines.rs:477 | own way — native keeps every state up to its bound, drawn or not. `0` does nothing in classic either. `LARP_PIPELINE_RELEASE` in F10 |
+| `LARP_KEEP_MIN_FREE_MB` | docs/RECOMMENDED_CONFIG.md:12 | G/pipeline/make.rs:309 | P/system/saves.rs:315 | same for the unpacked store — 4 GiB unset. The part for pipelines in memory is not needed, their number is bounded |
 | `LARP_KEEP_WORLD_LOAD` | CHANGELOG.md:294 | CHANGELOG.md:294 | — | does not apply natively — retired, CHANGELOG.md:294 |
 | `LARP_KEPT_MIPS_MB` | L/process.rs:624 | G/mips.rs:3797 | P/rows.rs:55 | does not apply natively — no classic retained mip pool |
 | `LARP_LATEWARP_PATH` | docs/frame-warp.md:25 | G/dlss.rs:1050 | P/render/nvidia_files.rs:31, P/render/warp.rs:105 | same — search path for the opt-in NGX backend. Supplying a DLL alone leaves Tequila's warp active |
@@ -518,7 +518,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_LOG` | L/process.rs:373 | C/larp-core/src/logging.rs:78 | N/larp-core/src/logging.rs:71 | same — log filter, launcher requests info |
 | `LARP_LOG_FILE` | L/native.rs:162 | C/larp-core/src/logging.rs:83 | A/native.rs:347 | differs — separate native and preparation suffixes beside starter log |
 | `LARP_LOOP_LIGHTING_GATES` | docs/notes/whiskey-switches.tsv:41 | C/larp-shader/src/emit/bitcode/opt/guarded.rs:80 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt/guarded.rs:80 | same — shared emitter at pack creation, no runtime toggle |
-| `LARP_LOOP_REPORT` | docs/TEQUILA_v0.3.0_REPORT.md:81 | G/loopreport.rs:42, C/larp-shader/src/emit/mod.rs:217 | P/render/facts.rs:1 | missing — shader diagnostics alone do not provide the runtime loop report |
+| `LARP_LOOP_REPORT` | docs/TEQUILA_v0.3.0_REPORT.md:81 | G/loopreport.rs:42, C/larp-shader/src/emit/mod.rs:217 | — | not needed — only diagnostics builds of classic have it |
 | `LARP_MATERIAL_READS` | docs/notes/whiskey-switches.tsv:42 | C/larp-shader/src/emit/bitcode/opt.rs:2571 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:2571 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_MESH_THREAD_BOUNDS` | docs/notes/whiskey-switches.tsv:43 | C/larp-shader/src/emit/lower.rs:10225 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:10225 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_MFG_UNLOCKER` | L/process.rs:485 | G/framewarp/mfg.rs:89 | P/render/unlock.rs:53 | same — external package selector subject to INT8 compatibility |
@@ -551,9 +551,9 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_PERFORMANCE` | docs/TEQUILA_v0.3.0_REPORT.md:616 | docs/TEQUILA_v0.3.0_REPORT.md:616 | — | does not apply natively — no active classic reader found |
 | `LARP_PERF_OVERLAY` | L/process.rs:565 | G/overlay/perf.rs:58 | N/tequila-overlay/src/overlay.rs:14 | same — Off, mini/small/simple or Full via shared F9 sampler |
 | `LARP_PINGPONG_EXCHANGE` | docs/notes/whiskey-switches.tsv:49 | C/larp-shader/src/emit/lower.rs:23714 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:23714 | same — shared emitter at pack creation, no runtime toggle |
-| `LARP_PIPELINE_BANNER` | docs/RECOMMENDED_CONFIG.md:31 | G/pipeline/make.rs:3216 | A/native/prepare.rs:1 | missing — classic startup banner modes |
-| `LARP_PIPELINE_WAIT_MS` | CHANGELOG.md:294 | G/pipeline/make.rs:1460 | A/native/prepare.rs:1 | missing — classic can skip a draw after a per-frame wait budget. Native has its own fixed timeout (P/render/start.rs:50) |
-| `LARP_PIPELINE_WORKERS` | L/process.rs:366 | G/pipeline/make.rs:4491 | P/render/start.rs:44 | missing — classic low/medium/high/max or 1 to 32 workers. Native chooses its own count. LARP_PRELOAD_JOBS covers a different stage |
+| `LARP_PIPELINE_BANNER` | docs/RECOMMENDED_CONFIG.md:31 | G/pipeline/make.rs:3216 | P/panels/building.rs:93 | same — off and startup hide the note in play, `LARP_HIDE_PIPELINE_BANNER=1` too |
+| `LARP_PIPELINE_WAIT_MS` | CHANGELOG.md:294 | G/pipeline/make.rs:1460 | P/render/programs.rs:221 | own way — a draw waits, and none is left out: a state from the disk takes 1 to 4 ms ([PARITY_FIXES.md](PARITY_FIXES.md)) |
+| `LARP_PIPELINE_WORKERS` | L/process.rs:366 | G/pipeline/make.rs:4491 | P/render/pipelines.rs:121 | same — low, medium, high, max or 1 to 32, for the start and for play |
 | `LARP_PIXEL_WAVE_SKIP` | docs/notes/whiskey-switches.tsv:50 | C/larp-shader/src/emit/bitcode/opt/guarded.rs:86 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt/guarded.rs:86 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_PIX_MARKERS` | docs/notes/whiskey-switches.tsv:51 | docs/notes/whiskey-switches.tsv:51 | — | does not apply natively — no active classic reader found |
 | `LARP_PLANE_RANGES` | docs/notes/whiskey-switches.tsv:52 | G/barriers.rs:4424 | P/rows.rs:56 | does not apply natively — classic list translation and submission path absent |
@@ -583,17 +583,17 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_RAIN_BARRIERS` | L/process.rs:634 | L/process.rs:634 | P/rows.rs:59 | does not apply natively — off sent, no active classic reader found either |
 | `LARP_RAW_SHADOWS` | CHANGELOG.md:161 | G/raw_shadows.rs:95 | P/render/raw_shadows.rs:45 | same — raw sun and lamp mask selection |
 | `LARP_REBAR_FAST_PATH` | launcher/src/main.ts:683 | launcher/src/main.ts:683 | — | does not apply natively — launcher parses a log label |
-| `LARP_RECORD_PRIORITY` | docs/TEQUILA_v0.3.0_REPORT.md:531 | H/modules/placement.rs:1448 | P/engine/placement.rs:1 | missing — boost during recording phases only, 1/on/true, default off |
+| `LARP_RECORD_PRIORITY` | docs/TEQUILA_v0.3.0_REPORT.md:531 | H/modules/placement.rs:1448 | — | not needed — a trial, off. `LARP_LIGHTING_BOOST` and `LARP_CORES` raise the same threads |
 | `LARP_RECORD_SHOT` | docs/notes/whiskey-switches.tsv:62 | docs/notes/whiskey-switches.tsv:62 | — | does not apply natively — no active classic reader found |
 | `LARP_RECT_GRAPH` | docs/notes/whiskey-switches.tsv:63 | docs/notes/whiskey-switches.tsv:63 | — | does not apply natively — no active classic reader found |
 | `LARP_RECT_VERSIONS` | docs/notes/whiskey-switches.tsv:64 | docs/notes/whiskey-switches.tsv:64 | — | does not apply natively — no active classic reader found |
 | `LARP_RECYCLE_STATE` | docs/notes/whiskey-switches.tsv:132 | docs/notes/whiskey-switches.tsv:132 | — | does not apply natively — no active classic reader found |
 | `LARP_REFLEX` | C/larp-game/src/settings.rs:873 | C/larp-game/src/settings.rs:873, H/settings.rs:297 | P/settings/mod.rs:170,430, P/render/reflex.rs:190 | same — off, on or boost by name. No numeric or boolean aliases |
 | `LARP_REFLEX_CPU_SLEEP` | docs/notes/native-patch-parity.md:81 | G/reflex.rs:696 | P/render/reflex.rs:158 | same — auto, always or never, CPU limit suppresses automatic sleep |
-| `LARP_REFLEX_FRAME_LIMIT` | docs/RECOMMENDED_CONFIG.md:14 | G/reflex.rs:305 | P/render/reflex.rs:267 | missing — 1/on/true/yes gives the cap to Reflex, default off. Native sets least_us to zero |
+| `LARP_REFLEX_FRAME_LIMIT` | docs/RECOMMENDED_CONFIG.md:14 | G/reflex.rs:305 | P/render/reflex.rs:222 | same — off unset |
 | `LARP_REFUSAL_PARK` | docs/RECOMMENDED_CONFIG.md:15 | G/pager.rs:2118 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
 | `LARP_REMATERIALIZE` | docs/notes/whiskey-switches.tsv:65 | C/larp-shader/src/emit/bitcode/opt.rs:2646 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:2646 | same — shared emitter at pack creation, no runtime toggle |
-| `LARP_RENODX` | CHANGELOG.md:161 | G/hdr.rs:72, C/larp-shader/src/emit/hdr_join.rs:67 | P/render/hdr.rs:1 | missing — shared emitter knows the flag, native lacks the corresponding classic HDR control |
+| `LARP_RENODX` | CHANGELOG.md:161 | G/hdr.rs:72, C/larp-shader/src/emit/hdr_join.rs:67 | — | not needed — without effect in v0.6.0: C/larp-shader/src/emit/hdr_join.rs `HOST_WIRED` is false, no program reads its constants |
 | `LARP_REPLAY_AFTER` | docs/gpu-replay.md:23 | G/sharpen/replay/record.rs:70 | A/native/programs.rs:23 | does not apply natively — classic replay stream and binding tables only |
 | `LARP_REPLAY_CAPTURE` | docs/TEQUILA_v0.3.0_REPORT.md:530 | G/sharpen/replay.rs:141 | A/native/programs.rs:23 | does not apply natively — classic replay stream and binding tables only |
 | `LARP_REPLAY_FRAME` | docs/notes/whiskey-switches.tsv:67 | docs/notes/whiskey-switches.tsv:67 | — | does not apply natively — no active classic reader found |
@@ -611,11 +611,11 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_ROUTE_GUIDE` | docs/notes/whiskey-switches.tsv:136 | docs/notes/whiskey-switches.tsv:136 | — | does not apply natively — no active classic reader found |
 | `LARP_ROUTE_WAITS` | docs/notes/whiskey-switches.tsv:137 | docs/notes/whiskey-switches.tsv:137 | — | does not apply natively — no active classic reader found |
 | `LARP_RR` | C/larp-game/src/settings.rs:813 | C/larp-game/src/settings.rs:813, H/settings.rs:297 | N/larp-game/src/settings.rs:838, P/settings/mod.rs:120 | same — startup override for ray_reconstruction |
-| `LARP_RR_FRESH_FRAMES` | docs/TEQUILA_v0.3.0_REPORT.md:43 | G/raw_shadows.rs:176 | P/render/raw_shadows.rs:92 | differs — same 1–4 cap for raw shadows, no second general RR guide-age reader found in native |
+| `LARP_RR_FRESH_FRAMES` | docs/TEQUILA_v0.3.0_REPORT.md:43 | G/raw_shadows.rs:176 | P/render/raw_shadows.rs:88 | same for raw shadows — for the other inputs native holds the surfaces themselves, so none can be stale |
 | `LARP_RR_GUIDE_DECODE` | CHANGELOG.md:161 | CHANGELOG.md:161 | P/render/rr.rs:1 | does not apply natively — changelog entry without a current switch reader |
 | `LARP_RR_KEEP_SR` | CHANGELOG.md:294 | CHANGELOG.md:294 | — | does not apply natively — retired, CHANGELOG.md:294 |
 | `LARP_RR_PRESET` | launcher/src/controls.ts:318 | G/rr.rs:210 | A/native.rs:322, A/native/rr.rs:6, P/settings/mod.rs:179,441, P/render/dlss.rs:574 | same — starter forwards A–G, J–M or 1–15. Auto/default/invalid choose 0. Explicit LARP_DLSS_RR_PRESET takes priority. Launching the child directly skips this mapping |
-| `LARP_RR_RAW_KEEP` | docs/notes/native-patch-parity.md:215 | G/rrraw/state.rs:2064 | P/render/raw.rs:104 | missing — native explicitly logs no effect, classic diagnostic mask |
+| `LARP_RR_RAW_KEEP` | docs/notes/native-patch-parity.md:215 | G/rrraw/state.rs:2064 | P/render/raw.rs:104 | not needed — a mask for tests. Native says that it does nothing |
 | `LARP_RR_RAW_TITLE` | C/larp-game/src/settings.rs:823 | C/larp-game/src/settings.rs:823, H/settings.rs:297 | N/larp-game/src/settings.rs:848, P/settings/mod.rs:120 | same — beer enables, 0/off disables |
 | `LARP_RT` | L/process.rs:516 | G/rt.rs:212 | P/render/start.rs:1 | does not apply natively — launcher forces hardware. No classic RT backend selector here |
 | `LARP_RT_BATCH_COPIES` | docs/RECOMMENDED_CONFIG.md:17 | G/rt.rs:320 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
@@ -637,12 +637,12 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_SHADOW_SPLIT_MATH` | docs/notes/whiskey-switches.tsv:80 | docs/notes/whiskey-switches.tsv:80 | — | does not apply natively — no active classic reader found |
 | `LARP_SHARPENER` | C/larp-game/src/settings.rs:803 | C/larp-game/src/settings.rs:803, H/settings.rs:297 | N/larp-game/src/settings.rs:828, P/settings/mod.rs:120 | differs — same rcas/cas and 0/1, native also accepts boolean words |
 | `LARP_SHARPENING` | C/larp-game/src/settings.rs:781 | C/larp-game/src/settings.rs:781, H/settings.rs:297 | N/larp-game/src/settings.rs:806, P/settings/mod.rs:120 | same — startup override for upscaler_sharpening |
-| `LARP_SHARPEN_RCAS_TILE` | docs/gpu-replay.md:24 | G/sharpen.rs:172 | P/render/sharpen.rs:1 | missing — opt-in 10x10 tile for linear HDR RCAS only |
+| `LARP_SHARPEN_RCAS_TILE` | docs/gpu-replay.md:24 | G/sharpen.rs:172 | P/render/sharpen.rs:61 | same — off unset, the same program as in classic |
 | `LARP_SHORELINE_AUDIT` | docs/notes/whiskey-switches.tsv:138 | docs/notes/whiskey-switches.tsv:138 | — | does not apply natively — no active classic reader found |
 | `LARP_SKIP_INTRO` | L/native.rs:159 | L/process.rs:655 | L/native.rs:158, P/settings/mod.rs:476 | differs — default on. Native preserves all, unchecked leaves a saved skip_intro or inherited switch in force |
 | `LARP_SLFG_NO_CAMERA` | L/process.rs:2081 | L/process.rs:2081 | — | does not apply natively — no active classic reader found |
 | `LARP_SL_BUFFERS` | L/process.rs:2079 | G/streamline.rs:425 | P/render/generate.rs:111 | does not apply natively — no Streamline swap chain |
-| `LARP_SMOOTH_FRAME_PACING` | CHANGELOG.md:409 | G/frame.rs:429 | P/render/refresh.rs:1 | missing — literal 1 opts into a minimum three-quarter interval after a flip. Native refresh pacing is separate |
+| `LARP_SMOOTH_FRAME_PACING` | CHANGELOG.md:409 | G/frame.rs:429 | P/render/pace.rs:44 | same — off unset |
 | `LARP_SPARSE_SLICE` | docs/notes/whiskey-switches.tsv:81 | docs/notes/whiskey-switches.tsv:81 | — | does not apply natively — no active classic reader found |
 | `LARP_SSS_ABOVE_OFF` | docs/notes/native-patch-parity.md:152 | H/settings.rs:1301 | P/settings/held.rs:29, P/settings/held.rs:58 | same — guard override, 1/true/on/yes |
 | `LARP_STAGE_WEIGHTS` | docs/notes/whiskey-switches.tsv:82 | C/larp-shader/src/emit/lower.rs:14450 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/lower.rs:14450 | same — shared emitter at pack creation, no runtime toggle |
