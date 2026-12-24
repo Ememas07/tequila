@@ -2,22 +2,29 @@
 //!
 //! The engine counts how far each of them is and keeps that in a table; what it then sends to the console's online library arrives nowhere here. The
 //! one function that puts a new count into the table is looked at on its way in: the achievement's number and its percent. They are kept in the file
-//! Darner keeps them in, line by line the same, so a player has one list whichever of the two they play with.
+//! Tequila keeps them in ([`kept`]), so a player has one list whichever of its two ways the game runs in.
 //!
-//! `LARP_ACHIEVEMENTS=0`: none of this. (List, file and rules from Darner, `darner-hle` `achievements.rs`, GPL-3.0-or-later.)
-use std::fmt::Write as _;
+//! What the engine reports in the first minute of all is what the save had already: it is written down and not announced.
+//!
+//! `LARP_ACHIEVEMENTS=0`: none of this. `LARP_ACHIEVEMENT_TOASTS=on|off`: say it when one is got, or never; without it another program's notices of them
+//! come first. `LARP_ACHIEVEMENT_PROGRESS=1`: say a quarter, a half and three quarters too. `LARP_ACHIEVEMENT_VOLUME=0..100`: of the sound (50).
+//! (List and rules from Darner, `darner-hle` `achievements.rs`; file, notices and sound from Tequila, `larp-hle` `achievements/`; GPL-3.0-or-later.)
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_loader::callhook::{Regs, hook_entry};
 
 use crate::panels;
+use kept::{Entry, Progress};
 
+mod json;
+mod kept;
 pub(crate) mod page;
 pub(crate) mod pause;
 mod pictures;
+mod sound;
 
 /// `(which, its place in the table, flags)`: the place holds the achievement's number and its percent. Eight registers are saved first.
 const COUNTED: usize = 0x220_C530;
@@ -34,7 +41,7 @@ const WORTH: [u32; 54] = [
 const SECRET: std::ops::RangeInclusive<usize> = 46..=49;
 
 /// Darner's own texts, by language.
-const TEXTS: [(&str, &str); 9] = [
+static TEXTS: [(&str, &str); 9] = [
     ("en", include_str!("../../../locales/en.json")),
     ("cs", include_str!("../../../locales/cs.json")),
     ("de", include_str!("../../../locales/de.json")),
@@ -46,78 +53,49 @@ const TEXTS: [(&str, &str); 9] = [
     ("ru", include_str!("../../../locales/ru.json")),
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Entry {
-    percent: u8,
-    /// When it was got (seconds since 1970); nought: not yet.
-    got: u64,
+/// Other programs that say it when one is got. (Tequila's list.)
+const NOTIFIERS: [&std::ffi::CStr; 6] =
+    [c"achievements.dll", c"achievements-with-graphics.dll", c"local_achievements.dll", c"vicetrack.dll", c"rage9_ach_notifier.dll", c"meritline.dll"];
+
+/// What is said of them, and how loud.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Notices {
+    /// `None`: unless another program does it.
+    say: Option<bool>,
+    steps: bool,
+    volume: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Progress([Entry; WORTH.len()]);
-
-impl Default for Progress {
-    fn default() -> Self {
-        Progress([Entry::default(); WORTH.len()])
-    }
-}
-
-impl Progress {
-    /// The game says that `number` is at `percent`. Whether it is got by that. (It never goes back.)
-    fn apply(&mut self, number: u32, percent: u32, now: u64) -> bool {
-        let Some(entry) = (number as usize).checked_sub(1).and_then(|i| self.0.get_mut(i)).filter(|_| percent <= 100) else { return false };
-        entry.percent = entry.percent.max(percent as u8);
-        let first = percent == 100 && entry.got == 0;
-        if first {
-            entry.got = now.max(1);
-        }
-        first
-    }
-
-    fn text(&self) -> String {
-        let mut text = String::from("# id percent unlocked_unix\n");
-        for (i, e) in self.0.iter().enumerate().filter(|(_, e)| **e != Entry::default()) {
-            let _ = writeln!(text, "{} {} {}", i + 1, e.percent, e.got);
-        }
-        text
-    }
-
-    /// (What is no such line is passed over; of two for the same one the better of each counts.)
-    fn of(text: &str) -> Progress {
-        let mut all = Progress::default();
-        for line in text.lines() {
-            let numbers: Option<Vec<u64>> = line.split_ascii_whitespace().map(|n| n.parse().ok()).collect();
-            let Some([number, percent, got]) = numbers.as_deref() else { continue };
-            let Some(e) = usize::try_from(*number).ok().and_then(|n| all.0.get_mut(n.checked_sub(1)?)) else { continue };
-            e.percent = e.percent.max((*percent).min(100) as u8);
-            e.got = if e.got == 0 || *got == 0 { e.got.max(*got) } else { e.got.min(*got) };
-        }
-        all
-    }
-
-    /// (A file that cannot be read is not one without lines: it would be written over.)
-    fn read(file: &Path) -> std::io::Result<Progress> {
-        match std::fs::read_to_string(file) {
-            Ok(text) => Ok(Progress::of(&text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Progress::default()),
-            Err(e) => Err(e),
+impl Notices {
+    fn of(toasts: Option<&str>, progress: Option<&str>, volume: Option<&str>) -> Notices {
+        Notices {
+            say: match toasts {
+                Some("off" | "0") => Some(false),
+                Some("on" | "1") => Some(true),
+                _ => None,
+            },
+            steps: progress == Some("1"),
+            volume: volume.and_then(|v| v.parse().ok()).unwrap_or(50).min(100),
         }
     }
 
-    fn write(&self, file: &Path) -> std::io::Result<()> {
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let new = file.with_extension("tmp");
-        std::fs::write(&new, self.text())?;
-        std::fs::rename(&new, file)
+    fn from_env() -> Notices {
+        let of = |name| std::env::var(name).ok();
+        Notices::of(of("LARP_ACHIEVEMENT_TOASTS").as_deref(), of("LARP_ACHIEVEMENT_PROGRESS").as_deref(), of("LARP_ACHIEVEMENT_VOLUME").as_deref())
+    }
+
+    fn says(self) -> bool {
+        self.say.unwrap_or_else(|| {
+            // SAFETY: names with their ends; nothing of theirs is kept.
+            !NOTIFIERS.iter().any(|name| unsafe { !windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(name.as_ptr().cast()).is_null() })
+        })
     }
 }
 
-/// Where Darner has them.
-fn file() -> Option<PathBuf> {
+/// Something the menu keeps of its own about them: the pinned ones, pictures.
+fn beside(name: &str) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
-    Some(PathBuf::from(local).join("tequila").join("Achievements").join("progress.txt"))
+    Some(PathBuf::from(local).join("tequila").join("Achievements").join(name))
 }
 
 /// The value of `key` in one of the files of texts, which have one text a line.
@@ -202,12 +180,12 @@ pub(crate) fn shown() -> Vec<Shown> {
             name: text(&format!("achievements.{:02}.name", i + 1)),
             about: if SECRET.contains(&(i + 1)) { text("achievements.secret").replace("{0}", &about) } else { about },
             state: match e {
-                Entry { got: 1.., .. } => format!("{}, {} G", text("achievements.hub.unlocked_one"), WORTH[i]),
+                e if e.is_got() => format!("{}, {} G", text("achievements.hub.unlocked_one"), WORTH[i]),
                 Entry { percent, .. } => format!("{percent} %, {} G", WORTH[i]),
             },
         }
     };
-    progress.0.iter().enumerate().map(of).collect()
+    progress.all.iter().enumerate().map(of).collect()
 }
 
 /// # Safety
@@ -224,44 +202,132 @@ unsafe extern "C" fn counted(regs: *mut Regs) {
     }
 }
 
-/// The game said something of one of them.
-fn heard(file: &Path, number: u32, percent: u32) {
-    let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(progress) = &mut *now else { return };
-    let before = progress.clone();
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let got = progress.apply(number, percent, seconds);
-    if *progress == before {
-        return;
+/// What a thread of ours keeps between one report and the next.
+struct Listener {
+    file: PathBuf,
+    notices: Notices,
+    /// The player's own sounds for it, in place of ours.
+    sounds: [PathBuf; 2],
+    /// When the first report came, if what the save had already is still being told.
+    first: Option<Instant>,
+}
+
+/// So long it is told.
+const QUIET: Duration = Duration::from_secs(60);
+
+/// What a report changed.
+#[derive(Debug, PartialEq)]
+enum News {
+    Nothing,
+    /// Another percent, which is no news to the player.
+    Kept,
+    /// It passed a quarter, a half or three quarters.
+    Step,
+    Got { all: bool },
+}
+
+impl Listener {
+    fn listen(mut self, says: std::sync::mpsc::Receiver<(u32, u32)>) {
+        loop {
+            // (The minute ends without a report, too: that is written down, or the next start would have another one.)
+            let ends = self.first.map(|first| (first + QUIET).saturating_duration_since(Instant::now()));
+            let report = match ends {
+                Some(left) => match says.recv_timeout(left) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    report => report.ok(),
+                },
+                None => match says.recv() {
+                    Ok(report) => Some(report),
+                    Err(_) => return,
+                },
+            };
+            self.quiet_ends();
+            if let Some((number, percent)) = report {
+                self.heard(number, percent);
+            }
+        }
     }
-    tracing::info!("achievements: {number} is at {percent} %");
-    if let Err(e) = progress.write(file) {
-        tracing::warn!("achievements: not kept in {}: {e}", file.display());
+
+    fn quiet_ends(&mut self) {
+        if self.first.is_none_or(|first| first.elapsed() < QUIET) {
+            return;
+        }
+        self.first = None;
+        if let Some(progress) = &mut *NOW.lock().unwrap_or_else(PoisonError::into_inner) {
+            progress.seeded = true;
+            self.write(progress);
+        }
     }
-    drop(now);
-    panels::page_changed();
-    if got {
-        let name = text(&format!("achievements.{number:02}.name"));
-        let line = text("achievements.unlocked.line").replace("{0}", &name).replace("{1}", &WORTH[number as usize - 1].to_string());
-        panels::notice(text("achievements.unlocked"), line);
+
+    fn write(&self, progress: &Progress) {
+        if let Err(e) = progress.write(&self.file) {
+            tracing::warn!("achievements: not kept in {}: {e}", self.file.display());
+        }
     }
+
+    /// The game said something of one of them.
+    fn heard(&mut self, number: u32, percent: u32) {
+        let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(progress) = &mut *now else { return };
+        if !progress.seeded {
+            self.first.get_or_insert_with(Instant::now);
+        }
+        let news = progress.apply(number, percent, seconds());
+        if news == News::Nothing {
+            return;
+        }
+        tracing::info!("achievements: {number} is at {percent} %");
+        self.write(progress);
+        let quiet = !progress.seeded;
+        drop(now);
+        panels::page_changed();
+        if quiet || !self.notices.says() {
+            return;
+        }
+        let name = || text(&format!("achievements.{number:02}.name"));
+        match news {
+            News::Got { all } => {
+                let line = text("achievements.unlocked.line").replace("{0}", &name()).replace("{1}", &WORTH[number as usize - 1].to_string());
+                panels::notice(text("achievements.unlocked"), line);
+                if all {
+                    panels::notice("All achievements unlocked", "King of Leonida");
+                }
+                if self.notices.volume > 0 {
+                    // (The two worth most have another sound.)
+                    let own: Vec<_> = self.sounds.iter().map(PathBuf::as_path).collect();
+                    sound::play_chime(all || WORTH[number as usize - 1] == 100, self.notices.volume, &own);
+                }
+            }
+            News::Step if self.notices.steps => {
+                let name = if SECRET.contains(&(number as usize)) { "Secret achievement".to_owned() } else { name() };
+                panels::notice(name, format!("{percent} %"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Begins to listen. Without it the game runs as well.
 ///
 /// # Safety
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet.
-pub(crate) unsafe fn install(base: usize) {
+/// `storage`: the folder of the game's own files, beside which Tequila has the file.
+pub(crate) unsafe fn install(base: usize, storage: &Path) {
     if std::env::var("LARP_ACHIEVEMENTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
         return tracing::info!("achievements: none are kept (LARP_ACHIEVEMENTS)");
     }
     let begin = || -> Result<PathBuf, String> {
-        let file = file().ok_or("there is no folder for them")?;
-        let progress = Progress::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let file = storage.with_file_name("achievements.json");
+        let progress = Progress::read(&file)?;
         let (say, says) = channel();
-        let its = file.clone();
-        let listen = move || says.iter().for_each(|(number, percent)| heard(&its, number, percent));
-        std::thread::Builder::new().name("pc-achievements".into()).spawn(listen).map_err(|e| e.to_string())?;
+        let folder = storage.parent().unwrap_or(storage);
+        let sounds = [folder, folder.parent().unwrap_or(folder)].map(|folder| folder.join("achievement-sound.wav"));
+        let listener = Listener { file: file.clone(), notices: Notices::from_env(), sounds, first: None };
+        std::thread::Builder::new().name("pc-achievements".into()).spawn(|| listener.listen(says)).map_err(|e| e.to_string())?;
         // SAFETY: by contract; the bytes are compared, and are whole instructions that name no place.
         unsafe { hook_entry(base + COUNTED, &ENTRY, counted) }.map_err(|e| e.to_string())?;
         let _ = ON.set(say);
@@ -279,32 +345,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_is_darners() {
-        let old = "# id percent unlocked_unix\n1 100 123\n34 74 0\n";
-        let mut p = Progress::of(old);
-        assert_eq!(p.text(), old);
-        assert!(!p.apply(34, 20, 55) && p.0[33].percent == 74, "it never goes back");
-        assert!(p.apply(34, 100, 456) && !p.apply(34, 100, 500), "got once");
-        assert_eq!(Progress::of(&p.text()), p);
-        assert_eq!(p.0[33], Entry { percent: 100, got: 456 });
-        // What is no such line, or of none there is.
-        assert!(![0, 55, u32::MAX].iter().any(|&n| p.apply(n, 100, 1)) && !p.apply(2, 101, 1));
-        assert_eq!(Progress::of("x\n0 100 5\n55 100 5\n2 100\n3 50 0 9\n"), Progress::default());
-        assert_eq!(Progress::of("5 40 0\n5 100 900\n5 90 300\n").0[4], Entry { percent: 100, got: 300 });
-    }
-
-    #[test]
-    fn it_is_written_and_read_again() {
-        let folder = std::env::temp_dir().join(format!("tequila-achievements-{}", std::process::id()));
-        let file = folder.join("Achievements").join("progress.txt");
-        assert_eq!(Progress::read(&file).unwrap(), Progress::default());
-        let mut p = Progress::default();
-        p.apply(7, 30, 1);
-        p.write(&file).unwrap();
-        p.apply(7, 100, 9);
-        p.write(&file).unwrap();
-        assert_eq!(Progress::read(&file).unwrap(), p);
-        std::fs::remove_dir_all(&folder).unwrap();
+    fn notices_are_as_they_are_asked_for() {
+        assert_eq!(Notices::of(None, None, None), Notices { say: None, steps: false, volume: 50 });
+        assert_eq!(Notices::of(Some("off"), Some("1"), Some("200")), Notices { say: Some(false), steps: true, volume: 100 });
+        assert_eq!(Notices::of(Some("1"), Some("0"), Some("0")), Notices { say: Some(true), steps: false, volume: 0 });
+        assert!(Notices::of(None, None, None).says(), "none of the others is here");
+        assert!(!Notices::of(Some("0"), None, None).says());
     }
 
     #[test]

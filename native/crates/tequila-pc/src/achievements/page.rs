@@ -53,7 +53,7 @@ fn hub() -> MutexGuard<'static, Hub> {
 }
 
 fn pins_file() -> Option<std::path::PathBuf> {
-    super::file().map(|f| f.with_file_name("pinned-achievements.txt"))
+    super::beside("pinned-achievements.txt")
 }
 
 /// The ids (1-based) in the pins file, one a line.
@@ -75,8 +75,8 @@ fn pins_text(pins: &[usize]) -> String {
 fn listed(tab: usize, p: &Progress, pins: &[usize]) -> Vec<usize> {
     (0..WORTH.len())
         .filter(|&i| match tab {
-            1 => p.0[i].got > 0,
-            2 => p.0[i].got == 0,
+            1 => p.all[i].is_got(),
+            2 => !p.all[i].is_got(),
             3 => pins.contains(&i),
             _ => true,
         })
@@ -177,17 +177,17 @@ fn view(h: &mut Hub, p: &Progress) -> HubView {
         .iter()
         .skip(page * ROWS)
         .take(ROWS)
-        .map(|&i| HubRow { index: i, name: name(i), points: WORTH[i], unlocked: p.0[i].got > 0, pinned: h.pins().contains(&i) })
+        .map(|&i| HubRow { index: i, name: name(i), points: WORTH[i], unlocked: p.all[i].is_got(), pinned: h.pins().contains(&i) })
         .collect();
     let detail = list.get(h.at).map(|&i| {
-        let e = p.0[i];
+        let e = p.all[i];
         let mut description = text(&format!("achievements.{:02}.desc", i + 1));
         if SECRET.contains(&(i + 1)) {
             description = filled("achievements.secret", &description);
         }
         let note = if e.got > 0 {
             filled("achievements.unlocked_on", &date(e.got))
-        } else if e.percent > 0 {
+        } else if e.percent > 0 && !e.is_got() {
             format!("{}%", e.percent)
         } else {
             String::new()
@@ -196,13 +196,13 @@ fn view(h: &mut Hub, p: &Progress) -> HubView {
             index: i,
             name: name(i),
             description,
-            status: text(if e.got > 0 { "achievements.hub.unlocked_one" } else { "achievements.hub.locked_one" }),
-            unlocked: e.got > 0,
+            status: text(if e.is_got() { "achievements.hub.unlocked_one" } else { "achievements.hub.locked_one" }),
+            unlocked: e.is_got(),
             points: WORTH[i],
             note,
         }
     });
-    let got = || p.0.iter().zip(WORTH).filter(|(e, _)| e.got > 0);
+    let got = || p.all.iter().zip(WORTH).filter(|(e, _)| e.is_got());
     let (n, score) = (got().count(), got().map(|(_, worth)| worth).sum::<u32>());
     let pinned = list.get(h.at).is_some_and(|i| h.pins().contains(i));
     HubView {
@@ -266,6 +266,7 @@ mod tests {
     #[test]
     fn tabs_filter_unlocked_locked_and_pinned() {
         let mut p = Progress::default();
+        p.seeded = true;
         p.apply(2, 100, 10);
         p.apply(4, 100, 10);
         assert_eq!(listed(0, &p, &[]).len(), WORTH.len());
