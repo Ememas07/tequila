@@ -46,8 +46,16 @@ pub(crate) fn of(bytes: u64) -> u64 {
 
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
-    let line = room.saturating_sub((room / 10).max(FREE));
-    line as i64 - used as i64
+    spill_at(room) as i64 - used as i64
+}
+
+fn spill_at(room: u64) -> u64 {
+    room.saturating_sub((room / 10).max(FREE))
+}
+
+/// Show a separate target only when a cap or the texture placement policy sets one.
+pub(super) fn target(budget: u64, room: u64, spill: bool) -> Option<u64> {
+    if spill { Some(spill_at(room)) } else { (room < budget).then_some(room) }
 }
 
 /// Memory of the PC's own that only the card uses.
@@ -79,6 +87,15 @@ pub(super) fn ordinary_has(bytes: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_distinguishes_the_cap_and_spill_point_from_the_budget() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(target(12 * GB, 12 * GB, false), None);
+        assert_eq!(target(12 * GB, 10 * GB, false), Some(10 * GB));
+        assert_eq!(target(12 * GB, 10 * GB, true), Some(9 * GB));
+        assert_eq!(target(4 * GB, 4 * GB, true), Some(4 * GB - FREE));
+    }
 
     #[test]
     fn a_tenth_stays_free_and_half_a_gigabyte_at_the_least() {

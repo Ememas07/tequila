@@ -3,7 +3,7 @@
 //! The rows, their order and words, what the keys, a pad and the mouse do, and how the panel is put together are those of
 //! `crates/larp-hle/src/settings/menu.rs` (adapted there from VODKA v0.8.0 and larp-more-better v0.7.0, GPL-3.0-or-later). What a choice does goes
 //! through [`crate::settings`]; the picture of it is made by `tequila-overlay`.
-use std::collections::HashMap;
+use crate::settings::when_of;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{SETTINGS, Setting, TEQUILAS, Target, When};
@@ -80,8 +80,6 @@ pub(super) struct Menu {
     /// A line for the next panel.
     pub(super) note: Option<String>,
     limiter_seen: u64,
-    /// What every option was as the game began: those that count from the next start are still that.
-    began: HashMap<&'static str, Pick>,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
@@ -152,11 +150,6 @@ fn text(o: &Shown, pick: Pick) -> String {
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
     matches!(def.target, Target::FirstPersonFov | Target::Exposure) || (def.key == "vignette" && def.when == When::Now)
-}
-
-/// When a change counts. (A level of light while the game runs leaves lights that move behind.)
-fn when_of(def: &Setting) -> When {
-    if def.key == "global_illumination_quality" { When::Start("changing GI during play can cause moving lights") } else { def.when }
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -266,9 +259,6 @@ impl Menu {
 
     /// A poll of the input: `held` are the actions, `keys` the keys that are down. Whether the menu has the input, not the game.
     pub(super) fn poll(&mut self, held: u32, keys: &[u8]) -> bool {
-        if self.began.is_empty() {
-            self.began = settings::shown().into_iter().map(|o| (o.def.key, o.pick)).collect();
-        }
         let pressed = held & !std::mem::replace(&mut self.held, held);
         // (F10 closes it also while it waits for a key.)
         if pressed & TOGGLE != 0 {
@@ -589,9 +579,8 @@ impl Menu {
             Some(o) => match (&o.fixed, when_of(o.def)) {
                 (Some((value, by)), _) => (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, String::new()),
                 (None, _) if previews(o.def) => ("Preview live. Confirm to save to settings.ini.".into(), Tone::Now, status(o)),
-                (None, when @ When::Start(_)) if self.began.get(o.def.key).is_some_and(|&was| was != o.pick) => {
-                    let ran = self.began.get(o.def.key).copied().flatten();
-                    (when_said(when), Tone::Later, format!("This run: {}.", text(o, ran)))
+                (None, when @ When::Start(_)) if o.running != o.pick => {
+                    (when_said(when), Tone::Later, format!("This run: {}.", text(o, o.running)))
                 }
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },

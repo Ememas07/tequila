@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod overlay;
+mod readings;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,6 +35,8 @@ pub struct Now {
     pub warp: Option<Warp>,
     /// Card memory, then ordinary memory shared with the card: how much there may be, and is. Bytes.
     pub memory: Option<[[u64; 2]; 2]>,
+    /// The texture spill threshold or a lower user limit, in bytes.
+    pub memory_target: Option<u64>,
     /// All the card has, and its name.
     pub card_memory: u64,
     pub card: String,
@@ -233,21 +236,21 @@ mod pipeline {
 mod cardmem {
     pub(crate) struct Figures {
         pub(crate) budget: u64,
+        target: Option<u64>,
     }
 
     impl Figures {
-        /// (There is no mark below the budget here.)
         pub(crate) fn target(&self) -> u64 {
-            self.budget
+            self.target.unwrap_or(self.budget)
         }
     }
 
     pub(crate) fn fresh_figures() -> Option<Figures> {
-        crate::of(|n| n.memory).map(|[[budget, _], _]| Figures { budget })
+        crate::of(|n| n.memory.map(|[[budget, _], _]| Figures { budget, target: n.memory_target }))
     }
 
     pub(crate) fn figures() -> Option<Figures> {
-        None
+        fresh_figures().filter(|f| f.target.is_some())
     }
 
     /// (Textures are not thinned out here for want of room.)
@@ -440,12 +443,9 @@ mod hostmem {
             if place == Place::Card { self.all } else { 0 }
         }
 
-        /// (No account is kept here of what the memory is used for. The panel names no part this small but adds them up as "Other": the bar shows how
-        /// much is in use, and nothing is said of what for.)
-        pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
-            const SMALL: u64 = 63 << 20;
-            let all = self.total(place);
-            (0..all.div_ceil(SMALL)).map(|n| (Pool::Diagnostics, SMALL.min(all - n * SMALL))).collect()
+        /// Only the aggregate is known. Native draws a single usage bar without a pool legend.
+        pub(crate) fn largest(&self, _: Place) -> Vec<(Pool, u64)> {
+            Vec::new()
         }
     }
 

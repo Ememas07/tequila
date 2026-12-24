@@ -51,6 +51,30 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 /// As the settings have it: 1 DLSS, 2 FSR, 3 XeSS; 0: DLSS where the card has it, else FSR.
 static WHO: AtomicU32 = AtomicU32::new(0);
+/// The launcher's XeSS count applies until the first live generator or count change.
+static XESS_START: AtomicU32 = AtomicU32::new(u32::MAX);
+
+// Tequila's larp-gpu/src/xefg.rs::parse_asked. A nonempty invalid override
+// disables Intel's proxy without turning off a different generator.
+fn xess_start(value: &str, who: u32) -> Option<u32> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.trim_end_matches(['x', 'X']).trim().parse::<u32>() {
+        Ok(n @ 2..=4) => Some(n - 1),
+        _ => (who == 3).then_some(0),
+    }
+}
+
+pub(crate) fn at_start() {
+    if let Ok(value) = std::env::var("LARP_XESS_FG")
+        && let Some(count) = xess_start(&value, WHO.load(Relaxed))
+    {
+        WHO.store(3, Relaxed);
+        XESS_START.store(count, Relaxed);
+    }
+}
 
 /// How it stands with one whose pictures the window shows by itself, DLSS or FSR.
 struct Stands {
@@ -75,10 +99,12 @@ impl Stands {
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {
     ASKED.store(count.min(MOST), Relaxed);
+    XESS_START.store(u32::MAX, Relaxed);
 }
 
 pub fn ask_generator(who: Option<u32>) {
     WHO.store(who.unwrap_or(0), Relaxed);
+    XESS_START.store(u32::MAX, Relaxed);
 }
 
 /// The one that is chosen; if nobody chose: DLSS where it is to be had, else FSR where that is.
@@ -182,17 +208,28 @@ pub(crate) fn status() -> String {
 
 /// What the player asks for.
 pub(super) fn asked() -> (u32, Generator) {
-    (ASKED.load(Relaxed), generator())
+    let count = match XESS_START.load(Relaxed) {
+        u32::MAX => ASKED.load(Relaxed),
+        n => n,
+    };
+    (count, generator())
 }
 
 /// Intel's are asked for, and can be had: the window's buffers are to be its. (Also while none are made: it is not made anew for each cutscene.)
 pub(super) fn by_intel() -> bool {
-    ASKED.load(Relaxed) > 0 && generator() == Generator::Xess && super::xefg::why_not().is_none()
+    intel_chain(asked(), || super::xefg::why_not().is_none())
+}
+
+pub(super) fn intel_chain((count, who): (u32, Generator), available: impl FnOnce() -> bool) -> bool {
+    count > 0 && who == Generator::Xess && available()
 }
 
 /// How many are made to each frame, or why none.
 pub(super) fn wanted() -> Result<u32, String> {
-    let (count, who) = asked();
+    wanted_by(asked())
+}
+
+pub(super) fn wanted_by((count, who): (u32, Generator)) -> Result<u32, String> {
     if count > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays() {
         return Ok(0);
     }

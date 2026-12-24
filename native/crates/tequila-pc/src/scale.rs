@@ -5,8 +5,7 @@
 //! `LARP_PC_SCALE=1` it draws every pixel of the output, and its upscaler is left with what it does besides, the smoothing of edges. The
 //! title makes its targets for the number it finds, so it is changed before the title runs.
 //!
-//! The settings have the same as `scaling_mode`, in parts the engine has names for. Neither set, nothing is changed. Changed while the game runs, it
-//! counts from the title's next reset, which [`crate::render::upscaler`] asks for: there the title's upscaler is asked how large to draw ([`size`]).
+//! As in Tequila's larp-hle settings, `scaling_mode` goes to the title's ratio field alone. It must not also change this upscaler or ask for a second reset.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
 use larp_game::hooks::Function;
@@ -33,27 +32,16 @@ fn asked(value: Option<&str>) -> Result<Option<f32>, String> {
     }
 }
 
-/// What the player's settings ask for (`scaling_mode`), the bits of a number; nought: nothing.
-static SET: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn set(scale: Option<f32>) {
-    SET.store(scale.map_or(0, f32::to_bits), Relaxed);
-}
-
-/// "3/4" as a number.
-pub(crate) fn part(text: &str) -> Option<f32> {
-    let (of, whole) = text.split_once('/')?;
-    let part = of.trim().parse::<f32>().ok()? / whole.trim().parse::<f32>().ok()?;
-    (LEAST..=1.0).contains(&part).then_some(part)
-}
-
-/// What it is while the settings say nothing, and what the variable says whatever they say (nought: nothing). Both are known from the start on.
+/// The default for the output size and an optional explicit override, both known at start.
 static OTHERWISE: AtomicU32 = AtomicU32::new(TWO_THIRDS.to_bits());
 static FIXED: AtomicU32 = AtomicU32::new(0);
 
 /// How large the title is to draw under its own upscaler, as the bits of a number.
 pub(crate) fn wished() -> u32 {
-    [&FIXED, &SET].map(|n| n.load(Relaxed)).into_iter().find(|&bits| bits != 0).unwrap_or_else(|| OTHERWISE.load(Relaxed))
+    match FIXED.load(Relaxed) {
+        0 => OTHERWISE.load(Relaxed),
+        scale => scale,
+    }
 }
 
 /// The title's upscaler is asked how large to draw: `(upscaler, *width, *height, output's width, output's height)`. It takes the number at its 0x90.
@@ -79,7 +67,7 @@ extern "system" fn size(upscaler: usize, width: *mut i32, height: *mut i32, of_w
     }
 }
 
-/// Changes the scale, if one is asked for: by the variable, else by the settings.
+/// Only a native scale override or a non-console output needs the size hook.
 ///
 /// # Safety
 /// The image at `base` is the build this crate is for, mapped, and none of its code runs yet.
@@ -90,6 +78,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (In a picture of a size that is not the title's own, Darner has it draw every pixel. Beyond pixel 4096 of a row it lights nothing.)
     if let Some((w, _)) = crate::settings::output().filter(|&(w, h)| !larp_game::settings::title_lists(w, h)) {
         OTHERWISE.store((4096.0 / w.max(4096) as f32).to_bits(), Relaxed);
+    } else if FIXED.load(Relaxed) == 0 {
+        return Ok(());
     }
     LEAST_AT.store(base + LEAST_DRAWN, Release);
     // SAFETY: the caller's; the bytes are compared first.
@@ -117,25 +107,6 @@ mod tests {
         for wrong in ["1.5", "0", "0.1", "-1", "NaN", "inf", "full"] {
             assert!(asked(Some(wrong)).is_err(), "{wrong}");
         }
-    }
-
-    #[test]
-    fn the_settings_count_while_the_game_runs() {
-        assert_eq!(f32::from_bits(wished()), TWO_THIRDS);
-        set(part("1/1"));
-        assert_eq!(f32::from_bits(wished()), 1.0);
-        set(part("3/4"));
-        assert_eq!(f32::from_bits(wished()), 0.75);
-        // The title's own again; and its "2/3" is the very same number.
-        set(None);
-        assert_eq!(f32::from_bits(wished()), TWO_THIRDS);
-        assert_eq!(part("2/3"), Some(TWO_THIRDS));
-    }
-
-    #[test]
-    fn a_part_of_the_settings_is_a_number() {
-        assert_eq!([part("1/1"), part("3/4"), part("2/3")], [Some(1.0), Some(0.75), Some(2.0 / 3.0)]);
-        assert_eq!([part("1/9"), part("x"), part("4/3")], [None; 3]);
     }
 
     #[test]

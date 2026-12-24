@@ -267,7 +267,10 @@ impl State {
         let canvas = Canvas::of(meant, self.inside);
         let picture_is = size;
         let size = canvas.size;
-        let intel = generate::by_intel();
+        // A menu change during a present belongs to the next one. The proxy and the
+        // ordinary generators must never both take the same frame.
+        let request = generate::asked();
+        let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         // (What Intel's takes of a frame is recorded in the engine's queue, whose the buffers are then.)
         let wanted = (self.apart)() && !intel;
         let another = |c: &Chain| c.intel.is_some() != intel || intel && (c.size, c.format) != (size, shown);
@@ -286,9 +289,9 @@ impl State {
                 window::shows(meant);
                 self.presents = if wanted { quick(&self.device) } else { None };
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
-                let made = match Chain::new(&self.device, queue, window, size, shown, intel) {
+                let made = match Chain::new(&self.device, queue, window, size, shown, intel.then_some(request.0)) {
                     // (It said why; the window has ordinary ones then.)
-                    Err(_) if intel => Chain::new(&self.device, queue, window, size, shown, false),
+                    Err(_) if intel => Chain::new(&self.device, queue, window, size, shown, None),
                     made => made,
                 };
                 self.chain = Some(made?);
@@ -310,7 +313,7 @@ impl State {
         }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
-        if self.generates(&engines, self.shots.wants(frame))? {
+        if self.generates(&engines, self.shots.wants(frame), request)? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             frames::shown();
@@ -351,7 +354,8 @@ impl State {
                 let kept = generate::take();
                 // (With black beside the picture the movements would not lie where the window has them.)
                 let of = kept.as_ref().filter(|_| drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
-                proxy.frame(&list, &bare.0, size, generate::wanted().unwrap_or(0), of);
+                let many = generate::wanted_by(request).unwrap_or(0);
+                proxy.frame(&list, &bare.0, size, many, of.filter(|_| many > 0));
                 flight.keeps.push(Box::new((bare.0.clone(), kept.map(|k| k.copies))));
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
@@ -765,7 +769,7 @@ struct Intel {
 }
 
 impl Chain {
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, intel: bool) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, intel: Option<u32>) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
@@ -785,8 +789,7 @@ impl Chain {
                 ..Default::default()
             };
             // (The buffers are named last, to go first if this comes to nothing.)
-            let (proxy, swap) = if intel {
-                let many = generate::wanted().unwrap_or(0).max(1);
+            let (proxy, swap) = if let Some(many) = intel {
                 let (swap, proxy) = xefg::Proxy::new(device, queue, hwnd, &desc, &factory, many)?;
                 (Some(proxy), swap)
             } else {
@@ -863,17 +866,18 @@ impl Chain {
         self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) && !window::larger_than_screen(self.size)
     }
 
-    /// `paced`: a thread of ours sees to the time, and nobody waits here.
+    /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced { 0 } else { refresh::interval() };
-        let (interval, how) = match (interval, !even && self.past_refresh()) {
-            (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
-            (n, _) => (n, DXGI_PRESENT(0)),
-        };
+        let interval = refresh::interval();
+        let how = present_flags(interval, !even && self.past_refresh());
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
     }
+}
+
+fn present_flags(interval: u32, tears: bool) -> DXGI_PRESENT {
+    if interval == 0 && tears { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
 pub(super) fn on(name: &str) -> bool {

@@ -261,10 +261,9 @@ impl Programs {
         self.pipelines.stats().waiting
     }
 
-    /// Those there are, and those to come.
-    pub(super) fn pipelines_are(&self) -> [u64; 2] {
-        let s = self.pipelines.stats();
-        [s.made.saturating_sub(s.gone), s.waiting]
+    /// F9 subtracts those being made from the outstanding count to get the queue.
+    pub(super) fn pipelines_are(&self) -> [u64; 3] {
+        self.pipelines.stats().for_panel()
     }
 
     /// How draws wait, for the player ([`crate::panels::building`]).

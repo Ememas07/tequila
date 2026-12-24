@@ -33,6 +33,8 @@ struct Opt {
     def: &'static Setting,
     /// Which of its choices stands in the file; none: as the engine has it, or we.
     pick: Option<usize>,
+    /// The choice given to this run, as in larp-hle's settings. A later apply must not see a pending restart choice.
+    running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
     /// The engine's own value, as its first settings have it.
@@ -41,11 +43,23 @@ struct Opt {
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value))
+        self.env.or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    fn select(&mut self, pick: Option<usize>) -> bool {
+        self.pick = pick;
+        if matches!(when_of(self.def), When::Start(_)) {
+            return false;
+        }
+        self.running = pick;
+        true
     }
 
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
+        if self.def.target == Target::MipBias && v == larp_game::settings::MIP_ZERO {
+            return "0".into();
+        }
         match (self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4), self.def.target) {
             (Some(c), _) => c.text.into(),
             (None, Target::OutputSize { .. }) => {
@@ -55,6 +69,11 @@ impl Opt {
             _ => format!("{}", (v * 1000.0).round() / 1000.0),
         }
     }
+}
+
+/// Tequila's F10 special case: a frame reset does not rebuild all the lighting.
+pub(crate) fn when_of(def: &Setting) -> When {
+    if def.key == "global_illumination_quality" { When::Start("changing GI during play can cause moving lights") } else { def.when }
 }
 
 struct State {
@@ -102,6 +121,16 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     let text = text.trim();
     let word = text.to_ascii_lowercase();
     match of.target {
+        // larp-gpu's mip_bias::configured: the launcher can send offsets between menu steps.
+        Target::MipBias => match word.as_str() {
+            "" => None,
+            "auto" | "auto-soft" | "stable" => of.choices.iter().find(|c| c.text == word).map(|c| c.value),
+            _ => Some(match text.parse::<f32>() {
+                Ok(0.0) => larp_game::settings::MIP_ZERO,
+                Ok(n) if n.is_finite() => f64::from(n.clamp(-16.0, 16.0)),
+                _ => 0.0,
+            }),
+        },
         // (Any rate, not only those of the menus.)
         Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
         // (A percentage may stand there without its sign.)
@@ -135,17 +164,22 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
-        Target::FrameWarpReach => text.trim_end_matches('°').trim().parse().ok().filter(|v| (0.5..=15.0).contains(v)),
-        // (As a number: how many pictures there are then for each the engine makes.)
-        Target::FrameGeneration if text.parse::<u32>().is_ok() => match text.parse().unwrap_or(0) {
-            0u32 => Some(0.0),
-            n @ 1..=4 => Some(f64::from(n.max(2) - 1)),
-            _ => None,
+        // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
+        Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
+        // Tequila's larp-hle::settings::env_value: these names are not boolean switches.
+        Target::FrameGenerator | Target::Upscaler | Target::FrameGeneration | Target::Reflex => match (of.target, text) {
+            (Target::FrameGeneration, "0") | (Target::Upscaler, "0") => Some(0.0),
+            (Target::FrameGeneration, "1" | "2") => Some(1.0),
+            (Target::FrameGeneration, "3") => Some(2.0),
+            (Target::FrameGeneration, "4") => Some(3.0),
+            (Target::FrameGenerator | Target::Upscaler, "1" | "2" | "3") => text.parse().ok(),
+            _ => of.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.value),
         },
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
-            (Ok(n @ 0..=15), _) => Some(f64::from(n)),
-            (_, b"auto") => Some(0.0),
+            // larp-gpu/src/dlss.rs::parse_preset accepts any u32 for SR. RR has its own range.
+            (Ok(n), _) if of.target == Target::DlssPreset || n <= 15 => Some(f64::from(n)),
+            (_, b"auto") if of.target == Target::RrPreset => Some(0.0),
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
@@ -175,7 +209,7 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -211,6 +245,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    for o in &mut opts {
+        o.running = o.pick;
     }
     opts
 }
@@ -315,6 +352,7 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
+    crate::render::generate::at_start();
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
 }
 
@@ -354,6 +392,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     }
     let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
     o.pick = choice(o.def, "off")?;
+    o.running = o.pick;
     let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
     tracing::warn!("settings: {said}");
     // (Seen as soon as there is a picture: nobody looks into the log for a row that went off by itself.)
@@ -404,8 +443,6 @@ fn tell(o: &Opt) {
         Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
-        Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),
-        Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
@@ -514,6 +551,7 @@ pub(crate) struct Shown {
     /// What it is if nothing is chosen, if that is known.
     pub(crate) usual: String,
     pub(crate) pick: Option<usize>,
+    pub(crate) running: Option<usize>,
     /// An environment variable says it: the value, and which.
     pub(crate) fixed: Option<(String, &'static str)>,
 }
@@ -527,6 +565,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         def: o.def,
         usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         pick: o.pick,
+        running: o.running,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
     all.collect()
@@ -583,12 +622,14 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
     }
-    o.pick = pick;
     let def = o.def;
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
+    if !o.select(pick) {
+        return Ok((s.path.clone(), def));
+    }
     tell(o);
-    if (def.target.in_block() && !matches!(def.when, When::Start(_))) || def.target == Target::Upscaler {
+    if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
@@ -602,7 +643,7 @@ pub fn change_first_person() {
     crate::panels::brief(if on { "First person" } else { "Third person" });
     let path = state().as_mut().and_then(|s| {
         let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.pick = choice(o.def, if on { "on" } else { "off" }).flatten();
+        o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
         Some((s.path.clone(), o.def))
     });
     let Some((path, def)) = path else { return };
@@ -1018,6 +1059,108 @@ mod tests {
     }
 
     #[test]
+    fn mip_offsets_are_not_limited_to_menu_steps() {
+        let bias = |text| meant(setting("mip_bias"), text);
+        assert_eq!(["-99", " -0.125 ", "1.75", "99"].map(bias), [-16.0, -0.125, 1.75, 16.0].map(Some));
+        assert_eq!(["off", "NaN", "inf", "junk"].map(bias), [Some(0.0); 4]);
+        assert_eq!(bias("0"), Some(larp_game::settings::MIP_ZERO));
+        assert_eq!(bias(" STABLE "), Some(larp_game::settings::MIP_STABLE));
+        assert_eq!(bias(" "), None);
+    }
+
+    #[test]
+    fn title_scale_and_interval_change_only_their_title_fields() {
+        let mut all = opts("");
+        let (scale, interval) = (crate::scale::wished(), crate::render::refresh::interval());
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        for key in ["scaling_mode", "sync_interval"] {
+            let o = opt(&mut all, key);
+            o.own = Some(0.0);
+            for i in 0..o.def.choices.len() {
+                assert!(o.select(Some(i)));
+                tell(o);
+                assert_eq!(crate::scale::wished(), scale);
+                assert_eq!(crate::render::refresh::interval(), interval);
+            }
+        }
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: None, changed: vec!["sync_interval", "scaling_mode"] };
+        // SAFETY: the test owns the block.
+        unsafe {
+            changing(&mut s, block);
+            assert_eq!(block.has(setting("scaling_mode").target), Some(10.0));
+            assert_eq!(block.has(setting("sync_interval").target), Some(4.0));
+        }
+    }
+
+    #[test]
+    fn hdr_is_saved_for_the_next_display_probe() {
+        let mut all = opts("hdr = on\n");
+        let hdr = opt(&mut all, "hdr");
+        assert!(!hdr.select(choice(hdr.def, "off").unwrap()));
+        assert_eq!(hdr.value(), Some(1.0));
+        assert_eq!(opt(&mut opts("hdr = off\n"), "hdr").value(), Some(0.0));
+    }
+
+    #[test]
+    fn pending_choices_survive_an_unrelated_apply_and_rollback_without_going_live() {
+        let mut all = opts("global_illumination_quality = medium\nreflection_quality = medium\n");
+        for o in &mut all {
+            if matches!(when_of(o.def), When::Start(_)) {
+                let was = o.value();
+                for pick in [Some(0), Some(1), Some(0), None] {
+                    assert!(!o.select(pick), "{}", o.def.key);
+                    assert_eq!((o.pick, o.value()), (pick, was), "{}", o.def.key);
+                }
+            }
+        }
+        for key in ["global_illumination_quality", "reflection_quality", "rt_local_shadows", "tree_tessellation_enabled"] {
+            assert!(!opt(&mut all, key).select(Some(0)));
+        }
+        for key in ["depth_of_field", "vignette", "dark_edges", "heat_haze", "frame_rate"] {
+            assert!(opt(&mut all, key).select(Some(0)));
+        }
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: Some((1920, 1080)), changed: vec!["frame_rate"] };
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        // SAFETY: the test owns the whole settings block.
+        unsafe {
+            applying(&mut s, block);
+            changing(&mut s, block);
+            applying(&mut s, block);
+            assert_eq!(block.has(setting("global_illumination_quality").target), Some(1.0));
+            assert_eq!(block.has(setting("frame_rate").target), Some(setting("frame_rate").choices[0].value));
+        }
+    }
+
+    #[test]
+    fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
+        let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let key = "global_illumination_quality";
+        let initial = "global_illumination_quality = medium\n";
+        std::fs::write(&path, initial).unwrap();
+        let before = state().replace(State {
+            path: path.clone(), unread: None, turned_off: None, opts: opts(initial), output: Some((1920, 1080)), changed: Vec::new(),
+        });
+        let high = named(key, "high").unwrap();
+        choose(key, high).unwrap();
+        // A later edit fails. F10 puts back the previously saved choice.
+        state().as_mut().unwrap().path = folder.clone();
+        assert!(choose(key, None).is_err());
+        try_pick(key, high).unwrap();
+        let mut current = std::mem::replace(&mut *state(), before).unwrap();
+        assert!(current.changed.is_empty());
+        let running = opt(&mut current.opts, key);
+        assert_eq!((running.pick, running.value()), (high, Some(1.0)));
+        let mut reloaded = opts(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(opt(&mut reloaded, key).value(), Some(2.0));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
     fn the_last_good_value_counts_and_the_environment_before_it() {
         let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
         assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
@@ -1054,6 +1197,21 @@ mod tests {
             ("frame_generation", "4", Some(3.0)),
             ("frame_generation", "4x", Some(3.0)),
             ("frame_generation", "7", None),
+            ("frame_generation", "true", None),
+            ("frame_generation", "02", None),
+            ("frame_generator", "3", Some(3.0)),
+            ("frame_generator", "XeSS", Some(3.0)),
+            ("frame_generator", "off", None),
+            ("upscaler", "yes", None),
+            ("reflex", "BOOST", Some(2.0)),
+            ("reflex", "2", None),
+            ("reflex", "yes", None),
+            ("frame_warp_reach", " -2 ", Some(0.5)),
+            ("frame_warp_reach", "17", Some(15.0)),
+            ("frame_warp_reach", "1.9", Some(f64::from(1.9f32))),
+            ("frame_warp_reach", "2°", None),
+            ("frame_warp_reach", "1e50", None),
+            ("frame_warp_reach", "NaN", None),
             ("draw_scale", "50%", Some(0.5)),
             ("panel_scale", "120", Some(1.2)),
             ("panel_scale", "1.2", Some(1.2)),
@@ -1302,7 +1460,7 @@ mod tests {
         assert_eq!(turn(&mut s), "");
         let pick = |s: &mut State, key: &'static str, text: &str| {
             let o = s.opts.iter_mut().find(|o| o.def.key == key).unwrap();
-            o.pick = choice(o.def, text).unwrap();
+            assert!(o.select(choice(o.def, text).unwrap()));
             s.changed.push(key);
         };
         pick(&mut s, "frame_rate", "default");
@@ -1323,8 +1481,10 @@ mod tests {
     fn a_model_is_a_letter_or_its_number() {
         let of = |key: &str| SETTINGS.iter().find(|d| d.key == key).unwrap();
         for key in ["dlss_preset", "rr_preset"] {
-            assert_eq!(["E", " e ", "5", "0", "16", "p", "off"].map(|t| meant(of(key), t)), [Some(5.0), Some(5.0), Some(5.0), Some(0.0), None, None, None]);
+            assert_eq!(["E", " e ", "5", "0", "p", "off"].map(|t| meant(of(key), t)), [Some(5.0), Some(5.0), Some(5.0), Some(0.0), None, None]);
         }
+        assert_eq!(meant(of("rr_preset"), "16"), None);
+        assert_eq!(["16", "4294967295", "4294967296", "auto"].map(|s| meant(of("dlss_preset"), s)), [Some(16.0), Some(f64::from(u32::MAX)), None, None]);
         // Each choice's word is the letter of its number.
         assert!(["dlss_preset", "rr_preset"].iter().flat_map(|k| of(k).choices.iter().map(move |c| (k, c))).all(|(k, c)| meant(of(k), c.text) == Some(c.value)));
     }

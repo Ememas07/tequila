@@ -5,6 +5,13 @@ use windows::core::w;
 use super::super::testgpu::{Gpu, committed};
 use super::*;
 
+#[test]
+fn explicit_vsync_never_allows_tearing() {
+    assert_eq!(present_flags(1, true), DXGI_PRESENT(0));
+    assert_eq!(present_flags(0, false), DXGI_PRESENT(0));
+    assert_eq!(present_flags(0, true), DXGI_PRESENT_ALLOW_TEARING);
+}
+
 /// Keeps what the window shows of every frame.
 #[derive(Clone, Default)]
 struct Every(Arc<Mutex<Vec<Shot>>>);

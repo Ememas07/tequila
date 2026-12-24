@@ -31,9 +31,19 @@ fn only_the_known_library_is_used() {
 
 #[test]
 fn another_word_than_ngx_asks_for_our_own() {
-    for (said, nvidia) in [(None, true), (Some(""), true), (Some(" NGX "), true), (Some("native"), false), (Some("own"), false)] {
+    for (said, nvidia) in [(None, false), (Some(""), false), (Some(" NGX "), true), (Some("native"), false), (Some("own"), false)] {
         assert_eq!(nvidia_said(said), nvidia, "{said:?}");
     }
+}
+
+#[test]
+fn the_panel_reports_the_same_switch_as_generated_frames_use() {
+    let was = ASKED.swap(true, Relaxed);
+    let with_fg = stands().unwrap().with_fg;
+    ASKED.store(was, Relaxed);
+    assert_eq!(with_fg, tuning().generated);
+    assert!(!yes(Some("0"), true));
+    assert!(yes(None, true));
 }
 
 #[test]

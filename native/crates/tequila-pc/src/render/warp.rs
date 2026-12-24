@@ -5,7 +5,7 @@
 //! copy, in a folder DLSS's is looked for in) takes the picture, its depth and both cameras, and turns it. A turn brings a strip into view that was not
 //! drawn: it shows the picture's edge mirrored, which `shaders/warp_edges.hlsl` lays around it before.
 //!
-//! Where that library is missing or fails, on other makers' cards and in the first person, programs of our own do it ([`own`]).
+//! Our programs ([`own`]) are the default, and the fallback when the requested library is unavailable or fails.
 //!
 //! The interface is no part of the picture and stays where it is. A picture the engine drew it into (`LARP_UI_PLANE_4K=0`) is not turned: the
 //! interface would swim with it.
@@ -66,9 +66,7 @@ pub(crate) fn ask(on: bool) {
 
 /// How far it may turn a picture, in degrees; none: as usual.
 pub(crate) fn ask_reach(degrees: Option<f64>) {
-    // (`LARP_FRAME_WARP_MAX_DEG` goes before the menu's, as in Tequila.)
-    let said = std::env::var("LARP_FRAME_WARP_MAX_DEG").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
-    let reach = said.or(degrees).map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
+    let reach = degrees.map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
     if REACH.swap(reach.to_bits(), Relaxed) != reach.to_bits() {
         tracing::info!("Frame Warp: at most {reach}° from here on");
     }
@@ -77,7 +75,7 @@ pub(crate) fn ask_reach(degrees: Option<f64>) {
 /// What the environment says beyond the settings (`LARP_FRAME_WARP_...`), once.
 struct Tuning {
     camera: CameraTuning,
-    /// NVIDIA's library turns the pictures where it is there (`BACKEND`: `ngx`, or nothing said); else ours do.
+    /// NVIDIA's library only when explicitly requested, as in larp-gpu's framewarp.rs.
     nvidia: bool,
     /// With generated pictures too (`WITH_FG`), told of the turn (`FG_FIELD`).
     generated: bool,
@@ -105,7 +103,7 @@ fn edge(value: Option<&str>) -> u32 {
 
 /// Tequila's word for the library is `ngx`; any other word asks for ours.
 fn nvidia_said(value: Option<&str>) -> bool {
-    value.map(str::trim).is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("ngx"))
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("ngx"))
 }
 
 fn tuning() -> &'static Tuning {
@@ -209,7 +207,7 @@ fn note(now: Now) {
 }
 
 /// The same for the figures: how it stands, how old what the last picture was turned for was (milliseconds), and by how many degrees.
-pub(super) fn stands() -> Option<(tequila_overlay::WarpState, f32, f32)> {
+pub(super) fn stands() -> Option<tequila_overlay::Warp> {
     use tequila_overlay::WarpState as Is;
     if !ASKED.load(Relaxed) {
         return None;
@@ -225,7 +223,13 @@ pub(super) fn stands() -> Option<(tequila_overlay::WarpState, f32, f32)> {
             _ => Is::Ready,
         }
     };
-    Some((is, f32::from_bits(AGE.load(Relaxed)), f32::from_bits(DEGREES.load(Relaxed))))
+    Some(tequila_overlay::Warp {
+        state: is,
+        with_fg: tuning().generated,
+        gpu_us: 0,
+        age_ms: f32::from_bits(AGE.load(Relaxed)),
+        warp_deg: f32::from_bits(DEGREES.load(Relaxed)),
+    })
 }
 
 /// How it stands, for a menu; nothing while it is off.

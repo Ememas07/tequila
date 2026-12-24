@@ -347,6 +347,8 @@ pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
 /// As auto-soft, but only where the title has not asked for finer levels itself.
 pub const MIP_STABLE: f64 = 102.0;
+/// A numeric offset of zero still uses the secondary sampler bias. "off" leaves the sampler alone.
+pub const MIP_ZERO: f64 = 103.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -906,7 +908,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp",
-        about: "Experimental. Warps the 3D view to your aim. Needs an upscaler; uses nvngx_latewarp.dll on RTX if there. Not with FSR/XeSS FG. Off by default.",
+        about: "Experimental. Warps the 3D view to your aim. Needs an upscaler. Uses Tequila's warp unless LARP_FRAME_WARP_BACKEND=ngx. Off with FSR or XeSS frame generation.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
@@ -1128,7 +1130,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "sync_interval",
         page: Page::Picture,
         label: "Sync interval",
-        about: "Every picture stays for so many refreshes of the screen; default shows each as soon as it is there.",
+        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
@@ -1846,7 +1848,7 @@ mod tests {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
         // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["sync_interval", "frame_generator", "frame_warp", "frame_warp_reach"];
+        let said_otherwise = ["frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {

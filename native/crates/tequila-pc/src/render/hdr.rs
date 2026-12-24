@@ -28,9 +28,9 @@ pub(crate) fn set(on: bool) {
     WANTED.store(on, Relaxed);
 }
 
-/// The engine asks. The first answer stays.
+/// Cache the display probe, not the answer after a swap-chain refusal.
 pub(crate) fn asked() -> Option<[f32; 3]> {
-    *TOLD.get_or_init(|| {
+    let range = *TOLD.get_or_init(|| {
         if !WANTED.load(Relaxed) {
             tracing::info!("HDR: off (the setting `hdr`)");
             return None;
@@ -46,7 +46,13 @@ pub(crate) fn asked() -> Option<[f32; 3]> {
                 None
             }
         }
-    })
+    });
+    title_range(range, WINDOW.load(Relaxed))
+}
+
+// As in larp-gpu's hdr::title_display_info, the title and the presentation path must agree.
+fn title_range(range: Option<[f32; 3]>, window: u8) -> Option<[f32; 3]> {
+    range.filter(|_| window != REFUSED)
 }
 
 fn told() -> Option<[f32; 3]> {
@@ -61,7 +67,7 @@ const REFUSED: u8 = 2;
 
 /// Whether the window shows it.
 pub(crate) fn on() -> bool {
-    told().is_some() && WINDOW.load(Relaxed) != REFUSED
+    title_range(told(), WINDOW.load(Relaxed)).is_some()
 }
 
 /// How it stands, for whoever shows it; empty: there is nothing to say.
@@ -83,15 +89,15 @@ pub(super) fn buffers(format: DXGI_FORMAT) -> DXGI_FORMAT {
     if on() { DXGI_FORMAT_R10G10B10A2_UNORM } else { format }
 }
 
-/// Tells Windows what is in the window's new buffers: whether that is HDR10. A refusal counts until the program ends.
+/// A refusal survives SDR buffers. A new ten-bit chain can try again, as in larp-gpu's hdr::apply_swap_chain.
 pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
-    let Some(range) = told().filter(|_| on() && format == DXGI_FORMAT_R10G10B10A2_UNORM) else { return false };
+    let Some(range) = told().filter(|_| format == DXGI_FORMAT_R10G10B10A2_UNORM) else { return false };
     // SAFETY: plain calls on the window's buffers; the description lives for the call.
     unsafe {
         // (One failure that passes must not decide it for the whole run.)
         let take = || swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         if let Err(e) = take().or_else(|_| take()) {
-            tracing::warn!("HDR: the window does not take its colours: {e}; the picture is shown as on an ordinary screen until the next start");
+            tracing::warn!("HDR: the window does not take its colours: {e}; presenting SDR");
             WINDOW.store(REFUSED, Relaxed);
             // (What it had may be left from before.)
             let _ = swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -313,6 +319,13 @@ mod tests {
         let of = metadata([0.005, 1000.0, 400.0]);
         assert_eq!((of.MaxMasteringLuminance, of.MinMasteringLuminance, of.MaxContentLightLevel, of.MaxFrameAverageLightLevel), (1000, 50, 1000, 400));
         assert_eq!((of.RedPrimary, of.WhitePoint), ([35400, 14600], [15635, 16450]));
+    }
+
+    #[test]
+    fn a_refused_colour_space_withdraws_hdr_from_the_title_too() {
+        let screen = Some([0.001, 1000.0, 400.0]);
+        assert_eq!([NOT_YET, SHOWS, REFUSED, REFUSED, SHOWS].map(|state| title_range(screen, state)), [screen, screen, None, None, screen]);
+        assert_eq!(title_range(None, SHOWS), None);
     }
 
     #[test]

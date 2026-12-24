@@ -505,7 +505,7 @@ const DARNERS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "NVIDIA Frame Warp",
-        about: "Just before each frame is shown, it is turned a little to where the mouse or the stick will aim by then, so a turn shows a frame sooner. Works on any card; on an RTX card with DLSS and NVIDIA's nvngx_latewarp.dll (your own copy, in dlss\\ beside tequila.exe or the DLSS model folder) NVIDIA's library turns the pictures, except in the first person. With DLSS frame generation the title's frame is turned and the frames between are made to match; not with FSR or XeSS frame generation. The edges a turn brings in show a mirror of the picture's edge.",
+        about: "Just before each frame is shown, it is turned a little to where the mouse or the stick will aim by then, so a turn shows a frame sooner. Tequila's warp works on any card. LARP_FRAME_WARP_BACKEND=ngx requests NVIDIA's nvngx_latewarp.dll on RTX with DLSS. With DLSS frame generation the title's frame is turned and the frames between are made to match. Warp pauses with FSR or XeSS frame generation. The edges a turn brings in show a mirror of the picture's edge.",
         target: Target::FrameWarp,
         choices: SWITCH,
         when: When::Now,
@@ -766,7 +766,7 @@ const DARNERS: &[Setting] = &[
 pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
     use larp_game::settings as ours;
     let choices = |of: &ours::Setting| -> &'static [Choice] { of.choices.iter().map(|c| Choice { text: c.text, value: c.value }).collect::<Vec<_>>().leak() };
-    let when = |of: &ours::Setting| match of.when {
+    let when = |of: &ours::Setting| match crate::settings::when_of(of) {
         ours::When::Now => When::Now,
         ours::When::Reset => When::Reset,
         ours::When::Start(why) => When::Start(why),

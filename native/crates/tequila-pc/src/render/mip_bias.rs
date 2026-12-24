@@ -27,6 +27,7 @@ pub(super) fn added(wanted: f32, part: Option<f32>, own: f32, second: f32) -> f3
         MIP_AUTO_SOFT => part.map_or(0.0, f32::log2),
         // (Only where the engine has not asked for finer ones already.)
         MIP_STABLE => part.filter(|&p| p < 1.0 && own >= 0.0).map_or(0.0, f32::log2),
+        larp_game::settings::MIP_ZERO => 0.0,
         _ => wanted,
     };
     let mode = [MIP_AUTO, MIP_AUTO_SOFT, MIP_STABLE].contains(&f64::from(wanted));
@@ -64,6 +65,12 @@ mod tests {
     use super::*;
 
     const STABLE: f32 = MIP_STABLE as f32;
+
+    #[test]
+    fn zero_offset_keeps_the_secondary_bias_and_off_skips_it() {
+        assert_eq!(added(larp_game::settings::MIP_ZERO as f32, None, 0.0, 0.5), 0.5);
+        assert_eq!(added(0.0, None, 0.0, 0.5), 0.0);
+    }
 
     #[test]
     fn a_mode_follows_what_is_drawn_and_never_asks_twice() {

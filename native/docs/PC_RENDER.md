@@ -83,8 +83,8 @@ picture that comes after its tick begins the count anew, so that no short frame 
 wait is not slept, but only as much of it as Windows was late with the last ones (`LARP_ADAPTIVE_SPIN=0`: always 1.5 ms). The engine's settings end
 at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
-`refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
-for the same number of them. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
+`sync_interval` sets the title's frame interval when its cap is zero. In `refresh.rs`, `LARP_VSYNC=1` waits for one refresh per present, and
+`pace` keeps each frame of the world for the same number of refreshes. With `pause_idle`, a game paused and untouched for that long makes five frames a second until somebody
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 `cardawake.rs` (`LARP_CARD_AWAKE`) gives the card a little to do behind menus and black pictures, so that its clocks are up when the world is back. It stands
@@ -655,10 +655,10 @@ size the engine does not have gets into its list of sizes (`engine/shapes.rs`).
 
 ### HDR
 
-`render/hdr.rs`. The engine asks once, as it starts, whether its picture goes out in high dynamic range. With the setting `hdr` (`LARP_HDR`; off by
-itself) and HDR on in Windows for the screen the window is on, it is told so, with the screen's darkest and brightest. Then the window's buffers are
-HDR10 (ten bits a colour, PQ, BT.2020) until the program ends. Otherwise nothing changes, and the log says why. If the screen or Windows refuses it
-later, the picture is shown as an ordinary one, and `hdr::status()` says why. Windows' own switch is never touched.
+`render/hdr.rs` checks the display at startup if `hdr` or `LARP_HDR` requests HDR. The default is off. Edits take effect next start.
+With Windows HDR enabled the title gets the screen's luminance range and the window requests HDR10 (ten bits a colour, PQ, BT.2020).
+If Windows refuses the colour space twice, the renderer presents SDR and withdraws HDR capability from the title. The refusal survives
+SDR buffers. A new ten-bit chain can retry. The saved request and the Windows switch stay as they were.
 `LARP_HDR_PAPER_WHITE` (80 to 500 nits, 150 by itself) is how bright the interface's white is, `LARP_HDR_MAX_NITS` stands for the screen's brightest.
 `LARP_HDR_PEAK_NITS`, `LARP_HDR_BRIGHTNESS` and `LARP_HDR_UI_LIGHT` are Tequila's.
 
@@ -667,7 +667,8 @@ later, the picture is shown as an ordinary one, and `hdr::status()` says why. Wi
 `render/reflex.rs`. On an NVIDIA card the driver may hold the engine's thread before each tick of the game until the card can take the frame the tick
 makes, and it is told where a frame's simulation, its lists and its present begin and end. The frame's number goes from the tick over the turn of the
 frame heaps and the thread that draws to the one that feeds the card. The setting `reflex` (off, on, boost; `LARP_REFLEX`) counts at once. The log says
-how often and how long the driver slept, and how many presents had a tick's number.
+how often and how long the driver slept, and how many presents had a tick's number. While DLSS generates frames the driver gets On
+even if the saved choice is Off. That choice takes effect again when generation stops.
 
 `tickhold.rs`: with no generated pictures or one a frame, and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
 `1` leaves it to the driver). It follows on a fence when the card is done with each submission, and lets a tick begin just so early that its lists come as the card runs out of work.
@@ -823,7 +824,9 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LARP_CVV=1`) |
-| `LARP_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
+| `LARP_VSYNC=1` | every present waits for the screen's refresh, including generated pictures |
+| `LARP_ASYNC_COMPUTE=0` | the launcher CPU profile can select direct dispatch queues and lists at startup. The default uses compute queues. The title's own async setting is separate |
+| `LARP_MIP_BIAS` | stable by default, auto, auto-soft, off or a numeric offset clamped to ±16. Zero keeps the sampler's secondary bias |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
@@ -881,7 +884,7 @@ list of ours where they stand.
 | `upscaler_mode` | `LARP_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `ray_reconstruction` | `LARP_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: E from balanced up and F below that if not set; E where the driver is older than 580.00 |
-| `dlss_preset` | `LARP_DLSS_PRESET` | DLSS's model, a letter: M if not set, K on RTX 20 and 30 |
+| `dlss_preset` | `LARP_DLSS_PRESET` | DLSS model A–O or an unsigned 32-bit number. Automatic selection tries M with K as fallback, or K on older cards |
 | `fsr4_int8` | `LARP_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `%LOCALAPPDATA%\darner\fsr4-int8`, in a copy of AMD's folder; not with `LARP_FSR_PATH` |
 | `upscaler_sharpening` | `LARP_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
 | `upscaler_sharpener` | `LARP_SHARPENER` | with what after DLSS: `rcas` or `cas` |
@@ -904,10 +907,9 @@ engine begins with its upscaler (`LARP_UPSCALER_AHEAD=0`: by the first picture).
 
 ## Frame Warp
 
-`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on any card. Right before a picture is shown it is turned to where the camera looks by then. The
-player's own `nvngx_latewarp.dll`, version 310, does it on cards with DLSS; it is looked for where DLSS's libraries are, and in the folder
-`LARP_LATEWARP_PATH`. Where it is missing or fails, and always in the first person, programs of our own do it, those of Tequila 0.6.0 (`warp/own.rs`,
-`warp_own.hlsl`). `LARP_FRAME_WARP_BACKEND=native` asks for ours everywhere. (Tequila uses its own unless `LARP_FRAME_WARP_BACKEND=ngx` is set.)
+`warp.rs`, for `frame_warp = on`, turns a picture just before showing it. Tequila 0.6.0's own programs (`warp/own.rs`, `warp_own.hlsl`) run by default.
+`LARP_FRAME_WARP_BACKEND=ngx` requests the player's own `nvngx_latewarp.dll`, version 310, on cards with DLSS. It is looked for beside DLSS's libraries
+and in `LARP_LATEWARP_PATH`. If it is missing or fails, and always in the first person, Tequila uses its own programs.
 
 * What the mouse and the right stick said after the engine read its camera comes from `tequila-input`'s `aim.rs`; `warp/foretell.rs` makes an angle of it. By
   how much a count of the mouse turns the camera is checked against the camera itself, and until that is known nothing is turned.
