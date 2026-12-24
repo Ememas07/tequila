@@ -390,6 +390,8 @@ impl Copies {
 
 pub(super) struct Inputs {
     pub(super) copies: Arc<Copies>,
+    /// The movements were copied too.
+    pub(super) moves: bool,
     pub(super) said: Said,
     pub(super) view: Option<View>,
     /// What the engine had taken of the mouse and the stick when its camera was read, for [`super::warp`].
@@ -517,19 +519,21 @@ impl Copies {
     }
 }
 
-/// Copies the frame's depth and movements behind what is in `list`, which is open.
-pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex) -> Result<Arc<Copies>, String> {
+/// Copies the frame's depth, and its movements if they are `wanted`, behind what is in `list`, which is open.
+pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, wanted: bool) -> Result<Arc<Copies>, String> {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a plain question.
     unsafe { depth.resource.GetDevice(&mut device) }.map_err(err("the card of a texture"))?;
     let copies = copies(&device.ok_or("a texture without a card")?, &depth.resource, &vectors.resource)?;
-    let ours = [&copies.depth, &copies.vectors];
+    let ours = &[&copies.depth, &copies.vectors][..1 + usize::from(wanted)];
     // SAFETY: an open list; the engine's two textures are at home, where copies read them, and kept with it; ours are kept long enough ([`LEFT`]).
     unsafe {
-        turn(list, &ours, Lie::Home, Lie::CopiedInto);
+        turn(list, ours, Lie::Home, Lie::CopiedInto);
         list.CopyResource(&copies.depth, &depth.resource);
-        list.CopyResource(&copies.vectors, &vectors.resource);
-        turn(list, &ours, Lie::CopiedInto, Lie::Home);
+        if wanted {
+            list.CopyResource(&copies.vectors, &vectors.resource);
+        }
+        turn(list, ours, Lie::CopiedInto, Lie::Home);
     }
     Ok(copies)
 }
@@ -537,10 +541,13 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex
 /// The upscaler's work is in `list`, which is open: the frame's depth and movements are copied behind it. Nothing, if nobody wants them.
 /// [`recorded`] has to follow.
 pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said) -> Option<Inputs> {
-    if !matches!(wanted(), Ok(1..)) && !super::warp::wanted() {
+    let generates = matches!(wanted(), Ok(1..));
+    if !generates && !super::warp::wanted() {
         return None;
     }
-    let copies = match copy(list, depth, vectors) {
+    // (Frame Warp turns a picture by its depth alone.)
+    let moves = generates || super::neural::asked();
+    let copies = match copy(list, depth, vectors, moves) {
         Ok(copies) => copies,
         Err(why) => {
             give_up(generator(), why);
@@ -554,7 +561,7 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
         tracing::warn!("frame generation: a frame without: the camera is not the one of the upscaler: {camera:?}, planes {:?}, angle {}", said.planes, said.fov);
     }
     let consumed = super::warp::seen(view.filter(|_| !said.reset));
-    Some(Inputs { copies, said, view, consumed })
+    Some(Inputs { copies, moves, said, view, consumed })
 }
 
 /// What was gathered, on its way to a present.

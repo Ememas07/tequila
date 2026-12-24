@@ -190,7 +190,7 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
     if !ASKED.load(Relaxed) || NO_USE.load(Relaxed) {
         return None;
     }
-    let copies = match there.map_or_else(|| generate::copy(list, depth, vectors), |there| Ok(there.clone())) {
+    let copies = match there.map_or_else(|| generate::copy(list, depth, vectors, true), |there| Ok(there.clone())) {
         Ok(copies) => copies,
         Err(why) => {
             NO_USE.store(true, Relaxed);

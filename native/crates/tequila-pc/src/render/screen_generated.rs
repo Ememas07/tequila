@@ -312,7 +312,7 @@ impl State {
         let (since, stalled) = self.generated.pace.frame(now);
         // (Whatever ends this early leaves the next frame without one before it.)
         let earlier = self.generated.earlier.take();
-        let Some((mut inputs, view)) = generate::take().filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
+        let Some((mut inputs, view)) = generate::take().filter(|i| !plain && i.moves).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
         let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
         let made_for = match who {
             Generator::Fsr => For::Fsr(fsrfg::For::of(of.size, of.format, &inputs.said, bright)),
