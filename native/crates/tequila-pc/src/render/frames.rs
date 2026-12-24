@@ -142,7 +142,12 @@ pub(super) fn ends(draws: u64) {
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
     if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
-        WORLD_SINCE.get_or_init(Instant::now);
+        WORLD_SINCE.get_or_init(|| {
+            let now = Instant::now();
+            tracing::info!(frame = so_far(), draws = of_it, "loading: first world frame");
+            crate::system::loading::report();
+            now
+        });
     }
     super::cardawake::frame(of_it);
 }
