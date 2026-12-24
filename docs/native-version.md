@@ -15,8 +15,9 @@ Launcher: Play page, or Settings > Game & Paths, **Game engine**: Native or Clas
 ## What you need
 
 - The game in version 1.0.2.1. With another version, the classic one starts.
-- About 6 GB free: 3 GB on the disk Tequila is on and 3 GB on the disk of the cache folder. Not
-  all of it stays in use: the made files take about 1.3 GB, the pipelines come on top.
+- About 7.5 GB free on the disk Tequila is on and as much on the disk of the cache folder, or
+  about 11 GB if that is one disk. Most of it stays free: the made files take about 1.3 GB, the
+  pipelines come on top. Later starts want about 5 GB free on Tequila's disk.
 
 ## The first start
 
