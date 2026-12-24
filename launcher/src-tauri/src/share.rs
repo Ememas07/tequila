@@ -20,6 +20,7 @@ const MAX_SETTINGS: usize = 1000;
 /// Launch options that describe this PC rather than a taste: the display,
 /// what the player owns, a local path and one-time migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
+    "engine",
     "resolution",
     "ultrawide",
     "ultimateEdition",

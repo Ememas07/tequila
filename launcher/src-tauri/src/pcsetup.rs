@@ -443,12 +443,42 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
-fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
-    if facts.adapters < 2 || !exe.is_file() {
+/// The programs Windows keeps a GPU preference for: `tequila.exe`, and the native version's own.
+fn gpu_programs(config: &Config) -> Vec<PathBuf> {
+    let exe = &config.paths.larp_exe;
+    let native = crate::native::folder(exe)
+        .map(|folder| folder.join(crate::native::PROGRAM))
+        .filter(|program| crate::native::chosen(config) || program.is_file());
+    [Some(exe.clone()), native].into_iter().flatten().collect()
+}
+
+/// What the native version still lacks: its own files, or room for what it makes.
+fn check_native(config: &Config) -> Option<Check> {
+    if !crate::native::chosen(config) {
+        return None;
+    }
+    let title = "Native version";
+    let state = crate::native::state(config).ok()?;
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    Some(if state.lacks_room() {
+        let free = state.free_bytes.into_iter().chain(state.cache_free_bytes).min().unwrap_or(0);
+        let needed = state.needed_bytes.max(state.cache_needed_bytes);
+        Check::new("native", title, Status::Warn, format!("Only {:.0} GB free: the native version needs {:.0} GB for the files it makes from your game.", gb(free), gb(needed)))
+    } else if !state.missing.is_empty() {
+        Check::new("native", title, Status::Warn, format!("Not found beside tequila.exe: {}. If this tequila.exe does not bring them itself, Play starts the classic version.", state.missing.join(", ")))
+    } else if state.made {
+        Check::new("native", title, Status::Ok, "Ready.")
+    } else {
+        Check::new("native", title, Status::Info, "The first start makes its files from your game. That takes a few minutes, once.")
+    })
+}
+
+fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
+    if facts.adapters < 2 || !exes.first()?.is_file() {
         return None;
     }
     let title = "GPU used by tequila.exe";
-    Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
+    Some(if exes.iter().all(|exe| gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2"))) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
         Check::new(
@@ -1320,13 +1350,14 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
-    checks.extend(check_gpu_preference(&facts, exe));
+    checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.extend(check_native(config));
     checks
 }
 
@@ -1355,12 +1386,14 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
         }
         "gpupref" => {
-            let status = within(
-                command("reg.exe").args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"]),
-                HELPER_LIMIT,
-            )?;
-            if !status.success() {
-                bail!("Windows refused the GPU preference.");
+            for exe in gpu_programs(config) {
+                let status = within(
+                    command("reg.exe").args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"]),
+                    HELPER_LIMIT,
+                )?;
+                if !status.success() {
+                    bail!("Windows refused the GPU preference.");
+                }
             }
             Ok("tequila.exe now runs on the High performance GPU.".into())
         }

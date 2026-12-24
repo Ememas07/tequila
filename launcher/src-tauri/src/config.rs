@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+/// The game as a Windows program of its own (`native.rs`), or the console's program run by `tequila.exe`.
+/// The words `LARP_ENGINE` takes.
+pub const ENGINE_NATIVE: &str = "native";
+pub const ENGINE_CLASSIC: &str = "classic";
+/// What new profiles, and those from before the choice, start with.
+pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -42,6 +48,8 @@ pub struct Paths {
 // numeric import field and named modes into a single wire value.
 #[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct LaunchOptions {
+    /// Which version of the game Play starts: [`ENGINE_NATIVE`] or [`ENGINE_CLASSIC`].
+    pub engine: String,
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
@@ -175,6 +183,7 @@ pub(crate) fn host_ram() -> u64 {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
+            engine: DEFAULT_ENGINE.into(),
             console: default_console().into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
@@ -460,6 +469,9 @@ impl Config {
         let before = self.clone();
         let defaults = LaunchOptions::default();
         let launch = &mut self.launch;
+        if !engine_supported(&launch.engine) {
+            launch.engine = defaults.engine;
+        }
         if !console_supported(&launch.console) {
             launch.console = defaults.console;
         }
@@ -497,6 +509,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(engine_supported(&options.engine), "Choose a game engine");
         ensure!(console_supported(&options.console), "Choose a console");
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
@@ -555,6 +568,10 @@ impl Config {
 }
 
 // The values `Config::validate` takes, and `Config::repair_values` keeps.
+
+fn engine_supported(engine: &str) -> bool {
+    matches!(engine, ENGINE_NATIVE | ENGINE_CLASSIC)
+}
 
 fn console_supported(value: &str) -> bool {
     matches!(value, "series-x" | "series-s")
@@ -885,6 +902,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn profiles_from_before_the_engine_choice_take_the_default() {
+        let old: Config = serde_json::from_str(r#"{"launch":{"console":"series-x"}}"#).unwrap();
+        assert_eq!(old.launch.engine, DEFAULT_ENGINE);
+        let mut chosen: Config = serde_json::from_str(r#"{"launch":{"engine":"native"}}"#).unwrap();
+        chosen.validate().unwrap();
+        assert!(!chosen.repair_values());
+        let kept: Config = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(kept.launch.engine, ENGINE_NATIVE);
+        chosen.launch.engine = "Native".into();
+        assert!(chosen.validate().is_err());
+        assert!(chosen.repair_values());
+        assert_eq!(chosen.launch.engine, DEFAULT_ENGINE);
+    }
 
     #[test]
     fn bias_and_preparation_round_trip_old_and_new_profiles() {
