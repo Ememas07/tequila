@@ -409,7 +409,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
   (`LARP_PC_RENDER_PIPELINES=<n>`): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
-  draw wants one again it is made from disk, in two thousandths of a second. The driver does not give the memory back to Windows, but takes it for the
+  draw wants one again it is made from disk, in two thousandths of a second. On a PC with more than 20 GB what a draw ever wanted stays altogether, and only
+  what was made ahead goes (`LARP_COLD_PSO_EVICT=1`: that too). The driver does not give the memory back to Windows, but takes it for the
   next ones: 4,454 pipelines made one after the other took 1.1 GB when 1,000 could stay, and all of them together 2.0 (`ahead.rs` has the test that
   measures it).
   * A draw first notes the turn in the pipeline and then looks for its state; who takes the state away takes it first and looks at the note then. So one

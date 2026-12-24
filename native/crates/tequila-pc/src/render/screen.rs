@@ -153,8 +153,7 @@ impl Screen {
             // (A device that is gone does not come back.)
             // SAFETY: a plain query.
             if unsafe { s.device.GetDeviceRemovedReason() }.is_err() {
-                super::neural::lost();
-                system::lost(&format!("a present: {why}{}", super::crash::told(&s.device)));
+                super::crash::ended(&s.device, &format!("a present: {why}"));
             }
             note(&mut s.whys, why);
         }

@@ -316,6 +316,8 @@ pub struct Stats {
 pub struct Pipelines {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
+    /// What was ever drawn with stays, however much that is; what goes was only made ahead ([`Self::drawn_stay`]).
+    drawn: bool,
     /// So many states stay ([`KEPT`]).
     most: usize,
 }
@@ -408,7 +410,7 @@ impl Pipelines {
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, most: KEPT })
+        Ok(Self { shared, threads, drawn: false, most: KEPT })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -416,6 +418,13 @@ impl Pipelines {
         if let Some(finished) = finished {
             let _ = self.shared.finished.set(finished);
         }
+        self
+    }
+
+    /// Whether a state a draw ever wanted is taken away. A PC with memory enough keeps those: one that comes back is made from disk, but a draw waits for
+    /// it. (Tequila lets none go by itself either: `LARP_COLD_PSO_EVICT`.)
+    pub(crate) fn drawn_stay(mut self, on: bool) -> Self {
+        self.drawn = on;
         self
     }
 
@@ -544,7 +553,7 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|(last, _)| *last <= until).collect();
+        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|&(last, _)| last <= until && (last == 0 || !self.drawn)).collect();
         idle.sort_unstable();
         let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
@@ -1548,6 +1557,20 @@ pub(crate) mod tests {
         // Four are too many, and three of them nobody's any more. The new one stays.
         turns(STAYS - 1, true);
         assert_eq!(there(), [0, 1, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn with_room_for_them_what_was_drawn_with_stays() {
+        let (Some(device), Some(pack)) = (device(), small_pack("stays")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(1).drawn_stay(true);
+        let all = [0, 1, 2, 3].map(|sample_mask| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() }), false));
+        assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        // SAFETY: nothing here has a state in a list.
+        let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
+        turns(1);
+        assert!(all[..3].iter().all(|m| pipelines.want(m)));
+        turns(3 * STAYS);
+        assert_eq!(all.each_ref().map(|m| m.state().is_some()), [true, true, true, false]);
     }
 
     thread_local! {

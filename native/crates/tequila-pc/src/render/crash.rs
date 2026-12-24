@@ -6,6 +6,7 @@
 //! list is the n-th name of ours.
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering::AcqRel};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -63,12 +64,25 @@ pub(crate) fn ask(says: Where) {
     let _ = WHERE.set(says);
 }
 
+/// The device is gone (`what` met it): what is known of that is written down once, by whoever is first, and the game ends. Whoever comes later waits
+/// for that: the driver is not asked twice.
+pub(crate) fn ended(device: &ID3D12Device, what: &str) -> ! {
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    if FIRST.swap(true, AcqRel) {
+        loop {
+            std::thread::park();
+        }
+    }
+    super::neural::lost();
+    crate::system::lost(&format!("{what}{}", told(device)))
+}
+
 /// All that is known of a device that is gone, for the end of a message.
 pub(crate) fn told(device: &ID3D12Device) -> String {
     let mut text = String::new();
     // SAFETY: a plain query.
     if let Err(why) = unsafe { device.GetDeviceRemovedReason() } {
-        let _ = write!(text, "; the card's device is gone: {why}");
+        let _ = write!(text, "; the card's device is gone: {why} ({:#010x})", why.code().0);
     }
     if watched() {
         text += &fault(device);
