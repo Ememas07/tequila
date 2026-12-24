@@ -1012,6 +1012,22 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // (Which of them it writes nobody says.)
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(textures, None, f) }
+    }
+
+    /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
+    /// last frame need not be over for it ([`overlap`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), f) }
+    }
+
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1020,10 +1036,10 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         if let Some(touch) = self.touch() {
-            touch.ours = true;
-            // (Which of them it writes nobody says.)
-            textures.iter().for_each(|t| touch.reads(t.id, By::Ours));
-            touch.writes.extend(textures.iter().map(|t| t.id));
+            touch.ours = says.is_none();
+            let (reads, writes) = says.unwrap_or((textures, textures));
+            reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
+            touch.writes.extend(writes.iter().map(|t| t.id));
         }
         let list = self.list();
         self.tracker.emit(&list);
