@@ -669,12 +669,12 @@ impl Recorder {
     }
 }
 
-/// Whether builds may run on a queue of their own beside the graphics queue (`LARP_T4_P78_BUILDS=0`: they do not). The idea and its switch are
-/// the classic version's (`crates/larp-gpu/src/t4.rs`).
+/// Whether builds may run on a queue of their own beside the graphics queue: `LARP_T4_P78_BUILDS=1`. (Not of itself until it is measured in play.)
+/// The idea and its switch are the classic version's (`crates/larp-gpu/src/t4.rs`).
 pub(super) fn beside_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("0" | "off" | "false" | "no"));
+        let on = matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("1" | "on" | "true" | "yes"));
         tracing::info!("PC renderer: structures for rays are built {}", if on { "beside the graphics queue" } else { "in the engine's order" });
         on
     })
