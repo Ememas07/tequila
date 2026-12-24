@@ -512,14 +512,15 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
-            if execute {
+            let deferred_mods = if execute {
                 // Also covers unlisted resolutions with the ultrawide toggle off.
                 larp_ultrawide::defer_until_image_ready();
                 mods::start_ultrawide(exe.parent());
-                mods::load_mods();
-            }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+                mods::load_early()
+            } else {
+                mods::DeferredMods::default()
+            };
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, deferred_mods)
         }
         Command::Config => show_config(),
         Command::Nvprofile => {

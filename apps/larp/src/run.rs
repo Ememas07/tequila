@@ -102,6 +102,7 @@ pub fn run(
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
+    deferred_mods: crate::mods::DeferredMods,
 ) -> Result<()> {
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
@@ -355,6 +356,12 @@ pub fn run(
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
+    if larp_hle::modules::gameinput::DUALSENSE_MOD
+        .iter()
+        .any(|known| deferred_mods.contains_mod(known))
+    {
+        larp_hle::modules::gameinput::defer_dualsense_haptics_to_mod();
+    }
     larp_hle::modules::gameinput::install_dualsense_triggers();
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
@@ -514,6 +521,10 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Title image mapping, TLS rewrites, import binding, and all Tequila hooks
+    // are complete while no title thread runs yet. Load deferred native mods
+    // and plugin hosts now so they see the final image without racing hooks.
+    deferred_mods.load();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

@@ -5,8 +5,15 @@
 > the network. Only install mods from sources you trust. Tequila does not check, sandbox or
 > sign mods, and it downloads nothing.
 
-A mod is a `.dll` or `.asi` file in the `mods` folder beside `tequila.exe`. Tequila loads it
-when the game starts. Changes made with any of the tools below apply at the next start.
+A mod is a `.dll` or `.asi` file in the `mods` folder beside `tequila.exe`. Graphics, audio and
+input proxy DLLs (such as `dxgi.dll`, `xinput1_4.dll` and `winmm.dll`) load early before the
+game image is mapped; native mods and plugin hosts (`ViceHook.dll`, trainers and `.asi` plugins)
+load after the title image, TLS rewrites, import binding and Tequila's hooks are in place, right
+before the title starts. Because they no longer race hook installation, Tequila's job-system CPU
+hooks stay on by default while mods are loaded. If a specific mod clashes with one of them, set
+`LARP_MODS_DISABLE_JOB_HOOKS=<list|all>` (for example `LARP_TTAS_SPINFIX`) or
+`LARP_MODS_KEEP_JOB_HOOKS=0` to turn them off. Changes made with any of the tools below apply at
+the next start.
 
 ## The mods folder
 
