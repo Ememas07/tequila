@@ -1484,12 +1484,18 @@ impl Space {
         if card != 0 {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
             let mut others = Vec::new();
+            let mut found = None;
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
                 let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+                    found = Some(vec![(card, a), (own, b)]);
+                    break;
                 }
                 others.push((a, b));
+            }
+            self.counts.heaps.fetch_sub((card + own) * others.len() as u64, Relaxed);
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])

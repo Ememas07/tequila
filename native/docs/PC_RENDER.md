@@ -800,6 +800,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. With work on several queues it
   also says how long each of them worked and how long the graphics queue did so beside another. `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
   last 1700 lists before each report to a file: queue, begin, end and length in microseconds, and what was in it.
+* `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more.
+* `LARP_PC_RENDER_MEMORY=1`: with those lines comes one that says who has the card's memory, by the library that made it ("Whose memory it is").
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
@@ -830,6 +832,14 @@ may make the same one at once; the first in stays), and each of the engine's sha
 ### Proving our programs
 
 About 160 of the title's programs run in a form we wrote anew (`shaders/replace`). The pack holds the title's own beside them (form 82), and
+### Whose memory it is
+
+`render/ledger.rs`. Windows says how much of the card's memory the game has, and each part of ours how much it asked for. The upscaler's library makes
+textures with the same device, though, and the driver keeps programs there, so the sums do not meet. With `LARP_PC_RENDER_MEMORY=1` every heap and every
+texture with memory of its own is written down as it is made, whoever makes it, and struck out when it goes. The log has the sums by library, and what is
+left of Windows' number: the driver's own. Whenever that grows or shrinks by 16 MiB it has a line at once. `LARP_PC_RENDER_MEMORY=<file>`: the file has
+every place in the code that has memory now, the largest first, with who called it.
+
 `LARP_PC_RENDER_PROVE=1` holds the two against each other while the game runs (`prove.rs`, `compared.rs`):
 
 * A call whose turn it is runs three times on the same inputs: the title's own program, that once more, and ours, which the game goes on with.
@@ -914,6 +924,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 
 ## Its neighbours
 
+| `LARP_PC_RENDER_MEMORY=1`, `=<file>` | the log says who has the card's memory, and the file from where in the code ("Whose memory it is") |
 | | |
 |---|---|
 | `system/window.rs` | the window; it hears how large the pictures are |
