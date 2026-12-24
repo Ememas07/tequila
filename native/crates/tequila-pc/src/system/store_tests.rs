@@ -46,7 +46,8 @@ fn what_is_kept_is_there_the_next_time() {
     assert!(there(&store, 5, 900_000) && !there(&store, 7, 1 << 20));
     store.write(&[new(6, 100_000)]).unwrap();
     assert!(there(&store, 6, 100_000) && !there(&store, 5, 900_000));
-    assert!([(1, 1000), (2, 70_000), (3, 0)].into_iter().all(|(i, n)| there(&store, i, n)));
+    // (The first went when it was asked for by another name.)
+    assert!(there(&store, 2, 70_000) && there(&store, 3, 0) && !there(&store, 1, 1000));
 }
 
 /// A full one goes on at the beginning, over the oldest, in this run and the next ones.
@@ -272,10 +273,14 @@ fn what_waits_goes_when_memory_is_short() {
     for i in 1..=3 {
         store.keep(key(i), "a.x", &bytes(1000, i));
     }
-    assert_eq!((lock(&store.queue).new.len(), lock(&store.queue).bytes), (3, 3000));
+    let waits = |store: &Store| {
+        let queue = lock(&store.queue);
+        (queue.new.len(), queue.bytes)
+    };
+    assert_eq!(waits(&store), (3, 3000));
     store.let_go();
     store.let_go();
-    assert_eq!((lock(&store.queue).new.len(), lock(&store.queue).bytes), (0, 0));
+    assert_eq!(waits(&store), (0, 0));
     store.keep(key(4), "a.x", &bytes(10, 4));
-    assert_eq!(lock(&store.queue).bytes, 10);
+    assert_eq!(waits(&store), (1, 10));
 }
