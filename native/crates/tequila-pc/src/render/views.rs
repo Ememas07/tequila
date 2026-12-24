@@ -1419,9 +1419,6 @@ impl Views {
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
             Some((words, part)) => {
                 let tex = tex.expect("it has a view");
-                if !unordered && !Self::of_ring(slot) {
-                    super::overlap::lasts(tex.id);
-                }
                 self.turn(slot, Some(Keep::Ours(tex.clone())));
                 self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
             }

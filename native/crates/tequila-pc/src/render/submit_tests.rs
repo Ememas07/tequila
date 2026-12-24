@@ -554,15 +554,6 @@ fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
     let done = Arc::new(Word::default());
     let word = AtomicU64::new(0);
     let at = word.as_ptr() as u64;
-    // What the end writes, somebody is seen to read. Until then the next frame waits: who reads it may not say so.
-    b.s.go(0, vec![Order::Alone(copy(true, 4, 5)), Order::Run(copy(false, 5, 6))]);
-    b.s.is_over(&[]);
-    assert_eq!(b.s.overlaps.waited.swap(0, Relaxed), 1);
-    b.s.go(0, vec![Order::Run(copy(false, 6, 7))]);
-    b.s.signal(0, &done, 1);
-    b.until("the first frame", || done.now() == 1);
-    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
-    let done = Arc::new(Word::default());
     // SAFETY: a plain creation, and a fence that lives as long as the test.
     let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     // SAFETY: as above.
@@ -610,6 +601,55 @@ fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
     b.s.signal(0, &done, 5);
     b.until("the frame on one queue", || done.now() == 5);
     assert_eq!(b.has(6), [1, 2, 1, 1, 1, 1]);
+    b.quiet();
+}
+
+/// What an end left in our own memory waits there for the next end, and goes to its place in a frame that has none.
+#[test]
+fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+    b.put(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    // SAFETY: a plain question.
+    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() };
+    // SAFETY: a plain creation, and a plain question; the heap lives as long as the test.
+    let heap: ID3D12DescriptorHeap = unsafe { b.gpu.device.CreateDescriptorHeap(&heap) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    // (A list that says it writes the sixteen bytes at `to`, and copies a number elsewhere.)
+    let measures = |to: u64| {
+        let Order::Run(mut open) = b.copy(false, 0, 7) else { unreachable!() };
+        let mut touch = Box::new(overlap::Touch { program: overlap::MEASURES, ..Default::default() });
+        touch.bytes(va + to, 16, true);
+        touch.later = Some(overlap::Later { buffer: b.places.clone(), from: to, va: va + to, place: 0, at });
+        open.touch = Some(touch);
+        Order::Run(open)
+    };
+    let begins = || {
+        let Order::Run(mut open) = b.copy(true, 0, 6) else { unreachable!() };
+        open.touch = Some(Box::default());
+        Order::Alone(open)
+    };
+    let pending = || lock(&b.s.end).light.is_pending();
+    let present = || {
+        b.s.is_over(&[]);
+        b.s.goes_on();
+    };
+    let done = Arc::new(Word::default());
+    b.s.go(0, vec![measures(0), measures(16)]);
+    present();
+    b.s.go(0, vec![begins(), measures(0)]);
+    present();
+    assert!(pending());
+    // The next frame has no end: its present brings the measure there, behind the last end.
+    let waited = b.s.overlaps.waited.load(Relaxed);
+    b.s.goes_on();
+    assert!(!pending());
+    b.s.signal(0, &done, 1);
+    b.until("the frames", || done.now() == 1);
+    assert!(b.s.overlaps.waited.load(Relaxed) - waited <= 1);
+    overlap::is_ready(false);
+    assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
     b.quiet();
 }
 

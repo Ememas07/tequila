@@ -699,10 +699,16 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 
 * **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
   that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
-  (views looked up by numbers of the program's own) waits too, so what is not known costs time and is never wrong.
+  (a table of views whose length the engine does not give) waits too, so what is not known costs time and is never wrong. All else is known: a program
+  finds its views in the tables it is given, and the pack takes none that reads the title's memory by address.
 * **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found while playing: the
-  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A texture of one texel that the end writes and the next frame reads (the exposure)
-  is read as it was before.
+  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A program that is given a view's number in a table is given the copy's.
+* **The light's measure.** Sixteen bytes that say how bright the picture is to be. The engine has two places for them and writes them in turn at the end of a
+  frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
+  brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
+  than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
+* **Rows for the title's processor.** The last thing in a frame are copies of textures to where the processor reads them. Those the end has nothing to do with
+  run in front of it, on the engine's queue.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
   eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.

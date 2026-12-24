@@ -6,7 +6,8 @@
 //!
 //! **Nothing may tell the difference.** The engine reckons with one queue that does one thing after the other. So each list says what it read and wrote
 //! ([`Touch`]), and the first of the next frame that would write what the end reads, or read or write what it writes, waits for the end
-//! ([`super::submit`]). A list that does not say it waits as well.
+//! ([`super::submit`]). A list that does not say it waits as well. (All that a program can read is known: it finds its views in the tables it is given
+//! and nowhere else. The pack takes no program that reads the title's memory by address.)
 //!
 //! **Twins.** The next frame begins with the depth, which the end of this one reads: with that alone it would wait at once. What stood in the way is
 //! remembered (the texture, and the program at the end that reads it), and from then on such a texture is copied just before the end begins, and that
@@ -109,19 +110,6 @@ pub(super) fn wanted() -> bool {
 #[inline]
 pub(super) fn watches() -> bool {
     wanted() && !super::listing::on()
-}
-
-/// Textures that a lasting view shows: a program can find its number in a material, and nobody would tell of it.
-static LASTING: RwLock<Option<HashSet<u32>>> = RwLock::new(None);
-
-pub(super) fn lasts(texture: u32) {
-    if !lasting(texture) {
-        LASTING.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(texture);
-    }
-}
-
-fn lasting(texture: u32) -> bool {
-    LASTING.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|l| l.contains(&texture))
 }
 
 /// A program is to read a copy that cannot be shown the way the texture is.
@@ -284,8 +272,6 @@ pub(super) enum Why {
     Both { texture: u32 },
     /// Bytes at this address, so many: `last` is at them in the end, and `program` in the list at so many.
     Bytes { at: u64, len: u64, last: u64, program: u64, of: u64 },
-    /// The end writes a texture, or bytes, and nobody was seen to read that yet: it may be somebody who does not say so.
-    Unread { texture: u32, at: u64 },
     /// Structures for rays.
     Structures,
 }
@@ -303,9 +289,6 @@ pub(super) struct End {
     copied: HashSet<usize>,
     /// What was written since it was over.
     since: HashSet<u32>,
-    /// What ends wrote so far, by texture and by address: whether somebody was seen to read it.
-    textures_seen: HashMap<u32, bool>,
-    bytes_seen: HashMap<u64, bool>,
 }
 
 /// Which side of the present a list is on.
@@ -362,49 +345,9 @@ impl End {
     /// A list behind the end wrote these.
     pub(super) fn wrote_since(&mut self, touch: Option<&Touch>) {
         self.since.extend(touch.iter().flat_map(|t| &t.writes));
-        self.sees(touch);
-    }
-
-    /// Of what ends write, the list reads some.
-    fn sees(&mut self, touch: Option<&Touch>) {
-        let Some(t) = touch else { return };
-        for (texture, _) in &t.reads {
-            if let Some(seen) = self.textures_seen.get_mut(texture) {
-                *seen = true;
-            }
-        }
-        for (at, seen) in self.bytes_seen.iter_mut().filter(|(_, seen)| !**seen) {
-            *seen = t.bytes_read.iter().any(|r| r[0] <= *at && *at < r[1]);
-        }
-    }
-
-    /// What the end writes that nobody was seen to read so far, though it has a view for good. (Then the next frame waits: a program may find it by
-    /// numbers in its material.)
-    pub(super) fn unread(&mut self) -> Vec<Why> {
-        // (Textures come and go.)
-        if self.textures_seen.len() > 1024 || self.bytes_seen.len() > 1024 {
-            self.textures_seen.clear();
-            self.bytes_seen.clear();
-        }
-        let mut whys = Vec::new();
-        for &texture in &self.writes {
-            let seen = self.textures_seen.entry(texture).or_insert(self.reads.contains_key(&texture));
-            if !*seen && lasting(texture) {
-                whys.push(Why::Unread { texture, at: 0 });
-            }
-        }
-        // (A word that says how far the card is is for the processor.)
-        for w in self.bytes_written.iter().filter(|w| w[2] != 0 || w[1] - w[0] > 8) {
-            let seen = self.bytes_seen.entry(w[0]).or_insert_with(|| self.bytes_read.iter().any(|r| r[0] <= w[0] && w[0] < r[1]));
-            if !*seen {
-                whys.push(Why::Unread { texture: 0, at: w[0] });
-            }
-        }
-        whys
     }
 
     pub(super) fn add(&mut self, touch: Option<&Touch>) {
-        self.sees(touch);
         let Some(t) = touch.filter(|t| !t.looks_up) else {
             self.unsaid = true;
             return;
@@ -927,23 +870,6 @@ mod tests {
         assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
         end.begin();
         assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
-    }
-
-    #[test]
-    fn what_the_end_writes_has_to_have_been_read_by_somebody_who_says_so() {
-        let mut end = End::default();
-        lasts(u32::MAX);
-        let round = |end: &mut End| {
-            end.begin();
-            end.add(Some(&touch(&[], &[5, u32::MAX, u32::MAX - 1], &[], &[[0x1000, 0x2000, 1]])));
-            end.add(Some(&touch(&[(5, View(1))], &[], &[], &[])));
-            end.unread()
-        };
-        assert_eq!(round(&mut end), [Why::Unread { texture: u32::MAX, at: 0 }, Why::Unread { texture: 0, at: 0x1000 }]);
-        end.wrote_since(Some(&touch(&[(u32::MAX, By::Word(3))], &[], &[], &[])));
-        assert_eq!(round(&mut end), [Why::Unread { texture: 0, at: 0x1000 }]);
-        end.wrote_since(Some(&touch(&[], &[], &[[0x800, 0x1010, 4]], &[])));
-        assert_eq!(round(&mut end), []);
     }
 
     #[test]

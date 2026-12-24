@@ -206,6 +206,8 @@ struct End {
     words: HashSet<u64>,
     /// Lists of the engine's queue since then ([`overlap::says`]).
     nth: u64,
+    /// One began since the last present.
+    began: bool,
     light: overlap::Light,
 }
 
@@ -534,6 +536,7 @@ impl Submission {
                 let _ = unsafe { card.queue.Wait(&self.cards[LAST].done, end.n) };
             }
         }
+        end.began = true;
         if overlap::ready() && open.touch.is_some() {
             end.light.before(&self.device, &ours.queue);
         }
@@ -729,13 +732,6 @@ impl Submission {
         g.end = false;
         self.overlaps.ends.fetch_add(1, Relaxed);
         self.overlaps.unsaid.fetch_add(u64::from(end.of.is_unsaid()), Relaxed);
-        let unread = end.of.unread();
-        if overlap::says() {
-            self.overlaps.meets(&unread, 0);
-        }
-        if !unread.is_empty() {
-            self.waits_for_end(end, 0, &mut g, &unread);
-        }
     }
 
     /// The engine's queue goes on behind the end that was begun, as if there had been one queue. Without one: this frame had no such end.
@@ -745,7 +741,9 @@ impl Submission {
             return self.rejoin(&mut g);
         }
         let end = &mut *lock(&self.end);
-        self.settles(&mut g, end);
+        if !std::mem::take(&mut end.began) {
+            self.settles(&mut g, end);
+        }
         if end.n != 0 && self.ahead(end) == 0 {
             end.n = 0;
             end.of.begin();
