@@ -1,5 +1,7 @@
 # The F1 menu: everything Darner's has
 
+The player does not meet this menu: Tequila's own panels are the ones on F9 (figures), F10 (settings) and F11 (puts an alert away), drawn by `crates/tequila-overlay` from the same sources as the classic way's (`crates/tequila-pc/src/panels/tequila`). `LARP_F1_MENU=1` puts the menu below on F1, with F2 to F4; without it those keys are the game's. Which way the game runs is the launcher's choice, not the row "engine".
+
 Made from Darner's source (`settings/look.rs`, `extra.rs`, `menu.rs`, `neural.rs`, `studio.rs`, `tools.rs`, `keybinds.rs`, `online.rs`, `trainer.rs`) and the native program at f31793634, 2026-12-23. "works": the native program's settings or bindings.ini do it today, by its code, not by a run. "nat-xx": that branch adds it; "(to be asked)": it fits there, but nothing there shows it yet. "nobody": no branch has it.
 
 The last column is the plan from before the menu was merged. Which rows are dim now, and what they say, is in `crates/tequila-pc/src/panels/f1/base/ready.rs` (`not_ready`).

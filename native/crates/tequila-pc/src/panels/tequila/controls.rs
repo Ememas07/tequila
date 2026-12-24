@@ -327,7 +327,7 @@ impl Menu {
         let list = all();
         let at = self.cursor[CONTROLS_PAGE].min(list.len() - 1);
         let top = self.top[CONTROLS_PAGE];
-        let about = span(1, "Controller and mouse & keyboard (use Classic for bindings).", Tone::Dim);
+        let about = span(1, "Controller and mouse & keyboard.", Tone::Dim);
         let count = span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim);
         let mut rows = vec![title_bar(CONTROLS_PAGE), limiter_row(), row(Band::Plain, vec![about, count]), rule()];
         for slot in 0..VISIBLE {

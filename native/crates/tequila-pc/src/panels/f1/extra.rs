@@ -349,7 +349,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
-    // `LARP_HDR_PAPER_WHITE` / `LARP_HDR_MAX_NITS` (`crate::panels::f1::base::gpu::hdr`), from the next start.
+    // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
         key: "hdr_paper_white",
         store: Store::Menu,
@@ -976,6 +976,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "hdr_paper_white",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only

@@ -209,6 +209,14 @@ fn f9_shows_a_little_then_all_then_nothing() {
     more_figures();
     run(200);
     assert_eq!(seen("f9-off", output).len(), off);
+    // The card's memory is over what Windows gives for longer than an alert waits: it comes by itself, and goes with the memory.
+    let full = |used: u64| tequila_overlay::tell(Now { output: Some((3840, 2160)), memory: Some([[15 * GB, used], [31 * GB, GB]]), card_memory: 16 * GB, world_for: Some(Duration::from_secs(90)), ..Now::default() });
+    full(17 * GB);
+    run(9000);
+    assert_eq!(seen("alert", output).len(), off + 1);
+    full(9 * GB);
+    run(6000);
+    assert_eq!(seen("alert-gone", output).len(), off);
 }
 
 #[test]

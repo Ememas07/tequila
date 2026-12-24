@@ -247,6 +247,7 @@ pub(crate) mod modules {
             tequila_input::mnk::prompt_mode() == tequila_input::mnk::PromptMode::PlayStation
         }
 
+        /// (Whether a DualSense is read, its triggers and its haptics are asked for once, as the game starts: these rows say "restart".)
         pub(crate) fn dualsense_settings_changed() -> bool {
             false
         }
@@ -256,10 +257,6 @@ pub(crate) mod modules {
         }
 
         pub(crate) fn set_dualsense_haptics(_: &str) -> bool {
-            false
-        }
-
-        pub(crate) fn dualsense_triggers_live() -> bool {
             false
         }
 
