@@ -195,6 +195,13 @@ mod tests {
     }
 
     #[test]
+    fn known_bits_can_still_name_an_access_outside_its_stages() {
+        assert_eq!(Wait::of([COPY, PIXEL], [WRITTEN, READ]), Some(Wait::FULL));
+        assert_eq!(Wait::of([COMPUTE, PIXEL], [WRITTEN, NUMBERS]), Some(Wait::FULL));
+        assert_eq!(Wait::of([COMPUTE, 0], [WRITTEN, READ]), Some(Wait::FULL));
+    }
+
+    #[test]
     fn shader_reads_of_indices_and_arguments_count_on_both_sides() {
         for (stage, access, shader) in [(INDEX_INPUT, 4, VERTEX), (VERTEX, 1, VERTEX), (INDIRECT, NUMBERS, COMPUTE)] {
             let before = Wait::of([stage, COMPUTE], [access, WRITTEN]).unwrap();
