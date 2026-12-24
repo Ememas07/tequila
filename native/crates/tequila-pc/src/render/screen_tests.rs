@@ -594,18 +594,25 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
 }
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `TEQUILA_DLSSG=1` (the library stays for the
-/// whole process), on a card that has it; `TEQUILA_DLSSG=neural`: of what neural rendering makes of ours.
+/// whole process), on a card that has it; `TEQUILA_DLSSG=neural`: of what neural rendering makes of ours; `TEQUILA_DLSSG=fsr`: AMD's library makes
+/// them (`LARP_FSR_PATH`: where it is).
 #[test]
 fn dlss_makes_pictures_between_those_of_a_window() {
     use super::super::{dlss, generate, neural, nvidia_files};
     let how = std::env::var("TEQUILA_DLSSG").unwrap_or_default();
-    let neural_too = how == "neural";
-    if how != "1" && !neural_too {
+    let (neural_too, by_amd) = (how == "neural", how == "fsr");
+    if how != "1" && !neural_too && !by_amd {
         return;
     }
     const SIZE: [u32; 2] = [1280, 720];
     let gpu = Gpu::get().unwrap();
-    println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
+    if by_amd {
+        super::super::fsr::install(&gpu.device);
+        // (Nobody chose, and DLSS is not there: it stands in.)
+        assert_eq!(generate::asked().1, generate::Generator::Fsr);
+    } else {
+        println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
+    }
     neural::ask(neural_too);
     generate::ask(std::env::var("TEQUILA_DLSSG_EACH").ok().and_then(|n| n.parse().ok()).unwrap_or(1));
     let each = generate::wanted().unwrap();
@@ -640,8 +647,9 @@ fn dlss_makes_pictures_between_those_of_a_window() {
     let shown = frames::with_generated();
     let s = lock(&screen.0);
     println!("{} of the engine's, {} made, {shown:?} shown in the last second; {:?}", s.shown, s.generated.made(), s.whys);
-    // The first of all and the first after the menu have nothing before them.
-    assert_eq!((s.shown, s.generated.made()), (40, 28 * u64::from(each)), "{:?}", s.whys);
+    // The first of all and the first after the menu have nothing before them; nor has the second, if what makes them took long to be made.
+    let made = s.generated.made();
+    assert!(s.shown == 40 && [27, 28].contains(&(made / u64::from(each))) && made % u64::from(each) == 0, "{} {made} {:?}", s.shown, s.whys);
     assert!(s.whys.is_empty(), "{:?}", s.whys);
     drop(s);
     if neural_too {
@@ -651,7 +659,7 @@ fn dlss_makes_pictures_between_those_of_a_window() {
     // Off: all of it goes, and frames are shown as they are.
     generate::ask(0);
     show(&planes);
-    assert_eq!(lock(&screen.0).generated.made(), 28 * u64::from(each));
+    assert_eq!(lock(&screen.0).generated.made(), made);
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

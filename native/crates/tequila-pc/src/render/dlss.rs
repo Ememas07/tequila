@@ -893,15 +893,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let area = if vectors_at_output { output } else { render };
     let record = |list: &ID3D12GraphicsCommandList7| {
-        turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.other {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             let clean = if dlss_inputs::cleans_for_others() { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) } else { [None, None] };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
-            clean.iter().flatten().for_each(|t| turn(list, t, Is::Home, Is::Read));
+            // (AMD's library turns them itself.)
+            let ours = matches!(context, Other::Xess(_));
+            if ours {
+                read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
+                turn(list, &out.resource, Is::Home, Is::Written);
+            }
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
             let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
@@ -926,9 +929,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     }
                 }
             };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
-            clean.iter().flatten().for_each(|t| turn(list, t, Is::Read, Is::Home));
-            turn(list, &out.resource, Is::Written, Is::Home);
+            if ours {
+                read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
+                turn(list, &out.resource, Is::Written, Is::Home);
+            }
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
             }
@@ -937,9 +941,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         let Some(ngx) = NGX.get() else {
             done = Err("neither FSR nor DLSS is there".into());
-            turn(list, &out.resource, Is::Written, Is::Home);
             return;
         };
+        turn(list, &out.resource, Is::Home, Is::Written);
         let _one = held(&ONE);
         sweep(ngx);
         // (To be sharpened, the picture goes into a texture of ours first.)

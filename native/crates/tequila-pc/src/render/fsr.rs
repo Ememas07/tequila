@@ -15,6 +15,7 @@ use windows::core::Interface;
 
 const LIBRARY: &str = "amd_fidelityfx_loader_dx12.dll";
 const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+const GENERATOR: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 
 static OWN: AtomicBool = AtomicBool::new(false);
 
@@ -52,26 +53,30 @@ fn with_own(home: &Path, amd: &Path) -> Result<PathBuf, String> {
 
 const VERSIONS: u64 = 4;
 const PROVIDER: u64 = 6;
-const BACKEND: u64 = 2;
+pub(super) const BACKEND: u64 = 2;
+/// Beside a creation: the version to make it with in the place of the library's own choice.
+pub(super) const THIS_VERSION: u64 = 5;
 const CREATE: u64 = 0x1_0000;
 const VERSION: u64 = 0x1_000B;
+/// Of frame generation ([`super::fsrfg`]).
+pub(super) const CREATE_GENERATOR: u64 = 0x2_0001;
 
 /// Every description begins with its kind and the next one of its chain.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
+pub(super) struct Header {
+    pub(super) kind: u64,
+    pub(super) next: *mut Header,
 }
 
-const fn alone(kind: u64) -> Header {
+pub(super) const fn alone(kind: u64) -> Header {
     Header { kind, next: std::ptr::null_mut() }
 }
 
 #[repr(C)]
-struct Backend {
-    header: Header,
-    device: *mut c_void,
+pub(super) struct Backend {
+    pub(super) header: Header,
+    pub(super) device: *mut c_void,
 }
 
 #[repr(C)]
@@ -112,7 +117,7 @@ struct Create {
 /// A texture in a description.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Named {
+pub(super) struct Named {
     resource: *mut c_void,
     kind: u32,
     format: u32,
@@ -125,10 +130,10 @@ struct Named {
     state: u32,
 }
 
-const NONE: Named = Named { resource: std::ptr::null_mut(), kind: 0, format: 0, width: 0, height: 0, depth: 0, levels: 0, flags: 0, usage: 0, state: 0 };
-/// What a texture is at around the call.
-const WRITTEN: u32 = 1 << 1;
-const READ: u32 = 1 << 2;
+pub(super) const NONE: Named = Named { resource: std::ptr::null_mut(), kind: 0, format: 0, width: 0, height: 0, depth: 0, levels: 0, flags: 0, usage: 0, state: 0 };
+/// As every list of ours finds and leaves a texture ([`super::passes::Is::Home`]). The library turns textures with the older kind of barriers, which
+/// may only begin where a texture lies at home.
+pub(super) const AT_HOME: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -161,18 +166,26 @@ const _: () = {
 pub(super) const OUT: usize = 6;
 
 /// The library's functions. A context is for one thread at a time.
-struct Library {
-    create: unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32,
-    destroy: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32,
-    query: unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32,
-    dispatch: unsafe extern "C" fn(*mut *mut c_void, *const Header) -> u32,
+pub(super) struct Library {
+    pub(super) create: unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32,
+    pub(super) destroy: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32,
+    pub(super) configure: unsafe extern "C" fn(*mut *mut c_void, *const Header) -> u32,
+    pub(super) query: unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32,
+    pub(super) dispatch: unsafe extern "C" fn(*mut *mut c_void, *const Header) -> u32,
 }
 
 static FSR: OnceLock<Library> = OnceLock::new();
+/// It has an upscaler for this card. (It may have pictures between two and no upscaler.)
+static UPSCALES: AtomicBool = AtomicBool::new(false);
 
 /// Whether FSR is to be had.
 pub(super) fn there() -> bool {
-    FSR.get().is_some()
+    UPSCALES.load(Relaxed) && FSR.get().is_some()
+}
+
+/// AMD's library, whatever it has for this card.
+pub(super) fn library() -> Option<&'static Library> {
+    FSR.get()
 }
 
 /// Loads the library of `folder` and asks it what it has for this card.
@@ -194,19 +207,27 @@ fn prepare(device: &ID3D12Device, folder: &Path) -> Result<String, String> {
         Library {
             create: std::mem::transmute::<usize, unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32>(export(c"ffxCreateContext")?),
             destroy: std::mem::transmute::<usize, unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32>(export(c"ffxDestroyContext")?),
+            configure: std::mem::transmute::<usize, unsafe extern "C" fn(*mut *mut c_void, *const Header) -> u32>(export(c"ffxConfigure")?),
             query: std::mem::transmute::<usize, unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32>(export(c"ffxQuery")?),
             dispatch: std::mem::transmute::<usize, unsafe extern "C" fn(*mut *mut c_void, *const Header) -> u32>(export(c"ffxDispatch")?),
         }
     };
-    let versions = versions(&fsr, device);
-    if versions.is_empty() {
+    let of = |kind| versions(&fsr, device, kind);
+    let (upscalers, generators) = (of(CREATE), of(CREATE_GENERATOR));
+    let names = |versions: &[(u64, String)]| versions.iter().map(|v| v.1.as_str()).collect::<Vec<_>>().join(", ");
+    super::generate::offered_by_amd(match generators.is_empty() {
+        true => Err(format!("{} has no frame generation for this card (is {GENERATOR} beside it?)", path.display())),
+        false => Ok(names(&generators)),
+    });
+    let _ = FSR.set(fsr);
+    if upscalers.is_empty() {
         return Err(format!("{} has no upscaler for this card (is {UPSCALER} beside it?)", path.display()));
     }
-    let _ = FSR.set(fsr);
-    Ok(format!("{}; versions: {}", path.display(), versions.join(", ")))
+    UPSCALES.store(true, Relaxed);
+    Ok(format!("{}; versions: {}", path.display(), names(&upscalers)))
 }
 
-fn text(name: *const i8) -> String {
+pub(super) fn text(name: *const i8) -> String {
     if name.is_null() {
         return "?".into();
     }
@@ -214,10 +235,10 @@ fn text(name: *const i8) -> String {
     unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
 }
 
-/// The upscalers it has for this card, the newest first.
-fn versions(fsr: &Library, device: &ID3D12Device) -> Vec<String> {
+/// What it has for this card of what `kind` creates, the newest first: numbers and names.
+pub(super) fn versions(fsr: &Library, device: &ID3D12Device, kind: u64) -> Vec<(u64, String)> {
     let mut count = 0u64;
-    let mut ask = Versions { header: alone(VERSIONS), of: CREATE, device: device.as_raw(), count: &mut count, ids: std::ptr::null_mut(), names: std::ptr::null_mut() };
+    let mut ask = Versions { header: alone(VERSIONS), of: kind, device: device.as_raw(), count: &mut count, ids: std::ptr::null_mut(), names: std::ptr::null_mut() };
     // SAFETY: a question without a context, and a place for the number.
     if unsafe { (fsr.query)(std::ptr::null_mut(), &mut ask.header) } != 0 || count == 0 {
         return Vec::new();
@@ -228,7 +249,15 @@ fn versions(fsr: &Library, device: &ID3D12Device) -> Vec<String> {
     if unsafe { (fsr.query)(std::ptr::null_mut(), &mut ask.header) } != 0 {
         return Vec::new();
     }
-    names.into_iter().map(text).collect()
+    ids.into_iter().zip(names.into_iter().map(text)).collect()
+}
+
+/// The version a context works with, as the library names it.
+pub(super) fn provider(fsr: &Library, context: &mut *mut c_void) -> String {
+    let mut provider = Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() };
+    // SAFETY: a context of the library's, and a place for the answer.
+    let named = unsafe { (fsr.query)(context, &mut provider.header) } == 0;
+    text(if named { provider.name } else { std::ptr::null() })
 }
 
 /// Gets FSR ready if there is a folder with it: the one `LARP_FSR_PATH` names, or `fsr` beside the program.
@@ -238,7 +267,9 @@ pub(super) fn install(device: &ID3D12Device) {
     // (A folder somebody names is taken as it is.)
     let own = OWN.load(Relaxed) && named.is_none();
     let Some(mut folder) = named.or_else(beside).filter(|f| f.join(LIBRARY).is_file()) else {
-        tracing::info!("FSR: not to be had: there is no {LIBRARY} in the folder fsr beside the program, or in LARP_FSR_PATH");
+        let why = format!("there is no {LIBRARY} in the folder fsr beside the program, or in LARP_FSR_PATH");
+        tracing::info!("FSR: not to be had: {why}");
+        super::generate::offered_by_amd(Err(why));
         return;
     };
     if own {
@@ -253,7 +284,11 @@ pub(super) fn install(device: &ID3D12Device) {
     }
     match prepare(device, &folder) {
         Ok(what) => tracing::info!("FSR: ready ({what})"),
-        Err(why) => tracing::warn!("FSR: not to be had: {why}"),
+        Err(why) => {
+            tracing::warn!("FSR: not to be had: {why}");
+            // (Unless it said better already.)
+            super::generate::offered_by_amd(Err(why));
+        }
     }
 }
 
@@ -321,10 +356,7 @@ impl Context {
             return Err(format!("{:?} to {:?} is refused ({said})", engine.most, engine.output));
         }
         let mut context = Context(made);
-        let mut provider = Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() };
-        // SAFETY: the context just made, and a place for the answer.
-        let named = unsafe { (fsr.query)(&mut context.0, &mut provider.header) } == 0;
-        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, text(if named { provider.name } else { std::ptr::null() }));
+        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, provider(fsr, &mut context.0));
         Ok(context)
     }
 
@@ -348,8 +380,7 @@ impl Context {
         Some(unsafe { (FSR.get()?.query)(&mut self.0, copy.as_mut_ptr().cast()) })
     }
 
-    /// Records a picture. The textures, in the order the description has them, are at [`super::passes::Is::Read`], the last at
-    /// [`super::passes::Is::Written`]; they are left so.
+    /// Records a picture. The textures, in the order the description has them, are at home and are left there.
     ///
     /// # Safety
     /// `desc` is the engine's description of a picture; `list` is open and ours, and what is named stays until the card is through with it.
@@ -359,8 +390,8 @@ impl Context {
         let mut picture = unsafe { desc.cast::<Picture>().read_unaligned() };
         picture.header.next = std::ptr::null_mut();
         picture.list = list.as_raw();
-        for (n, (named, texture)) in picture.textures.iter_mut().zip(textures).enumerate() {
-            *named = texture.map_or(NONE, |t| describe(t, if n == OUT { WRITTEN } else { READ }));
+        for (named, texture) in picture.textures.iter_mut().zip(textures) {
+            *named = texture.map_or(NONE, |t| describe(t));
         }
         (picture.sharpen, picture.sharpness) = (u8::from(sharpness > 0.0), sharpness);
         // SAFETY: by contract.
@@ -372,7 +403,7 @@ impl Context {
 }
 
 /// The library's number for a format (0: it has none).
-fn number(format: DXGI_FORMAT) -> u32 {
+pub(super) fn number(format: DXGI_FORMAT) -> u32 {
     match format {
         DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
         DXGI_FORMAT_R32G32B32A32_UINT => 2,
@@ -414,8 +445,8 @@ fn number(format: DXGI_FORMAT) -> u32 {
     }
 }
 
-/// A texture as the library has it described.
-fn describe(texture: &ID3D12Resource, state: u32) -> Named {
+/// A texture at home, as the library has it described.
+pub(super) fn describe(texture: &ID3D12Resource) -> Named {
     // SAFETY: a plain query.
     let desc = unsafe { texture.GetDesc() };
     let depth = match desc.Format {
@@ -440,7 +471,7 @@ fn describe(texture: &ID3D12Resource, state: u32) -> Named {
         levels: desc.MipLevels.into(),
         flags: 0,
         usage: depth | if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { 1 << 1 } else { 0 },
-        state,
+        state: AT_HOME,
     }
 }
 

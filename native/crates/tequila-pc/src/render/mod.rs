@@ -65,6 +65,7 @@ mod files_card;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
+mod fsrfg;
 pub(crate) mod handles;
 pub(crate) mod hdr;
 mod hooks;

@@ -647,6 +647,9 @@ impl Air {
     /// `next`, the engine's queue, goes on when the window's own is through with our last list there. (Not with the present behind it: that may wait for
     /// the screen.)
     fn after_window(&self, next: &ID3D12CommandQueue) -> Result<(), String> {
+        if self.last[1] == 0 {
+            return Ok(());
+        }
         // SAFETY: a fence of ours.
         unsafe { next.Wait(&self.fences[1], self.last[1]) }.map_err(err("one queue behind the other"))
     }

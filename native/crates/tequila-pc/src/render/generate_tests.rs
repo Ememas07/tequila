@@ -8,7 +8,7 @@ fn ms(n: u64) -> Duration {
 fn steady(every: u64) -> (Pace, Instant) {
     let start = Instant::now();
     let mut pace = Pace::default();
-    (0..=20).for_each(|i| pace.frame(start + ms(i * every)));
+    (0..=20).for_each(|i| _ = pace.frame(start + ms(i * every)));
     (pace, start + ms(20 * every))
 }
 
@@ -60,7 +60,7 @@ fn one_hitch_hardly_changes_the_steps() {
     let (mut pace, now) = steady(20);
     pace.frame(now + ms(5000));
     assert!(pace.every <= ms(90));
-    (1..=8).for_each(|i| pace.frame(now + ms(5000 + 20 * i)));
+    (1..=8).for_each(|i| _ = pace.frame(now + ms(5000 + 20 * i)));
     assert!(pace.every < ms(21) && pace.every >= ms(20));
 }
 
@@ -137,14 +137,28 @@ fn the_first_picture_waits_for_half_a_step_at_the_most() {
 }
 
 #[test]
+fn nothing_is_made_across_a_stall() {
+    let after = |usual: u64, took: u64, hitches| {
+        let mut of = Usual::default();
+        (0..20).for_each(|_| assert!(!of.stalled(ms(usual), hitches)));
+        [of.stalled(ms(took), hitches), of.stalled(ms(took.min(99)), hitches)]
+    };
+    assert_eq!((after(16, 101, false), after(16, 99, false)), ([true, false], [false, false]));
+    // Three times the usual, if that is asked for: once, also where it stays so.
+    assert_eq!((after(16, 49, true), after(16, 47, true), after(16, 49, false)), ([true, false], [false, false], [false, false]));
+    // One that catches up does not make the next a hitch.
+    let mut of = Usual::default();
+    assert_eq!([16, 2, 16, 40].map(|took| of.stalled(ms(took), true)), [false; 4]);
+    let mut pace = Pace::default();
+    let now = Instant::now();
+    assert_eq!([0, 16, 32, 200, 216].map(|at| pace.frame(now + ms(at))), [(0, false), (16, false), (16, false), (168, true), (16, false)].map(|(took, stalls)| (ms(took), stalls)));
+}
+
+#[test]
 fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
-    assert_eq!(allowed((3, Generator::Dlss), &Ok(1)), Ok(1));
-    assert_eq!(allowed((2, Generator::Dlss), &Ok(3)), Ok(2));
+    assert_eq!((allowed(3, || Ok(1)), allowed(2, || Ok(3))), (Ok(1), Ok(2)));
     let none = Err("an old card".to_owned());
-    assert_eq!(allowed((0, Generator::Dlss), &none), Ok(0));
-    assert_eq!(allowed((1, Generator::Dlss), &none), none);
-    assert_eq!((allowed((3, Generator::Xess), &Ok(1)), allowed((1, Generator::Xess), &none)), (Ok(1), none));
-    assert!(allowed((1, Generator::Later("FSR")), &Ok(3)).is_err());
+    assert_eq!((allowed(0, || none.clone()), allowed(1, || none.clone())), (Ok(0), none));
 }
 
 const SAID: Said =
