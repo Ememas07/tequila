@@ -144,6 +144,16 @@ pub struct Pack {
     others: Option<PathBuf>,
 }
 
+/// Whether the title's own program is to run in the place of ours, for tests.
+fn titles_wanted(hash: u64) -> bool {
+    static WANTED: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (all, some) = WANTED.get_or_init(|| {
+        let said = std::env::var("LARP_PC_RENDER_TITLES").unwrap_or_default();
+        (said.trim() == "1", said.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).filter(|&h| h > 1).collect())
+    });
+    *all || some.contains(&hash)
+}
+
 impl Pack {
     /// Has Windows read all of the file, in order, while others go on. For whoever is about to look into every program: one by one, a hard disk
     /// takes ten times as long.
@@ -194,6 +204,10 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
+        // (`LARP_PC_RENDER_TITLES=1`, or hashes with `+` between them: the title's own program in the place of ours, to tell whose a fault is.)
+        if titles_wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
+            return own;
+        }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = self.bindings(entry)?;
         Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
