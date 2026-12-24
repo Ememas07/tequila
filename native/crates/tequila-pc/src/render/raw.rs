@@ -502,16 +502,18 @@ impl Recorder {
         Ok(Shown { tex, format: DXGI_FORMAT(words[0] as i32) })
     }
 
-    /// The card's address of at least so many bytes of constants.
+    /// The card's address of at least so many bytes of constants. (The scales of light lie in a buffer: the engine has the card write them.)
     ///
     /// # Safety
     /// As [`Self::says`].
     unsafe fn constants_shown(&mut self, pipe: Pipe, (slot, entry): Place, bytes: u32, what: &str) -> Result<u64, String> {
-        // SAFETY: the caller's.
-        let Some(Says::Constant { address, size }) = (unsafe { self.says(pipe, slot, entry) }) else { return Err(format!("{what} are not there")) };
+        // SAFETY: the caller's, both times.
+        let Some((address, size)) = (unsafe { self.bytes_at(pipe, slot, entry) }) else {
+            let says = unsafe { self.says(pipe, slot, entry) };
+            return Err(format!("{what} are not there ({says:x?})"));
+        };
         let space = &self.shared().space;
-        let address = space.title_address(address);
-        let va = if size >= bytes && space.backed(address, bytes.into()) { space.va(address) } else { 0 };
+        let va = if size >= bytes.into() && space.backed(address, bytes.into()) { space.va(address) } else { 0 };
         if va == 0 { Err(format!("{what} are too few ({size}) or without memory")) } else { Ok(va) }
     }
 

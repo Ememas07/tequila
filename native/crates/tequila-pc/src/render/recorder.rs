@@ -1206,10 +1206,24 @@ impl Recorder {
     /// See [`Self::begin`]; nothing of the engine's ran since that draw.
     pub(super) unsafe fn says(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<Says> {
         // SAFETY: the caller's.
+        unsafe { self.record_at(pipe, slot, entry).and_then(|record| self.r.views.read(record)) }
+    }
+
+    /// The bytes such an entry shows, constants as well as a buffer of any kind: the title's address, and how many.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn bytes_at(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<(u64, u64)> {
+        // SAFETY: the caller's.
+        unsafe { self.record_at(pipe, slot, entry).and_then(|record| self.r.views.own_bytes_shown(record)) }
+    }
+
+    unsafe fn record_at(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<u64> {
+        // SAFETY: the caller's.
         unsafe {
             let i = pipe.roots(self.ctx)?.table_at(slot)?;
             let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
-            if record == 0 { None } else { self.r.views.read(record) }
+            (record != 0).then_some(record)
         }
     }
 
