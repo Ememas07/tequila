@@ -51,7 +51,16 @@ pub(crate) fn trees_mended() {
 }
 
 fn yes(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| ["1", "true", "on", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
+    std::env::var(name).is_ok_and(|v| opted_in(name, &v))
+}
+
+// larp-hle's settings::floor only accepts a literal 1 for these overrides.
+fn opted_in(name: &str, value: &str) -> bool {
+    match name {
+        "LARP_RT_SUN_ABOVE_LOW" | "LARP_RT_GI_ULTRA" | "LARP_TREES_ABOVE_RETAIL"
+        | "LARP_THIN_LIGHT_ABOVE_RETAIL" | "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" => value.trim() == "1",
+        _ => ["1", "true", "on", "yes"].contains(&value.trim().to_ascii_lowercase().as_str()),
+    }
 }
 
 fn no(name: &str) -> bool {
@@ -136,6 +145,18 @@ pub(super) const BY_UPSCALER: [&str; 2] = ["taa", "manual_mip_bias"];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_classic_flag_switches_accept_words() {
+        for rule in RULES {
+            assert!(opted_in(rule.free, " 1 "));
+            assert!(!opted_in(rule.free, "0"));
+            let words = matches!(rule.free, "LARP_SSS_ABOVE_OFF" | "LARP_VRS_ALLOW" | "LARP_TREE_TESSELLATION_ALLOW" | "LARP_VOLUMETRICS_UNCLAMPED_ALLOW");
+            for value in ["yes", " ON ", "true"] {
+                assert_eq!(opted_in(rule.free, value), words, "{}", rule.free);
+            }
+        }
+    }
 
     #[test]
     fn extra_recording_threads_hold_async_compute_off_even_after_an_edit() {
