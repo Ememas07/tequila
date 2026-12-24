@@ -5,7 +5,7 @@
 //! of its own of 3840x2160 (if the output has that size itself: only with [`apart`]).
 use std::sync::OnceLock;
 
-/// The interface's plane, as the settings have it (`crate::settings`), whatever shape the output has.
+/// The interface's plane, as the settings have it (`crate::settings`), unless it is laid out for a picture of another shape ([`super::wide`]).
 const INTERFACE: (u32, u32) = (3840, 2160);
 /// A picture is kept in squares of so many pixels a side, 64 KiB each.
 const SQUARE: u32 = 128;
@@ -13,12 +13,12 @@ const SQUARE_BYTES: u64 = 64 << 10;
 /// What is left must be less than this.
 const STEP: u64 = 2 << 20;
 
-fn bytes(width: u32, height: u32, apart: bool) -> Option<u32> {
+fn bytes(width: u32, height: u32, apart: bool, plane: (u32, u32)) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE && !apart { 0 } else { picture(INTERFACE) };
+    let interface = if (width, height) == INTERFACE && !apart { 0 } else { picture(plane) };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
@@ -47,7 +47,7 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
         return Ok(());
     }
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
-    let bytes = bytes(width, height, apart()).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes(width, height, apart(), super::wide::plane().unwrap_or(INTERFACE)).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     for (rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
@@ -65,7 +65,7 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     fn bytes(w: u32, h: u32) -> Option<u32> {
-        super::bytes(w, h, false)
+        super::bytes(w, h, false, super::INTERFACE)
     }
 
     #[test]
@@ -76,8 +76,11 @@ mod tests {
         // Outputs of another shape: as large as in Darner, where they run.
         assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| bytes(w, h)), [Some(106 << 20), Some(124 << 20)]);
         // 3840x2160 with the interface's beside it: four of that size.
-        assert_eq!(super::bytes(3840, 2160, true), Some(0x0800_0000));
-        assert_eq!(super::bytes(2560, 1440, true), bytes(2560, 1440));
+        assert_eq!(super::bytes(3840, 2160, true, super::INTERFACE), Some(0x0800_0000));
+        // An interface of the output's shape: as large as in LarpSandwich Native, where it runs.
+        let wide = |w, h| super::bytes(w, h, true, larp_game::settings::ui_plane(w, h));
+        assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| wide(w, h)), [Some(0x0680_0000), Some(0x05A0_0000), Some(0x0920_0000)]);
+        assert_eq!(super::bytes(2560, 1440, true, super::INTERFACE), bytes(2560, 1440));
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }

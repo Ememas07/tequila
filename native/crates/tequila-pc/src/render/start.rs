@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::ahead::{Drawn, Wanted};
+use super::ahead::{Drawn, OFTEN, Wanted, often};
 use super::card;
 use super::compiled::{self, Compiled};
+use super::created;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -39,10 +40,14 @@ use crate::system::window;
 const TABLES: u64 = 64 << 20;
 /// Threads that make pipelines.
 const PIPELINE_THREADS: usize = 8;
+/// So many of them on this PC: more help only where a first start has nothing prepared, and all but two sleep otherwise.
+fn pipeline_threads() -> usize {
+    std::thread::available_parallelism().map_or(PIPELINE_THREADS, |n| (n.get() - n.get() / 4).max(PIPELINE_THREADS))
+}
 /// Threads that lay out textures which came whole with their resource.
 const LOAD_THREADS: usize = 2;
-/// How long a draw waits for its pipeline before it is left out.
-const WAIT: Duration = Duration::from_secs(5);
+/// How long a draw waits for its pipeline before it is left out. (Some take the driver five seconds on a processor of their own, and longer beside others.)
+const WAIT: Duration = Duration::from_secs(60);
 /// A turn of the pipelines ([`Pipelines::turn`]).
 const TURN: Duration = Duration::from_secs(1);
 
@@ -94,14 +99,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
-    prepare::before_play(&device, places);
+    let prepared = prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
+    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -122,7 +127,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    let met = Arc::new(Met::new(pack.clone()));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -169,11 +174,12 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let (r, lists) = (r.clone(), lists.clone());
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
-            let mut driver_last = None;
+            let (mut driver_last, mut driver_threads) = (None, Default::default());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
+                    driver::aside(&mut driver_threads);
                 }
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
@@ -201,13 +207,24 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-alive".into(), Box::new(turns))?;
     }
     {
-        let (r, own) = (r.clone(), prepare::own_list(places));
+        let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
         let ahead = move || {
-            r.programs.ahead(&before);
+            let began = Instant::now();
+            let compute = if prepared { 0 } else { r.programs.at_once(&prepare::alone(&pack)) };
+            if compute > 0 {
+                tracing::info!("PC renderer: {compute} compute programs were not compiled before play: they are now, after {:.1} s", began.elapsed().as_secs_f64());
+            }
+            let there = r.programs.ahead(&before, 0);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
+            // What is often drawn with and this PC has not yet: from disk now, not in the middle of a drive.
+            let all: Vec<_> = lists.iter().filter_map(|list| created::pipelines(list).ok()).flatten().collect();
+            let others = often(OFTEN, &all, &before);
+            drop(all);
+            let now = r.programs.ahead(&others, there);
+            tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with", now - there, others.len());
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");

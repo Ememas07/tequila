@@ -1,7 +1,8 @@
 //! The window with generated pictures between the engine's ([`generate`]). A part of [`super`]: it shares the window's lock.
 //!
 //! The pictures are made of the engine's without the interface, which is copied beside it (the engine draws into its own again before the last of
-//! a frame's pictures is shown) and laid over each. The first is shown at once, the others and the engine's own, in that order, by a thread of ours.
+//! a frame's pictures is shown) and laid over each. The first is shown at once or a little later, the others and the engine's own, in that order, by a
+//! thread of ours ([`generate::Pace`]).
 //! A frame that has nothing to be made of (a menu, a film, a load), or nothing before it, is shown as if there were none of this.
 use std::sync::{Condvar, Weak};
 use std::time::Duration;
@@ -36,6 +37,8 @@ struct Frame {
     panes: Vec<Arc<Pane>>,
     /// What made them, for [`tickhold`].
     number: u64,
+    /// Its number for Reflex, if its first picture waits: by then the engine may be at its next frame.
+    marked: Option<u64>,
 }
 
 #[derive(Default)]
@@ -102,11 +105,18 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                     continue;
                 }
                 _ => {
-                    if let Some(one) = s.generated.pace.due(now)
-                        && let Err(why) = s.put(one)
-                    {
-                        s.generated.pace.over();
-                        note(&mut s.whys, format!("a generated frame: {why}"));
+                    if let Some(one) = s.generated.pace.due(now) {
+                        match s.put(one) {
+                            Ok(()) if one == One::Generated(0) => {
+                                let n = s.air.n;
+                                s.generated.pace.sent(now, n);
+                            }
+                            Ok(()) => {}
+                            Err(why) => {
+                                s.generated.pace.over();
+                                note(&mut s.whys, format!("a generated frame: {why}"));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -137,7 +147,8 @@ impl State {
         generate::sweep();
         let (count, who) = generate::asked();
         let wanted = generate::wanted();
-        let each = wanted.clone().unwrap_or(0);
+        // (Intel's come from the window's own buffers: nothing of this is at work.)
+        let each = if generate::by_intel() { 0 } else { wanted.clone().unwrap_or(0) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {
@@ -262,7 +273,7 @@ impl State {
             Ok(feature) => g.feature = Some(feature),
             Err(_) => g.refused = Some(made_for),
         }
-        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number });
+        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number, marked: None });
         if let Err(why) = done {
             if field.is_some() {
                 // (It may be what DLSS does not take: the next goes without.)
@@ -285,8 +296,16 @@ impl State {
             tracing::info!("frame generation: the first pictures are made: {}x, {made_for:?}, interface {}", each + 1, if of.over.is_some() { "beside it" } else { "none or in the picture" });
         }
         g.made += u64::from(each);
-        self.put(One::Generated(0))?;
-        self.generated.pace.plan(now, each, self.air.n);
+        let waits = self.generated.pace.waits(now, each);
+        if waits.is_zero() {
+            self.put(One::Generated(0))?;
+            self.generated.pace.plan(now, each, self.air.n);
+        } else {
+            if let Some(frame) = &mut self.generated.frame {
+                frame.marked = Some(reflex::submitted());
+            }
+            self.generated.pace.later(now + waits, each);
+        }
         self.generated.wake.notify_one();
         Ok(true)
     }
@@ -339,9 +358,16 @@ impl State {
         self.air.fly(n, self.presents.as_ref().unwrap_or(&self.queue), self.presents.is_some())?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
-        let first = one == One::Generated(0) || one == One::Real && !frame.begun;
+        let first = !frame.begun;
         // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)
-        let marked = if first { reflex::present_begin() } else { 0 };
+        let marked = match frame.marked.filter(|_| first) {
+            Some(marked) => {
+                reflex::present_start(marked);
+                marked
+            }
+            None if first => reflex::present_begin(),
+            None => 0,
+        };
         tickhold::presented(marked, frame.number);
         tickhold::synced_to(None);
         let began = Instant::now();
@@ -351,6 +377,9 @@ impl State {
         done?;
         if let Some(frame) = &mut self.generated.frame {
             frame.begun = true;
+        }
+        if one == One::Real {
+            self.generated.pace.ends(began);
         }
         frames::given(one != One::Real);
         Ok(())

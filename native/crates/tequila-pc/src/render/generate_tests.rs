@@ -64,6 +64,78 @@ fn one_hitch_hardly_changes_the_steps() {
     assert!(pace.every < ms(21) && pace.every >= ms(20));
 }
 
+/// The pictures of many frames that each take another time, shown with a wait before the first and without: how much the time between them varies, how
+/// long the engine's own waits, both in milliseconds.
+fn played(each: u32, waits: bool, vary: f64) -> (f64, f64) {
+    const FRAMES: usize = 4000;
+    let (mut pace, start) = (Pace::default(), Instant::now());
+    let (mut at, mut seed, mut shown, mut waited) = (start, 5u32, Vec::new(), 0.0);
+    let mut last_came = start;
+    for _ in 0..FRAMES {
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(seed >> 8) / f64::from(1 << 24)
+        };
+        let took = 0.02 + ((0..6).map(|_| random()).sum::<f64>() - 3.0) * 1.414 * vary / 1000.0;
+        at += Duration::from_secs_f64(took);
+        // What still waits comes until then, and the engine's own at the latest now.
+        while let Some(next) = pace.next().filter(|&next| next <= at) {
+            if let Some(one) = pace.due(next) {
+                shown.push(next);
+                if one == One::Real {
+                    pace.ends(next);
+                    waited += (next - last_came).as_secs_f64();
+                }
+            }
+        }
+        if pace.over() {
+            shown.push(at);
+            pace.ends(at);
+            waited += (at - last_came).as_secs_f64();
+        }
+        pace.frame(at);
+        last_came = at;
+        let wait = if waits { pace.waits(at, each) } else { Duration::ZERO };
+        pace.later(at + wait, each);
+    }
+    let between: Vec<f64> = shown.windows(2).skip(50).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+    let mean = between.iter().sum::<f64>() / between.len() as f64;
+    ((between.iter().map(|b| (b - mean).powi(2)).sum::<f64>() / between.len() as f64).sqrt(), waited / FRAMES as f64 * 1000.0)
+}
+
+#[test]
+fn a_short_wait_makes_the_steps_more_even() {
+    for (each, vary) in [(1, 0.2), (1, 1.5), (1, 3.0), (3, 1.5), (3, 3.0)] {
+        let (without, with) = (played(each, false, vary), played(each, true, vary));
+        println!("{}x, frames of 20 ms that vary by {vary}: {without:.2?} without a wait, {with:.2?} with it", each + 1);
+        assert!(with.0 < without.0 * 0.8 || with.0 < 0.2, "{each} {vary}");
+        assert!(with.1 < without.1 + 2.5, "{each} {vary}");
+    }
+}
+
+#[test]
+fn the_first_picture_waits_for_half_a_step_at_the_most() {
+    let (mut pace, now) = steady(20);
+    assert_eq!(pace.waits(now, 1), Duration::ZERO, "nothing was shown yet");
+    let after = |pace: &mut Pace, last: Instant| {
+        pace.ends(last);
+        pace.waits(now, 1)
+    };
+    assert_eq!(after(&mut pace, now - ms(10)), Duration::ZERO);
+    assert_eq!(after(&mut pace, now - ms(8)), ms(2) * 9 / 10);
+    assert_eq!(after(&mut pace, now), ms(5) * 9 / 10);
+    // What the card needs after the present counts as waiting.
+    pace.late = ms(2);
+    assert_eq!(after(&mut pace, now - ms(8)), Duration::ZERO);
+    // All wait, and the others follow the first when the card has made it.
+    pace.later(now + ms(3), 1);
+    assert!(pace.begins(0, now) && pace.due(now + ms(2)).is_none());
+    assert_eq!(pace.due(now + ms(3)), Some(One::Generated(0)));
+    pace.sent(now + ms(3), 9);
+    assert!(!pace.begins(8, now + ms(4)) && pace.begins(9, now + ms(5)));
+    assert_eq!(pace.next(), Some(now + ms(15)));
+}
+
 #[test]
 fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
     assert_eq!(allowed((3, Generator::Dlss), &Ok(1)), Ok(1));
@@ -71,6 +143,7 @@ fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
     let none = Err("an old card".to_owned());
     assert_eq!(allowed((0, Generator::Dlss), &none), Ok(0));
     assert_eq!(allowed((1, Generator::Dlss), &none), none);
+    assert_eq!((allowed((3, Generator::Xess), &Ok(1)), allowed((1, Generator::Xess), &none)), (Ok(1), none));
     assert!(allowed((1, Generator::Later("FSR")), &Ok(3)).is_err());
 }
 

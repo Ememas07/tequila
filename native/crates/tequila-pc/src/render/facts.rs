@@ -29,6 +29,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         generated_each: count,
         generator: Some(match by {
             Generator::Dlss => "DLSS",
+            Generator::Xess => "XeSS",
             Generator::Later(name) => name,
         }),
         hdr: hdr::on(),

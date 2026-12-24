@@ -31,7 +31,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-use super::ahead::{Wanted, in_order};
+use super::ahead::{OFTEN, Wanted, in_order, often};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
@@ -178,13 +178,34 @@ struct Far {
     /// The same by what they cost ([`Pipelines::work`]): half of them take the driver a few seconds, and one alone may take it fifteen.
     work: u32,
     done: u32,
+    /// What nobody may begin without ([`first`]): the work of all of it, and so many are not compiled yet.
+    early: u32,
+    first: u32,
+}
+
+/// The compute programs go first, and a player who does not want to wait for the rest waits for them: the engine wants them one after the other while it
+/// enters the world, and stands still for each.
+fn first(of: &Pipeline) -> bool {
+    of.compute.is_some()
+}
+
+impl Far {
+    /// Whether the game can begin before the rest is done.
+    fn enough(&self) -> bool {
+        self.missing > 0 && self.first == 0
+    }
+
+    /// What a player sees who does not want to wait for all of it: only what comes first.
+    fn early(self) -> Far {
+        Far { work: self.early, done: self.done.min(self.early), ..self }
+    }
 }
 
 /// (Noughts at first.)
 #[repr(C)]
 struct Sheet {
     /// [`Far`], in its order.
-    far: [AtomicU32; 5],
+    far: [AtomicU32; 7],
     /// The game wants to begin now.
     stop: AtomicU32,
     /// Everything is kept that can be.
@@ -196,13 +217,13 @@ struct Sheet {
 
 impl Sheet {
     fn is(&self, far: Far) {
-        let Far { looked, missing, made, work, done } = far;
-        self.far.iter().zip([looked, missing, made, work, done]).for_each(|(to, n)| to.store(n, Release));
+        let Far { looked, missing, made, work, done, early, first } = far;
+        self.far.iter().zip([looked, missing, made, work, done, early, first]).for_each(|(to, n)| to.store(n, Release));
     }
 
     fn far(&self) -> Far {
-        let [looked, missing, made, work, done] = std::array::from_fn(|i| self.far[i].load(Acquire));
-        Far { looked, missing, made, work, done }
+        let [looked, missing, made, work, done, early, first] = std::array::from_fn(|i| self.far[i].load(Acquire));
+        Far { looked, missing, made, work, done, early, first }
     }
 
     /// (As many of them as there is room for.)
@@ -292,27 +313,28 @@ impl Drop for Shared {
 // ---- The game's side ---------------------------------------------------------------------------------------------------------------------
 
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
-pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
-    let Some(folder) = folder(places) else { return };
+/// begin behind this; what is not kept is compiled when it is first drawn with. Whether nothing is missing.
+pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
+    let Some(folder) = folder(places) else { return false };
     // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return };
+    let Ok(head) = compiled::card(device) else { return false };
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
-        return;
+        return false;
     }
-    let Ok(program) = std::env::current_exe() else { return };
+    let Ok(program) = std::env::current_exe() else { return false };
     let seconds = seconds();
-    let ready = Ready::new(&folder, &program, &[&head[..], seconds.as_bytes()].concat(), &depends(places));
+    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes()].concat(), &depends(places));
     if ready.is() {
-        return;
+        return true;
     }
     if !roomy(&folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return;
+        return false;
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
+    let mut hastens = false;
     let mut look = |far: Far| {
         last = far;
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
@@ -327,15 +349,22 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         if !shown {
             return true;
         }
-        waiting::at(far.done as f32 / far.work.max(1) as f32, speed.left(Instant::now(), far));
         let wish = waiting::wish();
+        let shows = if wish == Wish::GoOn { far.early() } else { far };
+        waiting::at(shows.done as f32 / shows.work.max(1) as f32, speed.left(Instant::now(), shows));
         // (What the other process has begun may take some more seconds.)
         match wish {
             Wish::Wait => {}
-            Wish::GoOn => waiting::begins(),
+            Wish::GoOn if far.enough() => waiting::begins(),
+            Wish::GoOn => {
+                waiting::hastens();
+                if !std::mem::replace(&mut hastens, true) {
+                    tracing::info!("PC renderer: the player wants to play now: the game begins once its compute programs are compiled ({} are not yet)", far.first);
+                }
+            }
             Wish::End => waiting::over(),
         }
-        wish == Wish::Wait
+        wish == Wish::Wait || wish == Wish::GoOn && !far.enough()
     };
     let mut other = Command::new(&program);
     // (`1` is what the other process calls all but two.)
@@ -347,7 +376,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     other.env(COMPILES, threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
     other.env(SECONDS, seconds);
     let came = by_another(other, &mut look);
-    let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    let whole = matches!(came, Ok((true, _)));
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
@@ -373,6 +403,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+    whole
 }
 
 /// Which compute programs the player's choices want in other forms than the engine's own, for the process that compiles: `hash:form,..`.
@@ -596,7 +627,9 @@ fn all(
         listed = alone(pack);
         tracing::info!("PC renderer: no list of the engine's pipelines is there yet: the {} of compute programs are compiled, which need none", listed.len());
     }
-    let wanted = in_order(listed, drawn);
+    // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
+    let others = often(OFTEN, &listed, &drawn);
+    let wanted = in_order(listed, [drawn, others].concat());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
@@ -609,6 +642,8 @@ fn all(
     let there = wanted.len() - missing.len() - lock(&failed).len();
     let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
+    let leads = || turn.iter().filter(|(i, _)| first(&wanted[*i].1.0));
+    let (early, first_left) = (leads().map(|(_, work)| work).sum(), AtomicU32::new(leads().count() as u32));
     let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
@@ -630,7 +665,7 @@ fn all(
             last = Instant::now();
             tracing::info!("PC renderer: compiling before play: {}", said(made));
         }
-        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed) };
+        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), early, first: first_left.load(Acquire) };
         look(far) && pipelines.not_kept() < LOST
     };
     let whole = looked
@@ -643,6 +678,9 @@ fn all(
             }
             took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
             done.fetch_add(work, Relaxed);
+            if first(of) {
+                first_left.fetch_sub(1, Release);
+            }
         });
     if whole && !turn.is_empty() {
         // (What it gives Windows it betters behind everybody's back.)
@@ -657,7 +695,7 @@ fn all(
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The
 /// engine creates one of each, and of what a first session has compiled they are most of the work (`docs/PC_RENDER.md`).
-fn alone(pack: &Pack) -> Vec<Pipeline> {
+pub(super) fn alone(pack: &Pack) -> Vec<Pipeline> {
     pack.programs().filter(|(_, stage)| *stage == Stage::Compute).map(|(hash, _)| Pipeline::compute(hash, 0)).collect()
 }
 
@@ -665,7 +703,8 @@ fn alone(pack: &Pack) -> Vec<Pipeline> {
 ///
 /// When the driver has just had the programs of a pipeline it is through with it in no time; but two threads with the same programs at the same time do
 /// all of it twice. So of what is wanted alike, one with each pair of programs goes first, and of these the largest: the game would stand still for
-/// longest because of them, and at the end the last of them would keep everybody waiting for one thread.
+/// longest because of them, and at the end the last of them would keep everybody waiting for one thread. The compute programs go before all others
+/// ([`first`]).
 fn in_turn(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], work: &dyn Fn(&Pipeline) -> u32) -> Vec<(usize, u32)> {
     let mut known = HashSet::new();
     let costs = |&(i, what): &(usize, Missing)| {
@@ -675,7 +714,7 @@ fn in_turn(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], work: &dyn Fn(
         (i, if what == Missing::Rest { whole.div_ceil(REST) } else { whole })
     };
     let mut turn: Vec<_> = missing.iter().map(costs).collect();
-    turn.sort_by_key(|&(i, work)| (wanted[i].0, Reverse(work)));
+    turn.sort_by_key(|&(i, work)| (!first(&wanted[i].1.0), wanted[i].0, Reverse(work)));
     turn
 }
 

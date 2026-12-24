@@ -1,5 +1,5 @@
 //! What the window shows, read back from its buffers, for a window nobody sees.
-use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE};
 use windows::core::w;
 
 use super::super::testgpu::{Gpu, committed};
@@ -654,6 +654,75 @@ fn dlss_makes_pictures_between_those_of_a_window() {
     assert_eq!(lock(&screen.0).generated.made(), 28 * u64::from(each));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Intel's own swap chain stands in for a window's, makes pictures between ours, and goes again. Only with `TEQUILA_XEFG=1`, and `LARP_XESS_PATH` for
+/// the folder with `libxess_fg.dll` and `libxell.dll`.
+#[test]
+fn xess_makes_pictures_between_those_of_a_window() {
+    use super::super::{generate, xefg};
+    if std::env::var("TEQUILA_XEFG").is_ok_and(|v| v == "1") {
+        const SIZE: [u32; 2] = [1280, 720];
+        let gpu = Gpu::get().unwrap();
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        // (Shown, but never in front: nothing is generated for a window nobody can see.)
+        fn seen([width, height]: [u32; 2]) -> Option<usize> {
+            // SAFETY: a plain creation, with a class of the system's.
+            unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP | WS_VISIBLE, 0, 0, width as i32, height as i32, None, None, None, None) }
+                .ok()
+                .map(|w| w.0 as usize)
+        }
+        let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), seen, |_| Vec::new()).unwrap();
+        let make = |object: usize, format, flags| textures.of(object, &[3, 0, 0, 0, SIZE[0], 0, SIZE[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+        // The second in ten bits a colour: the buffers are made anew.
+        let (scene, ten, over) = (0x100usize, 0x180usize, 0x200usize);
+        let _held = [make(scene, 28, 5), make(ten, 24, 5), make(over, 28, 5)];
+        let (depth, vectors) = (make(0x300, 40, 2), make(0x400, 34, 5));
+        generate::ask_generator(Some(3));
+        let mut n = 0u64;
+        let mut frames_of = |scene: &usize, frames: u64, menu: std::ops::Range<u64>| {
+            let planes = [plane(scene, 0), plane(&over, 0)];
+            for i in 0..frames {
+                n += 1;
+                if !menu.contains(&i) {
+                    let mut inputs = None;
+                    gpu.run(|l| inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE));
+                    if let Some(mut inputs) = inputs {
+                        inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
+                        generate::recorded(1 << 41 | n, inputs);
+                        generate::ran(1 << 41 | n);
+                    }
+                }
+                unsafe { screen.show(2, planes.as_ptr()) };
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            let s = lock(&screen.0);
+            (s.chain.as_ref().unwrap().intel.as_ref().map(|i| i.proxy.made()), s.shown, format!("{:?}", s.whys))
+        };
+        for (round, scene) in [scene, ten].iter().enumerate() {
+            generate::ask(1);
+            let on = frames_of(scene, 60, 20..30);
+            println!("round {round}: {on:?}; {:?}", xefg::why_not());
+            // The first of all and the first after the menu have nothing before them.
+            assert!(on.0 == Some(48) && xefg::why_not().is_none() && on.2 == "{}", "{on:?}");
+            // Off: the window has ordinary buffers again.
+            generate::ask(0);
+            let off = frames_of(scene, 5, 0..0);
+            println!("round {round}, off: {off:?}");
+            assert!(off.0.is_none() && off.2 == "{}", "{off:?}");
+        }
+        // From one format to another while it is on.
+        generate::ask(1);
+        frames_of(&scene, 20, 0..0);
+        let on = frames_of(&ten, 60, 0..0);
+        assert!(on.0 == Some(59) && on.2 == "{}", "{on:?}");
+        generate::ask(0);
+        generate::ask_generator(None);
+        frames_of(&scene, 1, 0..0);
+        assert!(xefg::why_not().is_none(), "{:?}", xefg::why_not());
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
 }
 
 #[test]

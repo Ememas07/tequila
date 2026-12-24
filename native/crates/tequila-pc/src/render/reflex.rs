@@ -137,7 +137,8 @@ fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bo
 
 /// What the driver should have been told.
 fn meant() -> u8 {
-    let mode = WANTED.load(Relaxed);
+    // (Intel's generated pictures come with a latency library of their own.)
+    let mode = if super::generate::by_intel() { OFF } else { WANTED.load(Relaxed) };
     let own = || {
         let each = super::generate::wanted().unwrap_or(0);
         own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up())
@@ -381,13 +382,25 @@ pub(super) fn submit_begin() {
 
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
 pub(super) fn present_begin() -> u64 {
+    let frame = submitted();
+    present_start(frame);
+    frame
+}
+
+/// All of a frame was sent, and its present comes later, perhaps by another thread: its number for [`present_start`] (0: the mode is off).
+pub(super) fn submitted() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
     frame
+}
+
+pub(super) fn present_start(frame: u64) {
+    if let Some(api) = api().filter(|_| frame != 0) {
+        mark(api, frame, Kind::PresentStart);
+    }
 }
 
 pub(super) fn present_end(frame: u64) {

@@ -32,4 +32,7 @@ const RETIRED: &[&str] = &[
     // (root_dwords=65), causing whole vehicle windows/taillights to blank at
     // view-angle thresholds. Retiring restores the native Wave32 translation.
     "5630e9f88a7bf24d.pixel",
+    // Deferred lighting: keeps surface colours, depths and planes in uint variables without asuint, so
+    // they are cut to whole numbers and tiles of this class come out black (seen at noon on pavement).
+    "7e39ed4b99383eeb.pixel",
 ];

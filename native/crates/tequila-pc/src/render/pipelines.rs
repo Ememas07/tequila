@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::core::{Interface, PCSTR};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
@@ -112,6 +112,9 @@ struct State {
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
 }
+
+/// So many threads make things ahead while somebody plays.
+const AHEAD_BESIDE: usize = 6;
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
@@ -328,8 +331,10 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
-    /// The most threads that make things ahead at a time: a draw that waits finds another.
-    most_ahead: usize,
+    /// The most threads that make things ahead at a time, beside the game and while it stands still for them ([`Pipelines::hurry`]): a draw that waits
+    /// finds another.
+    most_ahead: [usize; 2],
+    hurries: AtomicBool,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -385,7 +390,8 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
-            most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            most_ahead: if threads > 2 { [(threads - 2).min(AHEAD_BESIDE), threads - 1] } else { [usize::MAX; 2] },
+            hurries: AtomicBool::new(false),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
@@ -447,6 +453,12 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    /// While the game stands still for what is made ahead, one after the other, all threads but one are at that.
+    pub(crate) fn hurry(&self, on: bool) {
+        self.shared.hurries.store(on, Ordering::Relaxed);
+        self.shared.work.notify_all();
     }
 
     pub fn stats(&self) -> Stats {
@@ -707,13 +719,13 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
-        let mut behind = false;
+        let mut behind = None;
         while let Some((made, ahead)) = self.next() {
-            if behind != ahead {
-                behind = ahead;
-                // The game's own threads go before work nobody waits for.
+            if behind != Some(ahead) {
+                behind = Some(ahead);
+                // The game's own threads go before work nobody waits for. What a frame stands still for goes before them. (As in LarpSandwich Native.)
                 // SAFETY: this thread's own priority.
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL }) };
             }
             crate::engine::placement::behind(ahead);
             self.make_one(&made);
@@ -735,7 +747,7 @@ impl Shared {
             if let Some(made) = q.now.pop_front() {
                 return Some((made, false));
             }
-            if q.at_ahead < self.most_ahead
+            if q.at_ahead < self.most_ahead[usize::from(self.hurries.load(Ordering::Relaxed))]
                 && let Some(made) = q.ahead.pop_front()
             {
                 q.at_ahead += 1;
@@ -1517,11 +1529,26 @@ pub(crate) mod tests {
         let (Some(device), Some(pack)) = (device(), small_pack("ahead")) else { return };
         let pipelines = Pipelines::new(&device, pack, 3).unwrap();
         let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
-        assert_eq!(pipelines.shared.most_ahead, 1);
+        assert_eq!(pipelines.shared.most_ahead, [1, 2]);
         let all: Vec<_> = (0..200).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(pipelines.get(&with_mask(1000), false).wait(Duration::from_secs(20)).is_some());
         assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
         assert_eq!(pipelines.stats().made, 201);
+        // Also while the game stands still for what is made ahead.
+        pipelines.hurry(true);
+        let all: Vec<_> = (2000..2200).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
+        assert!(pipelines.get(&with_mask(3000), false).wait(Duration::from_secs(20)).is_some());
+        assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        assert_eq!((pipelines.stats().made, lock(&pipelines.shared.queues).at_ahead), (402, 0));
+    }
+
+    /// Until as many are counted as there are: who waits for one may have it a moment before that.
+    fn counted(pipelines: &Pipelines, all: usize) {
+        let began = Instant::now();
+        while lock(&pipelines.shared.there).len() < all {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -1533,6 +1560,7 @@ pub(crate) mod tests {
         let long = Duration::from_secs(20);
         let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(all.iter().all(|m| m.wait(long).is_some()));
+        counted(&pipelines, 6);
         let there = || all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
         // SAFETY: nothing here has a state in a list.
@@ -1561,6 +1589,7 @@ pub(crate) mod tests {
         assert!(all[2].wait(Duration::from_millis(5)).is_none());
         assert!(Arc::ptr_eq(&pipelines.get(&with_mask(2), false), &all[2]));
         assert!(all[2].wait(long).is_some() && pipelines.want(&all[2]));
+        counted(&pipelines, 4);
         let s = pipelines.stats();
         assert_eq!((s.made, s.waiting, s.gone, there()), (7, 0, 3, vec![0, 1, 1, 1, 1, 0]));
         // Four are too many, and three of them nobody's any more. The new one stays.
@@ -1574,6 +1603,7 @@ pub(crate) mod tests {
         let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(1).drawn_stay(true);
         let all = [0, 1, 2, 3].map(|sample_mask| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() }), false));
         assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        counted(&pipelines, 4);
         // SAFETY: nothing here has a state in a list.
         let turns = |n: u32| (0..n).for_each(|_| _ = unsafe { pipelines.turn(&|_| true) });
         turns(1);

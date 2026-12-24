@@ -82,7 +82,7 @@ fn both_see_the_same_sheet() {
     }
     let other = Shared::of(Owned(same)).unwrap();
     assert_eq!((other.far(), other.names()), (Far::default(), Vec::new()));
-    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500 };
+    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500, early: 600, first: 2 };
     other.is(far);
     let names = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"D3DSCache\c20a976f3ebf293a\A.dxcache-shm"].map(str::to_owned);
     other.write(&names);
@@ -98,7 +98,7 @@ fn both_see_the_same_sheet() {
 #[test]
 fn how_long_it_takes_follows_the_last_half_minute() {
     let (mut speed, began) = (Speed::default(), Instant::now());
-    let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done };
+    let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done, ..Far::default() };
     let mut at = |s: u64, done| speed.left(began + Duration::from_secs(s), far(done, 10_000)).map(|l| l.as_secs());
     assert_eq!((at(0, 0), at(3, 300)), (None, None), "too early to say");
     assert_eq!(at(10, 1000), Some(90));
@@ -111,6 +111,21 @@ fn how_long_it_takes_follows_the_last_half_minute() {
     // Nothing done for long: nobody knows.
     let mut speed = Speed::default();
     assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
+}
+
+/// "Play now": not before the compute programs are done, which are compiled before all others.
+#[test]
+fn nobody_begins_without_the_compute_programs() {
+    let far = Far { looked: 9, missing: 5, made: 1, work: 1000, done: 100, early: 400, first: 1 };
+    assert!(!Far::default().enough() && !Far { missing: 0, first: 0, ..far }.enough(), "nobody knows yet what is missing");
+    assert!(!far.enough() && Far { first: 0, ..far }.enough());
+    assert_eq!((far.early().work, far.early().done, Far { done: 700, ..far }.early().done), (400, 100, 400));
+    let draws = |pixel| Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(pixel), graphics: None };
+    let computes = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+    let wanted = [(0, (draws(900), false)), (0, (computes(5), false)), (3, (computes(70), false)), (3, (computes(80), false))];
+    let missing: Vec<_> = (0..4).map(|i| (i, Missing::Whole)).collect();
+    let work = |p: &Pipeline| p.compute.or(p.pixel).unwrap() as u32;
+    assert_eq!(in_turn(&wanted, &missing, &work), [(1, 5), (3, 80), (2, 70), (0, 900)]);
 }
 
 #[test]
@@ -194,6 +209,26 @@ fn without_a_list_the_compute_programs_are_compiled() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Nothing was prepared before play: the game has its compute programs compiled side by side while it starts, and only the first time.
+#[test]
+fn the_compute_programs_are_compiled_side_by_side_while_the_game_starts() {
+    let Some(gpu) = Gpu::get() else { return };
+    let source = |n: u32| format!("[numthreads({n}, 1, 1)] void main() {{}}");
+    let Some(codes) = (1..=12).map(|n| program("cs_6_0", &source(n))).collect::<Option<Vec<_>>>() else { return };
+    let programs: Vec<_> = codes.into_iter().zip(1u64..).map(|(code, hash)| (hash, 3, 0, Data::of(COMPUTE).written(), code)).collect();
+    let pack = Arc::new(pack_of("side by side", &programs));
+    let folder = test_folder("side-by-side");
+    let run = || {
+        let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
+        let pipelines = Pipelines::with(&gpu.device, pack.clone(), 4, Some(kept)).unwrap();
+        let programs = crate::render::programs::Programs::new(pipelines, Box::new(|_| None), Duration::ZERO);
+        (programs.at_once(&alone(&pack)), programs.made())
+    };
+    assert_eq!(run(), (12, 12));
+    assert_eq!(run(), (0, 0), "they are kept: a draw has them from disk");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// Some pipelines of the engine's own list, as a list of its own.
 fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
     let have = std::fs::read(list).unwrap();
@@ -235,7 +270,16 @@ fn another_process_compiles_what_is_missing() {
     let folder = test_folder("another");
     let (kept, list) = work_in(&folder);
     std::fs::create_dir_all(&folder).unwrap();
-    let half = some_of(&engine, 1500, 24, &list) as u32;
+    // (With the forms for fading that others drew with: [`OFTEN`].)
+    let written = |n| {
+        let taken = some_of(&engine, 1500, n, &list);
+        let listed = created::pipelines(&list).unwrap();
+        let others = often(OFTEN, &listed, &[]);
+        let wanted = in_order(listed, others).len();
+        assert!(wanted >= taken && taken == n);
+        wanted as u32
+    };
+    let half = written(24);
     let other = || {
         let mut other = Command::new(std::env::current_exe().unwrap());
         other.args(["--exact", "render::prepare::tests::another_process_compiles_what_is_missing", "--test-threads=1"]).env(OTHER, &folder);
@@ -262,7 +306,7 @@ fn another_process_compiles_what_is_missing() {
     let made = |far: Far| (far.made, far.missing);
     assert_eq!(made(whole().0), (half - first, half - first));
     assert_eq!(open(&kept).unwrap().len() as u32, half);
-    let n = some_of(&engine, 1500, 48, &list) as u32;
+    let n = written(48);
     assert_eq!(made(whole().0), (n - half, n - half));
     assert_eq!(open(&kept).unwrap().len() as u32, n);
     let (far, names) = whole();
