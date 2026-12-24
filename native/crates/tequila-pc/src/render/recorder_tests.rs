@@ -62,7 +62,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, holds: Vec::new() })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -78,6 +78,10 @@ impl Lists for AtOnce {
     fn send_beside(&self, open: Open, _: usize) {
         let meanwhile = self.ran.lock().unwrap().meanwhile.take();
         meanwhile.into_iter().for_each(|f| f());
+        self.gpu.execute_beside(&open.list);
+        self.open.lock().unwrap().remove(&open.number);
+    }
+    fn send_late(&self, open: Open, _: usize) {
         self.gpu.execute_beside(&open.list);
         self.open.lock().unwrap().remove(&open.number);
     }
@@ -1548,6 +1552,7 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
         // SAFETY: the context's thread.
         unsafe { d.rec.rows_in_place() };
         d.rec.end();
+        d.r.space.frame();
         d.ran.lock().unwrap().tokens.len() != before
     };
     let counts = |d: &Desk| [&d.r.textures.counts.rows, &d.r.textures.counts.rows_left, &d.r.textures.counts.left_bytes].map(|n| n.load(Relaxed) as u32);
@@ -1556,12 +1561,19 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
         let place = own + ((1 + i as u64) << 16);
         let (texture, object) = new(&mut d, place);
         let [rows, left, bytes] = counts(&d);
+        let went = d.r.shelf.went.load(Relaxed);
+        // (What lies between two rows is not the texture's.)
+        let between = [place + 64, place + 3 * 256 - 4];
+        between.iter().for_each(|&at| put(at as usize, 0x5a5a_5a5au32));
         // (Whoever looks soon finds it, though he did not ask.)
         for n in 1..=UNASKED {
             write(&mut d, texture, n, compute);
             assert_eq!((frame(&mut d), found(place)), (!compute, n));
         }
         assert_eq!(counts(&d), [rows + UNASKED, left, bytes]);
+        assert_eq!(between.map(found), [0x5a5a_5a5a; 2]);
+        let behind_a_word = if compute { u64::from(UNASKED) } else { 0 };
+        assert_eq!((d.r.shelf.went.load(Relaxed) - went, d.r.shelf.used()), (behind_a_word, 0));
         for n in 1..=3 {
             write(&mut d, texture, 100 + n, compute);
             assert!(!frame(&mut d), "nothing to copy, and a list for it");
@@ -1589,12 +1601,33 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
     let (texture, object) = new(&mut d, place);
     for n in 0..=UNASKED {
         write(&mut d, texture, n, true);
+        d.r.space.frame();
     }
     assert_eq!(found(place), UNASKED - 1);
     ask(object);
     write(&mut d, texture, 300, true);
     let rows = counts(&d)[0];
     assert_eq!((found(place), frame(&mut d), frame(&mut d), frame(&mut d), counts(&d)[0]), (300, false, false, false, rows));
+    release(object);
+
+    // Written twice in a frame, on the compute queues: what the first list wrote may still be on its way behind that one's word. The second takes
+    // its own there itself, and later it goes there once more, should the other have come last after all.
+    let place = own + (5 << 16);
+    let (texture, object) = new(&mut d, place);
+    let went = |d: &Desk| [&d.r.shelf.went, &d.r.shelf.twice].map(|n| n.load(Relaxed));
+    let [behind, twice] = went(&d);
+    write(&mut d, texture, 1, true);
+    assert_eq!((found(place), went(&d)), (1, [behind + 1, twice]));
+    write(&mut d, texture, 2, true);
+    assert_eq!((found(place), went(&d)), (2, [behind + 1, twice + 1]));
+    put(place as usize, 1u32);
+    assert_eq!(([(); 3].map(|()| frame(&mut d)), found(place)), ([false, true, false], 2));
+    // (From then on it always goes with its list, and nothing has to be put right.)
+    for n in 3..6 {
+        write(&mut d, texture, n, true);
+        write(&mut d, texture, 10 * n, true);
+        assert_eq!((found(place), went(&d), frame(&mut d)), (10 * n, [behind + 1, twice + 1], false));
+    }
     release(object);
 
     // Asked for before anything was drawn into it: the texture made later knows.

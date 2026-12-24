@@ -533,3 +533,63 @@ fn a_thread_follows_the_queues() {
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
 }
+
+/// A list nobody on the card waits for runs behind the word that others wait for. The engine hears of the batch only when that is through too.
+#[test]
+fn a_late_list_runs_behind_the_word_and_belongs_to_its_batch() {
+    let Some(b) = Bench::new() else { return };
+    let shelf = crate::render::shelf::Shelf::default();
+    let late = |from, to, behind| match b.copy(true, from, to) {
+        Order::Run(mut o) => {
+            o.behind = behind;
+            o.holds.push(shelf.take(&b.gpu.device, 512).unwrap().0);
+            Order::Late(o)
+        }
+        _ => unreachable!(),
+    };
+    let named = |order, name| match order {
+        Order::Run(mut o) => {
+            o.name = name;
+            Order::Run(o)
+        }
+        _ => unreachable!(),
+    };
+    let word = Box::new(AtomicU64::new(0));
+    let address = word.as_ptr() as u64;
+    let done: [Arc<Word>; 2] = Default::default();
+    b.put(&[1, 2, 0, 0, 0, 0]);
+    b.s.go(1, vec![named(b.copy(true, 0, 2), 5), late(0, 3, 5), Order::Write { address, value: 1 }]);
+    // The other queue goes on at the word, though the late list was not even sent; and changes what that one reads.
+    b.s.go(0, vec![Order::Wait { address, value: 1 }, b.copy(false, 1, 0)]);
+    b.s.signal(0, &done[0], 1);
+    b.until("who waits for the word", || done[0].now() == 1);
+    assert_eq!(b.has(4), [2, 2, 1, 0]);
+    // SAFETY: plain calls; the fence lives as long as the test.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { b.s.cards[1].queue.Wait(&hold, 1) }.unwrap();
+    b.s.signal(1, &done[1], 1);
+    std::thread::sleep(Duration::from_millis(50));
+    b.s.land();
+    assert_eq!((done[1].now(), shelf.used()), (0, 512), "the late list has not run yet");
+    // SAFETY: as above.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("its batch", || done[1].now() == 1);
+    assert_eq!((b.has(4), shelf.used()), (vec![2, 2, 1, 2], 0));
+
+    // With no word behind it, it runs in front of the next list; and at the end of the batch, if there is none.
+    b.put(&[4, 0, 0, 0, 0, 0]);
+    b.s.go(1, vec![late(0, 1, 0), b.copy(true, 1, 2), late(2, 3, 0)]);
+    b.s.signal(1, &done[1], 2);
+    b.until("two of them", || done[1].now() == 2);
+    assert_eq!(b.has(4), [4; 4]);
+
+    // It never runs without the list it goes with: that one is of the wrong kind, or the engine's list began anew.
+    let torn = b.s.counts.torn.load(Relaxed);
+    b.s.go(1, vec![named(b.copy(false, 0, 5), 9), late(0, 4, 9)]);
+    b.s.forgotten(vec![late(0, 4, 0)]);
+    b.s.signal(1, &done[1], 3);
+    b.until("nothing", || done[1].now() == 3);
+    assert_eq!((b.has(6)[4..].to_vec(), b.s.counts.torn.load(Relaxed) - torn, shelf.used()), (vec![0, 0], 1, 0));
+    assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
+    b.quiet();
+}

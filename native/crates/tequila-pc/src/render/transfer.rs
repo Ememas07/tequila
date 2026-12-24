@@ -13,7 +13,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
-use super::super::rings;
+use super::super::{rings, shelf};
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
 
@@ -354,7 +354,7 @@ impl Recorder {
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
     /// (`shown`: whether it is.)
-    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
+    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>, late: Option<&mut Open>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
         match shown {
             Ok(true) => {}
@@ -365,10 +365,24 @@ impl Recorder {
         if at % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 || r.space.room(address) < bytes {
             return Err(format!("rows for the processor at a place no copy goes to: {:#x}", at % 4096));
         }
-        let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
+        let to = |resource: &ID3D12Resource, at| Spot { resource: resource.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
         let from = Spot { resource: t.resource.clone(), rows: None, part };
-        // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
-        unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        let by_the_shelf = late.and_then(|late| Some((late, r.shelf.take(&r.device, bytes)?)));
+        if let Some((late, (room, shelf, there))) = by_the_shelf {
+            let (mut rows, mut row) = (0, 0);
+            // SAFETY: a plain question about a live texture; it is at home; rows inside live buffers. (Between rows lies what is not ours to write.)
+            unsafe {
+                r.device.GetCopyableFootprints(&t.resource.GetDesc(), part, 1, 0, None, Some(&mut rows), Some(&mut row), None);
+                list.CopyTextureRegion(&to(shelf, there).api(), 0, 0, 0, &from.api(), None);
+                let pitch = u64::from(footprint.RowPitch);
+                let (count, len) = if row == pitch { (1, bytes) } else { (u64::from(rows), row) };
+                (0..count).for_each(|n| late.list.CopyBufferRegion(buffer, at + n * pitch, shelf, there + n * pitch, len));
+            }
+            late.holds.push(room);
+        } else {
+            // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
+            unsafe { list.CopyTextureRegion(&to(buffer, at).api(), 0, 0, 0, &from.api(), None) };
+        }
         if super::super::textures::rows_watched() {
             tracing::info!("PC renderer: rows: frame {} tex{} {}x{} format {} at {address:#x}, {bytes} bytes", r.space.frames(), t.id, t.title.width, t.title.height, t.title.format);
         }
@@ -399,14 +413,56 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.worked |= self.put_in_place(&list, t);
+            self.worked |= self.put_in_place(&list, t, None);
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
     }
 
-    /// One of those, in a list that has it at home. Whether a copy was recorded.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) -> bool {
+    /// The same for what a list of a compute queue wrote, at its end. (The frame's end is on the other queue, which this one need not have come to
+    /// by then.) The list only puts it aside; another one takes it from there, behind the word that others wait for ([`super::super::shelf`]).
+    pub(super) fn bring_rows(&self, open: &mut Open, read: &[Arc<Tex>]) -> Option<Open> {
+        let r = self.shared();
+        let (wanted, others): (Vec<_>, Vec<_>) = read.iter().partition(|t| t.in_place.as_ref().is_some_and(|p| p.wanted()));
+        others.into_iter().for_each(|t| r.textures.left_out(t, COMPUTE));
+        if wanted.is_empty() {
+            return None;
+        }
+        let mark = |open: &mut Open| {
+            if let Some(clock) = clock::running() {
+                clock.mark(open, clock::ROWS, || "rows for the title's processor".into());
+            }
+        };
+        mark(open);
+        // (A frame that is written down has everything in its lists.)
+        let mut late = if shelf::on() && !listing::on() { r.lists.open(true).inspect_err(|why| r.why(why)).ok() } else { None };
+        if let Some(late) = &mut late {
+            late.name = listing::number();
+            work::begins(late);
+            super::super::rays::barrier(&late.list);
+            mark(late);
+        }
+        for t in wanted {
+            self.put_in_place(&open.list, t, late.as_mut());
+        }
+        let mut late = late?;
+        let empty = late.holds.is_empty();
+        if !empty && let Some(clock) = clock::running() {
+            clock.close(&mut late);
+        }
+        work::ends(&late);
+        // SAFETY: a list of ours, recorded on this thread.
+        match unsafe { late.list.Close() } {
+            Ok(()) if !empty => return Some(late),
+            Ok(()) => {}
+            Err(e) => r.why(&format!("a list of rows that does not close: {e}")),
+        }
+        r.lists.waste(late);
+        None
+    }
+
+    /// One of those, in a list that has it at home. Whether a copy was recorded. (`late`: the list that carries it on, if that one need not.)
+    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>, late: Option<&mut Open>) -> bool {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
         let shown = p.show(&self.r.space);
@@ -418,11 +474,18 @@ impl Recorder {
             self.r.textures.wrote(vec![t.clone()]);
             return false;
         }
-        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
+        // (What goes behind a word may come after what a later list of another queue brings: one that is written again in a frame goes with its list.)
+        let [often, overtaken] = p.again(self.r.space.frames() + 1, late.is_some());
+        let late = late.filter(|_| !often);
+        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown, late) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
             return false;
         }
         self.r.textures.brought(t);
+        if overtaken {
+            self.r.shelf.twice.fetch_add(1, Relaxed);
+            self.r.textures.once_more(t);
+        }
         true
     }
 
@@ -455,7 +518,7 @@ impl Recorder {
         let bytes = u64::from(pitch) * u64::from(rows);
         // (Whose memory that is, or until when, nobody says.)
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
-        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
+        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown, None);
         self.leave(&sides);
         self.worked = true;
         if done.is_ok() {

@@ -59,6 +59,9 @@ pub(crate) enum Order {
     Run(Open),
     /// Run one with builds on the queue beside the graphics queue, behind all before it here. The first list that needs them waits for it.
     Beside(Open),
+    /// Run a list of ours that nobody on the card waits for: behind the word that is written next, or in front of the next list here. (The engine's
+    /// processor hears of this batch only when it is through too.)
+    Late(Open),
     /// Go on when the word there is at least so much.
     Wait { address: u64, value: u64 },
     /// Write it when all before is done. Others may wait for it.
@@ -161,6 +164,8 @@ struct Pair {
     since: Instant,
     /// Resources of a replacement end, until the card is through with it.
     ending: Option<Box<Split>>,
+    /// Whatever else it needs until then ([`Open::holds`]).
+    holds: Vec<super::shelf::Room>,
 }
 
 /// What goes out with the next call, and what is told of with the next signal.
@@ -174,6 +179,8 @@ struct Going {
     beside: u64,
     /// The last list left textures where its next one takes them up ([`Open::leads`]).
     led: Option<(u64, Box<Split>)>,
+    /// Lists that go behind the next word ([`Order::Late`]).
+    late: Vec<Open>,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -205,6 +212,8 @@ pub(crate) struct Counts {
     /// Lists that waited for builds beside the graphics queue, and times those were through before anybody needed them.
     joined: AtomicU64,
     over: AtomicU64,
+    /// Lists that ran behind a word ([`Order::Late`]).
+    late: AtomicU64,
     signals: AtomicU64,
     /// Lists that never ran: the engine's began anew or was none of ours, or they are of the wrong kind for the queue.
     stale: AtomicU64,
@@ -294,13 +303,15 @@ impl Submission {
         let mut without = 0;
         for order in orders {
             match order {
-                Order::Run(open) => {
+                Order::Run(mut open) => {
                     if which == 0 && open.traces {
                         self.join(&mut g);
                     }
+                    self.late(which, &mut g);
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
+                        pair.holds.append(&mut open.holds);
                         pair.kind
                     };
                     match open.list.cast::<ID3D12CommandList>() {
@@ -339,7 +350,8 @@ impl Submission {
                         }
                     }
                 }
-                Order::Beside(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
+                Order::Beside(open) | Order::Late(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
+                Order::Late(open) => g.late.push(open),
                 Order::Beside(open) => self.beside(which, &mut g, open),
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
@@ -354,9 +366,29 @@ impl Submission {
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
+                    self.late(which, &mut g);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
+        }
+    }
+
+    /// Lists that waited for a word to go in front of them go out with the next call.
+    fn late(&self, which: usize, g: &mut Going) {
+        for mut open in std::mem::take(&mut g.late) {
+            let kind = lock(&self.pairs)[open.number].kind;
+            let (true, Ok(list)) = (kind == self.cards[which].kind, open.list.cast::<ID3D12CommandList>()) else {
+                self.lost(open, &self.counts.wrong);
+                continue;
+            };
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            pair.holds.append(&mut open.holds);
+            labels::went("late", which, open.name, 0);
+            g.group.push(Some(list));
+            g.ran.push((open.number, open.marks));
+            self.counts.ran[which].fetch_add(1, Relaxed);
+            self.counts.late.fetch_add(1, Relaxed);
         }
     }
 
@@ -457,6 +489,7 @@ impl Submission {
         let card = &self.cards[which];
         let at = Instant::now();
         let mut g = lock(&card.going);
+        self.late(which, &mut g);
         self.flush(which, &mut g);
         if which == 0 {
             super::tickhold::sent(&card.queue, at);
@@ -563,6 +596,7 @@ impl Submission {
             let pair = &mut lock(&self.pairs)[pair];
             (pair.begun, pair.sent) = (false, false);
             pair.ending = None;
+            pair.holds.clear();
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
             pair.kind
         };
@@ -622,7 +656,7 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) | Order::Beside(open) = order {
+            if let Order::Run(open) | Order::Beside(open) | Order::Late(open) = order {
                 self.lost(open, &self.counts.stale);
             }
         }
@@ -635,7 +669,7 @@ impl Submission {
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
             "lists: {} run in {} calls, on the graphics queue, the four compute queues and the one for builds beside them ({} times a list waited for \
-             those, {} times they were through by then); {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+             those, {} times they were through by then), {} of them behind a word that others wait for; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
@@ -644,6 +678,7 @@ impl Submission {
             all(&c.calls),
             n(&c.joined),
             n(&c.over),
+            n(&c.late),
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
             lock(&self.pairs).len(),
@@ -686,7 +721,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, holds: Vec::new() });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, self.dispatch_type][kind];
         // SAFETY: plain creations.
@@ -696,8 +731,8 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false })
+        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None, holds: Vec::new() });
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, holds: Vec::new() })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -710,6 +745,14 @@ impl Lists for Submission {
 
     fn beside(&self) -> bool {
         self.dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+    }
+
+    fn send_late(&self, open: Open, token: usize) {
+        // SAFETY: as for `send`.
+        match unsafe { objects::List::at(token) } {
+            Some(list) => list.put(Order::Late(open)),
+            None => self.lost(open, &self.counts.nowhere),
+        }
     }
 
     fn send_beside(&self, open: Open, token: usize) {

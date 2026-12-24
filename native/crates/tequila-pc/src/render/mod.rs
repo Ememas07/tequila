@@ -95,6 +95,7 @@ mod looks;
 mod screen;
 pub(crate) mod sharpen;
 mod sheet;
+mod shelf;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;

@@ -72,6 +72,7 @@ fn the_engine_finds_its_way_through_the_tables() {
     let said = |o: &Order| match *o {
         Order::Run(_) => "run".to_owned(),
         Order::Beside(_) => "beside".to_owned(),
+        Order::Late(_) => "late".to_owned(),
         Order::Wait { address, value } => format!("wait {} {value}", address == at),
         Order::Write { address, value } => format!("write {} {value}", address == at),
         Order::Note { value, .. } => format!("note {value}"),

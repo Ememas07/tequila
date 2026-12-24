@@ -255,6 +255,13 @@ counts as known, and all are copied.
 The log says of each such texture once how the title came by its address, or that it is left out from now on (`rows for the title's processor`),
 and the line `textures:` how many copies there were in a frame, and how many were left out.
 
+What a list of a compute queue wrote (asynchronous compute is on) is not left for the frame's end, which is on another queue: the list brings it itself.
+Over the bus that takes 0.17 ms at the end of a list of 0.8, while the graphics queue stands and waits for the word behind it. So the list only puts the
+rows aside in the card's memory (`shelf.rs`, a ring of 16 MiB; 0.07 ms), and a list behind the word takes them on (`Recorder::bring_rows`, `Order::Late`). Nobody on
+the card waits for that one, and the engine hears of the batch only when it is through too, so the title finds the rows no later than it is told.
+A texture that is written twice in a frame goes there with its lists from then on: what is behind a word could come after what a later list of another
+queue brought. The one time that is noticed it goes there once more. `LARP_PC_RENDER_ROWS_LATE=0`: in front of the word, as before.
+
 Items of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
 either a frame or more later, without a fence.
 
@@ -636,6 +643,8 @@ wait goes to the card in one call (110 calls a frame before, about 5 now).
 * **Words.** The engine's waits compare for "at least", and its values only rise; each word is a place in the title's memory. A write behind work of ours
   becomes a signal of the queue's fence, and a wait for that word a wait for the signal, on the card. A wait for a word the processor writes
   (one a frame) holds that queue's row back until the word is there.
+* **Behind a word.** A list of ours that nobody on the card waits for (`Order::Late`) runs behind the next word of its queue, or in front of the next
+  list there if no word comes first; at the latest it ends the batch.
 * **Whoever sleeps on a word has to be woken.** On the console the engine's threads watch the memory of a word; here they sleep on it (`Word::wait`, in
   place of the engine's `+0x4FB0A90`), so `Word::reached` stores and wakes. Without the call they woke by their time-out: 40 frames a second
   instead of 47. The log says how many waits ended which way; "not woken" has to stay at nought.
@@ -831,6 +840,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
+| `LARP_PC_RENDER_ROWS_LATE=0` | a list of a compute queue copies its rows in front of its word, and the graphics queue waits for that too ("What the processor reads") |
 | `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
