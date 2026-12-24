@@ -20,7 +20,7 @@ pub(crate) fn set_pace(refreshes: i32) {
 }
 
 /// As in larp-gpu's host::present_params. The title's sync_interval belongs to its frame cap.
-pub(super) fn interval() -> u32 {
+pub(crate) fn interval() -> u32 {
     static ALWAYS: OnceLock<bool> = OnceLock::new();
     u32::from(*ALWAYS.get_or_init(|| super::screen::on("LARP_VSYNC")))
 }

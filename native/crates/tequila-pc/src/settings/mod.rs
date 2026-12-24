@@ -424,7 +424,6 @@ fn tell(o: &Opt) {
         Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
-        Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.running.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
@@ -1038,6 +1037,31 @@ mod tests {
 
     fn setting(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn title_scale_and_interval_change_only_their_title_fields() {
+        let mut all = opts("");
+        let (scale, interval) = (crate::scale::wished(), crate::render::refresh::interval());
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        for key in ["scaling_mode", "sync_interval"] {
+            let o = opt(&mut all, key);
+            o.own = Some(0.0);
+            for i in 0..o.def.choices.len() {
+                assert!(o.select(Some(i)));
+                tell(o);
+                assert_eq!(crate::scale::wished(), scale);
+                assert_eq!(crate::render::refresh::interval(), interval);
+            }
+        }
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: None, changed: vec!["sync_interval", "scaling_mode"] };
+        // SAFETY: the test owns the block.
+        unsafe {
+            changing(&mut s, block);
+            assert_eq!(block.has(setting("scaling_mode").target), Some(10.0));
+            assert_eq!(block.has(setting("sync_interval").target), Some(4.0));
+        }
     }
 
     #[test]
