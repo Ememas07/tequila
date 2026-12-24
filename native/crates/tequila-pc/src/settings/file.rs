@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When, renamed_key};
+use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
     bom: bool,
@@ -44,14 +44,7 @@ impl File {
         File {
             bom,
             newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
-            lines: text
-                .lines()
-                .map(|l| match entry(l).and_then(|(k, _)| renamed_key(k).map(|new| (k, new))) {
-                    // (An option's former name is read, and written again, as the one it has now.)
-                    Some((old, new)) => l.replacen(old, new, 1),
-                    None => l.to_owned(),
-                })
-                .collect(),
+            lines: text.lines().map(str::to_owned).collect(),
         }
     }
 
@@ -163,8 +156,9 @@ pub(super) fn default_text() -> String {
 ; for, and ours.
 ;
 ; `default` leaves a setting as the game has it (or we do, for one of ours): with every one at default this file
-; changes nothing. Where a comment names an environment variable, that wins over this file. What nobody knows, and
-; values that are not among those listed, the log names.
+; changes nothing. The menu over the game (F10) shows the same settings and writes each change here at once. Where a
+; comment names an environment variable, that wins over this file. What nobody knows, and values that are not among
+; those listed, the log names.
 ",
     );
     for page in [Page::Picture, Page::Untested] {
@@ -177,7 +171,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.ini_only()) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));

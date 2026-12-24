@@ -1393,6 +1393,11 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// Offset in the image of the world's level of detail scale (an `f32`), by
+    /// which the title divides its distances. It puts 1 there as its levels of
+    /// detail start and 0 as the subsystem is made, whatever its settings block
+    /// says (from larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub lod_scale: Option<usize>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -2196,6 +2201,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
         new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
+    lod_scale: Some(0x0A15_E200),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },

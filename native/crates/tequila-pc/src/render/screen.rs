@@ -244,6 +244,10 @@ impl State {
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
+        // (The player may change it while the game runs: the setting `hdr_paper_white`.)
+        if chain.white > 0.0 {
+            chain.white = hdr::white();
+        }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
         if self.generates(&engines, self.shots.wants(frame))? {

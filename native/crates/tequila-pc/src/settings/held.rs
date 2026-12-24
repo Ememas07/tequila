@@ -1,0 +1,154 @@
+//! Values Tequila holds back, whatever the file says: levels of the engine's own settings that break the picture on this build, and what of the
+//! engine's own does not fit an upscaler of ours. The same rules, switches and words as in Tequila's `larp-hle` `settings.rs` (there partly adapted
+//! from larp-more-better v0.6.3, GPL-3.0-or-later), so that one file gives one picture in both ways to run the game.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// What lets a value through, and when a value is held.
+struct Rule {
+    key: &'static str,
+    /// The variable that lets it run (`1`).
+    free: &'static str,
+    held: Held,
+    why: &'static str,
+}
+
+enum Held {
+    /// More than this is made this, also of the engine's own.
+    AtMost(f64),
+    /// The same, and nothing chosen counts as too much.
+    Always(f64),
+    /// No more than the engine has by itself.
+    AtItsOwn,
+}
+
+const RULES: &[Rule] = &[
+    Rule { key: "rt_directional_shadows", free: "LARP_RT_SUN_ABOVE_LOW", held: Held::AtMost(0.0), why: "above it hair glows in sunlight" },
+    Rule { key: "global_illumination_quality", free: "LARP_RT_GI_ULTRA", held: Held::AtMost(2.0), why: "above it outdoor white fog appears" },
+    Rule { key: "directional_screen_space_shadow_quality", free: "LARP_SSS_ABOVE_OFF", held: Held::AtMost(0.0), why: "above it shadows clip on cars, peds and edges" },
+    Rule { key: "vrs_enabled", free: "LARP_VRS_ALLOW", held: Held::AtMost(0.0), why: "coarse 2x2 shading destabilizes shadow edges and reflections" },
+    Rule { key: "tree_tessellation_enabled", free: "LARP_TREE_TESSELLATION_ALLOW", held: Held::Always(0.0), why: "it can cause flickering trees" },
+    Rule {
+        key: "volumetrics_raymarch_resolution_unclamped",
+        free: "LARP_VOLUMETRICS_UNCLAMPED_ALLOW",
+        held: Held::AtMost(0.0),
+        why: "that keeps volumetric occlusion aligned under DLSS",
+    },
+    Rule { key: "tree_quality", free: "LARP_TREES_ABOVE_RETAIL", held: Held::AtItsOwn, why: "trees vanish above it" },
+    Rule { key: "imposter_quality", free: "LARP_TREES_ABOVE_RETAIL", held: Held::AtItsOwn, why: "trees vanish above it" },
+    Rule { key: "alpha_transmission", free: "LARP_THIN_LIGHT_ABOVE_RETAIL", held: Held::AtItsOwn, why: "faces fill with coloured noise above it" },
+    Rule { key: "rt_local_shadows", free: "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", held: Held::AtItsOwn, why: "local lights cast blocky tiles above it" },
+];
+
+/// Trees above the engine's own level are safe: whoever mends the engine's code for that says so ([`trees_mended`]).
+static TREES: AtomicBool = AtomicBool::new(false);
+
+/// The engine's code is changed so that trees above its own level stay. (Before the engine makes its first settings current.)
+#[allow(dead_code)]
+pub(crate) fn trees_mended() {
+    TREES.store(true, Release);
+}
+
+fn yes(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| ["1", "true", "on", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+fn no(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| ["0", "false", "off", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
+/// Each switch is read once.
+fn switch(name: &'static str, read: fn(&str) -> bool) -> bool {
+    static READ: Mutex<Option<HashMap<&'static str, bool>>> = Mutex::new(None);
+    *READ.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().entry(name).or_insert_with(|| read(name))
+}
+
+/// The value the engine gets for `key`: `chosen` by the player or none, `own` the engine's. None: its own stays.
+pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> Option<f64> {
+    if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
+        // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
+        return Some(0.0);
+    }
+    // (The engine without its own anti-aliasing does not shake its camera, and an upscaler of ours needs that.)
+    if key == "taa" && chosen == Some(0.0) && ours_makes_it_large() && !switch("LARP_ALLOW_TAA_OFF", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1")) {
+        return Some(1.0);
+    }
+    let trees = TREES.load(Acquire) && matches!(key, "tree_quality" | "imposter_quality");
+    let now = by_rules(key, chosen, own, |free| trees || switch(free, yes));
+    match key {
+        "directional_shadow_quality" if switch("LARP_SUN_SHADOWS_MEDIUM", yes) || switch("LARP_SUN_SHADOWS_ABOVE_MEDIUM", no) => at_most(now, own, 1.0),
+        "shadow_soft_shadows" if switch("LARP_SOFT_SHADOWS_LOW", yes) || switch("LARP_SOFT_SHADOWS_ABOVE_LOW", no) => at_most(now, own, 0.0),
+        _ => now,
+    }
+}
+
+fn at_most(chosen: Option<f64>, own: Option<f64>, most: f64) -> Option<f64> {
+    if chosen.or(own).is_some_and(|v| v > most) { Some(most) } else { chosen }
+}
+
+fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+    let Some(rule) = RULES.iter().find(|rule| rule.key == key) else { return chosen };
+    let now = match rule.held {
+        Held::AtMost(most) => at_most(chosen, own, most),
+        Held::Always(most) => at_most(chosen, own, most).or(Some(most)),
+        Held::AtItsOwn => match (chosen, own) {
+            (Some(c), Some(o)) if c > o => Some(o),
+            _ => chosen,
+        },
+    };
+    if now == chosen || free(rule.free) {
+        return chosen;
+    }
+    // (Not of what is held as it would be anyway.)
+    if chosen.or(own).zip(now).is_some_and(|(would, is)| would != is) {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if !said.contains(&rule.key) {
+            said.push(rule.key);
+            tracing::info!("settings: {key} is held at {}: {} ({}=1 lets it run)", now.unwrap_or_default(), rule.why, rule.free);
+        }
+    }
+    now
+}
+
+fn ours_makes_it_large() -> bool {
+    crate::render::upscaler::part().is_some()
+}
+
+fn leaves_bias_out() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    !*KEPT.get_or_init(|| std::env::var("LARP_TITLE_MIP_BIAS").is_ok_and(|v| v.trim() == "1")) && ours_makes_it_large()
+}
+
+/// What a change of the upscaler changes of the engine's own settings.
+pub(super) const BY_UPSCALER: [&str; 2] = ["taa", "manual_mip_bias"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_levels_are_held_unless_a_switch_lets_them_run() {
+        let of = |key, chosen, own| by_rules(key, chosen, own, |_| false);
+        // (The same cases as Tequila's `ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs` and the two beside it.)
+        assert_eq!(of("rt_directional_shadows", Some(3.0), Some(0.0)), Some(0.0));
+        assert_eq!(of("rt_directional_shadows", None, Some(2.0)), Some(0.0));
+        assert_eq!(of("rt_directional_shadows", None, Some(0.0)), None);
+        assert_eq!(of("global_illumination_quality", Some(3.0), Some(1.0)), Some(2.0));
+        assert_eq!(of("global_illumination_quality", Some(1.0), Some(3.0)), Some(1.0));
+        assert_eq!(of("alpha_transmission", Some(2.0), Some(1.0)), Some(1.0));
+        assert_eq!(of("alpha_transmission", Some(0.0), Some(1.0)), Some(0.0));
+        assert_eq!(of("rt_local_shadows", Some(3.0), Some(0.0)), Some(0.0));
+        assert_eq!(of("tree_quality", Some(2.0), Some(1.0)), Some(1.0));
+        assert_eq!(of("vrs_enabled", Some(1.0), Some(0.0)), Some(0.0));
+        assert_eq!(of("tree_tessellation_enabled", None, Some(1.0)), Some(0.0));
+        assert_eq!(of("tree_tessellation_enabled", None, None), Some(0.0));
+        assert_eq!(of("water_quality", Some(3.0), Some(1.0)), Some(3.0));
+        for rule in RULES {
+            assert_eq!(by_rules(rule.key, Some(3.0), Some(1.0), |free| free == rule.free), Some(3.0), "{}", rule.key);
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == rule.key), "{}", rule.key);
+        }
+        assert!(BY_UPSCALER.iter().all(|key| larp_game::settings::SETTINGS.iter().any(|s| s.key == *key)));
+    }
+}

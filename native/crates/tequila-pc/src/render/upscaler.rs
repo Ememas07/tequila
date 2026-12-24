@@ -90,7 +90,7 @@ fn asked() -> Choice {
 }
 
 /// How much of the output's width is drawn if it goes as the player wishes; none: the engine's own upscaler has the say.
-pub(super) fn part() -> Option<f32> {
+pub(crate) fn part() -> Option<f32> {
     let wish = asked();
     (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
 }
