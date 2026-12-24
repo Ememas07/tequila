@@ -290,6 +290,8 @@ impl Submission {
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
+        // (The list that was given up last: builds that read what it was to write are given up with it.)
+        let mut without = 0;
         for order in orders {
             match order {
                 Order::Run(open) => {
@@ -310,12 +312,14 @@ impl Submission {
                                 }
                                 // A discarded predecessor never established the layouts this list starts in.
                                 if open.behind != 0 {
+                                    without = open.name;
                                     self.give_back(open.number);
                                     continue;
                                 }
                                 // The predecessor ran but its end was discarded. End it before an independent list.
                                 if let Err(why) = self.end_split(&mut g) {
                                     tracing::error!("PC renderer: could not end a split: {why}");
+                                    without = open.name;
                                     self.give_back(open.number);
                                     continue;
                                 }
@@ -329,9 +333,13 @@ impl Submission {
                             g.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
-                        _ => self.lost(open, &self.counts.wrong),
+                        _ => {
+                            without = open.name;
+                            self.lost(open, &self.counts.wrong);
+                        }
                     }
                 }
+                Order::Beside(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
                 Order::Beside(open) => self.beside(which, &mut g, open),
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);

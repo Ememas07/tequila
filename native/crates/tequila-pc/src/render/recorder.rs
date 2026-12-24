@@ -79,7 +79,8 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
-    /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it.
+    /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it. (For builds beside the
+    /// graphics queue: the list that wrote what they read.)
     pub(crate) behind: u64,
     pub(crate) leads: Option<Box<super::layouts::Split>>,
     /// It reads or changes structures for rays: builds beside the graphics queue have to be through.
@@ -941,8 +942,10 @@ impl Recorder {
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
+            let name = open.name;
             r.lists.send(open, self.token);
-            if let Some(open) = apart {
+            if let Some(mut open) = apart {
+                open.behind = name;
                 // SAFETY: our context, on its thread; what the builds read was put into the list that was just sent.
                 unsafe { self.build_apart(open) };
             }

@@ -344,10 +344,14 @@ fn a_list_cannot_resume_a_split_that_was_thrown_away() {
     first.leads = Some(Box::default());
     next.behind = first.name;
     b.s.forgotten(vec![Order::Run(first)]);
-    b.s.go(0, vec![Order::Run(next)]);
-    assert_eq!(b.s.counts.ran[0].load(Relaxed), 0, "the expected layouts were never established");
-    assert_eq!(b.s.counts.torn.load(Relaxed), 1);
-    assert_eq!(lock(&b.s.free[0]).len(), 2);
+    // Builds that read what it was to write do not run either.
+    let Order::Run(mut builds) = b.copy(true, 1, 2) else { unreachable!() };
+    next.name = 18;
+    builds.behind = next.name;
+    b.s.go(0, vec![Order::Run(next), Order::Beside(builds)]);
+    assert_eq!([0, BESIDE].map(|q| b.s.counts.ran[q].load(Relaxed)), [0; 2], "the expected layouts were never established");
+    assert_eq!(b.s.counts.torn.load(Relaxed), 2);
+    assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [2, 1]);
 }
 
 #[test]
