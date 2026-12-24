@@ -1,4 +1,5 @@
 // a6a6702e5c2a8ba9, mesh: the ground cover's instanced plants, bent by the wind (behind pixel program 43fc2af1f70920f1).
+// BINDS: 624a5db4e8059470
 //
 // It stands in for the translated program and binds just what that binds (the native version's table words: a view's number and shift, or a
 // short address), so it goes in its place as it is: `<hash>.mesh.dxil` in the folder of LARP_PC_RENDER_SWAP. Not one of `shaders/replace`,
@@ -23,12 +24,21 @@ ByteAddressBuffer gustsNow_ : register(t1, space2);
 ByteAddressBuffer gustsThen_ : register(t2, space2);
 SamplerState nearest : register(s0, space0);
 
+// Half-precision values go two to a word where the pair is packed (native/docs/MAKING_THE_PACK.md, "Packed pairs").
+#ifdef PACKED_HALVES
+#define HALF4 nointerpolation uint2
+uint2 halves(float4 v) { const uint4 h = f32tof16(v); return h.xz | h.yw << 16; }
+#else
+#define HALF4 float4
+float4 halves(float4 v) { return f16tof32(f32tof16(v)); }
+#endif
+
 struct Out {
     float clip : SV_ClipDistance0;
     float4 pos : SV_Position;
     nointerpolation uint4 t0 : TEXCOORD0;
-    float4 t1 : TEXCOORD1;
-    float4 t2 : TEXCOORD2;
+    HALF4 t1 : TEXCOORD1;
+    HALF4 t2 : TEXCOORD2;
     float2 t4 : TEXCOORD4;
     float2 t5 : TEXCOORD5;
     float3 t6 : TEXCOORD6;
@@ -483,8 +493,8 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     o.clip = -5000 > now.z ? -1 : 0;
     o.pos = clipNow;
     o.t0 = uint4((f32tof16(mad(mad(tg, tg, -1), tw, 1)) << 16) | f32tof16(mad(mad(tr, tr, -1), tw, 1)), (f32tof16(0.00392156886 * (float)bits(metaWord, 16, 8)) << 16) | f32tof16(mad(mad(tb, tb, -1), tw, 1)), (f32tof16(oy) << 16) | f32tof16(ox), f32tof16((nrm & 1073741824u) != 0 ? -1.0 : 1.0) << 16);
-    o.t1 = f16tof32(f32tof16(float4(on, ((k160.w * g204.w) * saturate(mul0(len[0] - g204.x, 1 / (g204.y - g204.x)))) * ((flags & 8) != 0 ? 0 : 1))));
-    o.t2 = f16tof32(f32tof16(float4(ot, k160.y * (-0.5 + gn.z))));
+    o.t1 = halves(float4(on, ((k160.w * g204.w) * saturate(mul0(len[0] - g204.x, 1 / (g204.y - g204.x)))) * ((flags & 8) != 0 ? 0 : 1)));
+    o.t2 = halves(float4(ot, k160.y * (-0.5 + gn.z)));
     o.t4 = float2(jitter.x * (clipThen.x * 0.5), jitter.y * (-0.5 * clipThen.y));
     o.t5 = uv;
     o.t6 = now;
