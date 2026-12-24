@@ -20,7 +20,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         drawn_for: drawn.map(|(_, [w, h])| [w, h, output[0], output[1]]),
         output: size,
         upscaler: number,
-        model: (who == upscaler::Who::Dlss).then(|| dlss::model_letter(rr::on())).flatten(),
+        model: (who == upscaler::Who::Dlss).then(dlss::model_letter).flatten(),
         upscaler_version: None,
         ray_reconstruction: who == upscaler::Who::Dlss && rr::on(),
         neural_asked: neural::asked(),

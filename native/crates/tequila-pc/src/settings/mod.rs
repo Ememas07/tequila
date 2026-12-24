@@ -173,8 +173,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         },
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
-            (Ok(n @ 0..=15), _) => Some(f64::from(n)),
-            (_, b"auto") => Some(0.0),
+            // larp-gpu/src/dlss.rs::parse_preset accepts any u32 for SR. RR has its own range.
+            (Ok(n), _) if of.target == Target::DlssPreset || n <= 15 => Some(f64::from(n)),
+            (_, b"auto") if of.target == Target::RrPreset => Some(0.0),
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
@@ -1433,8 +1434,10 @@ mod tests {
     fn a_model_is_a_letter_or_its_number() {
         let of = |key: &str| SETTINGS.iter().find(|d| d.key == key).unwrap();
         for key in ["dlss_preset", "rr_preset"] {
-            assert_eq!(["E", " e ", "5", "0", "16", "p", "off"].map(|t| meant(of(key), t)), [Some(5.0), Some(5.0), Some(5.0), Some(0.0), None, None, None]);
+            assert_eq!(["E", " e ", "5", "0", "p", "off"].map(|t| meant(of(key), t)), [Some(5.0), Some(5.0), Some(5.0), Some(0.0), None, None]);
         }
+        assert_eq!(meant(of("rr_preset"), "16"), None);
+        assert_eq!(["16", "4294967295", "4294967296", "auto"].map(|s| meant(of("dlss_preset"), s)), [Some(16.0), Some(f64::from(u32::MAX)), None, None]);
         // Each choice's word is the letter of its number.
         assert!(["dlss_preset", "rr_preset"].iter().flat_map(|k| of(k).choices.iter().map(move |c| (k, c))).all(|(k, c)| meant(of(k), c.text) == Some(c.value)));
     }

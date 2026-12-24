@@ -246,7 +246,9 @@ struct Feature {
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
-    model: u32,
+    model: Option<u32>,
+    /// The preset actually accepted, including any fallback.
+    accepted: u32,
     /// What the library was told for a part of the output's size ([`quality`]).
     quality: i32,
 }
@@ -285,7 +287,7 @@ struct Asked {
     ahead: Arc<Mutex<Ahead>>,
     /// AMD's or Intel's, if that is who does it.
     other: Option<Other>,
-    refused: Option<([u32; 2], [u32; 2], u32)>,
+    refused: Option<([u32; 2], [u32; 2], Option<u32>)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
 }
@@ -476,24 +478,24 @@ const PRESET_M: u32 = 13;
 /// Ray Reconstruction's two of now.
 const RAYS_E: u32 = 5;
 const RAYS_F: u32 = 6;
-/// No model is chosen.
-const OURS: u32 = u32::MAX;
-static MODEL: AtomicU32 = AtomicU32::new(OURS);
+/// The whole u32 range is a valid explicit request. Keep Auto outside it.
+static MODEL: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// The letter of the model that works (`rays`: Ray Reconstruction's); none: the library picks one.
-pub(super) fn model_letter(rays: bool) -> Option<String> {
-    let model = match MODEL.load(Relaxed) {
-        _ if rays => rr::model(),
-        OURS if super::upscaler::part().is_some_and(|part| part >= 1.0) => PRESET_K,
-        OURS => PRESET_M,
-        model => model,
-    };
+fn asked_model() -> Option<u32> {
+    MODEL.load(Relaxed).try_into().ok()
+}
+
+static LAST_MODEL: AtomicU32 = AtomicU32::new(0);
+
+/// The preset of the last successful evaluation, SR or Ray Reconstruction.
+pub(super) fn model_letter() -> Option<String> {
+    let model = LAST_MODEL.load(Relaxed);
     (1..=26).contains(&model).then(|| char::from(b'A' + model as u8 - 1).to_string())
 }
 
 /// The model the player wants, by the library's number.
 pub(crate) fn ask_model(model: Option<u32>) {
-    MODEL.store(model.unwrap_or(OURS), Relaxed);
+    MODEL.store(model.map_or(u64::MAX, u64::from), Relaxed);
 }
 
 /// Whether a card of this name reckons model M without numbers of eight bits: RTX 20 and 30, and the workstation cards of their time.
@@ -507,11 +509,11 @@ fn is_older(name: &str) -> bool {
 /// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
 /// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
 /// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
-fn models(asked: u32, older: bool) -> Vec<u32> {
+fn models(asked: Option<u32>, older: bool) -> Vec<u32> {
     match asked {
-        OURS if older => vec![PRESET_K],
-        OURS => vec![PRESET_M, PRESET_K],
-        asked => vec![asked],
+        None if older => vec![PRESET_K],
+        None => vec![PRESET_M, PRESET_K],
+        Some(asked) => vec![asked],
     }
 }
 
@@ -572,9 +574,9 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
         let asked = rr::model();
         let model = |performance| rays_model(asked, performance, has_f());
         // (In the order of their numbers: performance, balanced, quality, ultra performance, ultra quality, full size.)
-        return feature_with(ngx, list, request, true, asked, model(performance), [true, false, false, true, false, false].map(model));
+        return feature_with(ngx, list, request, true, Some(asked), model(performance), [true, false, false, true, false, false].map(model));
     }
-    let asked = MODEL.load(Relaxed);
+    let asked = asked_model();
     let older = super::figures::card_name().is_some_and(|name| is_older(&name)) && !super::unlock::int8_wanted();
     let mut said = Err("no model".to_owned());
     for model in models(asked, older) {
@@ -587,7 +589,7 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
-fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: u32, model: u32, models: [u32; 6]) -> Result<Feature, String> {
+fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
@@ -637,15 +639,15 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, quality })
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, quality })
 }
 
 /// A model for people.
 fn letter(model: u32) -> String {
     match model {
-        OURS => "not chosen".into(),
+        0 => "the library's choice".into(),
         1..=26 => char::from(b'A' + model as u8 - 1).into(),
-        _ => "the library's choice".into(),
+        _ => model.to_string(),
     }
 }
 
@@ -830,7 +832,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     }
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
-    let fits = |f: &Feature, model: u32| {
+    let fits = |f: &Feature, model: Option<u32>| {
         f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
@@ -844,19 +846,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             }
         }
     }
-    if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
+    if !asked.feature.as_ref().is_some_and(|f| fits(f, asked_model())) {
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
+    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
-    let refused = asked.feature.is_none() && asked.refused == Some((render, output, MODEL.load(Relaxed)));
+    let refused = asked.feature.is_none() && asked.refused == Some((render, output, asked_model()));
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
     let looked = (rr::on() && asked.other.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
     if refused && !matches!(looked, Some(Ok(_))) {
@@ -979,7 +981,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
-            if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
+            if !well(said) {
+                return Err(format!("the library refuses a picture ({said:#x})"));
+            }
+            LAST_MODEL.store(f.accepted, Relaxed);
+            Ok(())
         };
         done = (|| {
             if let Some(found) = &found {
@@ -1039,7 +1045,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 match feature(ngx, list.as_raw(), request, false) {
                     Ok(f) => asked.feature = Some(f),
                     Err(why) => {
-                        asked.refused = Some((render, output, MODEL.load(Relaxed)));
+                        asked.refused = Some((render, output, asked_model()));
                         return Err(why);
                     }
                 }
@@ -1103,7 +1109,8 @@ mod tests {
 
     #[test]
     fn a_model_nobody_chose_goes_by_the_card_the_mode_and_the_driver() {
-        assert_eq!([models(OURS, false), models(OURS, true), models(PRESET_M, true), models(6, false)], [vec![13, 11], vec![11], vec![13], vec![6]]);
+        assert_eq!([models(None, false), models(None, true), models(Some(PRESET_M), true), models(Some(6), false)], [vec![13, 11], vec![11], vec![13], vec![6]]);
+        assert_eq!(models(Some(u32::MAX), false), [u32::MAX]);
         assert!(["NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 2070", "NVIDIA RTX A4000", "Quadro RTX 4000"].into_iter().all(is_older));
         let newer = ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 5070", "NVIDIA RTX 2000 Ada Generation", "AMD Radeon RX 9070"];
         assert!(!newer.into_iter().any(is_older));
