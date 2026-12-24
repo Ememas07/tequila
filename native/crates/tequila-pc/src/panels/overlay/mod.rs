@@ -56,8 +56,8 @@ const LINE_BYTES: u64 = 64 << 20;
 /// A frame at thirty a second, in microseconds.
 const MARK: u64 = 33_333;
 
-/// The kinds of [`render::slow`] on the bar. Not there: the driver's long calls, what it compiles and what stood still, which happen inside of others.
-const HELD: [(On, &str, &str, Colour); KINDS - 3] = [
+/// The kinds of [`render::slow`] on the bar. Not there: the driver's long calls, what it compiles, what stood still and the wait for the window, which happen inside of others.
+const HELD: [(On, &str, &str, Colour); KINDS - 4] = [
     (On::Card, "GPU", "WAITS FOR GPU", [136, 140, 150]),
     (On::Programs, "PRG", "WAITS FOR PROGRAMS", [255, 98, 124]),
     (On::Textures, "TXW", "WAITS FOR TEXTURES", [255, 140, 70]),

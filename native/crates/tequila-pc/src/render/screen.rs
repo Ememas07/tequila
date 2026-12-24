@@ -105,6 +105,9 @@ struct State {
     pass: Pass,
     air: Air,
     chain: Option<Chain>,
+    /// Whose turn it is with the window's buffers and its queue: from the choice of a buffer to the end of its present, which need not keep the rest
+    /// waiting ([`generated`]). Taken only by who has the lock of all this; let go without it.
+    turn: Arc<Mutex<()>>,
     generated: Generated,
     /// How large the window is inside.
     inside: Option<[u32; 2]>,
@@ -141,6 +144,7 @@ impl Screen {
             pass: Pass::new(device)?,
             air: Air::new(device)?,
             chain: None,
+            turn: Arc::default(),
             generated: Generated::default(),
             inside: None,
             warp: warp::Warp::default(),
@@ -167,11 +171,13 @@ impl Screen {
     /// # Safety
     /// As [`Self::show`].
     pub(crate) unsafe fn show_behind(&self, count: u32, first: *const Plane, lists: Option<&Submission>) {
+        let asked = Instant::now();
         let mut s = lock(&self.0);
+        let began = Instant::now();
+        slow::spent(On::Window, began - asked);
         if s.lost || count == 0 || first.is_null() {
             return;
         }
-        let began = Instant::now();
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, lists);
         s.has_pacer(&self.0);
@@ -271,6 +277,7 @@ impl State {
 
     fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<(), String> {
         let frame = frames::so_far() + 1;
+        let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
@@ -316,6 +323,7 @@ impl State {
         if self.chain.as_ref().is_some_and(|c| wanted != self.presents.is_some() || another(c)) {
             // (Buffers stay with the queue they were made for.)
             self.catch_up()?;
+            let _its = lock(&turn);
             self.settle()?;
             if self.chain.take().is_some_and(|c| c.intel.is_some()) && !intel {
                 generate::let_go();
@@ -347,6 +355,7 @@ impl State {
         self.catch_up()?;
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, shown) {
+            let _its = lock(&turn);
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
@@ -359,6 +368,8 @@ impl State {
             frames::shown();
             return Ok(());
         }
+        let _its = lock(&turn);
+        self.waits_for_what_it_shows()?;
         let whose = self.windows();
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         let n = self.air.open(&self.device)?;
@@ -464,13 +475,10 @@ impl State {
         tickhold::synced_to(refresh::waited(chain.window));
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some();
-        let (done, more) = match chain.intel.take() {
-            Some(mut intel) => {
-                let done = intel.proxy.presenting(|| chain.present(paced));
-                chain.intel = Some(intel);
-                done
-            }
-            None => (chain.present(paced), 0),
+        let out = chain.out();
+        let (done, more) = match &mut chain.intel {
+            Some(intel) => intel.proxy.presenting(|| out.present(paced)),
+            None => (out.present(paced), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -808,13 +816,20 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        super::work::window_begins(&f.list, Self::clock(i, beside), beside);
         Ok(i)
+    }
+
+    /// The number of a list for [`super::work`].
+    fn clock(i: usize, beside: bool) -> usize {
+        2 * i + usize::from(beside)
     }
 
     /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
         let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
         (f.until, f.by) = (self.n + 1, by);
+        super::work::window_ends(&f.list, Self::clock(i, by == By::Beside));
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
@@ -901,7 +916,7 @@ impl Chain {
             size[0],
             size[1],
             format.0,
-            if chain.past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
+            if chain.out().past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
@@ -940,11 +955,26 @@ impl Chain {
         if self.bright { hdr::white() } else { 0.0 }
     }
 
+    /// What a present needs of all this. (Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so
+    /// they wait for it, the newest first, as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not.)
+    fn out(&self) -> Out {
+        Out { swap: self.swap.clone(), window: self.window, size: self.size, tears: self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) }
+    }
+}
+
+/// The window's buffers as far as a present needs them. (To go before the window's turn does: nobody can make others while this has them.)
+struct Out {
+    swap: IDXGISwapChain3,
+    window: usize,
+    size: [u32; 2],
+    tears: bool,
+}
+
+impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
-    /// smaller. And Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so they wait for it, the
-    /// newest first (as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not).
+    /// smaller.
     fn past_refresh(&self) -> bool {
-        self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) && !window::larger_than_screen(self.size)
+        self.tears && !window::larger_than_screen(self.size)
     }
 
     /// Generated frames have their own pacing, but still honour explicit VSync.

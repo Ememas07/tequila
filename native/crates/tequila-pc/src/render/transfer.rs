@@ -410,9 +410,35 @@ impl Recorder {
         if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
         }
-        let written = self.r.textures.written();
+        let mut written = self.r.textures.written();
+        if overlap::live() && !listing::on() {
+            // (Those go first as well as in front: two may lie in the same memory, and these were written before.)
+            let [mut ahead, at_the_end] = overlap::at_an_end(written);
+            if !ahead.is_empty() {
+                self.end();
+                // SAFETY: as above.
+                if unsafe { self.begin() } {
+                    // SAFETY: as above.
+                    unsafe { self.barriers() };
+                    self.put_all_in_place(&ahead);
+                    self.end();
+                    ahead.clear();
+                }
+                // SAFETY: as above.
+                if at_the_end.is_empty() && ahead.is_empty() || !unsafe { self.begin() } {
+                    return;
+                }
+            }
+            ahead.extend(at_the_end);
+            written = ahead;
+        }
         // SAFETY: as above.
         unsafe { self.barriers() };
+        self.put_all_in_place(&written);
+    }
+
+    /// These textures go to where the title's processor reads them, in the open list.
+    fn put_all_in_place(&mut self, written: &[Arc<Tex>]) {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         if let Some(touch) = self.touch() {
             written.iter().for_each(|t| touch.reads(t.id, By::Copy));
@@ -420,7 +446,7 @@ impl Recorder {
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
-        for t in &written {
+        for t in written {
             self.worked |= self.put_in_place(&list, t, None);
             self.tracker.after_visit(t, Range::whole(t));
         }
@@ -544,7 +570,7 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function for the address of its object.
         unsafe {
             let to = get::<u64>(item + 0x50);
-            if to == 0 || !self.begin() {
+            if to == 0 || !self.begin_apart(false) {
                 return;
             }
             self.barriers();
@@ -619,6 +645,9 @@ impl Recorder {
             let (b, b_len) = self.buffer_of(get(from + end::OBJECT))?;
             let (a_at, b_at, size) = (get::<u64>(to + end::FROM), get::<u64>(from + end::FROM), get::<u64>(from + end::SIZE));
             let size = if size == u64::MAX { a_len.saturating_sub(a_at).min(b_len.saturating_sub(b_at)) } else { size };
+            if !self.begin_apart(false) {
+                return Err("no list to be had".into());
+            }
             self.copy_bytes(a + a_at, b + b_at, size)
         }
     }
@@ -1010,13 +1039,13 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function that notes who was asked.
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
-            if self.begin() {
+            if self.begin_apart(true) {
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
-                self.writes_at(to, 8);
+                self.answers_at(to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1086,7 +1115,7 @@ impl Recorder {
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
-                self.writes_at(to, 8 * u64::from(count));
+                self.answers_at(to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

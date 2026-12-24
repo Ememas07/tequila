@@ -607,7 +607,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `TEQUILA_DLSSG=1` (the library stays for the
 /// whole process), on a card that has it; `TEQUILA_DLSSG=neural`: of what neural rendering makes of ours; `TEQUILA_DLSSG=fsr`: AMD's library makes
-/// them (`LARP_FSR_PATH`: where it is).
+/// them (`LARP_FSR_PATH`: where it is). The last ten come while somebody else's present takes long.
 #[test]
 fn dlss_makes_pictures_between_those_of_a_window() {
     use super::super::{dlss, generate, neural, nvidia_files};
@@ -653,8 +653,22 @@ fn dlss_makes_pictures_between_those_of_a_window() {
             generate::recorded(1 << 40 | n, inputs);
             generate::ran(1 << 40 | n);
         }
+        let slow = (n >= 30).then(|| {
+            // (As the thread that shows them does it: the turn is taken with the lock, and kept without it.)
+            let (s, (has, had)) = (lock(&screen.0), std::sync::mpsc::channel());
+            let turn = s.turn.clone();
+            let slow = std::thread::spawn(move || {
+                let _its = lock(&turn);
+                has.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            });
+            had.recv().unwrap();
+            assert!(s.turn.try_lock().is_err());
+            slow
+        });
         show(&planes);
         std::thread::sleep(std::time::Duration::from_millis(20));
+        slow.into_iter().for_each(|slow| slow.join().unwrap());
     }
     let shown = frames::with_generated();
     let s = lock(&screen.0);

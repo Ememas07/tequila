@@ -653,7 +653,7 @@ impl Recorder {
             for (at, object) in builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
-                self.writes_at(address, 8);
+                self.answers_at(address, 8);
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
                 }

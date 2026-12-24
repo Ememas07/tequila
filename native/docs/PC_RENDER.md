@@ -699,10 +699,16 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 
 * **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
   that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
-  (views looked up by numbers of the program's own) waits too, so what is not known costs time and is never wrong.
+  (a table of views whose length the engine does not give) waits too, so what is not known costs time and is never wrong. All else is known: a program
+  finds its views in the tables it is given, and the pack takes none that reads the title's memory by address.
 * **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found while playing: the
-  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A texture of one texel that the end writes and the next frame reads (the exposure)
-  is read as it was before.
+  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A program that is given a view's number in a table is given the copy's.
+* **The light's measure.** Sixteen bytes that say how bright the picture is to be. The engine has two places for them and writes them in turn at the end of a
+  frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
+  brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
+  than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
+* **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
+  else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
   eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
@@ -801,7 +807,41 @@ A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
-(one that takes 5 ms or more has a line of its own, with what it is).
+(one that takes 5 ms or more has a line of its own, with what it is); `waiting for the window`: the thread that shows generated pictures has it, and is
+in a present that does not come back.
+
+**A present that takes long.** Now and then a present, or memory asked for, takes 13 to 41 ms in the driver's kernel part, whoever calls. The thread that
+shows generated pictures has the window's lock while it draws one, but not during its present: then it has only the window's turn (`State::turn`), and the
+engine's next frame is taken and its pictures made meanwhile. It waits only if a picture of the frame before is still to be shown.
+`LARP_PRESENT_UNLOCKED=0`: the lock is kept.
+
+**What is asked again and again.** In play, with all panels closed:
+
+| What | How often | On which thread |
+|---|---|---|
+| Windows: the card's memory used and allowed (`QueryVideoMemoryInfo`) | each frame, twice with neural rendering (`card::look`, `neural.rs`); every 250 ms, both kinds (`facts.rs`); every 5 s and with each long frame (`frames.rs`); each round of the files' thread (`files.rs`) | the one that shows the frame; `pc-panels`; the files' |
+| Windows: free memory, and what the program has (`GlobalMemoryStatusEx`, `K32GetProcessMemoryInfo`) | every second (`system/trim.rs`); every 500 ms (the advisor) | `pc-trim`; `larp-perf-advisor` |
+| Windows: the window's place and dots an inch | every 250 ms | `pc-panels` |
+| Windows: the screen's mode | every 5 s, only with V-Sync | the one that shows the frame |
+| Windows: pads that came or went | every 2 s | threads of their own (`tequila-input`) |
+| The driver: Reflex's markers | six a frame, only with `reflex` | the engine's, and the one that shows the frame |
+
+With a panel open come: the processor's load and the memory's figures twice a second (`pc-panels`, `larp-perf-overlay`), and with the imported menu's
+figures the card's temperature by NVIDIA's NVML once a second (`pc-temperature`). None of the others asks the driver.
+
+NVIDIA's driver used to be asked once a second how busy the card is, whether anybody saw it or not. That question was the only one of ours that ever took
+long. Four drives of a minute with a generated picture each (4K, RTX 4080, 12-24, no other program that asks the driver), calls of the driver's kernel part
+that took 5 ms or more:
+
+| Drive | Asked once a second | Long calls | Of them the question | Late frames | Longest frame |
+|---|---|---|---|---|---|
+| 1 | yes | 3 | 3 (6.6, 6.6, 19.1 ms) | 1 | 128.9 ms, two programs one after the other |
+| 2 | no | 1 | - | 1 | 68.0 ms, memory for a texture |
+| 3 | no | 3 | - | 3 | 171.7 ms, two programs one after the other |
+| 4 | yes | 4 | 1 (15.7 ms) | 1 | 52.9 ms, memory for textures |
+
+It took 1.1 to 1.4 ms on average, other questions of that kind a hundredth. None of these late frames was its doing: without it there is one thing less that
+can hold a present up, and no gain in frame times to be seen. What is left are memory for textures (12 to 43 ms) and programs that are made while a draw waits.
 
 With generated pictures there is one more line every five seconds, `with the generated ones a picture every ...`: how far apart the window was given its pictures, the engine's
 and the generated ones, and by how much one step differs from the one before it (nought: perfectly even).
@@ -821,8 +861,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 ## Looking at it
 
 * Every `LARP_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
-* F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
-  whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
+* F2, F9, the menu and the advisor's bar (`perf_alerts` on "always") say how busy the card is: how much of a usual frame any list of ours ran, on the
+  queues that draw and those that compute, generated pictures too (`work.rs`). As in the classic version nobody asks NVIDIA's driver ("What is asked again
+  and again"); what other programs draw is not in it. Lists have that clock only while one of these is open, and the first answer takes a second.
+  `LARP_CARD_BUSY=driver`: the driver is asked too, once a second, all the time.
 * `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. With work on several queues it
   also says how long each of them worked and how long the graphics queue did so beside another. "No queue had work" counts the times
   none of our lists ran for a millisecond or longer: then the card waited for the processor. (Shorter ones are left out, as what puts the picture on the
@@ -904,6 +946,8 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
+| `LARP_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock during a present ("Long frames") |
+| `LARP_CARD_BUSY=driver` | NVIDIA's driver is asked once a second how busy the card is, whether anybody sees it or not; otherwise the figure is our own clock's (`work.rs`) |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
@@ -974,7 +1018,7 @@ every place in the code that has memory now, the largest first, with who called 
 | `frames.rs` | which frame it is, how long one takes at least, what the log says about them |
 | `pictures.rs` | pictures of the window for whoever asks |
 | `libraries.rs` | what the game asks of the console's graphics libraries: the device, sizes of structures, the few that have a meaning here |
-| `driver_profile.rs` | NVIDIA's profile for the program: room for all of its shaders; how busy the card is |
+| `driver_profile.rs` | NVIDIA's profile for the program: room for all of its shaders; how busy the card is, where our own clock does not work |
 | `src/panels/` | what of ours lies over a picture |
 
 ## Upscalers

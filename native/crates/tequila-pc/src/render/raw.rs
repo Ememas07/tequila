@@ -556,7 +556,7 @@ impl Recorder {
         let size = [rays.title.width as u32, rays.title.height];
         let ours = held(&FRAMES).place_words(&r.device, size, now)?;
         // SAFETY: as above; ours stays while a list may use it.
-        let done = unsafe { self.aside(std::slice::from_ref(&rays), |list| super::rr_hit::copy(list, &rays.resource, &ours, size)) };
+        let done = unsafe { self.aside_at(std::slice::from_ref(&rays), &[], |list| super::rr_hit::copy(list, &rays.resource, &ours, size)) };
         if done { Ok(()) } else { Err("no list to be had".into()) }
     }
 
@@ -580,7 +580,7 @@ impl Recorder {
                 return Err(format!("the rays are {size:?} and {:?} for a picture of {:?}", owners.size(), depth.size()));
             }
             let ours = held(&FRAMES).place_trace(&r.device, size, depth.tex.id, r.space.frames())?;
-            let done = self.aside(&[far.tex.clone(), owners.tex.clone()], |list| {
+            let done = self.aside_at(&[far.tex.clone(), owners.tex.clone()], &[], |list| {
                 super::rr_hit::copy(list, &far.tex.resource, &ours[0], size);
                 super::rr_hit::copy(list, &owners.tex.resource, &ours[1], size);
             });
@@ -618,7 +618,8 @@ impl Recorder {
                 return Err(format!("the rays are {grid:?} for a picture of {size:?}"));
             }
             let counted = self.groups_at(counted);
-            let used: Vec<_> = [&samples, &surfaces, &exposure, &outputs[0], &outputs[1]].iter().map(|t| t.tex.clone()).chain(theirs).collect();
+            let read: Vec<_> = [&samples, &surfaces, &exposure].iter().map(|t| t.tex.clone()).chain(theirs).collect();
+            let written = outputs.each_ref().map(|t| t.tex.clone());
             let what = Energy {
                 reads: [samples.seen(), (&rays, WORDS), surfaces.seen(), exposure.seen()],
                 writes: [outputs[0].seen(), outputs[1].seen()],
@@ -629,7 +630,7 @@ impl Recorder {
                 half: grid != size,
             };
             let mut done = Err("no list to be had".to_owned());
-            self.aside(&used, |list| done = energy(&r.device, list, &what));
+            self.aside_at(&read, &written, |list| done = energy(&r.device, list, &what));
             done
         }
     }
@@ -657,9 +658,9 @@ impl Recorder {
                 return Err(format!("a layer has other sizes: {size:?}, {:?}, {:?}, {:?}", owners.size(), outputs[0].size(), outputs[1].size()));
             }
             let (counted, nothing) = (self.groups_at(counted), r.nothing.va);
-            let used = [samples.tex.clone(), owners.tex.clone(), outputs[0].tex.clone(), outputs[1].tex.clone()];
+            let (read, written) = ([samples.tex.clone(), owners.tex.clone()], outputs.map(|t| t.tex.clone()));
             let mut done = Err("no list to be had".to_owned());
-            self.aside(&used, |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing));
+            self.aside_at(&read, &written, |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing));
             done
         }
     }

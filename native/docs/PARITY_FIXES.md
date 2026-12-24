@@ -111,7 +111,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 120 | Weather stuck on one cycle | there | `engine/weather.rs`, on unless `LARP_WEATHER_FIX=0`; the launcher passes it. |
 | 123a | Gym crash: DLSS FG without depth/motion | there | `render/generate.rs` `take`, `screen_generated.rs` `generates`: the frame is shown as it is. |
 | 123b | Dynamic descriptor heap fragmenting | not needed | Classic's staging ring, `larp-gpu/src/descriptor/stage.rs`. |
-| 124 | XeSS frame generation | now there | `render/xefg.rs`. New: one long frame counts at most a quarter longer than usual, and `LARP_XESS_PATH` falls back to the folder beside the program. |
+| 124 | XeSS frame generation | now there | `render/xefg.rs`. New: one long frame counts at most a quarter longer than usual, and `LARP_XESS_PATH` falls back to the folder beside the program. Its pictures wait for the refresh as in classic; until this round they went past it, `LARP_XESS_ALLOW_TEARING` or not. |
 | 125 | Phone paused DLSS 5 | there | `render/neural.rs` `Room::lacks`. Classic constants I could name match: 12 frames, 64 MiB, 256 MiB twice, 1800. |
 | 126 | Overlay windows taken for the game's | there | Native creates the window itself and keeps its handle: `system/window.rs` `create`. |
 | 127 | Ultrawide applied before hooks | there | `engine/wide.rs` `install`, once in the start order, from `settings/mod.rs`; `engine/shapes.rs` stands in if it fails. |
@@ -341,7 +341,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | What | Classic | Native | Why |
 | --- | --- | --- | --- |
 | The interface's own plane at 3840x2160 (`LARP_UI_PLANE_4K`) | off | on | Generated pictures and Frame Warp need the picture without the interface; classic copies it before the interface comes into it |
-| The lighting's recording job in parts (`LARP_LIGHTING_SPLIT`) | on | off | The longest job is first in line natively (`engine/order.rs`); `1` cuts it as classic does. Nobody has compared pictures of it yet |
+| The lighting's recording job in parts (`LARP_LIGHTING_SPLIT`) | on | off | The longest job is first in line natively (`engine/order.rs`); `1` cuts it as classic does. One pair of runs (night, 4K, 24 December): 25.2 ms with it, 25.9 without, with 3 % fewer draws in the run that had it: a hint, no result. The two pictures show no fault of it |
 | Free room the unpacked textures leave on the disk (`LARP_KEEP_MIN_FREE_MB`) | 4 GiB | 40 GiB | A full system disk is worse than a slower load. With less free the store does not grow; it does not shrink either |
 | Rank of the mixer's threads (`LARP_AUDIO_MMCSS`) | as others | "Pro Audio" | No crackling when the processor is full; `0` is classic's |
 | A pipeline that is not there yet | a passing effect is left out for up to three seconds | the draw waits | See `LARP_PIPELINE_WAIT_MS` below |
@@ -380,3 +380,17 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | `LARP_SMOOTH_FRAME_PACING`, `LARP_SHARPEN_RCAS_TILE`, `LARP_DSTORAGE_LOW_IO_PRIO` | There, off |
 | `LARP_ADAPTIVE_MIP_LIMITS`, `LARP_WATER_DISTURBER_ORDER`, `LARP_GI_ULTRA_RANGE`, `LARP_STATIC_SAMPLER_BIAS`, `LARP_SAMPLER_ONE_TAP` | Not taken: each changes the picture or what the engine does, none is offered or described to players, and no measurement of one is known |
 
+## Seen in the game
+
+On an RTX 4080 at 3840x2160 with DLSS and Ray Reconstruction, 24 December. None of these runs had a panic.
+
+| What | Seen |
+| --- | --- |
+| Speed against the build before this work (`82bd7826`), night, four runs in turns | 25.52 and 25.56 ms before, 25.88 and 25.50 after; the card worked 24.4 ms in both. No difference beyond the noise (0.35 ms) |
+| Sharpening | Bit for bit the classic shader's output (`the_picture_is_the_classic_versions`): RCAS, RCAS in tiles, CAS; NIS was not compared |
+| VSync with 30 wanted on a screen of 120 Hz | Once the world is there every picture stays four refreshes, 33.3 ms, within 1 ms; but for the one the test's own screenshot held up |
+| Night with F9 open, captures, frame times and the card's times | The parts of F9's card memory add up to its total; pictures and files are written |
+| Day in HDR with 2x, neural rendering and sharpening in tiles | A clean picture, 24 frames made and 48 shown |
+| Constants read past their end | They are: 80 bytes given and 84 read, 38 times a frame in the world |
+
+Not seen, for want of the machine: AMD's processors of two halves, Intel's low power cores, Wine, cards with less memory.
