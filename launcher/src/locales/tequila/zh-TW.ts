@@ -270,4 +270,7 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "原生版執行時顯示卡停止回應。請透過「主控台 → 開啟記錄資料夾」保留最新記錄，並在回報中註明顯示卡、驅動程式版本、畫格生成設定和場景。請刪去個人路徑。",
   "The native version cannot start: {0}": "原生版無法啟動：{0}",
   "Stop TEQUILA before deleting its files": "刪除檔案前請先停止 TEQUILA",
+  "The native engine has no XeSS and uses the game's own upscaler.": "原生引擎不支援 XeSS，會使用遊戲內建的升頻。",
+  "The native engine generates frames with DLSS only.": "原生引擎僅支援用 DLSS 產生畫格。",
+  "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "原生引擎在此僅接受 4096、6144、8192、10240 或 12288 MB。",
 } satisfies Record<string, string>

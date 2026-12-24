@@ -1526,9 +1526,17 @@ function describeCpuValues(workers: number, asyncCompute: boolean): string {
 
 /** Says so where a row does nothing, or less, with the native version of the game chosen. */
 function nativeNote(key: string): string {
-  let note = config.launch.engine === 'native' ? nativeNotes[key] : undefined
-  if (!note && key === 'mipBias' && config.launch.engine === 'native' && config.launch.mipBias === 'stable') {
+  if (config.launch.engine !== 'native') return ''
+  let note: string | undefined = nativeNotes[key]
+  // (Only some of these rows' values are unknown to it.)
+  if (key === 'mipBias' && config.launch.mipBias === 'stable') {
     note = 'The native engine does not know Stable and uses the value of its own menu.'
+  } else if (key === 'upscaler' && settingValue(key) === 'xess') {
+    note = "The native engine has no XeSS and uses the game's own upscaler."
+  } else if (key === 'frame_generator' && ['fsr', 'xess'].includes(settingValue(key))) {
+    note = 'The native engine generates frames with DLSS only.'
+  } else if (key === 'cardBudget' && config.launch.cardBudget != null && ![4096, 6144, 8192, 10240, 12288].includes(config.launch.cardBudget)) {
+    note = 'The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.'
   }
   return note ? `<p class="setting-desc exp-note">${esc(note)}</p>` : ''
 }

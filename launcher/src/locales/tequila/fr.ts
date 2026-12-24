@@ -270,4 +270,7 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "La carte graphique a cessé de répondre pendant l'exécution de la version native. Conservez le dernier journal via Console → Ouvrir le dossier des journaux. Indiquez dans votre rapport le GPU, la version du pilote, le réglage de génération d'images et la scène. Masquez les chemins personnels.",
   "The native version cannot start: {0}": "La version native ne peut pas démarrer : {0}",
   "Stop TEQUILA before deleting its files": "Arrêtez TEQUILA avant de supprimer ses fichiers",
+  "The native engine has no XeSS and uses the game's own upscaler.": "Le moteur natif n'a pas XeSS et utilise l'upscaler du jeu.",
+  "The native engine generates frames with DLSS only.": "Le moteur natif génère des images uniquement avec DLSS.",
+  "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "Le moteur natif n'accepte ici que 4096, 6144, 8192, 10240 ou 12288 Mo.",
 } satisfies Record<string, string>
