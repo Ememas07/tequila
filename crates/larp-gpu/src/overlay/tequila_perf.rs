@@ -1683,10 +1683,111 @@ struct PipelineBackdropEntry {
 }
 
 static PIPELINE_BACKDROP_CACHE: Mutex<Option<PipelineBackdropEntry>> = Mutex::new(None);
+static PIPELINE_PACE: Mutex<Option<PipelinePace>> = Mutex::new(None);
+
+/// Tracks smoothed shader pipeline compilation throughput (`pipelines/s`) and
+/// remaining time while the progress card is visible.
+#[derive(Debug, Clone)]
+struct PipelinePace {
+    total: u64,
+    last_made: u64,
+    last_at: std::time::Instant,
+    started_at: std::time::Instant,
+    rate_per_sec: f64,
+}
+
+impl PipelinePace {
+    fn sample(&mut self, made: u64, total: u64, now: std::time::Instant) -> Option<String> {
+        if total == 0 || made >= total {
+            self.last_made = made;
+            self.last_at = now;
+            return None;
+        }
+        if total != self.total || made < self.last_made {
+            *self = Self::new(made, total, now);
+            return None;
+        }
+        let dt = now.duration_since(self.last_at).as_secs_f64();
+        if dt >= 0.5 && made > self.last_made {
+            let inst_rate = (made - self.last_made) as f64 / dt;
+            if self.rate_per_sec <= 0.0 {
+                self.rate_per_sec = inst_rate;
+            } else {
+                // Smooth short bursts while staying responsive to throttling changes.
+                self.rate_per_sec = self.rate_per_sec * 0.7 + inst_rate * 0.3;
+            }
+            self.last_made = made;
+            self.last_at = now;
+        } else if dt >= 3.0 && made == self.last_made {
+            // Avoid freezing a stale ETA when compilation stalls.
+            self.rate_per_sec = 0.0;
+        }
+        let elapsed = now.duration_since(self.started_at).as_secs_f64();
+        if elapsed < 1.5 || self.rate_per_sec < 0.05 {
+            return None;
+        }
+        let remaining = (total - made) as f64 / self.rate_per_sec;
+        Some(format_pace(self.rate_per_sec, remaining))
+    }
+
+    fn new(made: u64, total: u64, now: std::time::Instant) -> Self {
+        Self {
+            total,
+            last_made: made,
+            last_at: now,
+            started_at: now,
+            rate_per_sec: 0.0,
+        }
+    }
+}
+
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "<1s".to_owned();
+    }
+    let total = seconds.round() as u64;
+    if total < 60 {
+        format!("~{}s", total.max(1))
+    } else if total < 3600 {
+        let mins = total / 60;
+        let secs = total % 60;
+        if secs == 0 {
+            format!("~{mins}m")
+        } else {
+            format!("~{mins}m {secs:02}s")
+        }
+    } else {
+        let hours = total / 3600;
+        let mins = (total % 3600) / 60;
+        format!("~{hours}h {mins:02}m")
+    }
+}
+
+fn format_pace(rate_per_sec: f64, eta_seconds: f64) -> String {
+    let eta = format_eta(eta_seconds);
+    if rate_per_sec >= 10.0 {
+        format!("{:.0}/s · {eta}", rate_per_sec)
+    } else {
+        format!("{:.1}/s · {eta}", rate_per_sec)
+    }
+}
+
+fn update_pipeline_pace(made: u64, total: u64) -> Option<String> {
+    let now = std::time::Instant::now();
+    let mut guard = PIPELINE_PACE.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(pace) => pace.sample(made, total, now),
+        None => {
+            *guard = Some(PipelinePace::new(made, total, now));
+            None
+        }
+    }
+}
 
 /// Releases cached pipeline-progress backdrop memory once warming hides.
 pub(crate) fn clear_pipeline_backdrop_cache() {
     *PIPELINE_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PIPELINE_PACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Renders the minimal Tequila pipeline progress card for `Place::Top`:
@@ -1701,7 +1802,7 @@ pub(crate) fn render_pipeline_progress_for_output(
 ) -> Option<(Canvas, u32)> {
     let prog = parse_pipeline_progress(panel)?;
     let has_pressure = prog.pressure.is_some();
-    const PIPE_W: f32 = 300.0;
+    const PIPE_W: f32 = 320.0;
     // pad(11) + title(16) + gap(8) + bar(4) + gap(8) + count(13) [+ gap(5) + pressure(13)] + pad(11)
     let logical_h = if has_pressure { 89.0 } else { 71.0 };
     let (scale, inset) = compute_scale(PIPE_W, logical_h, out_w, out_h, dpi, client_height, 100)?;
@@ -1792,19 +1893,42 @@ pub(crate) fn render_pipeline_progress_for_output(
         canvas.pop_clip();
     }
 
-    // 4. Count, then the memory note when workers are throttled.
+    // 4. Count on the left, smoothed rate/ETA on the right, then memory note if throttled.
     let count_cy = bar.bottom() + s(8.0 + 6.5);
     let count_txt = draw_text!("{} of {} pipelines ready", fmt_count(prog.made), fmt_count(prog.total));
+    let pace_txt = update_pipeline_pace(prog.made, prog.total);
     let cf = s(10.0);
-    canvas.draw_text(
-        x,
-        text_top(count_cy, FontStyle::Ui, cf, &count_txt),
-        FontStyle::Ui,
-        cf,
-        rgba(p.fg_muted, 240),
-        TextAlign::Left,
-        &count_txt,
-    );
+    if let Some(ref pace) = pace_txt {
+        let reserved = s(96.0).min(w * 0.4);
+        canvas.draw_text_ellipsis(
+            x,
+            text_top(count_cy, FontStyle::Ui, cf, &count_txt),
+            (w - reserved).max(s(60.0)),
+            FontStyle::Ui,
+            cf,
+            rgba(p.fg_muted, 240),
+            &count_txt,
+        );
+        canvas.draw_text(
+            x + w,
+            text_top(count_cy, FontStyle::Numeric, cf, pace),
+            FontStyle::Numeric,
+            cf,
+            rgba(p.fg_muted, 220),
+            TextAlign::Right,
+            pace,
+        );
+    } else {
+        canvas.draw_text(
+            x,
+            text_top(count_cy, FontStyle::Ui, cf, &count_txt),
+            FontStyle::Ui,
+            cf,
+            rgba(p.fg_muted, 240),
+            TextAlign::Left,
+            &count_txt,
+        );
+    }
     if let Some(ref msg) = prog.pressure {
         let cy = count_cy + s(6.5 + 5.0 + 6.5);
         canvas.fill_circle(x + s(2.5), cy, s(2.6), rgba(p.warn, 255));
@@ -2580,5 +2704,30 @@ mod tests {
             render_pipeline_progress_for_output(&pressured, 3840, 2160, 144, 2160, &theme).unwrap();
         assert!(c_warn.height > c_plain.height);
         clear_pipeline_backdrop_cache();
+    }
+
+    #[test]
+    fn pipeline_pace_formats_eta_and_handles_resets_and_stalls() {
+        assert_eq!(format_eta(0.0), "<1s");
+        assert_eq!(format_eta(42.4), "~42s");
+        assert_eq!(format_eta(120.0), "~2m");
+        assert_eq!(format_eta(125.0), "~2m 05s");
+        assert_eq!(format_eta(3720.0), "~1h 02m");
+
+        let t0 = std::time::Instant::now();
+        let mut pace = PipelinePace::new(100, 1000, t0);
+        // Too early to display ETA.
+        assert_eq!(pace.sample(110, 1000, t0 + std::time::Duration::from_millis(600)), None);
+        // After >= 1.5 s with steady progress, rate and ETA appear.
+        let label = pace
+            .sample(200, 1000, t0 + std::time::Duration::from_millis(2000))
+            .expect("pace label after warmup");
+        assert!(label.contains("/s · ~"), "unexpected label: {label}");
+        // Reset when `made` decreases (new batch / cache reset).
+        assert_eq!(pace.sample(10, 1000, t0 + std::time::Duration::from_millis(2500)), None);
+        // Stall clears stale ETA.
+        assert_eq!(pace.sample(10, 1000, t0 + std::time::Duration::from_millis(6000)), None);
+        // Completed hides ETA.
+        assert_eq!(pace.sample(1000, 1000, t0 + std::time::Duration::from_millis(7000)), None);
     }
 }
