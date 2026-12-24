@@ -38,7 +38,7 @@ use super::bindings::Bindings;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
-use super::formats::{Formats, plain};
+use super::formats::{Formats, depth_bias, plain};
 use super::pack::{Code, Pack};
 use super::plan::{Plan, Source};
 use super::slow::{self, On};
@@ -690,6 +690,7 @@ impl Shared {
             inputs: g.inputs.iter().map(|i| Input { format: plain(i.format), ..i.clone() }).collect(),
             topology: if matches!(g.topology, TOPOLOGY_RECTANGLES | TOPOLOGY_QUADS) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 } else { g.topology },
             targets,
+            rasterizer: D3D12_RASTERIZER_DESC { DepthBias: depth_bias(g.depth_format, g.rasterizer.DepthBias), ..g.rasterizer },
             depth_format: plain(g.depth_format),
             ..g.clone()
         }
@@ -1190,6 +1191,8 @@ pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
         ForcedSampleCount,
         ConservativeRaster,
     } = *rasterizer;
+    // (In our steps: what is on disk of a pipeline with another bias is not this one's.)
+    let DepthBias = depth_bias(*depth_format, DepthBias);
     w(&[FillMode.0, CullMode.0, FrontCounterClockwise.0, DepthBias, DepthClipEnable.0, MultisampleEnable.0, AntialiasedLineEnable.0, ConservativeRaster.0].map(|v| v as u32));
     w(&[DepthBiasClamp.to_bits(), SlopeScaledDepthBias.to_bits(), ForcedSampleCount]);
     let D3D12_DEPTH_STENCIL_DESC1 { DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, StencilReadMask, StencilWriteMask, FrontFace, BackFace, DepthBoundsTestEnable } = *depth;
@@ -1909,6 +1912,11 @@ pub(crate) mod tests {
                 assert_eq!(card.draw(&pipelines.get(p, true), *is_mesh, word(mask)), want, "mask {mask:04b}");
             }
         }
+        // A bias in steps of the engine's 16-bit depth is as many of those on the card.
+        let mut g = depth_alone();
+        g.rasterizer.DepthBias = depth_bias(DXGI_FORMAT(118), 4);
+        let near = |from| if from == (Source::Constant { slot: 1, dword: 3 }) { 0.75f32.to_bits() } else { 0 };
+        assert_eq!(card.draw(&pipelines.get(&described(V_TRIANGLE, None, g), false), false, near), [[0.75 + 4.0 / 65536.0; 4]; 4]);
         assert_eq!(complaints(&device), Vec::<String>::new());
     }
 
