@@ -658,6 +658,7 @@ fn dlss_makes_pictures_between_those_of_a_window() {
     }
     let shown = frames::with_generated();
     let s = lock(&screen.0);
+    assert_eq!(s.beside.is_some(), super::generated::beside() && !by_amd);
     println!("{} of the engine's, {} made, {shown:?} shown in the last second; {:?}", s.shown, s.generated.made(), s.whys);
     // The first of all and the first after the menu have nothing before them; nor has the second, if what makes them took long to be made.
     let made = s.generated.made();

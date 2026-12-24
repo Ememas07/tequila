@@ -142,6 +142,17 @@ impl Programs {
         there + before.len().min(room)
     }
 
+    /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
+    pub(crate) fn soon(&self, of: &Pipeline) {
+        drop(self.pipelines.prepare(of, false));
+        if self.pipelines.most() > KEPT && may_fade(of) {
+            drop(self.pipelines.prepare(of, true));
+        }
+        let named = [("compute", of.compute), ("mesh", of.mesh), ("vertex", of.vertex), ("pixel", of.pixel)];
+        let named: Vec<_> = named.iter().filter_map(|(stage, hash)| hash.map(|h| format!("{stage} {h:016x}"))).collect();
+        tracing::info!("PC renderer: a pipeline no list has is made as soon as it was created: {}", named.join(" with "));
+    }
+
     /// Compiles those of `all` that are not kept on disk yet, on as many threads as there are, and returns when they are there: how many that were. The
     /// engine wants its compute programs one after the other while it enters the world, and stands still for each: with nothing prepared before play
     /// that took minutes, three seconds for each large one, on one thread.
@@ -288,7 +299,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -305,7 +316,8 @@ impl Programs {
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),
-            self.drawn.as_ref().map_or(0, Drawn::len)
+            self.drawn.as_ref().map_or(0, Drawn::len),
+            super::meshtrim::line(),
         )
     }
 }

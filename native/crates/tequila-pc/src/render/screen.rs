@@ -92,6 +92,8 @@ struct State {
     presents: Option<ID3D12CommandQueue>,
     /// Whether there should be one.
     apart: fn() -> bool,
+    /// The one neural rendering and DLSS's generated pictures are made on while the engine draws its next frame ([`generated`]), once there is any.
+    beside: Option<ID3D12CommandQueue>,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
     /// The window for pictures of a size, once there is one.
@@ -129,6 +131,7 @@ impl Screen {
             queue,
             presents: None,
             apart: presents_apart,
+            beside: None,
             textures,
             shots,
             window,
@@ -185,7 +188,7 @@ impl Screen {
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
-            s.air.all.len(),
+            s.air.all.len() + s.air.beside.len(),
             s.whys,
             Some(hdr::status()).filter(|t| !t.is_empty()).map(|t| format!("; HDR: {t}")).unwrap_or_default()
         )
@@ -211,7 +214,9 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with Frame Warp and on cards with less than 10 GB.
+/// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with neural rendering beside the
+/// engine's frame and on cards with less than 10 GB. (Not for Frame Warp alone: what it goes by is taken when its list is recorded, and the engine's
+/// queue, which else waits for the window's before each frame, stands still 0.2 ms less.)
 fn presents_apart() -> bool {
     static SAID: OnceLock<Option<bool>> = OnceLock::new();
     let said = SAID.get_or_init(|| {
@@ -219,7 +224,9 @@ fn presents_apart() -> bool {
         said.map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
     });
     // (Asked for, not made now: in films there may be none, and the window is not to change with each of them.)
-    said.unwrap_or_else(|| super::generate::asked().0 > 0 || warp::wanted() || super::card::get().is_some_and(|c| c.memory < 10 << 30))
+    said.unwrap_or_else(|| {
+        super::generate::asked().0 > 0 || generated::beside() && super::neural::asked() || super::card::get().is_some_and(|c| c.memory < 10 << 30)
+    })
 }
 
 /// A queue for the window that goes before the engine's.
@@ -235,8 +242,13 @@ fn quick(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
 }
 
 impl State {
+    /// Whose queue the window's lists go to.
+    fn windows(&self) -> By {
+        if self.presents.is_some() { By::Window } else { By::Engine }
+    }
+
     fn settle(&mut self) -> Result<(), String> {
-        self.air.settle(&self.queue, self.presents.as_ref())
+        self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])
     }
 
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
@@ -307,7 +319,7 @@ impl State {
         self.catch_up()?;
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, shown) {
-            self.air.settle(&self.queue, self.presents.as_ref())?;
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
@@ -319,9 +331,10 @@ impl State {
             frames::shown();
             return Ok(());
         }
+        let whose = self.windows();
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         let n = self.air.open(&self.device)?;
-        let done = self.air.done(self.presents.is_some());
+        let done = self.air.done(whose);
         let flight = &mut self.air.all[n];
         let list = flight.list.clone();
         // SAFETY: a plain query.
@@ -336,7 +349,7 @@ impl State {
                     flight.keeps.push(Box::new(worked.0.clone()));
                     Some(worked)
                 }
-                None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), &mut flight.keeps),
+                None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), None, &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let turned = if self.generated.on() || chain.intel.is_some() {
@@ -353,7 +366,7 @@ impl State {
                 barrier(&list, &bare.0, Use::Target, Use::Home);
                 let kept = generate::take();
                 // (With black beside the picture the movements would not lie where the window has them.)
-                let of = kept.as_ref().filter(|_| drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
+                let of = kept.as_ref().filter(|k| k.moves && drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
                 let many = generate::wanted_by(request).unwrap_or(0);
                 proxy.frame(&list, &bare.0, size, many, of.filter(|_| many > 0));
                 flight.keeps.push(Box::new((bare.0.clone(), kept.map(|k| k.copies))));
@@ -390,18 +403,24 @@ impl State {
         flight.pictures.extend(over.map(|(t, ..)| t));
         let sent = Instant::now();
         match &self.presents {
-            None => self.air.fly(n, &self.queue, false)?,
+            None => {
+                self.air.after(&self.queue, By::Beside)?;
+                self.air.fly(n, &self.queue, By::Engine)?;
+            }
             Some(presents) => {
-                // The engine's picture is finished before this reads it, and what the engine draws next comes behind this.
+                // The engine's picture is finished before this reads it, and what the engine draws next comes behind this. (Neural rendering goes from
+                // one queue to the other here, with what it knows of the frames before.)
                 self.air.after_engine(&self.queue, presents)?;
-                self.air.fly(n, presents, true)?;
-                self.air.after_window(&self.queue)?;
+                self.air.after(presents, By::Beside)?;
+                self.air.fly(n, presents, By::Window)?;
+                self.air.after(&self.queue, By::Window)?;
             }
         }
+        self.generated.plain = self.air.last[whose as usize];
         let number = tickhold::sent(&self.queue, sent);
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
-            self.air.settle(&self.queue, self.presents.as_ref())?;
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
@@ -616,68 +635,96 @@ impl Sheet {
 // The lists
 // ---------------------------------------------------------------------------
 
+/// Who has a queue.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum By {
+    Engine,
+    /// The window, if it has one of its own.
+    Window,
+    /// What is computed while the engine's draws the next frame.
+    Beside,
+}
+
 /// One list, and what it needs until it has run.
 struct Flight {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
-    /// The signal behind it, and whether the window's own queue has it.
+    /// The signal behind it, and in whose queue it was.
     until: u64,
-    apart: bool,
+    by: By,
     pictures: Vec<Arc<Tex>>,
     keeps: Vec<Box<dyn std::any::Any + Send>>,
 }
 
+impl Flight {
+    fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Flight, String> {
+        // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
+        let (allocator, list) = unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("memory for the present's list"))?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("the present's list"))?;
+            list.Close().map_err(err("the present's list"))?;
+            (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
+        };
+        Ok(Flight { allocator, list, until: 0, by: By::Engine, pictures: Vec::new(), keeps: Vec::new() })
+    }
+}
+
 /// The present's lists.
 struct Air {
-    /// Of the engine's queue, and of the window's own. The numbers rise over both.
-    fences: [ID3D12Fence; 2],
+    /// Of each queue ([`By`]). The numbers rise over all of them.
+    fences: [ID3D12Fence; 3],
     n: u64,
     /// The last number each was given.
-    last: [u64; 2],
+    last: [u64; 3],
     all: Vec<Flight>,
+    /// Those that only compute.
+    beside: Vec<Flight>,
 }
 
 impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
-        Ok(Air { fences: [fence()?, fence()?], n: 0, last: [0; 2], all: Vec::new() })
+        Ok(Air { fences: [fence()?, fence()?, fence()?], n: 0, last: [0; 3], all: Vec::new(), beside: Vec::new() })
     }
 
     /// The last number one of the queues has come to.
-    fn done(&self, apart: bool) -> u64 {
+    fn done(&self, by: By) -> u64 {
         // SAFETY: a plain query.
-        unsafe { self.fences[usize::from(apart)].GetCompletedValue() }
+        unsafe { self.fences[by as usize].GetCompletedValue() }
     }
 
-    /// `window`, its own queue, goes on when the engine's is through with all it was given so far.
-    fn after_engine(&mut self, engine: &ID3D12CommandQueue, window: &ID3D12CommandQueue) -> Result<(), String> {
-        let n = self.signal(engine, false)?;
-        // SAFETY: a fence of ours.
-        unsafe { window.Wait(&self.fences[0], n) }.map_err(err("one queue behind the other"))
+    /// `next`, another queue, goes on when the engine's is through with all it was given so far.
+    fn after_engine(&mut self, engine: &ID3D12CommandQueue, next: &ID3D12CommandQueue) -> Result<(), String> {
+        self.signal(engine, By::Engine)?;
+        self.after(next, By::Engine)
     }
 
-    /// `next`, the engine's queue, goes on when the window's own is through with our last list there. (Not with the present behind it: that may wait for
-    /// the screen.)
-    fn after_window(&self, next: &ID3D12CommandQueue) -> Result<(), String> {
-        if self.last[1] == 0 {
+    /// `next` goes on when the queue of `by` is through with our last list there. (Not with the present behind it: that may wait for the screen.)
+    fn after(&self, next: &ID3D12CommandQueue, by: By) -> Result<(), String> {
+        self.behind(next, by, self.last[by as usize])
+    }
+
+    /// `next` goes on when the queue of `by` has come to `n`.
+    fn behind(&self, next: &ID3D12CommandQueue, by: By, n: u64) -> Result<(), String> {
+        if n == 0 {
             return Ok(());
         }
         // SAFETY: a fence of ours.
-        unsafe { next.Wait(&self.fences[1], self.last[1]) }.map_err(err("one queue behind the other"))
+        unsafe { next.Wait(&self.fences[by as usize], n) }.map_err(err("one queue behind the other"))
     }
 
-    fn signal(&mut self, queue: &ID3D12CommandQueue, apart: bool) -> Result<u64, String> {
+    fn signal(&mut self, queue: &ID3D12CommandQueue, by: By) -> Result<u64, String> {
         self.n += 1;
-        self.last[usize::from(apart)] = self.n;
+        self.last[by as usize] = self.n;
         // SAFETY: a fence of ours.
-        unsafe { queue.Signal(&self.fences[usize::from(apart)], self.n) }.map_err(err("a present"))?;
+        unsafe { queue.Signal(&self.fences[by as usize], self.n) }.map_err(err("a present"))?;
         Ok(self.n)
     }
 
     /// Until the card has come to `n`.
-    fn wait(&self, n: u64, apart: bool) -> Result<(), String> {
-        let fence = &self.fences[usize::from(apart)];
+    fn wait(&self, n: u64, by: By) -> Result<(), String> {
+        let fence = &self.fences[by as usize];
         // SAFETY: a fence of ours. (Without an event the call itself waits.)
         unsafe {
             if fence.GetCompletedValue() < n {
@@ -688,11 +735,12 @@ impl Air {
     }
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
-    fn settle(&mut self, queue: &ID3D12CommandQueue, presents: Option<&ID3D12CommandQueue>) -> Result<(), String> {
-        for (queue, apart) in [(Some(queue), false), (presents, true)] {
+    /// `queues`: as [`By`] has them.
+    fn settle(&mut self, queues: [Option<&ID3D12CommandQueue>; 3]) -> Result<(), String> {
+        for (queue, by) in queues.into_iter().zip([By::Engine, By::Window, By::Beside]) {
             if let Some(queue) = queue {
-                let n = self.signal(queue, apart)?;
-                self.wait(n, apart)?;
+                let n = self.signal(queue, by)?;
+                self.wait(n, by)?;
             }
         }
         Ok(())
@@ -700,26 +748,24 @@ impl Air {
 
     /// An open list: its place.
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
-        let done = [self.done(false), self.done(true)];
-        let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);
+        self.opened(device, false)
+    }
+
+    /// The same with one that only computes, if `beside`: its place among those.
+    fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
+        let done = [By::Engine, By::Window, By::Beside].map(|by| self.done(by));
+        let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
         let i = match oldest {
-            Some(i) if self.all[i].until <= done[usize::from(self.all[i].apart)] || self.all.len() >= IN_THE_AIR => i,
+            Some(i) if all[i].until <= done[all[i].by as usize] || all.len() >= IN_THE_AIR => i,
             _ => {
-                // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
-                let (allocator, list) = unsafe {
-                    let allocator: ID3D12CommandAllocator =
-                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("memory for the present's list"))?;
-                    let list: ID3D12GraphicsCommandList =
-                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("the present's list"))?;
-                    list.Close().map_err(err("the present's list"))?;
-                    (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
-                };
-                self.all.push(Flight { allocator, list, until: 0, apart: false, pictures: Vec::new(), keeps: Vec::new() });
-                self.all.len() - 1
+                all.push(Flight::new(device, kind)?);
+                all.len() - 1
             }
         };
-        self.wait(self.all[i].until, self.all[i].apart)?;
-        let f = &mut self.all[i];
+        let (until, by) = (all[i].until, all[i].by);
+        self.wait(until, by)?;
+        let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
         f.pictures.clear();
         f.keeps.clear();
         // SAFETY: the card is through with both.
@@ -730,16 +776,16 @@ impl Air {
         Ok(i)
     }
 
-    /// The list at `i` goes to the card. `apart`: `queue` is the window's own.
-    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, apart: bool) -> Result<(), String> {
-        let f = &mut self.all[i];
-        (f.until, f.apart) = (self.n + 1, apart);
+    /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
+    fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
+        let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
+        (f.until, f.by) = (self.n + 1, by);
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
             queue.ExecuteCommandLists(&[Some(f.list.cast().map_err(err("the present's list"))?)]);
         }
-        self.signal(queue, apart).map(drop)
+        self.signal(queue, by).map(drop)
     }
 }
 

@@ -168,8 +168,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     let descriptions = Arc::new(known(places).into_iter().map(created::List::new).collect::<Vec<_>>());
     if let Some(folder) = folder {
-        let known = descriptions.clone();
-        thread("pc-met".into(), Box::new(move || met.work(&folder, known)))?;
+        let (known, r) = (descriptions.clone(), r.clone());
+        thread("pc-met".into(), Box::new(move || met.work(&folder, known, &|of| r.programs.soon(of))))?;
     }
     {
         let l = lists.clone();

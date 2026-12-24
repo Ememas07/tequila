@@ -70,7 +70,7 @@ fn the_library_makes_a_picture_half_way() {
         fill(&gpu, &picture, format, bar(x));
         fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, moved(x));
         fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, move |px, _| if (x..x + 80).contains(&px) { 0.5f32.to_bits() } else { 0.1f32.to_bits() });
-        let inputs = Inputs { copies: copies.clone(), said: SAID_LARGE, view: None, consumed: Default::default() };
+        let inputs = Inputs { copies: copies.clone(), moves: true, said: SAID_LARGE, view: None, consumed: Default::default() };
         let view = view_at(0.0);
         let work = Work { picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: &view, reset: n == 0, bright: false, field: None };
         let mut done = Err(String::new());

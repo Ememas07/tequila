@@ -40,6 +40,8 @@ const STAGES: [Stage; 5] = [Stage::Quad, Stage::Vertex, Stage::Pixel, Stage::Com
 const USUAL: u8 = 0;
 /// One half of a mesh and pixel pair joined with each other.
 const JOINED: u8 = 2;
+/// One half of a mesh and pixel pair that hands its 16-bit values on two to a dword.
+const PACKED: u8 = 3;
 /// The forms a setting puts in the place of the usual one. `native/docs/MAKING_THE_PACK.md` has which program has which.
 const SECOND: std::ops::RangeInclusive<u8> = 80..=95;
 /// Hands Ray Reconstruction the reflection rays raw: for Max Ray Tracing.
@@ -172,8 +174,8 @@ impl Pack {
         Self { others: folder, ..self }
     }
 
-    fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
-        let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
+    fn other(&self, hash: u64, stage: Stage, form: &str) -> Option<Code> {
+        let file = self.others.as_ref()?.join(format!("{hash:016x}.{}{form}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code { at: 0, len: map.len, map: Arc::new(map) })
@@ -200,7 +202,7 @@ impl Pack {
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = self.bindings(entry)?;
-        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+        Ok(Program { code: self.other(hash, stage, "").unwrap_or_else(|| self.code(entry)), bindings })
     }
 
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
@@ -224,6 +226,12 @@ impl Pack {
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
         self.entry((key, stage, JOINED)).map(|e| self.code(e))
+    }
+
+    /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
+    /// `<hash>.<stage>-packed.dxil`.)
+    pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
+        self.other(hash, stage, "-packed").or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)))
     }
 
     fn code(&self, entry: &Entry) -> Code {
@@ -286,7 +294,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if form == USUAL || form == JOINED || SECOND.contains(&form) {
+        if form == USUAL || form == JOINED || form == PACKED || SECOND.contains(&form) {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
@@ -383,6 +391,15 @@ pub(crate) mod tests {
         assert_eq!((&raw.code[..], raw.bindings.word_count()), (&b"raw"[..], 8));
         assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], pack.programs().count(), pack.seconds().count()), (&b"usual"[..], 1, 1));
         assert!([USUAL, 16, TITLES].iter().all(|&form| pack.second(7, Stage::Pixel, form).is_none()));
+    }
+
+    #[test]
+    fn a_packed_form_stands_beside_the_usual_one() {
+        let words = Data::of(PIXEL).with_words(3).written();
+        let pack = pack("packed", &[(7, 2, USUAL, words.clone(), b"usual".to_vec()), (7, 2, PACKED, vec![], b"packed".to_vec()), (8, 2, USUAL, words, b"usual".to_vec())]);
+        assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
+        assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
+        assert_eq!((pack.programs().count(), pack.seconds().count()), (2, 0));
     }
 
     #[test]

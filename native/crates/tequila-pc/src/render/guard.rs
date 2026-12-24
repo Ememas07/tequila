@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_PIPELINE_STATE_STREAM_DESC, ID3D12Device2, ID3D12PipelineState};
-use windows::core::{GUID, HRESULT, Interface, Result, Type};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, Result, Type};
 
 const AMD: u32 = 0x1002;
 
@@ -80,12 +80,21 @@ pub(super) fn for_card(vendor: u32, card: u32) {
 /// # Safety
 /// The description and all it points at are whole while this runs.
 pub(super) unsafe fn pipeline(device: &ID3D12Device2, desc: &D3D12_PIPELINE_STATE_STREAM_DESC, of: &dyn Display) -> Result<ID3D12PipelineState> {
-    if !ON.load(Relaxed) {
-        // SAFETY: the caller's.
-        return unsafe { device.CreatePipelineState(desc) };
-    }
     // SAFETY: the caller's.
-    unsafe { guarded(device, desc, of) }
+    let made = unsafe { if ON.load(Relaxed) { guarded(device, desc, of) } else { device.CreatePipelineState(desc) } };
+    if let Ok(made) = &made
+        && named()
+    {
+        // SAFETY: a pipeline of ours.
+        _ = unsafe { made.SetName(&HSTRING::from(of.to_string())) };
+    }
+    made
+}
+
+/// `LARP_PC_RENDER_NAMES=1`, a tool: pipelines carry the names of their programs, for a profiler of the card's maker.
+fn named() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_NAMES").is_ok_and(|v| v.trim() == "1"))
 }
 
 unsafe fn guarded(device: &ID3D12Device2, desc: &D3D12_PIPELINE_STATE_STREAM_DESC, of: &dyn Display) -> Result<ID3D12PipelineState> {

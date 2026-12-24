@@ -156,7 +156,7 @@ fn the_library_turns_a_picture() {
     let copies = Arc::new(generate::Copies::for_tests(texture([640, 360], DXGI_FORMAT_R32_FLOAT), texture([640, 360], DXGI_FORMAT_R16G16_FLOAT)));
     filled(&copies.depth, DXGI_FORMAT_R32_FLOAT, [640, 360], &|_, _| 0.01f32.to_bits());
     let view = test_view(AT, 0.0, 0.0);
-    let inputs = Inputs { copies, said: generate::tests::SAID_SMALL, view: Some(view), consumed: ConsumedInput::default() };
+    let inputs = Inputs { copies, said: generate::tests::SAID_SMALL, moves: true, view: Some(view), consumed: ConsumedInput::default() };
     let mut warp = Warp::default();
     let turn = 1f64.to_radians();
     for edge in [96, 0] {
