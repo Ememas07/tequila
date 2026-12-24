@@ -56,4 +56,13 @@ pub struct Pipeline {
     pub pixel: Option<u64>,
     /// `None` for a compute pipeline.
     pub graphics: Option<Graphics>,
+    /// The form the compute program is wanted in: nought as it is, else one of [`super::pack::Pack::second`]'s.
+    pub form: u8,
+}
+
+impl Pipeline {
+    /// That of compute program `hash` in form `form`.
+    pub fn compute(hash: u64, form: u8) -> Pipeline {
+        Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None, form }
+    }
 }

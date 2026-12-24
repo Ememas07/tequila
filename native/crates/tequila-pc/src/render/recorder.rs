@@ -37,6 +37,9 @@ use super::parts::{self, PART, Parts};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
+use super::raw;
+use super::raw_shadows::{self, Does};
+use super::pack;
 use super::rr;
 use super::records::Says;
 use super::resources::{self, Name, What};
@@ -161,7 +164,7 @@ pub(crate) struct Renderer {
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
     parts: Parts,
-    nothing: Mapped,
+    pub(super) nothing: Mapped,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     estimate: Estimate,
@@ -608,6 +611,10 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// The first group of the part of a dispatch that is recorded now ([`super::parts`]).
     first_group: u32,
+    /// The first word of the engine's constants for the dispatch that is recorded now, where it is told something there.
+    first_word: Option<u32>,
+    /// How the chains of shadows go ([`raw_shadows`]).
+    shadows: raw_shadows::Chains,
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
 }
@@ -674,6 +681,8 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             first_group: 0,
+            first_word: None,
+            shadows: Default::default(),
             bench: None,
         })
     }
@@ -887,6 +896,7 @@ impl Recorder {
         self.bound.clear();
         self.program = None;
         self.object = 0;
+        self.shadows.anew();
     }
 
     /// The bits raised for a draw or dispatch, after the passes that want to be called were; and those before that.
@@ -1062,6 +1072,9 @@ impl Recorder {
             if role == Some(Role::MirrorColours) {
                 self.note_mirror(&made.plan);
             }
+            if raw::goes() {
+                self.follow_raw(Pipe::Graphics, None);
+            }
         }
     }
 
@@ -1116,11 +1129,28 @@ impl Recorder {
             // (A program whose pipeline the engine has not made yet has another number there.)
             let object = if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 { 0 } else { get::<usize>(program + 0x120) };
             let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
-            let Some(made) = made else {
+            let Some(mut made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            self.first_word = None;
+            if (raw::armed() || raw_shadows::asked())
+                && let Some(hash) = self.hashes()[0]
+            {
+                let mut form = raw::form(hash, &r.programs);
+                if raw_shadows::asked() {
+                    match self.shadows.does(hash, &r.programs, r.space.frames()) {
+                        Does::AsBefore => {}
+                        Does::Nothing => return self.write_down(pipe, "LEFT OUT (raw shadows)", None, None, None),
+                        Does::Raw(word) => (form, self.first_word) = (pack::RAW_SHADOWS, word),
+                    }
+                }
+                match if form == 0 { None } else { r.programs.second(hash, form) } {
+                    Some(second) => made = second,
+                    None => self.first_word = None,
+                }
+            }
             let list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
@@ -1191,6 +1221,9 @@ impl Recorder {
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
+            }
+            if raw::goes() {
+                self.follow_raw(pipe, indirect);
             }
         }
     }
@@ -2089,6 +2122,8 @@ impl Recorder {
             let mut words = [0u32; 64];
             for &(i, from) in &w.from {
                 let word = match from {
+                    // (Of the last dispatch: no draw is told that.)
+                    Source::Constant { dword: 0, .. } if let Some(word) = self.first_word.filter(|_| pipe != Pipe::Graphics) => word,
                     Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
                     Source::Table { slot, packed } => match roots.table_at(slot) {
                         Some(i) => (self.words(n, i, slot, packed, plan, &stage.halves) * 8) as u32,

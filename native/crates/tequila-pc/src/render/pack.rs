@@ -215,7 +215,6 @@ impl Pack {
 
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
     /// form does. None where the pack has no such form, `Err` where its binding data does not read.
-    #[allow(dead_code)] // for the settings that want one
     pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
         let entry = self.entry((hash, stage, form)).filter(|_| SECOND.contains(&form))?;
         Some(self.bindings(entry).map(|bindings| Program { code: self.code(entry), bindings }))

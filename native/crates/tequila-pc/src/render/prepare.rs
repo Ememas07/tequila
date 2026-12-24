@@ -39,7 +39,7 @@ use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
-use super::{card, created, driver, trial};
+use super::{card, created, driver, raw, raw_shadows, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, roomy};
 
@@ -301,7 +301,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     let Ok(program) = std::env::current_exe() else { return };
-    let ready = Ready::new(&folder, &program, &head, &depends(places));
+    let seconds = seconds();
+    let ready = Ready::new(&folder, &program, &[&head[..], seconds.as_bytes()].concat(), &depends(places));
     if ready.is() {
         return;
     }
@@ -344,6 +345,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         n => n.to_string(),
     };
     other.env(COMPILES, threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
+    other.env(SECONDS, seconds);
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
@@ -371,6 +373,22 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+}
+
+/// Which compute programs the player's choices want in other forms than the engine's own, for the process that compiles: `hash:form,..`.
+const SECONDS: &str = "LARP_PC_RENDER_SECONDS";
+
+fn seconds() -> String {
+    let all = if raw::wanted() { raw::forms() } else { Vec::new() };
+    let all: Vec<String> = all.into_iter().chain(raw_shadows::wanted()).map(|(hash, form)| format!("{hash:016x}:{form}")).collect();
+    all.join(",")
+}
+
+fn named_in(seconds: &str) -> impl Iterator<Item = Wanted> {
+    seconds.split(',').filter_map(|one| {
+        let (hash, form) = one.split_once(':')?;
+        Some((Pipeline::compute(u64::from_str_radix(hash, 16).ok()?, form.parse().ok()?), false))
+    })
 }
 
 /// What the names of kept pipelines come from: the programs, and the lists that do not grow while the game runs. (This PC's own is looked at beside
@@ -510,7 +528,7 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
+    let (compiled, _, mut drawn) = kept(device, graphics, folder(places).as_deref());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
@@ -520,6 +538,8 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
+    // (As if they were drawn with already: the first world the player sees wants them.)
+    drawn.extend(named_in(&std::env::var(SECONDS).unwrap_or_default()));
     work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed())
 }
 
@@ -638,8 +658,7 @@ fn all(
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The
 /// engine creates one of each, and of what a first session has compiled they are most of the work (`docs/PC_RENDER.md`).
 fn alone(pack: &Pack) -> Vec<Pipeline> {
-    let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
-    pack.programs().filter(|(_, stage)| *stage == Stage::Compute).map(|(hash, _)| of(hash)).collect()
+    pack.programs().filter(|(_, stage)| *stage == Stage::Compute).map(|(hash, _)| Pipeline::compute(hash, 0)).collect()
 }
 
 /// The order to compile `missing` in (places in `wanted`: [`in_order`]), each with what it costs.
@@ -651,7 +670,7 @@ fn in_turn(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], work: &dyn Fn(
     let mut known = HashSet::new();
     let costs = |&(i, what): &(usize, Missing)| {
         let (of, quad) = &wanted[i].1;
-        let new = known.insert(([of.compute, of.mesh, of.vertex, of.pixel], *quad));
+        let new = known.insert(([of.compute, of.mesh, of.vertex, of.pixel], of.form, *quad));
         let whole = if new { work(of).max(AGAIN) } else { AGAIN };
         (i, if what == Missing::Rest { whole.div_ceil(REST) } else { whole })
     };

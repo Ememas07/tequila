@@ -104,6 +104,7 @@ pub(super) struct Pass {
     step: u32,
     reads: u32,
     writes: u32,
+    buffers: u32,
     next: u32,
 }
 
@@ -114,6 +115,11 @@ impl Pass {
     /// A program with `constants` words at `b0`, so many textures it reads from `t0` on and writes from `u0` on; at `s0` it finds one that
     /// goes from texel to texel evenly and stops at the edges.
     pub(super) fn new(device: &ID3D12Device, code: &[u8], constants: u32, reads: u32, writes: u32) -> Result<Pass, String> {
+        Self::with_buffers(device, code, constants, reads, writes, 0)
+    }
+
+    /// [`Self::new`], for one that reads so many buffers besides, by their addresses, behind the textures ([`Self::run_with`]).
+    pub(super) fn with_buffers(device: &ID3D12Device, code: &[u8], constants: u32, reads: u32, writes: u32, buffers: u32) -> Result<Pass, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE1 {
             RangeType: kind,
             NumDescriptors: count,
@@ -122,7 +128,7 @@ impl Pass {
             ..Default::default()
         };
         let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reads, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, writes, reads)];
-        let parameters = [
+        let mut parameters = vec![
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: constants, ..Default::default() } },
@@ -134,6 +140,13 @@ impl Pass {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
+        parameters.extend((0..buffers).map(|i| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: reads + i, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, ..Default::default() },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }));
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -147,7 +160,7 @@ impl Pass {
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: parameters.as_ptr(), NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() },
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: parameters.len() as u32, pParameters: parameters.as_ptr(), NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() },
             },
         };
         // SAFETY: descriptions that live for the calls, a program of ours.
@@ -177,6 +190,7 @@ impl Pass {
                 step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 reads,
                 writes,
+                buffers,
                 next: 0,
             })
         }
@@ -185,7 +199,22 @@ impl Pass {
     /// Runs it. One that is not there reads as nought. The textures are at [`Is::Read`] (or home) and [`Is::Written`], and stay until the card is
     /// through with the list.
     pub(super) fn run(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, constants: &[u32], reads: &[Option<Seen>], writes: &[Seen], groups: [u32; 2]) {
-        assert!(reads.len() == self.reads as usize && writes.len() == self.writes as usize);
+        self.run_with(device, list, constants, reads, writes, &[], groups);
+    }
+
+    /// [`Self::run`] with the card's addresses of the buffers it reads, which lists can read now.
+    #[expect(clippy::too_many_arguments, reason = "all of it is the program's")]
+    pub(super) fn run_with(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        constants: &[u32],
+        reads: &[Option<Seen>],
+        writes: &[Seen],
+        buffers: &[u64],
+        groups: [u32; 2],
+    ) {
+        assert!(reads.len() == self.reads as usize && writes.len() == self.writes as usize && buffers.len() == self.buffers as usize);
         let first = self.next * (self.reads + self.writes);
         self.next = (self.next + 1) % RUNS;
         // SAFETY: views inside our heap of textures that are there; an open list of ours.
@@ -210,6 +239,7 @@ impl Pass {
             list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             let table = self.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(first) * u64::from(self.step);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
+            buffers.iter().enumerate().for_each(|(i, &at)| list.SetComputeRootShaderResourceView(2 + i as u32, at));
             list.Dispatch(groups[0], groups[1], 1);
         }
     }

@@ -104,11 +104,11 @@ pub(super) struct View {
     pub(super) projection: Matrix,
 }
 
-const VIEW: usize = 480;
+pub(super) const VIEW: usize = 480;
 
 impl View {
     /// `None`: they are no camera's.
-    fn of(bytes: &[u8; VIEW]) -> Option<View> {
+    pub(super) fn of(bytes: &[u8; VIEW]) -> Option<View> {
         let word = |i: usize| f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
         let block = |at: usize| -> Matrix { std::array::from_fn(|r| std::array::from_fn(|c| word(at + 4 * r + c))) };
         let (turned, mut projection, back) = (block(0), block(16), block(32));
@@ -135,8 +135,17 @@ impl View {
         m
     }
 
+    /// Its three axes in the world, right, up and back, with how it makes a picture and depth behind them.
+    pub(super) fn lens(&self) -> [f32; 13] {
+        let ([right, up, back, _], p) = (&self.back, &self.projection);
+        let axis = |a: &[f32; 4], last: f32| [a[0], a[1], a[2], last];
+        let mut all = [p[2][2]; 13];
+        [axis(right, p[0][0]), axis(up, p[1][1]), axis(back, p[3][2])].iter().enumerate().for_each(|(i, row)| all[4 * i..4 * i + 4].copy_from_slice(row));
+        all
+    }
+
     /// Whether a picture drawn with it is moved by so many pixels.
-    fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
+    pub(super) fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
         (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
     }
 }
@@ -282,7 +291,7 @@ pub(super) struct Found {
     surfaces: [Arc<Tex>; 3],
     /// How far mirrored light went: ours, at home.
     mirrored: Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])>,
-    depth: Arc<Tex>,
+    pub(super) depth: Arc<Tex>,
 }
 
 impl Found {
@@ -338,6 +347,11 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     Ok(Found { view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), depth: w.depth.clone() })
 }
 
+/// The last frame in which the engine drew surfaces.
+pub(super) fn surfaces_drawn() -> Option<u64> {
+    held(&TOLD).surfaces.iter().map(|s| s.frame).max()
+}
+
 static USED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU32 = AtomicU32::new(0);
 
@@ -387,6 +401,13 @@ pub(super) struct Guides {
     /// The first four of [`FORMATS`].
     pub(super) surfaces: [ID3D12Resource; 4],
     pub(super) mask: Option<ID3D12Resource>,
+}
+
+impl Guides {
+    /// The first four as programs see them.
+    pub(super) fn seen(&self) -> [super::passes::Seen<'_>; 4] {
+        [0, 1, 2, 3].map(|i| (&self.surfaces[i], FORMATS[i]))
+    }
 }
 
 /// What else the guides are made of.

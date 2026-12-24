@@ -63,7 +63,8 @@ arguments, the launcher also sets as variables for Native (`environment` in
 
 | Key | Native | Who / note |
 | --- | --- | --- |
-| `beer_rr`, `rr_mode` | no | upscale. Rows say so |
+| `beer_rr` | the renderer has it (`LARP_RR_RAW_TITLE=beer`); the setting has no row there yet | menu |
+| `rr_mode` | no | upscale. Row says so |
 | `hdr_black_level`, `hdr_brightness`, `hdr_peak_brightness` | no; native has `hdr_max_nits` | present/menu. Rows say so |
 | `hdr_paper_white`, `panel_opacity` | through native's menu | |
 | `rain_fix` | no | classicfix/engine. Row says so |

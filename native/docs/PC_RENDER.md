@@ -851,10 +851,17 @@ then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked 
 camera behind a person moves as it turns), `INPUT_DELAY_MS`, `TRACE=1` (every turn in the log). The log says `Frame Warp: turns the pictures now` at the
 first one, and with the figures how many there were and how it stands. Nobody has yet seen the game run with it.
 
+## Raw rays for Ray Reconstruction
+
+Max Ray Tracing (`beer_rr`, or `LARP_RR_RAW_TITLE=beer`, which goes before it; off by default) counts from the next start, for the engine is changed for it
+before it runs (`raw_title.rs`: seven places, all or none). It needs DLSS, Ray Reconstruction and forms 80 and 82 of the pack; what is missing is in the log,
+and everything is as without it then. While Ray Reconstruction works, reflections are traced for every pixel that is drawn and reach it as they came
+(`raw.rs`); the quality of reflections stays at Ultra, and another upscaler has to wait for the next start. `LARP_RAW_SHADOWS=sun` or `1` does the same for
+shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of both are compiled before play. Nobody has yet seen the game run with either.
+
 ## Not done yet
 
 * Frame generation by FSR or XeSS: cards without DLSS's have none, and the menu says so.
-* Tequila's raw rays for Ray Reconstruction (`beer_rr`, `LARP_RR_RAW`) and its raw shadows (`LARP_RAW_SHADOWS`), both off by default there. There is no option for them here.
 * The level of textures follows the upscaler's size as it was when the engine made its samplers, at the start.
 * What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
 * HDR, Reflex, the hold of the tick, the interface's own picture at 4K and the window's own queue are there, but only their parts are tested: nobody has yet seen

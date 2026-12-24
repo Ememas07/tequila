@@ -25,7 +25,7 @@ pub(crate) enum Who {
 
 impl Who {
     /// Whether it is to be had.
-    fn there(self) -> bool {
+    pub(super) fn there(self) -> bool {
         match self {
             Who::Own => true,
             Who::Dlss => super::dlss::there(),
@@ -90,8 +90,13 @@ fn meant(which: u32, there: impl Fn(Who) -> bool) -> Who {
 }
 
 fn asked() -> Choice {
-    let who = meant(ASKED.load(Relaxed), Who::there);
+    let who = super::raw::held_by(meant(ASKED.load(Relaxed), Who::there));
     Choice { who, part: if who == Who::Own { crate::scale::wished() } else { ASKED_PART.load(Relaxed) } }
+}
+
+/// Who does it if it goes as the player wishes.
+pub(super) fn wish() -> Who {
+    asked().who
 }
 
 /// How much of the output's width is drawn if it goes as the player wishes; none: the engine's own upscaler has the say.

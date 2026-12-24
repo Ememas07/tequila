@@ -131,7 +131,7 @@ impl Recorder {
 ///
 /// # Safety
 /// An open list; both textures stay until it has run, and are of one format.
-unsafe fn copy(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID3D12Resource, size: [u32; 2]) {
+pub(super) unsafe fn copy(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID3D12Resource, size: [u32; 2]) {
     let place = |t: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer nobody counts.
         pResource: unsafe { std::mem::transmute_copy(t) },

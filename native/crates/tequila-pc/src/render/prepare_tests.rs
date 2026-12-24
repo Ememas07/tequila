@@ -59,6 +59,16 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn the_other_process_is_told_which_forms_are_wanted() {
+    let name = |all: &[(u64, u8)]| all.iter().map(|(hash, form)| format!("{hash:016x}:{form}")).collect::<Vec<_>>().join(",");
+    let all = raw::forms();
+    let back: Vec<_> = named_in(&name(&all)).collect();
+    assert_eq!(back.len(), all.len());
+    assert!(back.iter().zip(&all).all(|((of, quad), (hash, form))| (of.compute, of.form, *quad) == (Some(*hash), *form, false)));
+    assert_eq!(named_in("").count(), 0);
+}
+
+#[test]
 fn both_see_the_same_sheet() {
     let one = Shared::new().unwrap();
     // (The other process has a handle of its own for the same memory.)
@@ -127,7 +137,7 @@ fn work_is_shared_and_can_be_broken_off() {
 #[test]
 fn what_is_wanted_most_goes_first_and_the_same_programs_not_at_once() {
     // A pipeline of a mesh and a pixel program, which cost as much as their sum.
-    let of = |mesh: u64, pixel: u64| Pipeline { compute: None, mesh: Some(mesh), vertex: None, pixel: Some(pixel), graphics: None };
+    let of = |mesh: u64, pixel: u64| Pipeline { compute: None, mesh: Some(mesh), vertex: None, pixel: Some(pixel), graphics: None, form: 0 };
     let wanted = [
         (0, (of(1, 5), false)),
         (0, (of(1, 5), false)),

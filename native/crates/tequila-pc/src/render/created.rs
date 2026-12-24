@@ -214,7 +214,7 @@ pub(super) fn list(data: &[u8]) -> Result<(Vec<Pipeline>, usize), String> {
 /// The pipeline one of the list's records describes (what stands behind its length).
 pub(crate) fn pipeline(record: &[u8]) -> Result<Pipeline, String> {
     let mut r = Reader(record);
-    let mut p = Pipeline { compute: None, mesh: None, vertex: None, pixel: None, graphics: None };
+    let mut p = Pipeline { compute: None, mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
     for _ in 0..r.take(1)?[0] {
         let stage = usize::from(r.take(1)?[0]);
         let hash = u64::from_le_bytes(r.take(8)?.try_into().expect("eight bytes"));

@@ -44,6 +44,8 @@ pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     describe: Describe,
     by_object: RwLock<Map<usize, Known>>,
+    /// Compute programs in another form than the engine's own, by hash and form ([`super::raw`], [`super::raw_shadows`]).
+    seconds: Map<(u64, u8), (Pipeline, Arc<Made>)>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
     /// The list of what is drawn with, for the next start.
@@ -84,12 +86,39 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, describe, by_object: RwLock::default(), seconds: Map::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Writes down from now on what is drawn with.
     pub(crate) fn noted_in(self, drawn: Option<Drawn>) -> Programs {
         Programs { drawn, ..self }
+    }
+
+    /// Has these compute programs in these forms besides, by hash and form: they are made from here on.
+    pub(crate) fn with_seconds(mut self, all: &[(u64, u8)]) -> Programs {
+        self.seconds = all
+            .iter()
+            .map(|&(hash, form)| {
+                let of = Pipeline::compute(hash, form);
+                let made = self.pipelines.prepare(&of, false);
+                ((hash, form), (of, made))
+            })
+            .collect();
+        self
+    }
+
+    /// The pipeline of one of those, if it is there now. (Nobody waits for it: there is the usual form.)
+    pub(super) fn second(&self, hash: u64, form: u8) -> Option<&Arc<Made>> {
+        let (of, made) = self.seconds.get(&(hash, form))?;
+        if self.pipelines.want(made) {
+            return Some(made);
+        }
+        match made.failed() {
+            Some(why) => self.say(why),
+            // (It may have gone because nobody wanted it for long.)
+            None => drop(self.pipelines.get(of, false)),
+        }
+        None
     }
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)

@@ -11,12 +11,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::dlss_inputs::{self, Masks, Numbers, says};
 use super::{fsr, xess};
 use super::passes::{Is, turn};
 use super::recorder::Recorder;
+use super::raw;
+use super::raw_shadows;
 use super::rr;
 use super::sharpen;
 use super::upscaler::{self, Who};
@@ -978,6 +981,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 let made = (|| {
                     let beside = rr::Beside { color: &color, masks: masks.each_ref().map(Option::as_ref), planes, inverted: asked.flags & DEPTH_INVERTED != 0 };
                     let guides = rr::guides(&renderer.device, list, found, render, &beside)?;
+                    let depth = found.depth.view_format(0, false, 0).map(|f| (&found.depth.resource, DXGI_FORMAT(f as i32)));
+                    if let Some(depth) = depth {
+                        let [.., facing, far] = guides.seen();
+                        raw::distance(&renderer.device, list, facing, (depth, found.depth.id), far, (found.view.as_ref(), jitter), render, renderer.space.frames())?;
+                    }
                     if asked.rays.is_none() {
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
@@ -990,11 +998,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
                     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
                     map.pointer(c"ViewToClipMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.1.as_ptr().cast()));
-                    make(f, asked.last != Some(true), guides.mask.as_ref())
+                    make(f, asked.last != Some(true) || raw::begins(), guides.mask.as_ref())
                 })();
                 match made {
                     Ok(()) => {
                         rr::made();
+                        raw::made(true);
+                        raw_shadows::took(true, renderer.space.frames());
                         asked.last = Some(true);
                         asked.steady += 1;
                         // (It has done all of them for a while: the other gives its memory back, where there is not enough for both.)
@@ -1007,7 +1017,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             if plainly {
-                let (to, format) = (between.as_ref().unwrap_or(&out.resource), super::passes::plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32)));
+                let (to, format) = (between.as_ref().unwrap_or(&out.resource), super::passes::plain(DXGI_FORMAT(out.format as i32)));
                 if dlss_inputs::large(&renderer.device, list, &color, (to, format), render, output) {
                     // (What comes next begins anew.)
                     asked.last = None;
@@ -1015,6 +1025,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.steady = 0;
+            raw::made(false);
+            raw_shadows::took(false, 0);
             if refused {
                 return Err("it was refused for this size and model".into());
             }

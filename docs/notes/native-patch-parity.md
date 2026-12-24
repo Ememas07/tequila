@@ -42,7 +42,7 @@ menu, pack, present, start, upscale. A dash: nothing to do.
 | 12 | The 32-byte record pool is enlarged | `larp/poolfix.rs` | engine |
 | 13 | Lists of rays past 65,535 groups run in parts | `larp-gpu/indirect.rs`, `pipeline/manifest.rs` | present (recorder) |
 | 14 | At a 4K output the interface is in the picture frame generation gets, and it is told nothing of it | `larp-gpu/hudless.rs`, `planes.rs` | present |
-| 15 | Beer RR ("Max Ray Tracing"): raw reflections and all its guides | `larp-gpu/rrraw/`, `larp-hle/rrtitle.rs` | upscale, pack, engine |
+| 15 | (done, to be looked at in the game) Beer RR ("Max Ray Tracing"): raw reflections and all its guides | `larp-gpu/rrraw/`, `larp-hle/rrtitle.rs` | upscale, pack, engine |
 | 16 | Masks of moving and see-through things for DLSS | `larp-gpu/dlss/mask_combine.rs` | upscale |
 | 17 | The card falls asleep behind the pause menu and black screens | `larp-gpu/cardawake.rs` | present |
 | 18 | The game works ahead of the card with generated pictures | `larp-gpu/tickhold.rs` | present |
@@ -118,7 +118,7 @@ menu, pack, present, start, upscale. A dash: nothing to do.
 | `rtultra.rs`, always-on part | roughness rows and six live vectors of Ultra, `SR_UPSCALE` in step with the quality, tile-list pointers cleared before the pass goes | **no** | `engine/small.rs` has only the three ranges and the probes' spacing | engine |
 | `rtultra.rs`, spacing of light probes | no longer stuck at Ultra's | yes | `engine/small.rs` | - |
 | `rtultra.rs`, tuning | opt-in | not needed | off by default | - |
-| `rrtitle.rs` | the engine hands out raw reflections for Beer RR | **no** | see `rrraw` below | upscale, engine |
+| `rrtitle.rs` | the engine hands out raw reflections for Beer RR | yes | `render/raw_title.rs`: the same seven places, all or none | - |
 | `water_order.rs` | order of the water's disturbances | not needed now | off by default in the classic version too | - |
 | `viewwatch.rs` | a log line when the first-person view drops | **no** | log only | engine |
 | `mouselook.rs`, `native_actions.rs`, `vehicle.rs` | mouse aiming, native actions, vehicle camera | yes | `tequila-input` files of the same names | - |
@@ -155,7 +155,7 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `volumetrics_raymarch_resolution_unclamped` | off | light in the air out of place under DLSS | `LARP_VOLUMETRICS_UNCLAMPED_ALLOW=1` |
 | `manual_mip_bias` | 0 under DLSS, FSR and XeSS, unless the player set it | Series S's -1.5: stripes and dots in textures | `LARP_TITLE_MIP_BIAS=1` |
 | `async_compute_enabled` | off with more than five recording threads | the engine has twelve places for contexts; past that, structures for rays go missing | - |
-| `reflection_quality` | Ultra with Beer RR | raw reflections run at that level only | - |
+| `reflection_quality` | Ultra with Beer RR | the same: `render::raw::holds` | - |
 | `directional_shadow_quality`, `shadow_soft_shadows` | only on request | | - |
 
 ## The system's side: `crates/larp-hle/src/modules`
@@ -212,8 +212,8 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `rr.rs`, `rr/convert.rs`, `rr/gbuffer.rs`, `rrdecode.rs`, `rrhit.rs` | Ray Reconstruction and its guides | yes | `render/rr.rs`, `shaders/guides.hlsl` | - |
 | `rr.rs`, model | E from Balanced up, F below | partly | the library's own choice unless set | upscale |
 | `rr/water.rs` | water in the guides | not needed now | off by default; Beer RR's guides replace it | - |
-| `rrraw.rs`, `rrraw/*` | Beer RR: raw reflections; guides for water, glass, surfaces and mirrored movement; layers | **no** | PC_RENDER.md lists the guides as not done. Its raw programs come from the translator (`larp_shader::emit::rr_raw`), which `larp-pack` does not ask for yet | upscale, pack |
-| `raw_shadows.rs` | raw shadows for RR | not needed now | off by default | - |
+| `rrraw.rs`, `rrraw/*` | Beer RR: raw reflections; layers; hit distance | yes, not seen in the game yet | `render/raw.rs`, forms 80 and 82 of the pack. `LARP_RR_RAW_KEEP`, `_GUIDES` and `_SPECMV` do nothing and the log says so (classic's defaults for them are what runs) | - |
+| `raw_shadows.rs` | raw shadows for RR | yes, not seen in the game yet | `render/raw_shadows.rs`; off by default | - |
 | `fsr.rs`, `ffx.rs` | FSR | yes | `render/fsr.rs`; colour and movement not cleaned, see above | upscale |
 | `xess.rs` | XeSS | **no** | | upscale |
 | `sharpen.rs` | RCAS, CAS | yes | `render/sharpen.rs` | - |
@@ -281,7 +281,7 @@ one made before.
 | A light probe's ray goes through its own lamps (`f153c485`) | translator | yes |
 | Finite lighting on a mirror (`7211fc13`) | translator | yes |
 | Rays that hit nothing, terrain indices, black squares of the ray tiles (0.5.0) | translator | yes |
-| Raw reflections for Beer RR | translator, on request | **no**, `larp-pack` does not ask for them |
+| Raw reflections for Beer RR | translator, on request | yes, form 80 of the pack |
 | Lists of rays in parts | translator and `indirect.rs` | **no**, the recorder has no counterpart |
 
 ## Beside the game
