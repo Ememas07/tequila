@@ -1042,6 +1042,15 @@ mod tests {
     }
 
     #[test]
+    fn hdr_is_saved_for_the_next_display_probe() {
+        let mut all = opts("hdr = on\n");
+        let hdr = opt(&mut all, "hdr");
+        assert!(!hdr.select(choice(hdr.def, "off").unwrap()));
+        assert_eq!(hdr.value(), Some(1.0));
+        assert_eq!(opt(&mut opts("hdr = off\n"), "hdr").value(), Some(0.0));
+    }
+
+    #[test]
     fn pending_choices_survive_an_unrelated_apply_and_rollback_without_going_live() {
         let mut all = opts("global_illumination_quality = medium\nreflection_quality = medium\n");
         for o in &mut all {
