@@ -1048,14 +1048,16 @@ impl Recorder {
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
-            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+            // Between halves of a split, enter keeps the pending changes instead of rebuilding them.
+            let now = self.open.is_some() || self.tracker.carried();
+            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, now && !target);
         }
     }
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
         if let Some(tex) = self.r.texture(object, written) {
-            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
+            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some() || self.tracker.carried());
         }
     }
 
