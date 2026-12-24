@@ -17,6 +17,7 @@ pub mod first_person;
 mod futex;
 mod guards;
 mod hair;
+mod hotspots;
 mod image;
 mod jobpool;
 mod joinwake;
@@ -98,8 +99,9 @@ pub(crate) fn thread_block() -> usize {
 ///
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
-pub unsafe fn finish(base: usize) {
+pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
     spins::install(base);
+    hotspots::install(base, info);
 }
 
 /// Puts all of them in place.

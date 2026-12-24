@@ -5,6 +5,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_R
 
 /// A program laid out in memory, for good (what is put into it stays reachable).
 pub(super) struct Laid {
+    pub(super) info: larp_pe::ImageInfo,
     pub base: usize,
 }
 
@@ -23,7 +24,7 @@ pub(super) fn lay_out() -> Laid {
         unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (base + section.rva as usize) as *mut u8, n) };
     }
     relocate(&file, &info, base);
-    Laid { base }
+    Laid { info, base }
 }
 
 /// The program's own addresses, for where it lies now.
@@ -99,6 +100,10 @@ const CHANGED: &[(usize, &str)] = &[
     (0x04DA_4240, "waking workers"),
     (0x0221_C3B9, "a worker's sleep"),
     (0x0221_C25C, "a worker's question"),
+    (0x0005_6AB7, "the first of the 44 counters"),
+    (0x0555_E8B4, "the last of the 44 counters"),
+    (0x04D9_F2F8, "a division by four"),
+    (0x04DA_9EC0, "the look through a sparse table"),
     (0x4B40, "the engine's lock"),
     (0x04D9_DA60, "the queue of jobs"),
     (0x00DC_576F, "where a tree becomes flat"),
@@ -120,7 +125,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
     unsafe {
         super::threads::recording_threads(laid.base);
         super::install(laid.base).unwrap();
-        super::finish(laid.base);
+        super::finish(laid.base, &laid.info);
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
         let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 10);
