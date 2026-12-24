@@ -250,7 +250,6 @@ export default {
   "No effect with the native engine.": "네이티브 엔진에서는 효과가 없습니다.",
   "With the native engine only the worker count applies.": "네이티브 엔진에서는 작업자 수만 적용됩니다.",
   "For the classic engine. The native one prepares itself before play.": "클래식 엔진용입니다. 네이티브는 플레이 전에 스스로 준비합니다.",
-  "The native engine does not know Stable and uses the value of its own menu.": "네이티브 엔진은 Stable을 지원하지 않으며 자체 메뉴의 값을 사용합니다.",
   "Native version": "네이티브 버전",
   "Files missing": "파일 누락",
   "Not made yet": "아직 만들지 않음",
@@ -270,7 +269,6 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "네이티브 버전 실행 중 그래픽 카드가 응답을 멈췄습니다. 콘솔 → 로그 폴더 열기에서 최신 로그를 보관하세요. 보고서에 GPU, 드라이버 버전, 프레임 생성 설정, 장면을 적고 개인 경로는 지우세요.",
   "The native version cannot start: {0}": "네이티브 버전을 시작할 수 없습니다: {0}",
   "Stop TEQUILA before deleting its files": "파일을 삭제하기 전에 TEQUILA를 중지하세요",
-  "The native engine has no XeSS and uses the game's own upscaler.": "네이티브 엔진에는 XeSS가 없어 게임 자체 업스케일러를 사용합니다.",
   "The native engine generates frames with DLSS only.": "네이티브 엔진은 DLSS로만 프레임을 생성합니다.",
   "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "네이티브 엔진은 4096, 6144, 8192, 10240, 12288 MB만 받습니다.",
 } satisfies Record<string, string>

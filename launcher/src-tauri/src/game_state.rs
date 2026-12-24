@@ -2,7 +2,7 @@
 //!
 //! All offsets below are for retail build `1.0.2.1` (`b99f876b`) and are only read
 //! after confirming the target process maps `larp-image-b99f876b*.dll`, or is the native
-//! program (`native.rs`), which is made from that build only.
+//! program (`native.rs`) and says that it was made from that build.
 //! No memory is ever written to the game process.
 
 use std::{
@@ -393,10 +393,10 @@ mod win {
             sz_exe_path: [0; 260],
         };
         let mut ok = unsafe { Module32FirstW(snap.0, &mut entry) };
-        // The native program is made from the game's of that build alone, which it keeps whole at its
-        // start: the offsets hold in the program itself, the first module.
+        // The native program keeps the game's whole at its start: made from that build, the offsets
+        // hold in the program itself, the first module.
         if ok != 0 && crate::native::is_native_process(pid) {
-            return Some(entry.mod_base_addr as usize as u64);
+            return crate::native::is_of_known_build(pid).then_some(entry.mod_base_addr as usize as u64);
         }
         while ok != 0 {
             let name = utf16_z_to_string(&entry.sz_module).to_ascii_lowercase();

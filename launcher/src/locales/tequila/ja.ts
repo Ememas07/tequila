@@ -253,7 +253,6 @@ export default {
   "No effect with the native engine.": "ネイティブエンジンでは効果がありません。",
   "With the native engine only the worker count applies.": "ネイティブエンジンではワーカー数のみ適用されます。",
   "For the classic engine. The native one prepares itself before play.": "クラシックエンジン用です。ネイティブはプレイ前に自動で準備します。",
-  "The native engine does not know Stable and uses the value of its own menu.": "ネイティブエンジンはStableに対応しておらず、自身のメニューの値を使います。",
   "Native version": "ネイティブ版",
   "Files missing": "ファイル不足",
   "Not made yet": "未作成",
@@ -273,7 +272,6 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "ネイティブ版の実行中にグラフィックスカードが応答しなくなりました。「コンソール」→「ログフォルダーを開く」で最新のログを保管してください。報告にはGPU、ドライバーのバージョン、フレーム生成の設定、場面を記載し、個人のパスは削除してください。",
   "The native version cannot start: {0}": "ネイティブ版を起動できません: {0}",
   "Stop TEQUILA before deleting its files": "ファイルを削除する前にTEQUILAを停止してください",
-  "The native engine has no XeSS and uses the game's own upscaler.": "ネイティブエンジンはXeSSに対応しておらず、ゲーム本来のアップスケーラーを使います。",
   "The native engine generates frames with DLSS only.": "ネイティブエンジンのフレーム生成はDLSSのみです。",
   "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "ネイティブエンジンで指定できるのは4096、6144、8192、10240、12288 MBのみです。",
 } satisfies Record<string, string>

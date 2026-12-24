@@ -253,7 +253,6 @@ export default {
   "No effect with the native engine.": "Sem efeito com o motor nativo.",
   "With the native engine only the worker count applies.": "Com o motor nativo só se aplica o número de workers.",
   "For the classic engine. The native one prepares itself before play.": "Para o motor clássico. O nativo prepara-se sozinho antes de jogar.",
-  "The native engine does not know Stable and uses the value of its own menu.": "O motor nativo não conhece Stable e usa o valor do seu próprio menu.",
   "Native version": "Versão nativa",
   "Files missing": "Ficheiros em falta",
   "Not made yet": "Ainda não criada",
@@ -273,7 +272,6 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "A placa gráfica deixou de responder enquanto a versão nativa estava em execução. Guarda o registo mais recente em Consola → Abrir pasta de registos. Inclui no relatório a GPU, a versão do controlador, a definição de geração de fotogramas e a cena. Remove caminhos pessoais.",
   "The native version cannot start: {0}": "A versão nativa não consegue arrancar: {0}",
   "Stop TEQUILA before deleting its files": "Para o TEQUILA antes de eliminar os seus ficheiros",
-  "The native engine has no XeSS and uses the game's own upscaler.": "O motor nativo não tem XeSS e usa o upscaler do próprio jogo.",
   "The native engine generates frames with DLSS only.": "O motor nativo gera fotogramas apenas com DLSS.",
   "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "O motor nativo aceita aqui apenas 4096, 6144, 8192, 10240 ou 12288 MB.",
 } satisfies Record<string, string>;

@@ -253,7 +253,6 @@ export default {
   "No effect with the native engine.": "Yerel motorda etkisi yoktur.",
   "With the native engine only the worker count applies.": "Yerel motorda yalnızca iş parçacığı sayısı geçerlidir.",
   "For the classic engine. The native one prepares itself before play.": "Klasik motor içindir. Yerel motor oyundan önce kendini hazırlar.",
-  "The native engine does not know Stable and uses the value of its own menu.": "Yerel motor Stable değerini tanımaz ve kendi menüsündeki değeri kullanır.",
   "Native version": "Yerel sürüm",
   "Files missing": "Eksik dosyalar",
   "Not made yet": "Henüz oluşturulmadı",
@@ -273,7 +272,6 @@ export default {
   "The graphics card stopped answering while the native version ran. Keep the latest log from Console → Open Logs Folder. Include the GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.": "Yerel sürüm çalışırken ekran kartı yanıt vermeyi kesti. Konsol → Günlük klasörünü aç üzerinden en son günlüğü saklayın. Raporunuza GPU'yu, sürücü sürümünü, kare üretme ayarını ve sahneyi ekleyin. Kişisel yolları çıkarın.",
   "The native version cannot start: {0}": "Yerel sürüm başlatılamıyor: {0}",
   "Stop TEQUILA before deleting its files": "Dosyalarını silmeden önce TEQUILA'yı durdurun",
-  "The native engine has no XeSS and uses the game's own upscaler.": "Yerel motorda XeSS yoktur ve oyunun kendi ölçekleyicisi kullanılır.",
   "The native engine generates frames with DLSS only.": "Yerel motor yalnızca DLSS ile kare üretir.",
   "The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.": "Yerel motor burada yalnızca 4096, 6144, 8192, 10240 veya 12288 MB kabul eder.",
 } satisfies Record<string, string>

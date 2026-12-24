@@ -64,6 +64,8 @@ struct Active {
     /// The native game, which goes on after `tequila.exe` has started it.
     native: Option<native::Game>,
     cancelled: bool,
+    /// When Stop ended `tequila.exe`.
+    stopped: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -423,6 +425,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 }
             }
         };
+        // (Without a file each version looks beside its own program: both are to have the same one.)
+        let bindings_file = bindings_file.or_else(|| native::chosen(config).then(|| root.join("bindings.ini")));
         if let Some(bindings) = bindings_file {
             child.env("LARP_MNK_BINDINGS", bindings);
         }
@@ -818,6 +822,10 @@ struct Follow {
     looked: Option<Instant>,
     /// The classic version runs after all.
     classic: bool,
+    /// The player asked for that.
+    chosen: bool,
+    /// How the last native game ended, while `tequila.exe` was still there.
+    ended: Option<ExitStatus>,
 }
 
 impl Follow {
@@ -829,7 +837,30 @@ impl Follow {
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false })
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, ended: None })
+    }
+
+    /// A line of `tequila.exe`'s own.
+    fn read_starter(&mut self, line: &str) {
+        self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
+    }
+
+    /// What the page shows once a game is there.
+    fn message(&self) -> &'static str {
+        if self.classic && !self.chosen {
+            "The native version did not start: playing the classic one"
+        } else {
+            "Game running"
+        }
+    }
+
+    /// New lines of the native game's log.
+    fn read(&mut self) -> Vec<Line> {
+        let lines = self.tail.lines();
+        for line in &lines {
+            self.findings.read_native(&line.text);
+        }
+        lines
     }
 }
 
@@ -869,6 +900,7 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
+            active.stopped.get_or_insert_with(Instant::now);
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
@@ -878,9 +910,7 @@ impl Runner {
                     let _ = helper.stop();
                 }
             }
-            if let Some(game) = &active.native {
-                game.stop().context("Stopping the native game")?;
-            }
+            // (The native game sees that `tequila.exe` is gone, saves and ends: `Runner::follow` waits for that.)
         }
         Ok(())
     }
@@ -953,6 +983,7 @@ impl Runner {
             child: None,
             native: None,
             cancelled: false,
+            stopped: None,
         };
         drop(active);
         let runner = self.clone();
@@ -1089,21 +1120,23 @@ impl Runner {
         follow.looked = Some(Instant::now());
         let mut active = self.active.lock().unwrap();
         if let Some(game) = &active.native {
-            if !matches!(game.ended(), Ok(Some(_))) {
-                return;
-            }
-            // It ended at its start, and `tequila.exe` is still there to go on without it.
+            let Ok(Some(ended)) = game.ended() else { return };
+            // `tequila.exe` ends now too, or goes on without it: with the classic version, or with the game that this
+            // one began anew as.
+            follow.ended = Some(ended);
             active.native = None;
-            follow.findings = Findings::default();
         }
         let pid = match native::game(Some(&follow.folder)) {
-            Some(game) if active.cancelled => {
-                let _ = game.stop();
-                return;
-            }
             Some(game) => {
                 let pid = game.pid;
                 active.native = Some(game);
+                // (What the one before said is not how this one ends.)
+                if follow.ended.take().is_some() {
+                    follow.findings = Findings::default();
+                }
+                if active.cancelled {
+                    return;
+                }
                 pid
             }
             None if crate::game_state::runs_classic(starter) => {
@@ -1118,47 +1151,45 @@ impl Runner {
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.message(if follow.classic {
-            "The native version did not start: playing the classic one"
-        } else {
-            "Game running"
-        });
+        output.message(follow.message());
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
     fn follow(&self, mut follow: Follow, starter: u32, exit: ExitStatus, output: &mut Output) -> Result<Option<RunReport>> {
-        let mut last = exit;
-        let mut followed = false;
+        let mut last = follow.ended.map(|_| exit);
         loop {
             follow.looked = None;
+            // (After it has ended, all it still wrote.)
+            while follow.ended.is_some() {
+                let lines = follow.read();
+                if lines.is_empty() {
+                    break;
+                }
+                output.lines(&lines);
+            }
             if self.active.lock().unwrap().native.is_none() {
                 self.look(&mut follow, starter, output);
-                if followed && self.active.lock().unwrap().native.is_some() {
-                    // (What the one before said is not how this one ends.)
-                    follow.findings = Findings::default();
-                }
             }
             loop {
-                let ended = match &self.active.lock().unwrap().native {
-                    None => return Ok(followed.then(|| follow.findings.report(last))),
-                    Some(game) => game.ended().context("Watching the native game")?,
+                let ended = {
+                    let active = self.active.lock().unwrap();
+                    let Some(game) = &active.native else {
+                        return Ok(last.map(|last| follow.findings.report(last)));
+                    };
+                    let ended = game.ended().context("Watching the native game")?;
+                    if ended.is_none() && active.stopped.is_some_and(|at| at.elapsed() > native::ENDS_WITHIN) {
+                        output.note("The native game did not end by itself and was stopped.");
+                        game.stop().context("Stopping the native game")?;
+                    }
+                    ended
                 };
-                // (After it has ended, all it still wrote.)
-                loop {
-                    let lines = follow.tail.lines();
-                    for line in &lines {
-                        follow.findings.read_native(&line.text);
-                    }
-                    if !lines.is_empty() {
-                        output.lines(&lines);
-                    }
-                    if ended.is_none() || lines.is_empty() {
-                        break;
-                    }
-                }
                 if let Some(ended) = ended {
-                    (last, followed) = (ended, true);
+                    (last, follow.ended) = (Some(ended), Some(ended));
                     break;
+                }
+                let lines = follow.read();
+                if !lines.is_empty() {
+                    output.lines(&lines);
                 }
                 thread::sleep(Duration::from_millis(250));
             }
@@ -1220,6 +1251,9 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 findings.read(&line.text);
+                if let Some(follow) = &mut follow {
+                    follow.read_starter(&line.text);
+                }
                 if output.status.kind == Kind::Shaders {
                     let lower = line.text.to_ascii_lowercase();
                     if let Some((done, total)) = progress(&line.text) {
@@ -1242,10 +1276,7 @@ impl Runner {
             {
                 self.look(follow, child_pid, output);
                 // (Both write to one console: the game's lines come as they are written.)
-                let lines = if follow.classic { Vec::new() } else { follow.tail.lines() };
-                for line in &lines {
-                    follow.findings.read_native(&line.text);
-                }
+                let lines = if follow.classic { Vec::new() } else { follow.read() };
                 if !lines.is_empty() {
                     output.lines(&lines);
                 }
@@ -1526,6 +1557,28 @@ mod tests {
         assert_eq!(follow.tail.first, root.join("tequila-native.log"));
     }
 
+    #[test]
+    fn a_classic_start_the_player_chose_is_no_failed_native_one() {
+        let new = |starter: &[&str], classic| {
+            let mut follow = Follow {
+                folder: PathBuf::new(),
+                tail: Tail::of(Path::new("none.log")),
+                findings: Findings::default(),
+                looked: None,
+                classic,
+                chosen: false,
+                ended: None,
+            };
+            starter.iter().for_each(|line| follow.read_starter(line));
+            follow.message()
+        };
+        const FAILED: &str = "The native version did not start: playing the classic one";
+        assert_eq!(new(&["engine         native", "native: classic chosen by the player", "engine         classic"], true), "Game running");
+        assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), FAILED);
+        assert_eq!(new(&["x native: classic chosen by the player"], true), FAILED);
+        assert_eq!(new(&[], false), "Game running");
+    }
+
     /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When
     /// this fails, the native version has learned one: its row there has to go, and the table in
     /// docs/notes/native-launcher-options.md to change.
@@ -1557,12 +1610,6 @@ mod tests {
             ("rainBarriers", "LARP_RAIN_BARRIERS"),
             ("dlssInt8", "LARP_DLSS_INT8"),
             ("ultrawide", "LARP_ULTRAWIDE"),
-            ("xboxLed", "LARP_XBOX_LED"),
-            ("dsSpeaker", "LARP_DS_SPEAKER"),
-            ("dsSpeakerGainDb", "LARP_DS_SPEAKER_GAIN_DB"),
-            ("dsPoliceRadio", "LARP_DS_POLICE_RADIO"),
-            ("dsPs5Feel", "LARP_DS_PS5_FEEL"),
-            ("dsHapticsLog", "LARP_HAPTICS_LOG"),
             ("shaderReplace", "LARP_SHADER_REPLACE"),
         ] {
             let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
