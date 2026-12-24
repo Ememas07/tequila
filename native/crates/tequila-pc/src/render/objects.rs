@@ -347,7 +347,8 @@ extern "system" fn clock_rate(this: &Queue, out: *mut u64) -> i32 {
 extern "system" fn shows(this: &Queue, planes: u32, first: *const Plane) -> i32 {
     labels::went("presents", this.which, planes.into(), 0);
     // SAFETY: the engine's description of what it shows, which lists it gave its queues before draw.
-    unsafe { this.screen.show(planes, first) };
+    unsafe { this.screen.show_behind(planes, first, Some(&this.submission)) };
+    this.submission.goes_on();
     labels::went("presented", this.which, planes.into(), 0);
     DONE
 }

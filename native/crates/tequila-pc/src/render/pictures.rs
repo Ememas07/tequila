@@ -15,6 +15,9 @@ struct Wish {
     from: u64,
     /// For the game's Photo Mode: in HDR what is brighter than white still differs.
     photo: bool,
+    /// For [`super::capture`]: nobody asks how it went. Of half the size.
+    kept: bool,
+    half: bool,
     taken: bool,
     done: Option<Result<(), String>>,
 }
@@ -37,10 +40,19 @@ pub fn want_next(path: &Path) {
 }
 
 fn want_from(path: &Path, from: u64, photo: bool) -> u64 {
-    let mut all = wishes();
-    all.retain(|w| w.path != path);
-    all.push(Wish { path: path.to_owned(), from, photo, taken: false, done: None });
+    wish(Wish { path: path.to_owned(), from, photo, kept: false, half: false, taken: false, done: None });
     from
+}
+
+/// Wants frame `n` as the file `path`, of `half` the size or whole, and does not wait for it.
+pub(super) fn keep(path: &Path, n: u64, half: bool) {
+    wish(Wish { path: path.to_owned(), from: n, photo: false, kept: true, half, taken: false, done: None });
+}
+
+fn wish(wish: Wish) {
+    let mut all = wishes();
+    all.retain(|w| w.path != wish.path);
+    all.push(wish);
 }
 
 /// How it went with the picture for `path`: said once, and nothing before the file is written.
@@ -65,15 +77,28 @@ pub(super) fn photo(n: u64) -> bool {
 pub(super) fn give(n: u64, picture: impl FnOnce() -> Result<([u32; 2], Vec<u8>), String> + Send + 'static) {
     let paths: Vec<_> = {
         let mut all = wishes();
-        all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, w.path.clone()).1).collect()
+        all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, (w.path.clone(), w.half)).1).collect()
     };
     // (Packing it takes longer than a frame.)
     let write = move || {
-        let file = picture().map(|(size, texels)| png(size, &texels));
-        for path in paths {
+        let picture = picture();
+        let of = |half: bool| {
+            let (size, texels) = picture.as_ref().map_err(Clone::clone)?;
+            Ok(if half { halved(*size, texels) } else { png(*size, texels) })
+        };
+        let files = [false, true].map(|half| paths.iter().any(|p| p.1 == half).then(|| of(half)));
+        for (path, half) in paths {
+            let Some(file) = &files[usize::from(half)] else { continue };
             let done = file.as_ref().map_err(Clone::clone).and_then(|file| std::fs::write(&path, file).map_err(|e| e.to_string()));
-            if let Some(w) = wishes().iter_mut().find(|w| w.path == path && w.taken) {
-                w.done = Some(done);
+            let mut all = wishes();
+            let Some(i) = all.iter().position(|w| w.path == path && w.taken) else { continue };
+            if !all[i].kept {
+                all[i].done = Some(done);
+                continue;
+            }
+            all.remove(i);
+            if let Err(why) = done {
+                tracing::warn!("capture: {}: {why}", path.display());
             }
         }
     };
@@ -81,6 +106,14 @@ pub(super) fn give(n: u64, picture: impl FnOnce() -> Result<([u32; 2], Vec<u8>),
     if let Err(e) = std::thread::Builder::new().name("pc-picture".into()).spawn(write) {
         tracing::warn!("PC renderer: a picture of the window: {e}");
     }
+}
+
+/// Each second texel of each second row, as a PNG file.
+fn halved([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
+    let small = [width, height].map(|n| (n / 2).max(1));
+    let rows = texels.chunks_exact(3 * width.max(1) as usize).step_by(2).take(small[1] as usize);
+    let texels: Vec<u8> = rows.flat_map(|row| row.chunks_exact(3).step_by(2).take(small[0] as usize).flatten().copied()).collect();
+    png(small, &texels)
 }
 
 /// A picture of eight bits a colour as a PNG file.
@@ -149,6 +182,13 @@ mod tests {
         give(from, || Err("no such format".into()));
         assert_eq!(wait(&one), Err("no such format".into()));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn half_a_picture_is_each_second_texel() {
+        let texels: Vec<u8> = (0..5 * 3).flat_map(|i| [i; 3]).collect();
+        assert_eq!(halved([5, 3], &texels), png([2, 1], &[0, 0, 0, 2, 2, 2]));
+        assert_eq!(halved([1, 1], &[7; 3]), png([1, 1], &[7; 3]));
     }
 
     fn want_again(path: &Path) -> u64 {

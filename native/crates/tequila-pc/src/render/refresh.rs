@@ -51,18 +51,24 @@ pub(super) fn waited(window: usize) -> Option<Duration> {
 
 /// The refresh of the screen a window is on.
 pub(super) fn refresh_of(window: usize) -> Option<Duration> {
+    let (_, hertz) = mode_of(window)?;
+    Some(Duration::from_secs(1) / hertz)
+}
+
+/// The name of the screen a window is on, and how often a second it shows a picture, in whole numbers.
+pub(super) fn mode_of(window: usize) -> Option<([u16; 32], u32)> {
     use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
     // SAFETY: plain questions into structures that say how large they are.
-    let hertz = unsafe {
+    let mode = unsafe {
         let mut screen: MONITORINFOEXW = std::mem::zeroed();
         screen.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         let mut mode: DEVMODEW = std::mem::zeroed();
         mode.dmSize = size_of::<DEVMODEW>() as u16;
         let monitor = MonitorFromWindow(window as *mut _, MONITOR_DEFAULTTONEAREST);
-        (GetMonitorInfoW(monitor, (&raw mut screen).cast()) != 0 && EnumDisplaySettingsW(screen.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0).then_some(mode.dmDisplayFrequency)
+        (GetMonitorInfoW(monitor, (&raw mut screen).cast()) != 0 && EnumDisplaySettingsW(screen.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0).then_some((screen.szDevice, mode.dmDisplayFrequency))
     };
     // (0 and 1 stand for a rate nobody set.)
-    hertz.filter(|&hertz| hertz > 1).map(|hertz| Duration::from_secs(1) / hertz)
+    mode.filter(|mode| mode.1 > 1)
 }
 
 /// How even it is to be, and has been.

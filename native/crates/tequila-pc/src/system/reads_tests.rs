@@ -39,6 +39,41 @@ fn every_kind_gets_its_share() {
     assert!(first.iter().filter(|&&lane| lane == URGENT).count() >= 10 && first.contains(&SOMETIME) || first.iter().all(|&lane| lane == URGENT), "{first:?}");
 }
 
+/// What the engine waits for goes before the oldest, but not for ever; without that, all of it goes in the order it came in.
+#[test]
+fn what_is_waited_for_goes_first() {
+    let mut there = [0; 64];
+    let read = read_from(Source::Memory(1), 64, Packing::None, &mut there);
+    let lefts: Vec<_> = (0..4).map(|_| Arc::new(Left::default())).collect();
+    let fill = |lanes: &mut Lanes| {
+        for (n, left) in lefts.iter().enumerate() {
+            left.add(3);
+            lanes.add(URGENT, (0..3).map(|k| Underway { number: (10 * n + k) as u64, ..Underway::new(read, left.clone()) }));
+        }
+    };
+    let next = |lanes: &mut Lanes| {
+        let next = lanes.next()?;
+        next.left.one_less(true);
+        Some(next.number)
+    };
+    let mut lanes = Lanes::default();
+    fill(&mut lanes);
+    assert_eq!(next(&mut lanes), Some(0));
+    // (The oldest is asked for as well: that is no reason.)
+    [3, 0, 1].iter().for_each(|&n| lefts[n].ask());
+    let order: Vec<_> = std::iter::from_fn(|| next(&mut lanes)).collect();
+    assert_eq!(order, [30, 31, 32, 1, 10, 11, 12, 2, 20, 21, 22]);
+    assert!(lefts.iter().all(|left| left.none() && left.asked.load(SeqCst) == 0));
+    // Who asks when all of it is there does not wait.
+    lefts[0].ask();
+    assert_eq!(lefts[0].asked.load(SeqCst), 0);
+    let mut lanes = Lanes { before: ordered(Some(" OFF ")), ..Default::default() };
+    fill(&mut lanes);
+    lefts[3].ask();
+    assert!((0..12).all(|n| next(&mut lanes) == Some(n / 3 * 10 + n % 3)));
+    assert!(ordered(None) == Some(0) && ordered(Some("1")) == Some(0));
+}
+
 #[test]
 fn it_knows_what_is_being_read_into() {
     let mut places = Places::default();
@@ -169,4 +204,15 @@ fn many_threads_ask_at_once() {
             });
         }
     });
+}
+
+/// More than any PC has: what can be done without goes, once, and the read fails; the game does not.
+#[test]
+fn a_buffer_there_is_no_memory_for_ends_nothing() {
+    let (mut buffer, mut freed) = (vec![1u8; 100], 0);
+    assert!(part(&mut buffer, usize::MAX / 2, || freed += 1).is_none());
+    assert_eq!((buffer.len(), freed), (0, 1));
+    assert_eq!(part(&mut buffer, 64, || freed += 1).map(|part| part.len()), Some(64));
+    assert_eq!(part(&mut buffer, 10, || freed += 1).map(|part| part.len()), Some(10));
+    assert_eq!((buffer.len(), freed), (64, 1));
 }

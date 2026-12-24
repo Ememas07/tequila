@@ -12,7 +12,7 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -22,6 +22,7 @@ use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, Name, Way, What};
+use super::slow::{self, On};
 use super::space::{Space, Wants};
 use crate::d3d::err;
 
@@ -30,6 +31,8 @@ pub(crate) const DEPTH: u32 = 2;
 pub(crate) const UNORDERED: u32 = 4;
 /// `D3D12_RESOURCE_FLAGS` the PC knows of the title's.
 const PC_FLAGS: u32 = 0xf;
+/// Making a texture that takes so long is told of: whoever records waits for it.
+const LONG: Duration = Duration::from_millis(5);
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
 /// Of so many MiB made or given up in one frame the log hears.
@@ -749,7 +752,14 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        let began = Instant::now();
+        let made = self.make(shape);
+        let took = began.elapsed();
+        slow::spent(On::Targets, took);
+        if took >= LONG {
+            tracing::info!("PC renderer: {:.1} ms to make a texture of the engine's: {shape:?}", took.as_secs_f64() * 1000.0);
+        }
+        match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
@@ -1059,6 +1069,11 @@ impl Textures {
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+    }
+
+    /// The one with this number.
+    pub(super) fn numbered(&self, id: u32) -> Option<Arc<Tex>> {
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().find(|t| t.id == id).cloned()
     }
 
     /// The bytes of those that are there.

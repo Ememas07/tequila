@@ -381,7 +381,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0+0 run in 4+0+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0+0+0 run in 4+0+0+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 
@@ -532,6 +532,86 @@ fn a_thread_follows_the_queues() {
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
+}
+
+/// A frame's end that does not get on: Ray Reconstruction copies a number, and a list behind it copies that.
+#[test]
+fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
+    let Some(b) = Bench::new() else { return };
+    overlap::is_ready(true);
+    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
+    // SAFETY: a plain question.
+    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let copy = |compute: bool, from: u64, to: u64| {
+        let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
+        let mut touch = Box::<overlap::Touch>::default();
+        touch.bytes(va + 4 * from, 4, false);
+        touch.bytes(va + 4 * to, 4, true);
+        open.touch = Some(touch);
+        open
+    };
+    let done = Arc::new(Word::default());
+    let word = AtomicU64::new(0);
+    let at = word.as_ptr() as u64;
+    // What the end writes, somebody is seen to read. Until then the next frame waits: who reads it may not say so.
+    b.s.go(0, vec![Order::Alone(copy(true, 4, 5)), Order::Run(copy(false, 5, 6))]);
+    b.s.is_over(&[]);
+    assert_eq!(b.s.overlaps.waited.swap(0, Relaxed), 1);
+    b.s.go(0, vec![Order::Run(copy(false, 6, 7))]);
+    b.s.signal(0, &done, 1);
+    b.until("the first frame", || done.now() == 1);
+    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
+    let done = Arc::new(Word::default());
+    // SAFETY: a plain creation, and a fence that lives as long as the test.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 1) }.unwrap();
+    b.s.go(0, vec![b.copy(false, 0, 4), Order::Alone(copy(true, 4, 5)), Order::Run(copy(false, 5, 6)), Order::Write { address: at, value: 1 }]);
+    b.s.signal(0, &done, 1);
+    assert!(b.s.at_the_end());
+    b.s.is_over(&[]);
+    assert!(!b.s.at_the_end());
+    // The next frame has begun, and is not told of before the last.
+    // (It says the last's word again, which is no reason to wait.)
+    b.s.go(0, vec![Order::Write { address: at, value: 2 }, Order::Run(copy(false, 1, 7))]);
+    b.s.signal(0, &done, 2);
+    b.until("the next frame waited", || b.has(8)[7] == 2);
+    b.s.land();
+    assert_eq!((b.has(8), done.now(), word.load(Relaxed)), (vec![1, 2, 3, 4, 1, 1, 0, 2], 0, 0));
+    assert_eq!(b.s.overlaps.waited.load(Relaxed), 0);
+    // One that reads what the end writes does wait, and one queue's wait is not another's.
+    b.s.go(1, vec![Order::Run(copy(true, 6, 2))]);
+    b.s.signal(1, &Arc::default(), 1);
+    b.s.go(0, vec![Order::Run(copy(false, 6, 3)), Order::Run(copy(false, 3, 0)), Order::Write { address: at, value: 3 }]);
+    b.s.signal(0, &done, 3);
+    assert_eq!(b.s.overlaps.waited.load(Relaxed), 2);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), word.load(Relaxed)), (0, 0));
+    // SAFETY: as above.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("the frames", || done.now() == 3 && word.load(Relaxed) == 3);
+    b.until("the other queue", || b.has(8)[2] == 1);
+    assert_eq!(b.has(8), [1, 2, 1, 1, 1, 1, 1, 2]);
+    // One that does not say what it touches waits; and an end without a present goes on as one queue would.
+    b.s.go(0, vec![Order::Alone(copy(true, 1, 4)), Order::Run(copy(false, 4, 5))]);
+    b.s.goes_on();
+    assert!(!b.s.at_the_end());
+    b.s.go(0, vec![Order::Run(copy(false, 5, 6))]);
+    b.s.signal(0, &done, 4);
+    b.until("the frame without a present", || done.now() == 4);
+    assert_eq!(b.has(8), [1, 2, 1, 1, 2, 2, 2, 2]);
+    b.s.goes_on();
+    // Where the window is on another queue it all stays on one.
+    overlap::is_ready(false);
+    b.s.go(0, vec![Order::Alone(copy(true, 0, 4)), Order::Run(copy(false, 4, 5))]);
+    assert!(!b.s.at_the_end());
+    b.s.signal(0, &done, 5);
+    b.until("the frame on one queue", || done.now() == 5);
+    assert_eq!(b.has(6), [1, 2, 1, 1, 1, 1]);
+    // (The layer looks at whole buffers: numbers of one that two queues are at, each at its own, are too near to each other for it.)
+    let said: Vec<_> = b.gpu.complaints().into_iter().filter(|c| !c.contains("is still referenced by")).collect();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 /// A list nobody on the card waits for runs behind the word that others wait for. The engine hears of the batch only when that is through too.

@@ -69,6 +69,12 @@ struct Library {
 }
 
 static XESS: OnceLock<Option<Library>> = OnceLock::new();
+static VERSION: OnceLock<String> = OnceLock::new();
+
+/// For the panels.
+pub(super) fn version() -> Option<String> {
+    VERSION.get().cloned()
+}
 
 /// Whether it is to be had. The first time this loads it.
 pub(super) fn there() -> bool {
@@ -76,6 +82,7 @@ pub(super) fn there() -> bool {
     XESS.get_or_init(|| match find().and_then(|file| Ok((load(&card.device, &file)?, file))) {
         Ok(((library, version), file)) => {
             tracing::info!("XeSS: ready ({version}, {})", file.display());
+            let _ = VERSION.set(version);
             Some(library)
         }
         Err(why) => {
@@ -86,11 +93,17 @@ pub(super) fn there() -> bool {
     .is_some()
 }
 
-fn find() -> Result<PathBuf, String> {
-    let named = std::env::var_os("LARP_XESS_PATH").filter(|p| !p.is_empty()).map(PathBuf::from);
+/// Where Intel's libraries may lie: in the folder `LARP_XESS_PATH` names, in `xess` beside the program, or beside the program itself.
+pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
+    let named = std::env::var("LARP_XESS_PATH").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
-    let folders = if named.is_some() { vec![named] } else { vec![program.as_ref().map(|p| p.join("xess")), program] };
-    let file = folders.into_iter().flatten().map(|f| f.join(LIBRARY)).find(|f| f.is_file());
+    [named, crate::mods::beside("xess"), program].into_iter().flatten()
+}
+
+fn find() -> Result<PathBuf, String> {
+    // (Of a folder somebody names no other is looked in.)
+    let named = std::env::var("LARP_XESS_PATH").is_ok_and(|p| !p.trim().is_empty());
+    let file = folders().take(if named { 1 } else { 3 }).map(|f| f.join(LIBRARY)).find(|f| f.is_file());
     file.ok_or_else(|| format!("there is no {LIBRARY} in the folder xess beside the program, or in LARP_XESS_PATH"))
 }
 

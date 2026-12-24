@@ -13,7 +13,9 @@ use larp_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddressAll};
 
 use super::files::File;
+use super::shield;
 use super::store::{Key, Store};
+use super::warm::{self, Warm};
 use crate::render::{Landing, landed, landing};
 
 /// What was done to a file's bytes, and has to be undone.
@@ -51,7 +53,12 @@ pub(super) struct Left {
     reads: AtomicU32,
     /// How many of them did not work.
     failed: AtomicU32,
+    /// Somebody has asked whether they are all there while they were not: who asked first has the lowest number.
+    asked: AtomicU64,
 }
+
+/// How many of those there are now.
+static ASKED: AtomicU32 = AtomicU32::new(0);
 
 impl Left {
     pub(super) fn none(&self) -> bool {
@@ -62,11 +69,32 @@ impl Left {
         self.reads.fetch_add(reads as u32, SeqCst);
     }
 
+    /// Somebody would go on if they were all there.
+    pub(super) fn ask(&self) {
+        static NUMBERS: AtomicU64 = AtomicU64::new(1);
+        if self.asked.load(Relaxed) != 0 || self.none() {
+            return;
+        }
+        if self.asked.compare_exchange(0, NUMBERS.fetch_add(1, Relaxed), SeqCst, SeqCst).is_ok() {
+            ASKED.fetch_add(1, SeqCst);
+            if self.none() {
+                self.answered();
+            }
+        }
+    }
+
+    fn answered(&self) {
+        if self.asked.swap(0, SeqCst) != 0 {
+            ASKED.fetch_sub(1, SeqCst);
+        }
+    }
+
     fn one_less(&self, ok: bool) {
         if !ok {
             self.failed.fetch_add(1, SeqCst);
         }
         if self.reads.fetch_sub(1, SeqCst) == 1 {
+            self.answered();
             // SAFETY: an address nobody writes through here.
             unsafe { WakeByAddressAll(self.reads.as_ptr().cast()) };
         }
@@ -92,12 +120,13 @@ pub(super) struct Underway {
     left: Arc<Left>,
     since: Instant,
     number: u64,
+    lane: usize,
 }
 
 impl Underway {
     /// (The renderer is asked at once where it goes: what a texture is read into is known by its address only until all of it is there.)
     pub(super) fn new(read: Read, left: Arc<Left>) -> Underway {
-        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now(), number: 0 }
+        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now(), number: 0, lane: URGENT }
     }
 
     /// What it takes of the threads' time, more or less.
@@ -113,14 +142,27 @@ pub(super) const SOMETIME: usize = 2;
 
 /// The reads nobody has begun yet, by how urgent they are. Each kind pays for what it takes, the more urgent ones less, and the one that has paid
 /// least is next.
-#[derive(Default)]
+///
+/// What is urgent is done in the order it came in: the engine reads its textures into a ring of sixteen places and gives them back in that order. It
+/// asks only for the oldest of those. So when it asks for something else, it waits for that, and what it asked for first goes before the oldest,
+/// [`Lanes::BEFORE`] times in a row at the most. (From Tequila's `crates/larp-hle/src/modules/dstorage.rs`, GPL-3.0-or-later, which has it from VODKA
+/// v0.9.1. `LARP_DSTORAGE_BARRIER_PRIO=0`: only in the order.)
 struct Lanes {
     waiting: [VecDeque<Underway>; 3],
     paid: [u64; 3],
+    /// How often in a row something went before the oldest; nothing: it never does.
+    before: Option<u32>,
+}
+
+impl Default for Lanes {
+    fn default() -> Lanes {
+        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0) }
+    }
 }
 
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
+    const BEFORE: u32 = 3;
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
@@ -129,14 +171,35 @@ impl Lanes {
         {
             self.paid[lane] = self.paid[lane].max(least);
         }
-        self.waiting[lane].extend(reads);
+        self.waiting[lane].extend(reads.map(|read| Underway { lane, ..read }));
+    }
+
+    /// Which of the urgent ones goes before the oldest.
+    fn awaited(&self) -> Option<usize> {
+        if ASKED.load(Relaxed) == 0 || self.before.is_none_or(|n| n >= Self::BEFORE) {
+            return None;
+        }
+        let waiting = &self.waiting[URGENT];
+        let oldest = &waiting.front()?.left;
+        let others = waiting.iter().enumerate().filter(|(_, one)| !Arc::ptr_eq(&one.left, oldest));
+        let asked = others.filter_map(|(i, one)| Some((one.left.asked.load(Relaxed), i)).filter(|&(asked, _)| asked != 0));
+        asked.min().map(|(_, i)| i)
     }
 
     fn next(&mut self) -> Option<Underway> {
         let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane])?;
-        let next = self.waiting[lane].pop_front()?;
+        let first = if lane == URGENT { self.awaited() } else { None };
+        if lane == URGENT {
+            self.before = self.before.map(|n| if first.is_some() { n + 1 } else { 0 });
+        }
+        let next = self.waiting[lane].remove(first.unwrap_or(0))?;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
         Some(next)
+    }
+
+    /// What comes behind this one, as far as anyone knows by now.
+    fn behind(&self, lane: usize) -> Option<Read> {
+        self.waiting[lane].front().map(|next| next.read)
     }
 }
 
@@ -194,6 +257,7 @@ struct Reads {
     places: Mutex<Places>,
     numbers: AtomicU64,
     store: Option<Store>,
+    warm: Warm,
     tables: Option<Tables>,
     counts: Counts,
 }
@@ -238,23 +302,36 @@ impl<T: Into<String>> From<T> for Wrong {
     }
 }
 
-/// The first so many bytes of a buffer, which grows for them.
-fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
+/// The first so many bytes of a buffer, which grows for them. Where the PC has no memory left for that, `free` gives back what can be done without, and
+/// it is tried once more; none: there is none then either. (From Tequila's `crates/larp-hle/src/modules/dstorage.rs`, GPL-3.0-or-later.)
+fn part(buffer: &mut Vec<u8>, bytes: usize, free: impl FnOnce()) -> Option<&mut [u8]> {
     if buffer.len() < bytes {
+        if buffer.try_reserve(bytes - buffer.len()).is_err() {
+            *buffer = Vec::new();
+            free();
+            buffer.try_reserve_exact(bytes).ok()?;
+        }
         buffer.resize(bytes, 0);
     }
-    &mut buffer[..bytes]
+    Some(&mut buffer[..bytes])
+}
+
+/// What [`Lanes::before`] begins with, as the player says.
+fn ordered(asked: Option<&str>) -> Option<u32> {
+    let off = asked.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)));
+    (!off).then_some(0)
 }
 
 impl Reads {
     fn new(store: Option<Store>) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
         Reads {
-            lanes: Mutex::default(),
+            lanes: Mutex::new(Lanes { before: ordered(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()), ..Default::default() }),
             more: Condvar::new(),
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
             store,
+            warm: Warm::asked(),
             tables,
             counts: Counts::default(),
         }
@@ -277,27 +354,42 @@ impl Reads {
         if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
     }
 
-    /// What each thread does.
-    fn work(&self) {
+    /// What each thread does; the first ones are lifted ([`shield`]).
+    fn work(&self, reader: usize) {
+        let large = crate::engine::placement::frame_threads() > 16;
+        let shielded = shield::on(std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref(), large);
+        if reader == 0 {
+            tracing::info!("files: the threads that read for a waiting frame are {}", if shielded { "lifted" } else { "lifted only for what is late" });
+        }
         let mut room = Room::default();
         loop {
-            let next = {
+            let (next, behind) = {
                 let mut lanes = lock(&self.lanes);
                 loop {
                     if let Some(next) = lanes.next() {
-                        break next;
+                        let behind = lanes.behind(next.lane);
+                        break (next, behind);
                     }
                     lanes = self.more.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
-            self.finish(next, &mut room);
+            crate::engine::placement::behind(true);
+            let waited = next.since.elapsed();
+            self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
+            let texture = matches!(next.landing, Landing::Texture(..));
+            let raised = shield::raise(shield::lift(shielded, large, reader, next.lane != SOMETIME, texture, waited));
+            super::quiet::next(next.lane != SOMETIME, texture);
+            self.finish(next, &mut room, behind);
+            drop(raised);
         }
     }
 
-    /// Does a read, and says so.
-    fn finish(&self, underway: Underway, room: &mut Room) {
+    /// Does a read, and says so. Meanwhile the disk can look for what comes behind it.
+    fn finish(&self, underway: Underway, room: &mut Room, behind: Option<Read>) {
         let Underway { read, landing, left, number, .. } = underway;
+        if let Some(read) = behind {
+            self.soon(&read);
+        }
         let there = matches!(landing, Landing::There);
         let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room);
         self.counts.reads.fetch_add(1, Relaxed);
@@ -309,6 +401,19 @@ impl Reads {
             lock(&self.places).remove(read.to, number);
         }
         left.one_less(ok);
+    }
+
+    fn soon(&self, read: &Read) {
+        let Source::File(file, at) = read.from else { return };
+        // (Of what was kept the file's own bytes are not read.)
+        let kept = match (read.packing, &self.store) {
+            (Packing::Blocks(format), Some(store)) => store.has(&Key::new(file, at, read.stored, read.bytes, format)),
+            (Packing::Stream, _) => self.streamed(read).is_some_and(|key| self.warm.has(&key)),
+            _ => false,
+        };
+        if !kept && read.bytes != 0 && read.to != 0 {
+            file.soon(at, read.stored.into());
+        }
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
@@ -346,6 +451,18 @@ impl Reads {
         false
     }
 
+    /// How a stream's bytes are kept for a while ([`warm`]), if they are.
+    fn streamed(&self, read: &Read) -> Option<warm::Key> {
+        if read.packing != Packing::Stream || read.stored == 0 || !self.warm.takes(read.bytes as usize) {
+            return None;
+        }
+        Some(match read.from {
+            Source::File(file, at) => warm::Key::File(Key::new(file, at, read.stored, read.bytes, 0)),
+            // SAFETY: the engine's memory, which has as many bytes until the read has landed.
+            Source::Memory(at) => warm::Key::of_memory(unsafe { std::slice::from_raw_parts(at as *const u8, read.stored as usize) }, read.bytes),
+        })
+    }
+
     /// Fills `out` from its beginning on, and says how far.
     fn unpacked(&self, read: &Read, out: &mut [u8], room: &mut Room) -> Result<usize, Wrong> {
         let stored = read.stored as usize;
@@ -353,6 +470,10 @@ impl Reads {
             let out = out.get_mut(..stored).ok_or("it is longer than its place")?;
             self.have(read, out)?;
             return Ok(stored);
+        }
+        let stream = self.streamed(read);
+        if let Some(n) = stream.as_ref().and_then(|key| self.warm.get(key, out)) {
+            return Ok(n);
         }
         let Room { packed, other, unpacker } = room;
         let key = match (read.packing, read.from, &self.store) {
@@ -373,7 +494,14 @@ impl Reads {
             // SAFETY: the engine's memory, which has as many bytes until the read has landed.
             Source::Memory(at) => unsafe { std::slice::from_raw_parts(at as *const u8, stored) },
             Source::File(..) => {
-                let packed = part(packed, stored);
+                let free = || {
+                    *other = Vec::new();
+                    self.warm.let_go();
+                    if let Some(store) = &self.store {
+                        store.let_go();
+                    }
+                };
+                let packed = part(packed, stored, free).ok_or_else(|| Wrong::Gone("the PC has no memory left for it".into()))?;
                 self.have(read, packed)?;
                 &*packed
             }
@@ -388,7 +516,18 @@ impl Reads {
                 if unpacker.is_none() {
                     *unpacker = larp_deflate::Decompressor::new();
                 }
-                unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"))
+                let unpacker = unpacker.as_mut().ok_or("no memory to unpack it")?;
+                let mut unpack = |out: &mut [u8]| unpacker.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"));
+                // (What is kept is unpacked beside its place: the card's memory is slow to read.)
+                match stream.and_then(|key| Some((key, Warm::room(out.len())?))) {
+                    Some((key, mut there)) => unpack(&mut there).map(|n| {
+                        there.truncate(n);
+                        out[..n].copy_from_slice(&there);
+                        self.warm.put(key, there);
+                        n
+                    }),
+                    None => unpack(out),
+                }
             }
         }?;
         self.counts.unpacking.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -446,10 +585,11 @@ pub(super) fn now(all: Vec<Read>) -> bool {
     let mut all: Vec<Underway> = all.into_iter().map(|read| Underway::new(read, left.clone())).collect();
     let mine = if all.len() <= ALONE { all.split_off(0) } else { Vec::new() };
     if !all.is_empty() {
+        left.ask();
         start(URGENT, all);
     }
     for read in mine {
-        ROOM.with_borrow_mut(|room| reads().finish(read, room));
+        ROOM.with_borrow_mut(|room| reads().finish(read, room, None));
     }
     left.wait();
     left.failed.load(SeqCst) == 0
@@ -467,11 +607,12 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(VecDeque::len).sum();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
         take(&counts.kept),
+        reads.warm.line(),
         take(&counts.reading) / 1000,
         take(&counts.unpacking) / 1000,
         take(&counts.waited) / 1000,
@@ -489,7 +630,7 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     for i in 0..threads.max(1) {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
-            .spawn(|| reads().work())
+            .spawn(move || reads().work(i))
             .map_err(|e| format!("a thread that reads files: {e}"))?;
     }
     if reads().store.is_some() {

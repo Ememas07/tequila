@@ -8,6 +8,7 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
+use super::overlap::By;
 use super::super::decode::{compressed, family, pc_format, unit};
 use super::super::files::FileTexture;
 use super::super::files;
@@ -336,6 +337,10 @@ impl Recorder {
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
+        if let Some(touch) = self.touch() {
+            touch.bytes(r.space.va(to), len, true);
+            touch.bytes(r.space.va(from), len, false);
+        }
         let list = self.list();
         self.tracker.emit_said(&list);
         while len != 0 {
@@ -409,6 +414,9 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        if let Some(touch) = self.touch() {
+            written.iter().for_each(|t| touch.reads(t.id, By::Copy));
+        }
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
@@ -573,6 +581,9 @@ impl Recorder {
             let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
             let number = self.open.as_ref().expect("a list is open").number;
             let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            if let Some(touch) = self.touch() {
+                touch.bytes(r.space.va(address), len, false);
+            }
             let list = self.list();
             // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
             const WROTE: [u32; 2] = [
@@ -622,6 +633,9 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
+            if let Some(touch) = self.touch() {
+                touch.bytes(r.space.va(address), len, true);
+            }
             let list = self.list();
             self.tracker.emit_said(&list);
             while len != 0 {
@@ -856,6 +870,9 @@ impl Recorder {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
+                if let Some(touch) = self.touch() {
+                    touch.reads(t.id, By::Copy);
+                }
             }
         }
         let list = self.list();
@@ -866,6 +883,9 @@ impl Recorder {
     fn wrote(&mut self, side: &Side) {
         if let Side::Ours(t) = side {
             self.tracker.wrote(t);
+            if let Some(touch) = self.touch() {
+                touch.writes.push(t.id);
+            }
         }
     }
 
@@ -996,6 +1016,7 @@ impl Recorder {
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
+                self.writes_at(to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1065,6 +1086,7 @@ impl Recorder {
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
+                self.writes_at(to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

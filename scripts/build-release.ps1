@@ -286,6 +286,8 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
     } + $plainPaths
+    # One codegen unit with fat LTO, as tequila.exe has below.
+    if ($Lto -eq 'fat') { $nativeEnv.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1' }
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
     foreach ($name in $nativeBuilt) {

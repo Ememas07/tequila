@@ -35,6 +35,10 @@ pub struct Now {
     pub warp: Option<Warp>,
     /// Card memory, then ordinary memory shared with the card: how much there may be, and is. Bytes.
     pub memory: Option<[[u64; 2]; 2]>,
+    /// The card's memory by what it is for: textures of the files, textures the engine draws into, buffers, structures for rays; and what is free in
+    /// heaps. Bytes; all noughts: nobody knows.
+    pub pools: [u64; 4],
+    pub free: u64,
     /// The texture spill threshold or a lower user limit, in bytes.
     pub memory_target: Option<u64>,
     /// All the card has, and its name.
@@ -443,15 +447,24 @@ mod hostmem {
             if place == Place::Card { self.all } else { 0 }
         }
 
-        /// Only the aggregate is known. Native draws a single usage bar without a pool legend.
-        pub(crate) fn largest(&self, _: Place) -> Vec<(Pool, u64)> {
-            Vec::new()
+        pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
+            let mut pools: Vec<_> = POOLS.into_iter().map(|pool| (pool, self.pools[pool as usize][place as usize])).filter(|&(_, bytes)| bytes > 0).collect();
+            pools.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+            pools
         }
     }
 
+    /// Those that are known here ([`crate::Now::pools`]).
+    const POOLS: [Pool; 4] = [Pool::Streamed, Pool::Textures, Pool::Geometry, Pool::RayTracing];
+
     pub(crate) fn now() -> Account {
         // (A little more may be there by the time the panel asks how much is in use.)
-        Account { pools: [[0; 2]; 14], free: [0; 2], all: crate::of(|n| n.memory).map_or(0, |[[_, used], _]| used) }
+        let (all, known, free) = crate::of(|n| (n.memory.map_or(0, |[[_, used], _]| used), n.pools, n.free));
+        let mut pools = [[0; 2]; 14];
+        for (pool, bytes) in POOLS.into_iter().zip(known) {
+            pools[pool as usize][Place::Card as usize] = bytes;
+        }
+        Account { pools, free: [free, 0], all }
     }
 
     pub(crate) fn nopool_hint(_: &Account, _: u64, _: u64, pipelines: u64) -> NoPoolHint {

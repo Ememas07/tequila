@@ -273,7 +273,7 @@ fn with_mods(why: String, loaded: &[String]) -> String {
 }
 
 /// Our changes that clash with most `.asi` mods. (Of Tequila's list `LARP_PHASE_AWARE_SPIN` is missing: there is no such change here.)
-const JOB_HOOKS: &[&str] = &["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640", "LARP_SYSDEP_LINKED_RECHECK"];
+const JOB_HOOKS: &[&str] = &["LARP_JOB_FUTEX", "LARP_PC_JOB_LOOK", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE", "LARP_JOINWAKE_5DF640", "LARP_SYSDEP_LINKED_RECHECK"];
 
 /// Those that act only through another: to ask for the first keeps the second.
 const JOB_HOOK_PARENTS: &[(&str, &str)] = &[("LARP_JOINWAKE_5DF640", "LARP_JOIN_WAKE")];
@@ -404,7 +404,7 @@ mod tests {
     /// Every name in the list is one that something here reads.
     #[test]
     fn what_a_mod_leaves_out_is_there() {
-        let read = [include_str!("engine/futex.rs"), include_str!("engine/joinwake.rs"), include_str!("engine/spins.rs")].concat();
+        let read = [include_str!("engine/futex.rs"), include_str!("engine/joinwake.rs"), include_str!("engine/spins.rs"), include_str!("engine/jobs.rs")].concat();
         assert!(JOB_HOOKS.iter().all(|name| read.contains(&format!("var(\"{name}\")"))));
     }
 

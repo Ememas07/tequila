@@ -50,12 +50,14 @@ pub(crate) struct Kept {
     pub(crate) drawn: u64,
     /// The title's memory that the card reads: buffers, and the frames' data.
     pub(crate) buffers: u64,
+    /// Structures rays are traced through.
+    pub(crate) rays: u64,
 }
 
 pub(crate) fn kept() -> Kept {
     let (all, free) = handles::files().map_or((0, 0), |files| files.memory());
-    let [drawn, buffers] = hooks::kept().unwrap_or_default();
-    Kept { files: all - free, free, drawn, buffers }
+    let [drawn, buffers, rays] = hooks::kept().unwrap_or_default();
+    Kept { files: all - free, free, drawn, buffers, rays }
 }
 
 fn adapter() -> Option<&'static IDXGIAdapter3> {
@@ -99,7 +101,7 @@ impl super::recorder::Renderer {
         [self.counts.draws.load(Relaxed), self.programs.late(), self.programs.made()]
     }
 
-    pub(super) fn bytes_kept(&self) -> [u64; 2] {
-        [self.textures.bytes_there(), self.space.bytes_on_card()]
+    pub(super) fn bytes_kept(&self) -> [u64; 3] {
+        [self.textures.bytes_there(), self.space.bytes_on_card(), self.rays.bytes_there()]
     }
 }

@@ -113,8 +113,8 @@ pub(super) fn drawn() -> Option<[u64; 3]> {
     STATE.get().map(|s| s.r.drawn())
 }
 
-/// Bytes of the engine's own textures, and of the title's memory on the card.
-pub(super) fn kept() -> Option<[u64; 2]> {
+/// Bytes of the engine's own textures, of the title's memory on the card, and of the structures for rays.
+pub(super) fn kept() -> Option<[u64; 3]> {
     STATE.get().map(|s| s.r.bytes_kept())
 }
 
@@ -1009,7 +1009,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), super::reflex::line(), super::tickhold::line(), super::warp::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), super::reflex::line(), super::tickhold::line(), super::warp::line(), super::ledger::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
             tracing::info!("{line}");
         }
         if let Some(clock) = clock::running() {

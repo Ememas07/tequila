@@ -30,7 +30,7 @@ pub(super) struct Target {
 }
 
 /// The programs, in the order they run.
-struct Programs {
+pub(super) struct Programs {
     turn: Pass,
     behind: Pass,
     clear: Pass,
@@ -40,7 +40,7 @@ struct Programs {
 }
 
 impl Programs {
-    fn new(device: &ID3D12Device) -> Result<Programs, String> {
+    pub(super) fn new(device: &ID3D12Device) -> Result<Programs, String> {
         let of = |code, reads, writes| Pass::new(device, code, WORDS as u32, reads, writes);
         Ok(Programs {
             turn: of(include_bytes!("../../../shaders/warp_own_turn.dxil"), 2, 1)?,
@@ -126,6 +126,11 @@ fn words(from: &View, to: &View, before: &View, layout: &Layout, flags: u32) -> 
 }
 
 impl Own {
+    /// Programs that were made ahead.
+    pub(super) fn has(&mut self, programs: Option<Programs>) {
+        self.programs = programs;
+    }
+
     /// What it holds goes with the last list that uses it.
     pub(super) fn let_go(&mut self) {
         (self.made, self.before) = (None, None);

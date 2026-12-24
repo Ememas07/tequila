@@ -18,9 +18,13 @@ use crate::{achievements, advice, engine, impulse, mods, panels, player, render,
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
-pub fn begin() -> usize {
+/// `large`: the bytes in large pages that our allocator has.
+pub fn begin(large: Option<usize>) -> usize {
     larp_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("TEQUILA_BUILD_ID").unwrap_or("dev"));
+    if let Some(bytes) = large {
+        tracing::info!("our own allocator has {} MiB in large pages ({})", bytes >> 20, larp_core::large_pages::ENV);
+    }
     report_start();
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => return entry,
@@ -131,8 +135,8 @@ fn game(at: &Folders) -> Result<Game, String> {
         "1" | "on" | "true" | "yes" | "all" => system::EVERY_ADD_ON.to_owned(),
         _ => console,
     };
-    // Textures are kept as they are once unpacked, up to so many bytes.
-    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(20);
+    // Textures are kept as they are once unpacked, up to so many bytes, and never into the last of the disk.
+    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(256);
     Ok(Game {
         id: title::ID,
         folder: at.game.clone(),

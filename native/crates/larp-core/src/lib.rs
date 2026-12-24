@@ -2,6 +2,7 @@
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`i18n`]: Darner's texts in the player's language (`locales/` of the repository).
+//! * [`large_pages`]: large pages for our own allocator.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -10,6 +11,7 @@
 
 pub mod config;
 pub mod i18n;
+pub mod large_pages;
 mod log_behind;
 pub mod logging;
 pub mod pad;

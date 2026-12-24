@@ -84,7 +84,10 @@ wait is not slept, but only as much of it as Windows was late with the last ones
 at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
 `sync_interval` sets the title's frame interval when its cap is zero. In `refresh.rs`, `LARP_VSYNC=1` waits for one refresh per present, and
-`pace` keeps each frame of the world for the same number of refreshes. With `pause_idle`, a game paused and untouched for that long makes five frames a second until somebody
+`pace` keeps each frame of the world for the same number of refreshes. With VSync and a rate that is a whole part of the screen's (30 at 60, 60 at 120, 40 at
+120; two to four refreshes, no generated pictures, no Frame Warp) each picture stands for so many refreshes, the clock is a thousandth shorter than they
+are, and one picture waits for its turn at the most (`vblanks.rs`, from Tequila's; `LARP_VSYNC_HOLD=0`: no). `LARP_SMOOTH_FRAME_PACING=1` leaves at least three
+quarters of a frame between two ticks after a late one; off, as in Tequila. With `pause_idle`, a game paused and untouched for that long makes five frames a second until somebody
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 `cardawake.rs` (`LARP_CARD_AWAKE`) gives the card a little to do behind menus and black pictures, so that its clocks are up when the world is back. It stands
@@ -201,6 +204,9 @@ A PC card takes constant buffers on multiples of 256 bytes, the console's on 16.
 for constants of a frame, the number in its code that said 16 says 256 (`on256.rs`, 18 places); constants inside the files' memory are copied once and kept until their 64 KiB are written again (`kept.rs`, which tells by
 `Space::stamp`). Whatever is left is copied for the list that uses it and counted (`beside`). Copies of constants that the card itself writes would go
 stale; no such constants are copied since they lie on 256 from the start.
+
+Where a program reads at a fixed place behind the end of the view the engine gave it, a copy with noughts behind it is bound, as the console would read noughts there
+(`LARP_CBV_PAD=0`: the view's address, and what lies behind it is read). The pack says how far each program reads; `recorder.rs` counts how often that is.
 
 ### Sizes
 
@@ -388,7 +394,7 @@ sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever e
 ## The recorder
 
 `recorder.rs`: one for each context of the engine. It opens a list at the first command, compares the context with what the list has, and sets
-what differs. A draw waits for a pipeline that is not made yet, up to five seconds (`LARP_PC_RENDER_WAIT=0` leaves it out instead): the engine draws
+what differs. A draw waits for a pipeline that is not made yet, up to a minute (`LARP_PC_RENDER_WAIT=0` leaves it out instead): the engine draws
 many things once and keeps the result, and a draw that is left out is missing for good. What cannot be drawn is counted by reason, and the first of
 each reason is logged.
 
@@ -675,7 +681,7 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
-With generated pictures, with neural rendering beside the engine's frame and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
+With generated pictures, with neural rendering beside the engine's frame, with Ray Reconstruction (see below) and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
 
@@ -685,6 +691,24 @@ computing while the card draws the next frame. They get the same inputs in the s
 frame is begun before the last but one is through. It needs the window's own queue. AMD's generator and Intel's keep to the engine's queue, and so does
 neural rendering without generated pictures while Frame Warp is on, which has to turn its picture last. `LARP_PC_RENDER_BESIDE=0`: all on the engine's queue; `normal`: without
 the higher rank. With `LARP_PC_RENDER_NAMES=1` pipelines carry their programs' names in a profiler.
+
+**The end of a frame beside the next one** (`overlap.rs`; the queues in `submit.rs`). Ray Reconstruction takes 6 ms of a frame at 4K on an RTX 4080 and only computes, and
+what the engine does behind it (exposure, bloom, the interface) is about 2 ms more. The engine has sent the next frame's lists by then, but on one queue they
+wait. So Ray Reconstruction runs on a queue for computing, and what follows it up to the present on a second one for graphics, the window's; the engine's own queue
+goes on with the next frame at once, which begins with culling and geometry. No picture is held back: each frame's end still comes behind all of its beginning, in the same order.
+
+* **Who waits for whom.** Every list says what it reads and writes (`Touch`): textures, bytes in the title's memory, structures for rays. A list of the next frame
+  that writes what the end still reads, or reads what it writes, waits for the end, and with it all that follow on that queue. A list that does not say
+  (views looked up by numbers of the program's own) waits too, so what is not known costs time and is never wrong.
+* **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found while playing: the
+  first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A texture of one texel that the end writes and the next frame reads (the exposure)
+  is read as it was before.
+* **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
+* **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
+  eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
+
+The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=0`: all on the engine's queue; `says`: the log has
+every reason to wait there is, with the list it is in.
 
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), a pixel is the mean of what is under it, as light. Beside an interface that
@@ -764,16 +788,19 @@ last frame is kept; with the rate, every five seconds, the log has the four long
 was of each kind. All threads count together, so it can be more than the frame took. What is usual is the middle one of the last ninety.
 
 When no frame has begun for 20 s the log says so once, with what is waited for and what ended meanwhile, and again when the game goes on (`LARP_STALL_S`;
-0: never).
+0: never). Where Windows moves card memory out and in and a submit or a wait for the card stands still for more than two seconds, the engine's watchdog is
+told that the game goes on, for two minutes at the most, and after five seconds spare card memory is given back once (`Paging`, Tequila's `stall.rs`;
+`LARP_PC_PAGING_HOLD=0`: neither).
 
-A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
+A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames.
+lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
+(one that takes 5 ms or more has a line of its own, with what it is).
 
-If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
-and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
-then; in usual frames nobody is, but for one look every three seconds to compare with. The log has the stacks by numbers.
+If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
+threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
+stopped for some microseconds then, and only if it worked since the last look. One usual frame every three seconds is told of too, to compare with.
 
 With the same switch the calls into the driver are timed (`slow::begins`): one that takes a millisecond or more has a line of its own, with the programs,
 how long ago their state was made and how often a list had it set. (The first dispatch or draw with a program costs no more than the others, a microsecond,
@@ -794,6 +821,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
   screen has no clock and takes up to 0.55 ms.) `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
   last 1700 lists before each report to a file: queue, begin, end and length in microseconds, its name (as in the notes of `LARP_PC_RENDER_LABELS=1`,
   which say who waits for whom), and what was in it.
+* `LARP_PC_RENDER_MEMORY=1`: with those lines comes one that says who has the card's memory, by the library that made it ("Whose memory it is").
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
@@ -824,6 +852,14 @@ may make the same one at once; the first in stays), and each of the engine's sha
 ### Proving our programs
 
 About 160 of the title's programs run in a form we wrote anew (`shaders/replace`). The pack holds the title's own beside them (form 82), and
+### Whose memory it is
+
+`render/ledger.rs`. Windows says how much of the card's memory the game has, and each part of ours how much it asked for. The upscaler's library makes
+textures with the same device, though, and the driver keeps programs there, so the sums do not meet. With `LARP_PC_RENDER_MEMORY=1` every heap and every
+texture with memory of its own is written down as it is made, whoever makes it, and struck out when it goes. The log has the sums by library, and what is
+left of Windows' number: the driver's own. Whenever that grows or shrinks by 16 MiB it has a line at once. `LARP_PC_RENDER_MEMORY=<file>`: the file has
+every place in the code that has memory now, the largest first, with who called it.
+
 `LARP_PC_RENDER_PROVE=1` holds the two against each other while the game runs (`prove.rs`, `compared.rs`):
 
 * A call whose turn it is runs three times on the same inputs: the title's own program, that once more, and ours, which the game goes on with.
@@ -874,14 +910,24 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
-| `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
-| `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
+| `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock (`LARP_CARD_TIMES=1`: the first) |
+| `LARP_CAPTURE=<folder>` | pictures of what the window shows, at half the size (`LARP_CAPTURE_FULLRES=1`: whole): of the frames 1, 2, 4, 8 and so on, or of those `LARP_CAPTURE_FRAMES=<n,n,..>` names. A file `now` in the folder asks for one more, or for as many as `LARP_CAPTURE_FRAMES=<n>` says; `LARP_CAPTURE_WORLD=1` counts from when the world is there, every `LARP_CAPTURE_WORLD_EVERY` frames (8) (`capture.rs`; docs/visual-regression.md) |
+| `LARP_FRAME_TIMES=<file>` | every five seconds a line more in it: the clock in milliseconds and how long each frame took, in microseconds |
+| `LARP_PIPELINE_WORKERS=<low, medium, high, max or 1 to 32>` | threads that make pipelines, at the start and in play (`LARP_PRELOAD_THREADS`, `LARP_PRELOAD_CPU` are older names) |
+| `LARP_IN_PLAY_WORKERS=<n>` | so many of them at the most make things ahead of their time while one plays (six; `LARP_IN_WORLD_PIPELINE_WORKERS` too) |
+| `LARP_PIPELINE_BANNER=off`, `=startup`, `LARP_HIDE_PIPELINE_BANNER=1` | no note while a draw waits for a pipeline in play |
+| `LARP_REFLEX_FRAME_LIMIT=1` | NVIDIA's driver holds the frame limit as well, if nothing is generated; `LARP_SL_REFLEX_LIMIT=base`, `=output` or microseconds: with generated pictures too |
+| `LARP_SHARPEN_RCAS_TILE=1` | the sharpener for pictures of light reads each pixel once for a group; the same picture |
+| `LARP_NR_ENCODE_ONE_TAP=0` | the picture the neural model sees is the mean of four samples at its own size too, where they are all one pixel |
+| `LARP_PC_JOB_LOOK=0` | the engine's workers sleep at once when there is no work; so it is by itself while a mod is loaded |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
@@ -908,6 +954,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 
 ## Its neighbours
 
+| `LARP_PC_RENDER_MEMORY=1`, `=<file>` | the log says who has the card's memory, and the file from where in the code ("Whose memory it is") |
 | | |
 |---|---|
 | `system/window.rs` | the window; it hears how large the pictures are |
@@ -941,12 +988,14 @@ list of ours where they stand.
 The first two count while the game runs: once a choice has stood for 1.2 s and the world is there, the engine is asked for its frame reset, which makes its
 targets anew; the log says `upscaler: from now on ...` when it did. `LARP_DLSS_PATH`, or the folder `dlss` beside the program, has `nvngx_dlss.dll`. `LARP_FSR_PATH`, or the folder `fsr`, has AMD's `amd_fidelityfx_loader_dx12.dll` and
 `amd_fidelityfx_upscaler_dx12.dll` (`fsr.rs`). AMD's library records with the older kind of barriers, so what it reads leaves home for
-`SHADER_RESOURCE` and what it writes for `UNORDERED_ACCESS`, and all of it is at home again behind it. FSR sharpens by itself, with the same strength.
+`SHADER_RESOURCE` and what it writes for `UNORDERED_ACCESS`, and all of it is at home again behind it. FSR sharpens by itself, with the same strength. What DLSS made
+is sharpened by the classic version's own programs (`shaders/sharpen.hlsl`, `nis.hlsl`), so the picture is the same.
 
 Ray Reconstruction wants `nvngx_dlssd.dll` beside `nvngx_dlss.dll`. It needs the surfaces' colours, normals and roughness, how far mirrored light
 went, and the camera; all of those are the engine's, found by the formats of its targets and by a few of its programs. What is not found is said once
-(`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone; one or a few such pictures, and those of a menu, are only made large
-evenly where DLSS's own feature is not there. It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
+(`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone. Where DLSS's own feature is not there the last clean picture stands for one or
+a few such pictures (`LARP_RR_HOLD_FRAMES`, 8 at the most; 0: none), and those of a menu are only made large evenly. On a card with 10 GiB or more that feature is made
+beside Ray Reconstruction's when there is room (`LARP_RR_PREWARM_SR=0`: not; `LARP_DLSS_KEEP_SR=1` or `0`: it always stays, or never). It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
 Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
 the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
 
@@ -988,3 +1037,5 @@ shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of bo
 * What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
 * HDR, Reflex, the hold of the tick, the interface's own picture at 4K and the window's own queue are there, but only their parts are tested: nobody has yet seen
   the game run with them.
+* Its programs are made on a thread of their own as soon as it is wanted, and nothing is turned until they are there: the first picture that was, in the middle
+  of a drive, waited 70 to 110 ms for them. `LARP_FRAME_WARP_AHEAD=0`: that one makes them.

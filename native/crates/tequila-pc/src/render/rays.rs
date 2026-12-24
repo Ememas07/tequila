@@ -728,6 +728,11 @@ impl Rays {
         text
     }
 
+    /// Bytes of memory the structures have, and the triangles kept beside them.
+    pub(super) fn bytes_there(&self) -> u64 {
+        self.structures.bytes().1 + self.pool.bytes().1
+    }
+
     /// The counters in one line.
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;

@@ -312,10 +312,30 @@ pub(super) fn free_on_disk(folder: &Path) -> u64 {
     free
 }
 
-/// Whether the disk of a folder has room for what is kept only to save time. The last of it belongs to the saves, and to Windows.
+/// How much of a disk stays free of what is kept only to save time, in bytes: what the player says (`LARP_KEEP_MIN_FREE_MB`, at least 2048 of them),
+/// else `usual`. The last of it belongs to the saves, and to Windows.
+pub(super) fn stays(usual: u64) -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| asked_to_stay(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref())).unwrap_or(usual)
+}
+
+fn asked_to_stay(asked: Option<&str>) -> Option<u64> {
+    let asked = asked.and_then(|v| v.trim().parse::<u64>().ok()).and_then(|mb| mb.checked_mul(1 << 20));
+    asked.filter(|&bytes| bytes >= 2 << 30)
+}
+
+/// Whether the disk of a folder has room for so many bytes of that, and `stays` are free then. (Not if nobody knows.)
+pub(super) fn has_room(folder: &Path, bytes: u64, stays: u64) -> bool {
+    enough(free_on_disk(folder), bytes, stays)
+}
+
+fn enough(free: u64, bytes: u64, stays: u64) -> bool {
+    free != u64::MAX && free >= stays.saturating_add(bytes)
+}
+
+/// Whether it has any for the pipelines, which are small.
 pub(crate) fn roomy(folder: &Path) -> bool {
-    const STAYS: u64 = 4 << 30;
-    free_on_disk(folder) >= STAYS
+    has_room(folder, 4 << 20, stays(4 << 30))
 }
 
 fn room_left(root: &Path) -> u64 {
@@ -856,6 +876,17 @@ mod tests {
     use super::super::tasks::tests::block;
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[test]
+    fn the_last_of_a_disk_stays_free() {
+        const GIB: u64 = 1 << 30;
+        for (asked, stays) in [(None, None), (Some("2048"), Some(2 * GIB)), (Some(" 8192 "), Some(8 * GIB)), (Some("2047"), None), (Some("much"), None)] {
+            assert_eq!(asked_to_stay(asked), stays, "{asked:?}");
+        }
+        assert!(enough(5 * GIB, GIB, 4 * GIB) && !enough(5 * GIB, GIB + 1, 4 * GIB) && !enough(3 * GIB, 0, 4 * GIB));
+        // (Nobody knows how much there is.)
+        assert!(!enough(u64::MAX, 1, 4 * GIB));
+    }
 
     /// A folder of the test's own, gone with it.
     struct Folder(PathBuf);

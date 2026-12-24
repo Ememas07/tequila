@@ -934,6 +934,12 @@ pub(super) fn sent(queue: &ID3D12CommandQueue, at: Instant) -> u64 {
     if super::reflex::now() == 0 { 0 } else { numbered(queue, at) }
 }
 
+/// The number of what the graphics queue was given last (0: as for [`sent`]).
+pub(super) fn last() -> u64 {
+    let follows = FOLLOWS.get().and_then(Option::as_ref).filter(|_| super::reflex::now() != 0);
+    follows.map_or(0, |f| f.sent.lock().unwrap_or_else(PoisonError::into_inner).0)
+}
+
 fn numbered(queue: &ID3D12CommandQueue, at: Instant) -> u64 {
     let made = FOLLOWS.get_or_init(|| {
         let mut device: Option<ID3D12Device> = None;

@@ -251,7 +251,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "Yerel, oyunu kendi kopyanızdan oluşturulan bir Windows programı olarak çalıştırır; ilk başlatma birkaç dakika sürer. Klasik, konsol sürümünü çalıştırır. Yerel sürüm başlayamazsa klasik sürüm başlar.",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "Yerel: kendi oyun kopyanızdan oluşturulan bir Windows programı. Klasik: konsol sürümü.",
   "No effect with the native engine.": "Yerel motorda etkisi yoktur.",
-  "With the native engine only the worker count applies.": "Yerel motorda yalnızca iş parçacığı sayısı geçerlidir.",
   "For the classic engine. The native one prepares itself before play.": "Klasik motor içindir. Yerel motor oyundan önce kendini hazırlar.",
   "Native version": "Yerel sürüm",
   "Files missing": "Eksik dosyalar",

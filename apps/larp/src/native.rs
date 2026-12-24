@@ -65,7 +65,7 @@ const WATCHED: Duration = Duration::from_secs(10);
 const CHOSEN: &str = "native: classic chosen by the player";
 /// What the folder needs beside the pack: the parts, and the game's program (115 MB) twice while a new one is written.
 const PROGRAMS: u64 = 512 << 20;
-/// So much of a disk is left alone: it is the saves', and the native program leaves as much.
+/// So much of a disk is left alone unless the player says otherwise ([`spare`]).
 const SPARE: u64 = 4 << 30;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -593,9 +593,16 @@ fn free(folder: &Path) -> Option<u64> {
     (known != 0).then_some(bytes)
 }
 
-/// Whether so many bytes can be written there, with [`SPARE`] left. (Where Windows does not say, the writing will.)
+/// What is left alone of a disk: it is the saves', and the native program leaves as much (`stays` in its `system/saves.rs`). `asked`:
+/// `LARP_KEEP_MIN_FREE_MB`, which counts from 2048 on.
+fn spare(asked: Option<&str>) -> u64 {
+    let asked = asked.and_then(|v| v.trim().parse::<u64>().ok()).and_then(|mb| mb.checked_mul(1 << 20));
+    asked.filter(|&bytes| bytes >= 2 << 30).unwrap_or(SPARE)
+}
+
+/// Whether so many bytes can be written there, with [`spare`] left. (Where Windows does not say, the writing will.)
 fn room_for(folder: &Path, bytes: u64, what: &str) -> Result<()> {
-    let needs = bytes + SPARE;
+    let needs = bytes.saturating_add(spare(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref()));
     match free(folder) {
         Some(free) if free < needs => {
             bail!("making {what} needs {} free on the disk of {}, and {} are", gigabytes(needs), folder.display(), gigabytes(free))

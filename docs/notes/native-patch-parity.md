@@ -1,6 +1,7 @@
 # What the classic version patches, and whether the native one has it
 
-State: v0.6.0 (`520ac57d`) with `native/` of `native/features`, 24 December 2026. A checklist for the port, not for players.
+State: v0.6.0 (`520ac57d`) with `native/` of `native/gaps`, 24 December 2026. A checklist for the port, not for players. The changelog line by line:
+[PARITY_FIXES.md](../../native/docs/PARITY_FIXES.md).
 
 **Has it** says what `native/` holds today:
 
@@ -36,7 +37,7 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | --- | --- | --- | --- | --- |
 | `hooks::range_allocator` | the shared range allocator takes and frees in constant time | yes | `engine/ranges.rs` | - |
 | `hooks::global_tables` | the race of the global tables | yes | `engine/tables.rs` | - |
-| `hooks::sysdep_futex`, `thread_policy.rs` | a user-space lock for the job system's dependencies | own way | `engine/jobs.rs`: workers look on before they sleep. The futex itself is not there | - |
+| `hooks::sysdep_futex`, `thread_policy.rs` | a user-space lock for the job system's dependencies | yes | `engine/futex.rs` (`LARP_JOB_FUTEX`), and `engine/jobs.rs`: workers look on before they sleep | - |
 | `hooks::spin_fixes` | three spots where the engine's threads spin on one another: a lock, the frame heaps, a queue | yes | `engine/spins.rs` (two of the three; the frame's memory without divisions is `render/on256.rs`) | - |
 | `hooks/node_lock.rs`, `node_wait.rs` | a node of the motion tasks whose lock is never given back is freed, and the log says which | yes | `engine/node_lock.rs`, `node_wait.rs` | - |
 | `hooks/watchdog_table.rs` | a lookup without a match and without an empty byte ends (#4766) | yes | `engine/watchdog_table.rs` | - |
@@ -60,7 +61,7 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | `pieces.rs`, `heap_events.rs` | addresses and writes of buffers told to the layer | not needed | M | - |
 | `heap_events/view_guard.rs` | the search for an instance in a full map ends | yes | `engine/view_guard.rs` | - |
 | `copyback.rs` | textures the card writes and the processor reads (phone photos, exposure) | yes | `render/read_back.rs` | - |
-| `subrender.rs` | recording threads: five with async compute, eight on Intel P+E and X3D | own way | `engine/threads.rs`: eight | - |
+| `subrender.rs` | recording threads: five with async compute, eight on Intel P+E and X3D | yes | `engine/threads.rs`: as many as classic, `auto` too | - |
 | `jobpool.rs`, `larp-loader/frame_batch_take.rs` | four times the batch contexts, and a wait instead of the end of the process | yes | `engine/jobpool.rs` | - |
 | `poolfix.rs` | 48-byte and 32-byte record pools enlarged | yes | `engine/record_room.rs` (48 bytes), `engine/record32.rs` (32 bytes) | - |
 | `record_room.rs` | a scratch record when the pool is empty | yes | `engine/record_room.rs` | - |
@@ -109,7 +110,7 @@ The thirty that stood here are closed. What is left, and every switch and settin
 ## Settings that are held
 
 `crates/larp-hle/src/settings.rs`, `floor`: values the engine takes and draws wrongly with. The native version offers these settings, marked untested, and
-hands every value on (`settings/mod.rs`, `applying`); of the rules below only that for async compute was found (`engine/threads.rs`, by the engine's own switch). **Who:** menu for all of them.
+holds them by the same rules (`settings/held.rs`, `RULES`), with the same switches.
 
 | Setting | Held | Why | Released by |
 | --- | --- | --- | --- |
@@ -137,7 +138,7 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `audio/device.rs` | `LARP_AUDIO_DEVICE_MS` | not needed | the variable has no effect in the classic version either: the engine plays through `ISpatialAudioClient`. `LARP_AUDIO_BUFFER_MS` is there | - |
 | `display.rs` | Photo Mode pictures, SDR and HDR10 | yes | `player/photos.rs` | - |
 | `display.rs` | the screen stays on | yes | `system/comfort.rs` | - |
-| `dstorage.rs`, `dstorage/*` | reads: order, shielded first readers, stores, read-ahead | own way | `system/reads.rs` has lanes by urgency | - |
+| `dstorage.rs`, `dstorage/*` | reads: order, shielded first readers, stores, read-ahead | yes | `system/reads.rs` (order), `shield.rs`, `ahead.rs`, `store.rs`, `warm.rs`, `quiet.rs` | - |
 | `dstorage.rs` | a read that fails for want of memory is tried again | yes | `system/files.rs` (`AGAIN`), `larp-core/patience.rs` | - |
 | `files.rs`, `files/opens.rs`, `storage.rs`, `kernel.rs`, `media.rs`, `net.rs` | drives, opens, films, no network | yes | `system/files.rs`, `movies.rs`, `network.rs` | - |
 | `xgamesave*` | saves, with patience for scanners and sync clients | yes | `system/saves.rs` | - |
@@ -189,7 +190,7 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `sampler.rs`, anisotropy | 16 texels | yes | `render/samplers.rs` | - |
 | `mip_bias.rs` | bias by the size drawn | yes | `render/samplers.rs` (`MIP_AUTO`, `MIP_AUTO_SOFT`) for samplers the engine makes | - |
 | `texture_policy.rs`, `keptagain.rs`, `frame/mip_limits.rs` | how much streaming may keep | own way | `render/limit.rs`, `engine/budget.rs` | - |
-| `hdr.rs`, `tonemap.rs` | HDR10; grading | partly | `render/hdr.rs`. The grading is not there; in the classic version only `LARP_RENODX=1` turns it on ([native-gaps.md](native-gaps.md)) | - |
+| `hdr.rs`, `tonemap.rs` | HDR10; grading | yes | `render/hdr.rs`. The grading (`LARP_RENODX=1`) has no effect in v0.6.0: nothing hands its constants to a program ([PARITY_FIXES.md](../../native/docs/PARITY_FIXES.md)) | - |
 | `hdr.rs` (`88578030`) | HDR refused: the engine draws SDR, and F10 says why | yes | `render/hdr.rs` (`REFUSED`) | - |
 | `pipeline/host.rs` (`145ce873`) | depth bias scaled for the stand-in of 16-bit depth | yes | `render/formats.rs` (`depth_bias`) | - |
 | `primitive.rs` | rectangle lists | yes | `render/rectangles.rs` | - |
@@ -209,7 +210,7 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `LARP_FG_HITCH_RESET` | generation begins anew after a hitch | yes | `render/generate.rs`, off by default as there | - |
 | `framewarp*` | Frame Warp, pictures with interface left out | yes | `render/warp.rs`, `render/warp/` | - |
 | `fsrfg.rs`, `xefg.rs` | FSR and XeSS frame generation | yes | `render/fsrfg.rs`, `xefg.rs` | - |
-| `pacing.rs`, `host/vblanks.rs`, `frame.rs`, `shown.rs`, `present_queue.rs` | limit, vsync, even spacing | own way | `render/frames.rs`, `refresh.rs`, `pace.rs` | - |
+| `pacing.rs`, `host/vblanks.rs`, `frame.rs`, `shown.rs`, `present_queue.rs` | limit, vsync, even spacing | yes | `render/frames.rs`, `refresh.rs`, `pace.rs`, `vblanks.rs` | - |
 | `reflex.rs` | Reflex | yes | `render/reflex.rs` | - |
 | `tickhold.rs` | no work ahead of the card with 2x | yes | `render/tickhold.rs` | - |
 | `cardawake.rs` | light work keeps the card's clocks up behind menus and black screens | yes | `render/cardawake.rs` | - |
@@ -226,12 +227,12 @@ hands every value on (`settings/mod.rs`, `applying`); of the rules below only th
 | `cardmem/commit.rs` | memory refused: give back, try once more | yes | `render/card.rs` (`again`): asked for once more after giving back | - |
 | `nvprofile.rs` | driver profile | yes | `render/driver_profile.rs` | - |
 | `drivercache.rs`, `ramtrim.rs`, `cache_space.rs` | working set and disk caches | own way | `system/trim.rs` | - |
-| `pipeline/make.rs` (`87c56864`) | "Precompiling shaders" goes on if a driver stands still | own way | `render/prepare.rs`: another process compiles, and it is ended when nothing more is heard of it. Only once everything needed at once is there (`far.missing == 0`); before that it waits | present |
+| `pipeline/make.rs` (`87c56864`) | "Precompiling shaders" goes on if a driver stands still | own way | `render/prepare.rs`: another process compiles, and it is ended when nothing more is heard of it for `LARP_STARTUP_STALL_S` (240); the game goes on in any case | present |
 | `pipeline*`, other | caches, catalogues, canonical forms | not needed | P; own ones: `compiled.rs`, `finished.rs`, `cached.rs` | - |
 | `pipeline/samplers.rs` | static samplers in one order for NVIDIA | yes | `render/sampler_places.rs` | - |
-| `shader_replace.rs`, `shaders/replace` | our own programs | yes | `larp-pack/src/ours.rs`, all but 24 it has translated on NVIDIA | pack |
+| `shader_replace.rs`, `shaders/replace` | our own programs | yes | `larp-pack/src/ours.rs` `allowed`: all but two, and one that is for NVIDIA alone; where a card cannot run them, the title's own | pack |
 | `aftermath.rs`, DRED | what the card was at when it stopped | partly | `render/crash.rs`; with `LARP_D3D12_DRED=faults`, which the launcher sets after a lost card. No Aftermath (a tool) | - |
-| `stall.rs` | what threads wait for when nothing moves | own way | `system/ending.rs`, `system/window.rs` | - |
+| `stall.rs` | what threads wait for when nothing moves; the engine's watchdog is fed while Windows moves card memory | yes | `system/ending.rs`, `system/window.rs`, `render/slow.rs` (`Paging`) | - |
 | `vendor.rs`, `pipeline/compiler_guard.rs` | faults of single drivers | yes | `render/card.rs`, `guard.rs`, `theirs.rs` | - |
 | `allocators`, `bufahead`, `bufobj*`, `card_pool`, `copyback*`, `copyslab`, `depthahead`, `depthmem`, `descriptor*`, `detile_gpu`, `directslab`, `fillclose`, `finals`, `formatviews`, `hairtables`, `halves`, `heapahead`, `heapfeed*`, `heaps`, `host*`, `list*`, `mips*`, `nvapi`, `ownedslab`, `pager`, `pagetable`, `pieces`, `poolheap`, `refill`, `regions`, `rootsize`, `safecopy`, `shadow*`, `sparse`, `staging`, `streamed`, `submitahead`, `tablefill*`, `texevents`, `texheap`, `texslab`, `texture*`, `titleviews`, `untile_sw4kb`, `watch`, `wcdemand`, `wcheap` | the emulation of the console's memory and heaps, and its speed | not needed | M, D | - |
 | `abtest`, `again`, `askwhy`, `capture`, `cardzones`, `constcheck`, `copystat`, `culltrace`, `cutlog`, `framewaits`, `kernelcalls`, `loopreport`, `made`, `mips/trace`, `nullviews`, `passes`, `passrec`, `pickwatch`, `pix`, `shows`, `skinstat`, `submitzones`, `tableslots`, `texlevels`, `uber_dump`, `vmcalls`, `writers` | | not needed | T | - |
@@ -244,8 +245,8 @@ one made before.
 | Fix | Where it is | In the pack |
 | --- | --- | --- |
 | Local shadow denoisers averaged (0.5.2) | `shaders/replace` | yes |
-| Sun shadow's edge over four angles (`1679e23b`) | `191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127` | yes; none of the four is in the list `TRANSLATED` |
-| Dark blocks in lamp shadows | `shaders/replace` | yes; the two programs of the shadow atlas are not in `TRANSLATED` either |
+| Sun shadow's edge over four angles (`1679e23b`) | `191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127` | yes |
+| Dark blocks in lamp shadows | `shaders/replace` | yes |
 | Stripes in the ray tables at native 4K (`732ce362`) | translator and 0873f80d... among the programs | yes; `0873f80dd84a3c5c` is translated on NVIDIA, and the translator has the fix too |
 | A light probe's ray goes through its own lamps (`f153c485`) | translator | yes |
 | Finite lighting on a mirror (`7211fc13`) | translator | yes |
@@ -258,8 +259,8 @@ one made before.
 | What | Has it | Who |
 | --- | --- | --- |
 | Discord Rich Presence | yes | the launcher does it for both |
-| Presets for Series S, Series X, PS5 Pro (0.6.0: people's textures, graphics options only) | own way: `panels/f1/base/optimise.rs`; the values were not compared | menu, launcher |
-| F9 alerts that show only what is true, F11 | own way: `panels/overlay/`; not compared | menu |
+| Presets for Series S, Series X, PS5 Pro (0.6.0: people's textures, graphics options only) | yes: the launcher writes them for both; F1 has some of its own besides | launcher |
+| F9 alerts that show only what is true, F11 | yes: `tequila-overlay` compiles classic's own files | - |
 | HDR peak, paper white, black level as settings | yes | rows of the menu |
 | Ultrawide (`larp-ultrawide`) | yes, `engine/shapes.rs` | - |
 | Achievements, save profiles, screenshots | yes | - |

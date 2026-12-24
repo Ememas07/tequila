@@ -83,6 +83,9 @@ pub(super) struct File {
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
+    ahead: super::ahead::Ahead,
+    /// For what is read at the low rank ([`super::quiet`]).
+    quiet: OnceLock<Option<super::quiet::Quiet>>,
 }
 
 // SAFETY: Windows' handle, which any thread may use.
@@ -116,7 +119,7 @@ impl File {
     /// `path` ends with a nought.
     pub(super) fn open(path: &[u16], name: &str) -> io::Result<File> {
         let handle = Self::opened(path)?;
-        let mut file = File { handle: AtomicPtr::new(handle), path: path.into(), name: name.to_lowercase().into(), bytes: 0, time: 0 };
+        let mut file = File { handle: AtomicPtr::new(handle), path: path.into(), name: name.to_lowercase().into(), bytes: 0, time: 0, ahead: Default::default(), quiet: OnceLock::new() };
         // SAFETY: a structure of numbers.
         let mut about: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: the file's handle, and room for the answer.
@@ -156,7 +159,7 @@ impl File {
     pub(super) fn read(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
         let mut pauses = PAUSES.into_iter();
         while !out.is_empty() {
-            match self.some(at, out) {
+            match super::shield::disk(|| self.some(at, out)) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     out = &mut out[n..];
@@ -167,9 +170,12 @@ impl File {
                     if AGAIN.fetch_add(1, Relaxed) == 0 {
                         tracing::warn!(%why, "files: {} at {at:#x} cannot be read just now; it is tried again (counted from here on)", self.name);
                     }
+                    super::shield::end();
                     std::thread::sleep(Duration::from_millis(pause));
                     if pause >= ANEW {
                         self.anew();
+                        // (The handle for the low rank is still the old one.)
+                        super::quiet::next(true, false);
                     }
                 }
             }
@@ -177,10 +183,18 @@ impl File {
         Ok(())
     }
 
+    /// These bytes will be read next.
+    pub(super) fn soon(&self, at: u64, bytes: u64) {
+        if super::ahead::on() {
+            self.ahead.ask(self.handle.load(Relaxed), self.bytes, at, bytes);
+        }
+    }
+
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
         /// (Windows counts them with 32 bits.)
         const MOST: usize = 1 << 30;
-        let handle = self.handle.load(Relaxed);
+        let quiet = || self.quiet.get_or_init(|| File::opened(&self.path).ok().map(super::quiet::Quiet::new)).as_ref();
+        let handle = super::quiet::now().then(quiet).flatten().map_or_else(|| self.handle.load(Relaxed), |q| q.handle());
         LANDED.with(|landed| {
             // SAFETY: a structure of numbers and nothing.
             let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };

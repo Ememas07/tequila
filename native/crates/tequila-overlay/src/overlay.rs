@@ -814,15 +814,36 @@ fn prepare_corner(panel: &Panel, output: CornerOutput) -> Option<Prepared> {
     Some(Image::plain(&raster(&panel, look), look.px(CORNER_INSET)))
 }
 
+/// The bar and its legend: by what the memory is for, and one part for what nobody here counts (the driver's, the upscaler's, the pipelines'). If
+/// nothing of that is known, one bar.
+fn pools(vram: &mut tequila_perf::VramInfo, colour: [u8; 3]) {
+    const REST: [u8; 3] = [0x64, 0x7b, 0xa2];
+    let known = vram.pools.iter().filter(|pool| pool.name != "Heap Free").map(|pool| pool.bytes).sum::<u64>();
+    let free = vram.pools.iter().filter(|pool| pool.name == "Heap Free").map(|pool| pool.bytes).sum::<u64>();
+    let Some((part, bytes)) = crate::readings::rest([known, free], vram.used_bytes, vram.budget_bytes, vram.bar_segments.iter().map(|segment| segment.0).sum()) else {
+        vram.pools.clear();
+        vram.bar_segments.clear();
+        vram.bar_segments.push((crate::readings::usage(vram.used_bytes, vram.budget_bytes), colour));
+        return;
+    };
+    if part > 0.0 {
+        vram.bar_segments.push((part, REST));
+    }
+    if bytes >= 64 << 20 {
+        match vram.pools.iter_mut().find(|pool| pool.name == "Other") {
+            Some(other) => other.bytes += bytes,
+            None => vram.pools.push(tequila_perf::VramPoolEntry { name: "Other", bytes, color: REST, is_no_pool: false }),
+        }
+    }
+}
+
 fn prepare_corner_tequila(snapshot: &tequila_perf::PerfSnapshot, output: CornerOutput) -> Option<Prepared> {
     let (dpi, inside) = dots(output.height);
     let theme = theme::glass_theme();
     let CornerOutput { width, height, panel_percent } = output;
     let mut snapshot = snapshot.clone();
     if let Some(vram) = &mut snapshot.vram {
-        vram.pools.clear();
-        vram.bar_segments.clear();
-        vram.bar_segments.push((crate::readings::usage(vram.used_bytes, vram.budget_bytes), theme.metric));
+        pools(vram, theme.metric);
     }
     if let Some(warp) = snapshot.framewarp.as_mut().filter(|w| w.active) {
         warp.detail = crate::readings::detail(crate::framewarp::overlay_stats());
