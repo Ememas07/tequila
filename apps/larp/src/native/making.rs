@@ -29,6 +29,8 @@ pub(super) struct Task<'a> {
     pub(super) work: &'a Path,
     /// The file to write.
     pub(super) out: &'a Path,
+    /// The file of another maker that is there, and what that one's `make` gave back: what of it did not change can be taken over.
+    pub(super) before: Option<(&'a Path, &'a str)>,
     /// So much of so much is done, by what it costs in time. (From one thread; as often as it likes.)
     pub(super) tell: &'a dyn Fn(u64, u64),
 }
@@ -44,7 +46,8 @@ pub(super) struct Step {
     label: &'static str,
     /// The bytes it takes on the disk at the most, `work` included.
     room: u64,
-    make: Option<fn(&Task) -> Result<()>>,
+    /// Gives back what the next maker should know of this one; it is kept behind the first line of the note.
+    make: Option<fn(&Task) -> Result<String>>,
 }
 
 /// What the files are made from, and by what.
@@ -73,9 +76,9 @@ pub(super) const STEPS: [Step; 1] = [
 
 /// (`native-pack`: a build with the crate that converts the game's programs, `crates/larp-pack`. One without it takes a pack that is there.)
 #[cfg(feature = "native-pack")]
-const MAKE: Option<fn(&Task) -> Result<()>> = Some(super::programs::make);
+const MAKE: Option<fn(&Task) -> Result<String>> = Some(super::programs::make);
 #[cfg(not(feature = "native-pack"))]
-const MAKE: Option<fn(&Task) -> Result<()>> = None;
+const MAKE: Option<fn(&Task) -> Result<String>> = None;
 
 /// The list of the engine's pipelines, which the program can do without.
 pub(super) const LIST: &str = "render.pipelines";
@@ -135,7 +138,7 @@ impl Step {
         let Some(bytes) = self.whole(&folder.join(self.file)) else { return There::No };
         // (One without a note was put there by hand, as before there were notes.)
         let Ok(note) = std::fs::read_to_string(self.note(folder)) else { return There::New };
-        match note.trim().strip_prefix(&*self.from(source, bytes)) {
+        match note.lines().next().unwrap_or_default().trim().strip_prefix(&*self.from(source, bytes)) {
             Some(by) if by.is_empty() || by.starts_with(' ') => {
                 if source.by.is_empty() || by.trim() == source.by { There::New } else { There::Older }
             }
@@ -193,7 +196,9 @@ fn one(game: &Path, folder: &Path, source: &Source, step: &Step, tell: &dyn Fn(u
     let (work, to) = (step.work(folder, source), folder.join(step.file));
     let out = folder.join(format!("{}.part", step.file));
     std::fs::create_dir_all(&work).with_context(|| format!("making {}", work.display()))?;
-    make(&Task { game, card: source.build.split_once(' ').map_or("", |b| b.1), made: folder, work: &work, out: &out, tell })?;
+    let note = std::fs::read_to_string(step.note(folder)).unwrap_or_default();
+    let before = (step.there(folder, source) == There::Older).then(|| (&*to, note.split_once('\n').map_or("", |n| n.1)));
+    let told = make(&Task { game, card: source.build.split_once(' ').map_or("", |b| b.1), made: folder, work: &work, out: &out, before, tell })?;
     let bytes = step.whole(&out).context("what was made is not such a file")?;
     // (On the disk before it has its name; and the old note goes first: a file without one counts as whole, which it is.)
     std::fs::File::options().write(true).open(&out)?.sync_all()?;
@@ -202,7 +207,7 @@ fn one(game: &Path, folder: &Path, source: &Source, step: &Step, tell: &dyn Fn(u
         _ => {}
     }
     std::fs::rename(&out, &to).with_context(|| format!("writing {}", to.display()))?;
-    super::put(&step.note(folder), format!("{} {}", step.from(source, bytes), source.by).trim_end().as_bytes())?;
+    super::put(&step.note(folder), format!("{} {}\n{told}", step.from(source, bytes), source.by).trim_end().as_bytes())?;
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir(folder.join("making"));
     Ok(())
@@ -225,7 +230,7 @@ mod tests {
     const OTHER: &Source = &Source { build: "fedcba98765432100123 nvidia-32", by: "aa" };
 
     /// A stand-in: "converts" the game's file in four pieces, keeps each, and stops behind the second where the game's folder says so.
-    fn stand_in(task: &Task) -> Result<()> {
+    fn stand_in(task: &Task) -> Result<String> {
         let game = std::fs::read(task.game)?;
         for (n, piece) in game.chunks(game.len().div_ceil(4)).enumerate() {
             let kept = task.work.join(format!("{n}"));
@@ -240,10 +245,11 @@ mod tests {
         }
         let mut out = b"HUSTLER2".to_vec();
         (0..4).try_for_each(|n| std::fs::read(task.work.join(format!("{n}"))).map(|piece| out.extend(piece)))?;
-        Ok(std::fs::write(task.out, out)?)
+        std::fs::write(task.out, out)?;
+        Ok(format!("one\n{}", task.before.map_or("none".into(), |(file, told)| format!("before {} {}", file.is_file(), told.replace('\n', "/")))))
     }
 
-    fn step(make: fn(&Task) -> Result<()>) -> Step {
+    fn step(make: fn(&Task) -> Result<String>) -> Step {
         Step { file: "render.pack", tag: b"HUSTLER2", version: 1, label: PROGRAMS, room: 1 << 10, make: Some(make) }
     }
 
@@ -314,6 +320,9 @@ mod tests {
         std::fs::remove_file(at.0.join("stop")).unwrap();
         all(&game, &folder, last, &steps).unwrap();
         assert!(missing(&folder, last, &steps).is_empty() && !folder.join("making").exists());
+        // Each maker hears what the one before it left.
+        let note = std::fs::read_to_string(folder.join("render.pack.from")).unwrap();
+        assert_eq!(note.lines().skip(1).collect::<Vec<_>>(), ["one", "before true one/none"]);
         // A note from before makers were in it; another version of the step or a file of another length cannot be used at all.
         std::fs::write(folder.join("render.pack.from"), format!("{} 1 16", GAME.build)).unwrap();
         assert!(missing(&folder, GAME, &steps).len() == 1 && will_do(&folder, GAME, &steps));
@@ -326,7 +335,7 @@ mod tests {
     fn what_is_no_such_file_never_gets_the_name() {
         let at = Scratch::new("wrong");
         std::fs::write(at.0.join("game.exe"), b"x").unwrap();
-        let steps = [step(|task| Ok(std::fs::write(task.out, b"half")?))];
+        let steps = [step(|task| Ok(std::fs::write(task.out, b"half").map(|()| String::new())?))];
         assert!(all(&at.0.join("game.exe"), &at.0, GAME, &steps).is_err());
         assert!(!at.0.join("render.pack").exists());
     }

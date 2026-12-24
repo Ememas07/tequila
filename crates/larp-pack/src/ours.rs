@@ -3,7 +3,7 @@
 //! (`.tsrvs`, `.tuavs`). For a program that does not translate, what it binds is made from the game's own layout and an `.interface` file.
 //! The rules are those of the classic version (`larp-gpu`, `shader_replace.rs`; `shaders/replace/README.md` has the files): the same program
 //! runs in both.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_POOL, SLOT_RTAS, USER_RTAS};
 use larp_shader::emit::{
@@ -60,23 +60,21 @@ pub(crate) fn raw(hash: u64) -> Option<Ours> {
     own.allowed().then_some(own)
 }
 
-/// A digest of all of ours, with what they bind.
-pub(crate) fn digest() -> [u8; 32] {
-    let mut all = blake3::Hasher::new();
-    let mut part = |b: &[u8]| {
-        all.update(&(b.len() as u64).to_le_bytes()).update(b);
+/// A digest of each of ours, with what it binds and its raw version, by the program it stands for.
+pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
+    let mut all = BTreeMap::<u64, blake3::Hasher>::new();
+    let mut part = |hash: u64, b: &[u8]| {
+        all.entry(hash).or_default().update(&(b.len() as u64).to_le_bytes()).update(b);
     };
     for o in OURS {
-        part(&o.hash.to_le_bytes());
-        part(o.stage.as_bytes());
-        part(o.code);
-        [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(t.unwrap_or_default().as_bytes()));
+        part(o.hash, o.stage.as_bytes());
+        part(o.hash, o.code);
+        [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(o.hash, t.unwrap_or_default().as_bytes()));
     }
     for (hash, code) in RAW {
-        part(&hash.to_le_bytes());
-        part(code);
+        part(*hash, code);
     }
-    *all.finalize().as_bytes()
+    all.into_iter().map(|(hash, digest)| (hash, *digest.finalize().as_bytes())).collect()
 }
 
 /// Whether the card has waves as wide as `code` asks for (`PSV0`: the fewest lanes it expects).

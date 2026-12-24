@@ -162,9 +162,16 @@ pub fn hash(container: &[u8]) -> u64 {
     u64::from_be_bytes(*blake3::hash(container).as_bytes().first_chunk().expect("thirty-two are more"))
 }
 
-/// A digest of everything the programs of a pack come from but the game's files and the card: the translator, its switches (`LARP_*` in the
-/// environment), our own programs and this crate. A pack made with another one is to be made again.
+/// A digest of everything the programs of a pack come from but the game's files: a pack made with another one is to be made again, as far as
+/// [`recipe`] says.
 pub fn identity(card: Card) -> [u8; 32] {
+    *blake3::hash(recipe(card).as_bytes()).as_bytes()
+}
+
+/// What the programs of a pack come from but the game's files. The first line is of all of them: the card, the translator, its switches (`LARP_*`
+/// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it. Kept beside a pack, it
+/// tells the next maker what of that pack is as it would make it ([`Before`]).
+pub fn recipe(card: Card) -> String {
     set_card(card);
     let mut all = blake3::Hasher::new();
     let mut part = |b: &[u8]| {
@@ -173,9 +180,27 @@ pub fn identity(card: Card) -> [u8; 32] {
     part(card.to_string().as_bytes());
     larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
     part(&emit::settings_hash(&emit::effective_settings()));
-    part(&ours::digest());
     [include_str!("lib.rs"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")].iter().for_each(|s| part(s.as_bytes()));
-    *all.finalize().as_bytes()
+    let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
+    let ours = ours::digests().iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
+    format!("all {}{ours}", all.finalize().to_hex())
+}
+
+/// A pack another version made of the same game for the same card, and its [`recipe`].
+#[derive(Clone, Copy)]
+pub struct Before<'a> {
+    pub pack: &'a Path,
+    pub recipe: &'a str,
+}
+
+impl Before<'_> {
+    /// The programs that come out otherwise now. `None`: all may.
+    fn changed(&self, now: &str) -> Option<HashSet<u64>> {
+        let (then, now): (Vec<_>, Vec<_>) = (self.recipe.lines().collect(), now.lines().collect());
+        (then.first()? == now.first()?).then_some(())?;
+        let (then, now): (HashSet<_>, HashSet<_>) = (then.into_iter().skip(1).collect(), now.into_iter().skip(1).collect());
+        then.symmetric_difference(&now).map(|line| u64::from_str_radix(line.split(' ').next()?, 16).ok()).collect()
+    }
 }
 
 /// Says for which card programs are made from now on, in the whole process, and how the renderer lays out its heap.
@@ -465,6 +490,50 @@ impl Pack {
         Ok(Self { path, file, journal, at, list })
     }
 
+    /// Takes over from a pack made before what comes out the same now: every program but those `changed`. Each goes whole or not at all, its usual form
+    /// last, as one that is made does; what is damaged there is made again. (The pairs are too: they are numbered in one go.)
+    fn take_over(&mut self, before: &Path, changed: &HashSet<u64>) -> std::io::Result<()> {
+        let mut from = File::open(before)?;
+        let mut head = [0; HEAD as usize];
+        from.read_exact(&mut head)?;
+        let count = u64::from(u32::from_le_bytes(*head[8..].first_chunk().expect("inside the head")));
+        if head[..8] != TAG[..] || count > ROOM {
+            return Ok(());
+        }
+        let mut rows = vec![0; (count * ENTRY) as usize];
+        from.read_exact(&mut rows)?;
+        let mut programs = BTreeMap::<u64, Vec<((u64, Stage, u8), Entry)>>::new();
+        for row in rows.as_chunks::<{ ENTRY as usize }>().0 {
+            let Some(one) = Entry::read(row) else { return Ok(()) };
+            let (hash, _, form) = one.0;
+            if form != JOINED && !changed.contains(&hash) && !self.list.contains_key(&one.0) {
+                programs.entry(hash).or_default().push(one);
+            }
+        }
+        // In the order they lie there: so it is read in one go.
+        let mut programs: Vec<_> = programs.into_values().collect();
+        programs.sort_by_key(|forms| forms.iter().map(|f| f.1.at).min());
+        for mut forms in programs {
+            forms.sort_by_key(|(key, entry)| (key.2 == USUAL, entry.at));
+            let mut whole = Vec::new();
+            for ((hash, stage, form), entry) in forms {
+                from.seek(SeekFrom::Start(entry.at))?;
+                let read = |n: u32| {
+                    let mut bytes = Vec::new();
+                    (&from).take(n.into()).read_to_end(&mut bytes).map(|_| bytes)
+                };
+                let (bindings, code) = (read(entry.bindings)?, read(entry.code)?);
+                if mark(&bindings, &code) != entry.mark {
+                    whole.clear();
+                    break;
+                }
+                whole.push(Made { hash, stage, bindings, code, ours: false, form, note: None });
+            }
+            whole.iter().try_for_each(|m| self.put(m.hash, m))?;
+        }
+        Ok(())
+    }
+
     /// What was made of program `hash` before, if all of it was.
     fn kept(&mut self, hash: u64) -> std::io::Result<Option<Vec<Made>>> {
         let of = |stage| self.list.get(&(hash, stage, USUAL)).map(|e| (stage, *e));
@@ -599,7 +668,7 @@ fn each(count: usize, threads: usize, one: &(dyn Fn(usize) + Sync), tell: &dyn F
 }
 
 /// Makes the pack at `out` from `containers`, each with its [`hash`], on `threads` threads. What it has made stays in the folder `work` (on the
-/// same disk as `out`), where another start goes on from it. `tell` hears how much of how much is done, from this thread. The file is
+/// same disk as `out`), where another start of the same maker goes on from it. What is the same in the pack `before` is taken from there. `tell` hears how much of how much is done, from this thread. The file is
 /// there whole or not at all; an error is one of the disk, never of a program.
 pub fn make<C: AsRef<[u8]> + Sync>(
     containers: &[(u64, C)],
@@ -607,6 +676,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     work: &Path,
     out: &Path,
     threads: usize,
+    before: Option<Before<'_>>,
     check: Check<'_>,
     tell: &dyn Fn(u64, u64),
 ) -> Result<Went, String> {
@@ -616,7 +686,14 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).filter(|c| seen.insert(c.0)).collect();
     // (The pairs, which take as long as a few hundred programs.)
     let total = (containers.len() + containers.len() / 50) as u64;
-    let pack = Pack::open(work, card).map_err(of)?;
+    let mut pack = Pack::open(work, card).map_err(of)?;
+    if let Some((pack_before, changed)) = before.and_then(|b| Some((b.pack, b.changed(&recipe(card))?))) {
+        // (One that cannot be read is no loss: then all of them are made.)
+        match pack.take_over(pack_before, &changed) {
+            Err(e) if e.kind() == std::io::ErrorKind::StorageFull => return Err(of(e)),
+            _ => {}
+        }
+    }
     let state = Mutex::new(State { pack, went: Went::default(), failed: None, forms: HashMap::new(), pixels: HashMap::new(), large: BTreeMap::new() });
     let hold = || state.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -722,7 +799,7 @@ mod tests {
         let out = at.0.join("render.pack");
         let told = std::cell::Cell::new((0, 0));
         let containers = [(1, b"no container"), (2, b"no container"), (1, b"no container")];
-        let went = make(&containers, CARD, &at.0, &out, 2, &|_| Ok(()), &|done, total| told.set((done, total))).unwrap();
+        let went = make(&containers, CARD, &at.0, &out, 2, None, &|_| Ok(()), &|done, total| told.set((done, total))).unwrap();
         assert_eq!(went.missing.iter().map(|m| m.hash).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(told.get(), (2, 2));
         let pack = std::fs::read(&out).unwrap();
@@ -740,7 +817,7 @@ mod tests {
         let (path, end) = (pack.path.clone(), pack.at);
         drop(pack);
         // Half a row more, as a stop in the middle leaves it; and nothing of it is lost.
-        std::fs::File::options().append(true).open(at.0.join("list-nvidia-32")).unwrap().write_all(&[1; 20]).unwrap();
+        std::fs::File::options().append(true).open(at.0.join(format!("list-{CARD}"))).unwrap().write_all(&[1; 20]).unwrap();
         let mut pack = Pack::open(&at.0, CARD).unwrap();
         assert_eq!((pack.at, pack.list.len()), (end, 5));
         assert_eq!(pack.kept(3).unwrap().unwrap()[0].code, b"three");
@@ -758,6 +835,62 @@ mod tests {
         assert_eq!(Pack::open(&at.0, CARD).unwrap().list.len(), 1);
         // Another kind of card begins anew.
         assert!(Pack::open(&at.0, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }).unwrap().list.is_empty());
+    }
+
+    #[test]
+    fn what_did_not_change_is_taken_from_the_pack_before() {
+        let at = Folder::new("before");
+        let (old, new) = (at.0.join("old"), at.0.join("new"));
+        [&old, &new].iter().for_each(|f| std::fs::create_dir_all(f).unwrap());
+        let mut pack = Pack::open(&old, CARD).unwrap();
+        let made = [
+            Made { form: TITLES, ..one(3, Stage::Compute, b"three, the title's") },
+            one(3, Stage::Compute, b"three"),
+            one(4, Stage::Pixel, b"four"),
+            one(4, Stage::Quad, b"four, masked"),
+            one(5, Stage::Compute, b"five"),
+            one(6, Stage::Compute, b"six"),
+            Made { form: JOINED, ..one(4, Stage::Pixel, b"half of a pair") },
+        ];
+        made.iter().for_each(|m| pack.put(m.hash, m).unwrap());
+        let six = pack.list[&(6, Stage::Compute, USUAL)].at;
+        let before = at.0.join("render.pack");
+        pack.finish(&before).unwrap();
+        let mut bytes = std::fs::read(&before).unwrap();
+        bytes[six as usize] ^= 1;
+        std::fs::write(&before, bytes).unwrap();
+
+        let mut pack = Pack::open(&new, CARD).unwrap();
+        pack.put(4, &one(4, Stage::Pixel, b"four")).unwrap();
+        pack.take_over(&before, &HashSet::from([5])).unwrap();
+        assert_eq!(pack.kept(3).unwrap().unwrap()[0].code, b"three");
+        assert!(pack.list.contains_key(&(3, Stage::Compute, TITLES)));
+        assert_eq!(pack.kept(4).unwrap().unwrap().iter().map(|m| &m.code[..]).collect::<Vec<_>>(), [&b"four"[..], b"four, masked"]);
+        // Five changed, six is damaged, and the pairs are made again.
+        assert!(pack.kept(5).unwrap().is_none() && pack.kept(6).unwrap().is_none());
+        assert_eq!(pack.list.len(), 4);
+        // A start that was stopped goes on with what was taken over.
+        drop(pack);
+        assert_eq!(Pack::open(&new, CARD).unwrap().list.len(), 4);
+        std::fs::write(&before, b"no pack").unwrap();
+        assert!(Pack::open(&new, CARD).unwrap().take_over(&before, &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn a_recipe_says_what_changed() {
+        let now = recipe(CARD);
+        let before = |recipe: &str| Before { pack: Path::new(""), recipe }.changed(&now);
+        assert_eq!(before(&now), Some(HashSet::new()));
+        assert!(now.lines().count() > 100 && before("") == None && before("all 00") == None);
+        // One of ours was another one, and one is new since.
+        let mut lines: Vec<_> = now.lines().map(str::to_owned).collect();
+        let hash = |line: &str| u64::from_str_radix(&line[..16], 16).unwrap();
+        let (other, new) = (hash(&lines[2]), hash(&lines[5]));
+        lines[2].replace_range(17.., "0123456789abcdef");
+        lines.remove(5);
+        assert_eq!(before(&lines.join("\n")), Some(HashSet::from([other, new])));
+        assert!(recipe(Card { lanes: 64, ..CARD }).lines().next() != now.lines().next());
+        assert_eq!(identity(CARD), *blake3::hash(now.as_bytes()).as_bytes());
     }
 
     #[test]
