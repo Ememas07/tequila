@@ -10,6 +10,13 @@ use crate::render::testgpu::Gpu;
 const OTHER: &str = "TEQUILA_TEST_COMPILES";
 
 #[test]
+fn as_many_compile_as_there_is_memory_for() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!([None, Some(40 * GIB), Some(6 * GIB), Some(GIB)].map(|left| as_many_as(24, left)), [22, 22, 16, 4]);
+    assert_eq!([4, 2, 1].map(|processors| as_many_as(processors, Some(GIB))), [2, 1, 1]);
+}
+
+#[test]
 fn nothing_is_missing_only_for_what_was_looked_at() {
     let folder = test_folder("ready");
     std::fs::create_dir_all(&folder).unwrap();

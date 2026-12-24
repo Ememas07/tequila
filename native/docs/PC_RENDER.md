@@ -766,6 +766,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_D3D_BG_WORK=0`, `1`, `fixed` | whether the driver may compile programs anew beside the game: not on NVIDIA's cards, by default. Windows forbids it only on a PC in developer mode (`driver.rs`) |
 | `LARP_RR_FORCE=1` | Ray Reconstruction stays on a card with less than 9.5 GiB for us while pictures are generated or memory is short (`rr.rs`) |
+| `LARP_AMD_GLASS_PREPASS=1`, `0` | on AMD's cards: the program for the depth of panes of glass is made on all, or on none; by default on RDNA 3 alone (`guard.rs`) |
+| `LARP_FSR_AUTO_EXPOSURE=0`, `LARP_FSR_PRE_EXPOSURE=<number>` | FSR has the engine's exposure alone; and this for what the picture was multiplied with (`fsr.rs`) |
 | `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |
 | `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |

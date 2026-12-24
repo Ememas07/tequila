@@ -664,6 +664,9 @@ impl Shared {
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
+        if let Some(why) = super::guard::leaves_out([of.compute, of.mesh, of.vertex, of.pixel].into_iter().flatten()) {
+            return Err(why.into());
+        }
         let programs = Programs::of(&self.pack, of, quad)?;
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];

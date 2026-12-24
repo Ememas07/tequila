@@ -360,7 +360,7 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
-        super::guard::for_card(said.VendorId);
+        super::guard::for_card(said.VendorId, said.DeviceId);
         super::driver::leaves_programs(&device, said.VendorId);
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();

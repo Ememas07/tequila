@@ -62,6 +62,16 @@ unsafe extern "C" fn dispatch(_: *mut *mut c_void, desc: *const Header) -> u32 {
 }
 
 #[test]
+fn an_exposure_that_is_none_does_not_reach_the_library() {
+    let plain = Exposure::of(None, None);
+    assert!(plain.found);
+    assert_eq!([0.5, 0.0, -1.0, f32::NAN, f32::INFINITY].map(|engines| plain.before(engines)), [0.5, 1.0, 1.0, 1.0, 1.0]);
+    let asked = Exposure::of(Some(" Off"), Some("2.5"));
+    assert_eq!((asked.found, asked.before(0.5)), (false, 2.5));
+    assert_eq!(Exposure::of(Some("1"), Some("-3")).before(0.5), 0.5);
+}
+
+#[test]
 fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     let Some(gpu) = Gpu::get() else { return };
     assert!(FSR.set(Library { create, destroy, configure, query, dispatch }).is_ok());

@@ -3,9 +3,14 @@
 //!
 //! On an AMD card under Windows; `LARP_COMPILER_GUARD=0` leaves the fault to Windows. From Tequila's `crates/larp-gpu/src/pipeline/compiler_guard.rs`
 //! (after iceboerg00/larp-amd fdfe2bd via VGLALALA/vodka-rdna bbd26617, GPL-3.0).
+//!
+//! And one program is not given to it at all: the one that draws the depth of panes of glass that can break, with which it stands still or falls on RDNA 2
+//! and 4. It runs on the cards of RDNA 3 alone; `LARP_AMD_GLASS_PREPASS=1`: on all, `0`: on none. From Tequila's `pipeline/make.rs` (after VGLALALA #1161
+//! and vodka-rdna #27, #41 and #47, GPL-3.0).
 use std::ffi::c_void;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_PIPELINE_STATE_STREAM_DESC, ID3D12Device2, ID3D12PipelineState};
 use windows::core::{GUID, HRESULT, Interface, Result, Type};
@@ -30,8 +35,42 @@ fn wanted(vendor: u32, wine: bool, asked: Option<&str>) -> bool {
     vendor == AMD && !wine && !asked.is_some_and(|v| ["0", "off", "false"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
 }
 
-/// Pipelines are made on a card of `vendor` from now on.
-pub(super) fn for_card(vendor: u32) {
+const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
+/// AMD's card (PCI's number of it; 0: another's).
+static CARD: AtomicU32 = AtomicU32::new(0);
+
+/// (Each by itself: the RX 7600M XT has a number among those of older cards.)
+fn has_rdna3(card: u32) -> bool {
+    matches!(card, 0x744C | 0x747E | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F)
+}
+
+fn left_out(card: u32, asked: Option<&str>) -> bool {
+    card != 0
+        && match asked.map(str::trim) {
+            Some("1") => false,
+            Some("0") => true,
+            _ => !has_rdna3(card),
+        }
+}
+
+/// Why a pipeline of these programs is not made on this card.
+pub(super) fn leaves_out(mut programs: impl Iterator<Item = u64>) -> Option<&'static str> {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let card = CARD.load(Relaxed);
+    if card == 0 || programs.all(|hash| hash != GLASS) {
+        return None;
+    }
+    let out = *OUT.get_or_init(|| {
+        let out = left_out(card, std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref());
+        tracing::info!("PC renderer: the depth of panes of glass is {} on this card of AMD's ({card:#06x}; LARP_AMD_GLASS_PREPASS)", if out { "left out" } else { "drawn" });
+        out
+    });
+    out.then_some("AMD's compiler stands still or falls over the depth of panes of glass on this card (LARP_AMD_GLASS_PREPASS=1 makes it all the same)")
+}
+
+/// Pipelines are made on a card of `vendor` from now on, its `card`.
+pub(super) fn for_card(vendor: u32, card: u32) {
+    CARD.store(if vendor == AMD { card } else { 0 }, Relaxed);
     let on = wanted(vendor, crate::panels::f1::base::rig::on_wine(), std::env::var("LARP_COMPILER_GUARD").ok().as_deref());
     ON.store(on, Relaxed);
 }
@@ -72,6 +111,15 @@ mod tests {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn panes_of_glass_are_left_out_where_the_compiler_falls_over_them() {
+        let (rx_7900, rx_6800, rx_9070) = (0x744C, 0x73BF, 0x7550);
+        assert_eq!([0, rx_7900, 0x73F0, rx_6800, rx_9070].map(|card| left_out(card, None)), [false, false, false, true, true]);
+        assert_eq!([0, rx_7900, rx_6800].map(|card| left_out(card, Some("0"))), [false, true, true]);
+        assert_eq!([0, rx_7900, rx_6800].map(|card| left_out(card, Some("1"))), [false; 3]);
+        assert!(leaves_out([1, 2].into_iter()).is_none());
+    }
 
     #[test]
     fn it_is_for_amd_under_windows() {

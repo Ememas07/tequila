@@ -524,9 +524,17 @@ pub fn only_compiles() -> Option<usize> {
     }
     match threads.trim().parse().ok()? {
         0 => None,
-        1 => Some(std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1)),
+        1 => Some(as_many_as(std::thread::available_parallelism().map_or(4, |n| n.get()), super::limit::ordinary_left())),
         n => Some(n),
     }
+}
+
+/// All of the processor's threads but two, as long as there is memory for them: 14 took 3.2 GB of it at the most.
+fn as_many_as(processors: usize, left: Option<u64>) -> usize {
+    const FOR_OTHERS: u64 = 2 << 30;
+    const EACH: u64 = 256 << 20;
+    let room = left.map_or(usize::MAX, |left| (left.saturating_sub(FOR_OTHERS) / EACH) as usize);
+    processors.saturating_sub(2).min(room.max(4)).max(1)
 }
 
 /// The game that started this process.

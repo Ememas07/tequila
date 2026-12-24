@@ -303,6 +303,34 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
     tracing::warn!("FSR: the library says ({}): {}", if kind == 0 { "an error" } else { "a warning" }, text.trim_end());
 }
 
+/// The mark that lets the library find the exposure itself.
+const FINDS_EXPOSURE: u32 = 1 << 5;
+
+/// `LARP_FSR_AUTO_EXPOSURE=0`: the library does not find it itself, and has the engine's alone. `LARP_FSR_PRE_EXPOSURE=<number above 0>`: what the picture
+/// was multiplied with before, in the place of what the engine says. (Tequila's switches.)
+struct Exposure {
+    found: bool,
+    before: Option<f32>,
+}
+
+impl Exposure {
+    fn of(found: Option<&str>, before: Option<&str>) -> Exposure {
+        let off = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+        Exposure { found: !found.is_some_and(off), before: before.and_then(|v| v.trim().parse().ok()).filter(|v: &f32| v.is_finite() && *v > 0.0) }
+    }
+
+    fn asked() -> &'static Exposure {
+        static ASKED: OnceLock<Exposure> = OnceLock::new();
+        let said = |name: &str| std::env::var(name).ok();
+        ASKED.get_or_init(|| Exposure::of(said("LARP_FSR_AUTO_EXPOSURE").as_deref(), said("LARP_FSR_PRE_EXPOSURE").as_deref()))
+    }
+
+    /// (A nought, or what is no number, would stay in the library's memory of the pictures before: blobs of black or pink.)
+    fn before(&self, engines: f32) -> f32 {
+        self.before.unwrap_or(if engines.is_finite() && engines > 0.0 { engines } else { 1.0 })
+    }
+}
+
 /// A context of the library's.
 pub(super) struct Context(*mut c_void);
 
@@ -327,7 +355,10 @@ impl Context {
     pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
         let fsr = FSR.get().ok_or("it is not there")?;
         // SAFETY: by contract.
-        let engine = unsafe { desc.cast::<Create>().read_unaligned() };
+        let mut engine = unsafe { desc.cast::<Create>().read_unaligned() };
+        if !Exposure::asked().found {
+            engine.flags &= !FINDS_EXPOSURE;
+        }
         // (The headers its descriptions are from: in the chain, beside the console's device.)
         let (mut next, mut version) = (engine.header.next, None);
         for _ in 0..8 {
@@ -394,6 +425,7 @@ impl Context {
             *named = texture.map_or(NONE, |t| describe(t));
         }
         (picture.sharpen, picture.sharpness) = (u8::from(sharpness > 0.0), sharpness);
+        picture.pre_exposure = Exposure::asked().before(picture.pre_exposure);
         // SAFETY: by contract.
         match unsafe { (fsr.dispatch)(&mut self.0, &picture.header) } {
             0 => Ok(()),
