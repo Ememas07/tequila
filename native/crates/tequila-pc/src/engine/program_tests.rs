@@ -56,8 +56,12 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         super::install(laid.base).unwrap();
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
-        let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 5);
+        let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 10);
         let same: Vec<_> = CHANGED.iter().filter(|(rva, _)| at(laid.base, *rva) == at(own.base, *rva)).collect();
         assert!(same.is_empty(), "not changed: {same:x?}");
+        let w = super::places().unwrap().weather.unwrap();
+        for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
+            assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);
+        }
     }
 }

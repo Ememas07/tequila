@@ -302,6 +302,7 @@ impl State {
 /// A frame of the world's was shown, so long after the one before it.
 pub(crate) fn frame(took: Duration) {
     SHOWN.fetch_add(1, Relaxed);
+    super::draw_distance::frame();
     super::jobpool::say_waits();
     super::view_guard::flipped();
     if let Some(state) = STATE.get() {

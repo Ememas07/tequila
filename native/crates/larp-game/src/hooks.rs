@@ -1220,6 +1220,36 @@ pub struct ConstantAlignments {
     pub caller_frames: &'static [(usize, usize)],
 }
 
+/// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes
+/// (`LARP_TTAS_SPINFIX`, default ON), from larp-more-better v0.6.3
+/// (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct SpinFixes {
+    /// `sysCriticalSectionToken::Lock` (`0x4B40`, 14,586 call sites): the
+    /// global recursive critical section, a raw 1,000-iteration
+    /// `LOCK CMPXCHG` spin loop with no `PAUSE` (each probe takes the line
+    /// for ownership).
+    pub critical_lock: Function,
+    /// Slow waiter helper (`0xA7_C330`) called once the spin budget expires.
+    pub critical_slow_wait: usize,
+    /// `GetCurrentThreadId` IAT thunk (`0x10D_65A0`) and the title's TLS
+    /// cache of it (`0x1454` into its static TLS block).
+    pub get_current_tid: usize,
+    pub tls_tid_at: usize,
+    /// Bounded 2048-slot Vyukov MPMC job-queue pop (`0x4D9_DA60`) with no
+    /// `PAUSE` on its retries.
+    pub mpmc_pop: Function,
+    /// `g_frameheap` bump allocator (`0x3_1E30`): 64-bit `DIV` GCD/modulo
+    /// loops on every allocation.
+    pub frameheap_alloc: Function,
+    pub frameheap_align_table: usize,
+    pub frameheap_bias: usize,
+    pub frameheap_base: usize,
+    pub frameheap_buffers: usize,
+    pub frameheap_buffer_stride: usize,
+    pub frameheap_state: usize,
+}
+
 /// A place in the title's code a hook relies on without changing it, with
 /// its bytes.
 #[derive(Debug, Clone, Copy)]
@@ -1411,6 +1441,15 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// Offset in the image of the world's level of detail scale (an `f32`), by
+    /// which the title divides its distances. It puts 1 there as its levels of
+    /// detail start and 0 as the subsystem is made, whatever its settings block
+    /// says (from larp-more-better v0.8.1, GPL-3.0-or-later).
+    pub lod_scale: Option<usize>,
+    /// The three hottest title CPU functions, replaced with host versions
+    /// that spin politely (`tequila-pc` `engine/spins.rs`,
+    /// `LARP_TTAS_SPINFIX`).
+    pub spin_fixes: Option<SpinFixes>,
     /// Where a record set is kept from passing its 16-bit capacity.
     pub record_set_guard: Option<RecordSetGuard>,
     /// Where the pool of 48-byte records gets more room.
@@ -2202,6 +2241,39 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    lod_scale: Some(0x0A15_E200),
+    // larp-more-better v0.6.3 (GPL-3.0-or-later), byte-for-byte.
+    spin_fixes: Some(SpinFixes {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h.
+        critical_lock: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        critical_slow_wait: 0xA7_C330,
+        get_current_tid: 0x10D_65A0,
+        tls_tid_at: 0x1454,
+        // mov eax, [rcx+4]; mov r8d, eax; mov edx, eax.
+        mpmc_pop: Function {
+            rva: 0x4D9_DA60,
+            entry: &[0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h.
+        frameheap_alloc: Function {
+            rva: 0x3_1E30,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        frameheap_align_table: 0x620_85C0,
+        frameheap_bias: 0x77A_E2A0,
+        frameheap_base: 0x77A_E310,
+        frameheap_buffers: 0x77A_E1D0,
+        frameheap_buffer_stride: 0x18,
+        frameheap_state: 0x77A_E340,
+    }),
     record_set_guard: Some(RecordSetGuard {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         pusher: Function { rva: 0x4E4_E010, entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
@@ -2344,6 +2416,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2371,6 +2444,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            type_count: 0xAB4_5E80,
+            types_ptr: 0xAB4_5EB8,
+            prev_type_idx: 0xAB4_6190,
+            next_type_idx: 0xAB4_6194,
+            type_interp: 0xAB4_6198,
         },
         // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
         story_stages: [
@@ -2493,6 +2571,9 @@ pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,
+    /// The weather engine's own mutex, held by the title whenever it mutates the
+    /// weather globals (upstream larp-more-better v0.7.0, GPL-3.0-or-later).
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,
@@ -2520,6 +2601,13 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' records: a u32 count and the table (layout in `tequila-pc` `engine/rain.rs`).
+    pub type_count: usize,
+    pub types_ptr: usize,
+    /// The weather on screen: a type, the type it turns to (-1: none) and how far (f32, 0 to 1).
+    pub prev_type_idx: usize,
+    pub next_type_idx: usize,
+    pub type_interp: usize,
 }
 
 /// The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/larp`
@@ -2633,6 +2721,17 @@ mod tests {
             assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
             assert_eq!(rva + bytes.len() - 2, jump);
         }
+    }
+
+    /// The weather engine has its own mutex, distinct from the script mutex;
+    /// the season sync must hold the engine's while it mutates its globals.
+    #[test]
+    fn weather_mutex_is_distinct_from_script_mutex() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.globals.script_mutex, 0xAAD_44E0);
+        assert_eq!(w.globals.weather_mutex, 0xAB4_5E60);
     }
 
     /// The record pool's places hang together: the layout call targets the

@@ -11,6 +11,7 @@ pub mod budget;
 mod crashguard;
 pub mod crowds;
 pub mod cutscene_bars;
+pub mod draw_distance;
 pub mod effects;
 pub mod first_person;
 mod guards;
@@ -99,6 +100,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
+        draw_distance::install(base, hooks)?;
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
@@ -129,9 +131,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     watchdog_table::install(crate::title::BUILD, base);
     // SAFETY: by contract.
     unsafe { view_guard::install(crate::title::BUILD, base) };
-    // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
+    // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
-    rain::install(base, weather::installed());
+    rain::install(base, image::BYTES, weather::installed());
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

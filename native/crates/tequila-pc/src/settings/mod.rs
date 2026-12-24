@@ -612,6 +612,12 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+/// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
+fn tell_distance(opts: &[Opt], scale: Option<f64>) {
+    let o = opts.iter().find(|o| o.def.key == "object_detail_distance");
+    engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
@@ -631,6 +637,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
         }
+        tell_distance(&s.opts, scale);
         // The size of the picture is settled once: the engine makes its pictures once.
         if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
             let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
@@ -709,6 +716,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
     let farther = changed.contains(&"draw_distance");
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    tell_distance(&s.opts, scale);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
