@@ -1,4 +1,4 @@
-//! Compiles our own HLSL (`shaders/replace`) for the programs we wrote ourselves, so that a player's PC needs no compiler.
+//! Compiles our own HLSL (`shaders/replace`, `shaders/native`) for the programs we wrote ourselves, so that a player's PC needs no compiler.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -35,7 +35,6 @@ fn sources(of: &Path) -> Vec<(String, PathBuf)> {
         .unwrap_or_else(|e| panic!("{}: {e}", of.display()))
         .flatten()
         .filter_map(|e| Some((e.file_name().to_str()?.strip_suffix(".hlsl")?.to_owned(), e.path())))
-        .filter(|(name, _)| !RETIRED.contains(&&**name))
         .collect();
     all.sort();
     all
@@ -53,20 +52,31 @@ fn profile(name: &str) -> &'static str {
 
 fn main() {
     // (Asked at run time: with one target folder for several checkouts `env!` may name another of them.)
-    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let shaders = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../../shaders");
+    let (root, native) = (shaders.join("replace"), shaders.join("native"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dxc = dxc();
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", native.display());
     println!("cargo:rerun-if-changed=../larp-gpu/src/retired_shaders.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DXC");
-    let (usual, raw) = (sources(&root), sources(&root.join("raw")));
+    let (mut usual, mut raw, native) = (sources(&root), sources(&root.join("raw")), sources(&native));
+    // (The list is of `shaders/replace`: a program of the other folder may stand for the same one of the game's.)
+    [&mut usual, &mut raw].into_iter().for_each(|all| all.retain(|(name, _)| !RETIRED.contains(&&**name)));
     // (Those with a version for values two to a dword: `shaders/replace/packed_halves.hlsli`.)
-    let packed: Vec<_> = usual.iter().filter(|(_, from)| std::fs::read_to_string(from).expect("a source").contains("#ifdef PACKED_HALVES")).collect();
+    let halves = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#ifdef PACKED_HALVES");
+    let packed: Vec<_> = usual.iter().filter(|(_, from)| halves(from)).collect();
     // Where each goes, its source and what it is built with.
     let mut jobs: Vec<(PathBuf, &str, &Path, &str)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from, "")).collect();
     jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from, "")));
     jobs.extend(packed.iter().map(|(name, from)| (out.join(format!("{name}.packed.dxil")), &**name, &**from, "PACKED_HALVES=1")));
+    for (name, from) in &native {
+        jobs.push((out.join(format!("{name}.native.dxil")), name, from, ""));
+        if halves(from) {
+            jobs.push((out.join(format!("{name}.native-packed.dxil")), name, from, "PACKED_HALVES=1"));
+        }
+    }
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -125,6 +135,14 @@ fn main() {
     for (name, _) in &raw {
         let hash = name.strip_suffix(".compute").expect("a raw version is of a compute program");
         list += &format!("(0x{hash}, include_bytes!({:?})),\n", out.join(format!("{name}.raw.dxil")));
+    }
+    list += "];\npub(crate) static NATIVE: &[Native] = &[\n";
+    for (name, from) in &native {
+        let (hash, stage) = name.split_once('.').expect("two parts");
+        let text = std::fs::read_to_string(from).expect("a source");
+        let binds = text.lines().find_map(|l| l.strip_prefix("// BINDS: ")).map(str::trim).unwrap_or_else(|| panic!("{name}.hlsl: no line `// BINDS: <digest>`"));
+        let packed = if halves(from) { format!("Some(include_bytes!({:?}))", out.join(format!("{name}.native-packed.dxil"))) } else { "None".to_owned() };
+        list += &format!("Native {{ hash: 0x{hash}, stage: {stage:?}, binds: {binds:?}, code: include_bytes!({:?}), packed: {packed} }},\n", out.join(format!("{name}.native.dxil")));
     }
     list += "];\n";
     std::fs::write(out.join("ours.rs"), list).expect("the list of our programs");

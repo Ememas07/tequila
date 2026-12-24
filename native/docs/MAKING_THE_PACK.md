@@ -54,9 +54,28 @@ that wants waves wider than the card's not either. `7e39ed4b99383eeb` is left ou
 and depths in whole numbers, and its tiles come out dark. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
 version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
 
+Those of `shaders/native` are another kind ("Mesh programs in the translation's terms", below). The other folder is `shaders/replace`:
+
 Ours stand in the translation *without* views in the root signature, as in the classic version (`replacement_abi`). The usual one leaves out the word of a
 table whose views are all up there, and ours read their tables themselves: put into that one, `eae3498e6553afa8` and `b8f3f7979d6bbc50` found no table and
 the sun's shadow had no tiles.
+
+### Mesh programs in the translation's terms
+
+`shaders/native/<hash>.mesh.hlsl` are programs written for the native version alone: they read the words, registers and tables of the *usual* translation, views in
+the root signature and all, and hand on the same values. So nothing but the code changes, and there are no files beside them.
+
+* The pack has the translation as always (forms 0 and 3) and ours beside it, 83 and 84. The renderer takes ours; `LARP_NATIVE_MESHES=0`, or whatever
+  asks for the title's own program, has it take the translation.
+* A source says which bindings it was written for, `// BINDS: <digest>`: the first 16 digits of the BLAKE3 of the translation's binding data. The maker
+  takes ours only if that is what the translation has; if what is handed on (names, kinds, columns, how each is weighed, the most vertices and triangles) is
+  the same; and if ours binds no register the translation does not. If not, it says why ("ours is not taken: ..", with the digest there is now) and
+  the translation runs.
+* Form 84 is the source built with `PACKED_HALVES`, for a program that has form 3. One that has form 3 and no such version is not taken at all, or the
+  translation would run in its place without a word.
+* For NVIDIA alone, where they were measured.
+* `make-pack .. --only <hash>,<hash>` makes a pack of a few programs in seconds, to see whether one is taken. (The pixel program has to be with it, or
+  there is no packed pair.)
 
 ### What the classic version decides at run time, or not at all
 
@@ -85,12 +104,13 @@ Quality, Ray Reconstruction) a frame takes 25.6 ms instead of 26.4 (three pairs 
 A setting can want a program otherwise than the pack's usual form. Such a one stands in the pack whole, with bindings of its own, under the hash and
 stage of the usual form: `Pack::second(hash, stage, form)`.
 
-| form | programs (all compute) | the switch |
+| form | programs (compute, where nothing else is said) | the switch |
 |---|---|---|
 | 80 `REFLECTIONS` | `fd8393c7f4e0e3da` opaque, `049459e0c78e0d50` water, `11276d0c8bbe180a` water with screen reflections, `03e3e26783a5799b` cull, `f0c91b4d2578f5bf` material | Max Ray Tracing (`beer_rr`, `LARP_RR_RAW_TITLE=beer`), while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the sun's | `ffd9788ba9fec033`, `693d1d787d4a22eb`, `7ec122fc9eedf367`, `c256ba4a5ae07ebe`, `58eaf4a171102e0a` | `LARP_RAW_SHADOWS=sun` or `1`, while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the lamps' | `96ccb14ef981fd85`, `0e64f14fae060d04`, `002e93a6cc2aa355`, `dbdbf36298727135`, `b1eb5db361c10621`, `c07823591d4c66c0` | `LARP_RAW_SHADOWS=1`, while Ray Reconstruction upscales |
 | 82 `TITLES`, the title's own | all 140 compute and 10 pixel programs of `shaders/replace` that the pack takes, but for the seven named below | see below |
+| 83 `NATIVE`, 84 `NATIVE_PACKED` | the mesh programs of `shaders/native`, for the place of form 0 and of form 3 | on; `LARP_NATIVE_MESHES=0` |
 
 * **80** is made with the keep mask `0x444`, the classic version's; another one (`LARP_RR_RAW_KEEP`, diagnostics alone) needs another pack. The five go
   together, and only with the passes the classic version adds around them (`larp-gpu/src/rrraw*`): alone they are a noisier picture. The stock form of

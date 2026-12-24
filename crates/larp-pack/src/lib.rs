@@ -121,6 +121,10 @@ pub const REFLECTIONS: u8 = 80;
 pub const RAW: u8 = 81;
 /// The translation of the game's own program where the usual form is one of ours: for whoever wants that one left out.
 pub const TITLES: u8 = 82;
+/// Ours in the terms of the translation (`shaders/native`), which stands in the usual form: the renderer takes this one unless it is told not to.
+pub const NATIVE: u8 = 83;
+/// The same for the packed form ([`PACKED`]).
+pub const NATIVE_PACKED: u8 = 84;
 
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
@@ -143,6 +147,8 @@ pub struct Went {
     pub reflections: usize,
     pub raw: usize,
     pub titles: usize,
+    /// Ours in the terms of the translation, of both forms.
+    pub native: usize,
     /// Programs that were made otherwise than they should have been, and why.
     pub notes: Vec<(u64, String)>,
     /// Of all, those a start before this one had made.
@@ -309,7 +315,29 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     if tight.has(container, stage) {
         out.extend(packed(hash, stage, container, &native, &out));
     }
+    if let Some(own) = ours::native(hash, native.stage) {
+        beside(own, &mut out);
+    }
+    // (The usual form last: [`Pack::kept`] takes it for the sign that all of the program is there.)
+    out.sort_by_key(|m| m.as_ref().is_ok_and(|m| m.form == USUAL));
     out
+}
+
+/// Adds `own`, which stands in the terms of the translation, for each form of that in `out`; or the reason why not.
+fn beside(own: &ours::Native, out: &mut Vec<Result<Made, Missing>>) {
+    let translation = |form: u8| out.iter().flatten().find(|m| m.form == form && !m.ours);
+    let Some(usual) = translation(USUAL) else { return };
+    let made = |of: &Made, form: u8| -> Result<Option<Made>, String> {
+        let code = own.code_for(&of.code, &usual.bindings, form == NATIVE_PACKED)?;
+        Ok(code.map(|code| Made { hash: own.hash, stage: of.stage, bindings: usual.bindings.clone(), code: code.to_vec(), ours: true, form, note: None }))
+    };
+    let mut both = vec![made(usual, NATIVE)];
+    // (Without its own packed version it would leave its place to the translation's without a word.)
+    both.extend(translation(PACKED).map(|of| made(of, NATIVE_PACKED).and_then(|m| m.map(Some).ok_or_else(|| "it has no packed version".to_owned()))));
+    match both.into_iter().collect::<Result<Vec<_>, _>>() {
+        Ok(both) => out.extend(both.into_iter().flatten().map(Ok)),
+        Err(why) => out.iter_mut().flatten().filter(|m| m.form == USUAL).for_each(|m| m.note = Some(format!("ours is not taken: {why}"))),
+    }
 }
 
 /// What the pairs hand on that are worth a packed form ([`PACKED`]): values of 16 bits among so many that the card holds few groups of the mesh
@@ -686,6 +714,7 @@ impl State<'_> {
         self.went.reflections += usize::from(m.form == REFLECTIONS);
         self.went.raw += usize::from(m.form == RAW);
         self.went.titles += usize::from(m.form == TITLES);
+        self.went.native += usize::from(matches!(m.form, NATIVE | NATIVE_PACKED));
         self.went.ours += usize::from(m.ours && m.form == USUAL);
         self.went.notes.extend(m.note.map(|note| (m.hash, note)));
         self.went.kept += usize::from(is_kept);

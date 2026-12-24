@@ -840,12 +840,13 @@ A mesh program is compared and timed without the game, on what it read in a fram
   turns; `SMALL=1`: without their pixels; `SECS`). With a game beside it the lowest tenth of short runs is what repeats. `fill.py` stands in for
   the list of a packed draw's pieces, which is too large to keep: every group is taken for full. `synth.py` makes up draws that reach the
   branches a frame does not.
-* `shaders/native`: programs of ours with the bindings of the translated ones, for `LARP_PC_RENDER_SWAP`. The pack does not have them.
+* `shaders/native`: programs of ours with the bindings of the translated ones ([MAKING_THE_PACK.md](MAKING_THE_PACK.md), "Mesh programs in the
+  translation's terms"). The pack has both; to try one, `LARP_PC_RENDER_SWAP` takes `<hash>.mesh.dxil` and `<hash>.mesh-packed.dxil` from a folder.
 
-`a6a6702e5c2a8ba9` (184 draws of a night frame, 2821 groups, 285569 vertices; RTX 4080): 0.48 ms translated, 0.29 ms ours. Counts and triangles are
+`a6a6702e5c2a8ba9` (184 draws of a frame by day, 2821 groups, 285569 vertices; RTX 4080): 0.48 ms translated, 0.29 ms ours. Counts and triangles are
 the same, positions differ at 116 vertices, by 0.015 pixels at the most, tangents and normals not at all, texture coordinates in the last place. What
 the translated program loses is not the length of its chain of loads alone: a version with every load at the start and four gusts a turn had the
-shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, and not on data of the day.
+shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, and not on data of the night.
 
 ## Switches
 
@@ -887,6 +888,7 @@ shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, a
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_NATIVE_MESHES=0` | the title's mesh programs as translated, none of those written anew (`shaders/native`) |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |

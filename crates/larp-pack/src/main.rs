@@ -1,7 +1,8 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--before <pack>] [--threads n] [--card <kind> | --amd | --other]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other]`: makes the pack from
 //! the game's files or collected containers. `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list). `--before` takes over what did not change from a pack this made before; what
-//! it was made with stands beside each (`<render.pack>.recipe`).
+//! it was made with stands beside each (`<render.pack>.recipe`). `--only`: a pack of these programs alone, to look at them in no time; a mesh program has
+//! its packed form there if its pixel program is with it.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,7 +46,7 @@ fn validator() -> Option<PathBuf> {
 }
 
 fn run() -> Result<(), String> {
-    let (mut files, mut check, mut against, mut before, mut threads) = (Vec::new(), false, None, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let (mut files, mut check, mut against, mut before, mut only, mut threads) = (Vec::new(), false, None, None, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let mut card = Card { nvidia: true, lanes: 32, half: true, ..Card::default() };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
@@ -53,6 +54,11 @@ fn run() -> Result<(), String> {
             "--check" => check = true,
             "--against" => against = arguments.next(),
             "--before" => before = arguments.next(),
+            "--only" => {
+                let hashes = arguments.next().unwrap_or_default();
+                let read = hashes.split(',').map(|h| u64::from_str_radix(h, 16)).collect::<Result<BTreeSet<_>, _>>();
+                only = Some(read.map_err(|e| format!("--only wants the hashes of programs with commas between them: {e}"))?);
+            }
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
             "--card" => card = arguments.next().and_then(|n| n.parse().ok()).ok_or("--card wants a word like nvidia-32+half (tequila native-card says this PC's)")?,
             "--amd" => card = Card { amd: true, lanes: 64, half: true, ..Card::default() },
@@ -60,13 +66,16 @@ fn run() -> Result<(), String> {
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--before <pack>] [--threads n] [--card <kind> | --amd | --other]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
-    let containers = if std::path::Path::new(from).is_dir() {
+    let mut containers = if std::path::Path::new(from).is_dir() {
         of_game(from.as_ref(), threads).map_err(of)?
     } else {
         collected(&std::fs::read(from).map_err(of)?)?.into_iter().map(|c| (hash(c), c.to_vec())).collect()
     };
+    if let Some(only) = only {
+        containers.retain(|c| only.contains(&c.0));
+    }
     // (One each: a validator takes one program at a time.)
     let validators: Vec<Mutex<Validator>> = if check { (0..threads).map(|_| Validator::load(validator().as_deref()).map(Mutex::new)).collect::<Result<_, _>>()? } else { Vec::new() };
     let turn = AtomicUsize::new(0);
@@ -103,7 +112,7 @@ fn run() -> Result<(), String> {
     )?;
     std::fs::write(beside(to), recipe(card)).map_err(|e| format!("{}: {e}", beside(to)))?;
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} packed, {} raw reflections, {} raw shadows, {} of the game's beside ours, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.packed, went.reflections, went.raw, went.titles, went.kept);
+    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} packed, {} raw reflections, {} raw shadows, {} of the game's beside ours, {} of ours beside the game's, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.packed, went.reflections, went.raw, went.titles, went.native, went.kept);
     went.notes.iter().for_each(|(hash, note)| println!("  {hash:016x}: {note}"));
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);
