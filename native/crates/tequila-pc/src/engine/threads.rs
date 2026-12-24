@@ -65,6 +65,13 @@ struct Live {
 
 static LIVE: OnceLock<Live> = OnceLock::new();
 
+// LIVE is already set while placing the hooks. Only the last patch changes the count.
+static EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn expanded() -> bool {
+    EXPANDED.load(Ordering::Acquire)
+}
+
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
 fn element(by: By, k: usize, index: u8) -> usize {
@@ -901,6 +908,7 @@ pub fn recording_threads(base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            EXPANDED.store(true, Ordering::Release);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
