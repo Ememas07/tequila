@@ -87,9 +87,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     if let Some(scale) = asked(std::env::var("LARP_PC_SCALE").ok().as_deref())? {
         FIXED.store(scale.to_bits(), Relaxed);
     }
-    // (In a picture of a size that is not the title's own, Darner has it draw every pixel.)
-    if crate::settings::output().is_some_and(|(w, h)| !larp_game::settings::title_lists(w, h)) {
-        OTHERWISE.store(1f32.to_bits(), Relaxed);
+    // (In a picture of a size that is not the title's own, Darner has it draw every pixel. Beyond pixel 4096 of a row it lights nothing.)
+    if let Some((w, _)) = crate::settings::output().filter(|&(w, h)| !larp_game::settings::title_lists(w, h)) {
+        OTHERWISE.store((4096.0 / w.max(4096) as f32).to_bits(), Relaxed);
     }
     LEAST_AT.store(base + LEAST_DRAWN, Release);
     // SAFETY: the caller's; the bytes are compared first.

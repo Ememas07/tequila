@@ -12,7 +12,11 @@ pub(super) struct Laid {
 pub(super) fn lay_out() -> Laid {
     let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
     assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
-    let info = larp_pe::ImageInfo::parse(&file).unwrap();
+    laid_out(&file)
+}
+
+pub(super) fn laid_out(file: &[u8]) -> Laid {
+    let info = larp_pe::ImageInfo::parse(file).unwrap();
     let bytes = info.size_of_image as usize;
     // SAFETY: memory of the test's own, as large as the program says.
     let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
@@ -23,7 +27,7 @@ pub(super) fn lay_out() -> Laid {
         // SAFETY: the section lies in the program.
         unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (base + section.rva as usize) as *mut u8, n) };
     }
-    relocate(&file, &info, base);
+    relocate(file, &info, base);
     Laid { info, base }
 }
 

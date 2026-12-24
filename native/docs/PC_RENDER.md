@@ -767,6 +767,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
 | `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
+| `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LARP_CVV=1`) |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |

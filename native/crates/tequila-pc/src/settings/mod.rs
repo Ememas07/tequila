@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use larp_core::patience::Patience;
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of, title_lists};
 
 use crate::engine;
 
@@ -405,7 +405,12 @@ pub fn output() -> Option<(u32, u32)> {
 
 /// What `resolution` comes to with `aspect_ratio` and `supersampling`, and what of it cannot be.
 fn chosen(opts: &[Opt]) -> Option<(shape::Shape, Option<String>)> {
-    let given = opts.iter().find(|o| o.def.at_launch())?.value()?;
+    // (A size the engine lists gives way to the one in `uw-options.ini`: `LARP_ULTRAWIDE=1`.)
+    let given = opts.iter().find(|o| o.def.at_launch())?.value();
+    if let Some(output) = engine::wide::asked().filter(|_| given.is_none_or(|v| title_lists(size_of(v).0, size_of(v).1))) {
+        return Some((shape::Shape { output, smaller: None }, None));
+    }
+    let given = given?;
     let ours = |what| opts.iter().find(|o| o.def.target == Target::Ours(what)).and_then(Opt::value).unwrap_or(0.0);
     let small = std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
     Some(shape::shape(size_of(given), ours(Ours::AspectRatio) as usize, ours(Ours::Supersampling), small))
@@ -651,7 +656,8 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     first.then(|| ours.join(", "))
 }
 
-/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
+/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 (of the
+/// picture's shape if it is laid out for that: [`engine::wide`]) unless the picture is as large
 /// itself and there is no room for both: the memory is measured for that ([`engine::budget`]).
 ///
 /// # Safety
@@ -673,8 +679,9 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
             block.put(OWN, Kind::Bool, 1.0);
-            block.put(WIDTH, Kind::U32, 3840.0);
-            block.put(HEIGHT, Kind::U32, 2160.0);
+            let (width, height) = engine::wide::plane().unwrap_or((3840, 2160));
+            block.put(WIDTH, Kind::U32, f64::from(width));
+            block.put(HEIGHT, Kind::U32, f64::from(height));
         }
     }
 }
@@ -796,8 +803,15 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe {
         let chosen = state().as_ref().and_then(|s| chosen(&s.opts));
         if let Some((shape::Shape { output: (w, h), smaller }, why)) = chosen {
+            // (The game is worth more than the shape of its interface.)
+            let wide = engine::wide::install(base, w, h).unwrap_or_else(|why| {
+                tracing::error!("{why}; the interface keeps 16:9");
+                false
+            });
             engine::budget::fit(base, w, h)?;
-            engine::shapes::fit(base, w, h)?;
+            if !wide {
+                engine::shapes::fit(base, w, h)?;
+            }
             crate::render::canvas::set_smaller(smaller);
             if let Some((sw, sh)) = smaller {
                 tracing::info!("settings: supersampling: the engine makes {w}x{h}, the window is for {sw}x{sh}");

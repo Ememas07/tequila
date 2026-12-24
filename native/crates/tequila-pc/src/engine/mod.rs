@@ -52,6 +52,7 @@ mod view_guard;
 mod watchdog_table;
 mod weather;
 mod weathers;
+pub mod wide;
 
 pub use small::leave_out_levels;
 
