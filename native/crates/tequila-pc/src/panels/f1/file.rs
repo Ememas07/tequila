@@ -51,11 +51,7 @@ impl File {
             lines: text
                 .trim_start_matches('\u{FEFF}')
                 .lines()
-                .map(|l| match entry(l).and_then(|(k, _)| crate::panels::f1::base::game::settings::renamed_key(k).map(|new| (k, new))) {
-                    // An option's old key is read, and saved again, as its current one.
-                    Some((old, new)) => l.replacen(old, new, 1),
-                    None => l.to_owned(),
-                })
+                .map(str::to_owned)
                 .collect(),
         }
     }

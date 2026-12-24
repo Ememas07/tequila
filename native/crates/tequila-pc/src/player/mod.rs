@@ -133,11 +133,11 @@ fn has_a_save(data: &Path) -> bool {
 
 // ---- Logs --------------------------------------------------------------------------------------------------------------------------------
 
-/// The logs and settings in a new zip in Darner's folder `logs`, with the player's name left out of paths.
+/// The logs and settings in a new zip in the player's folder `logs`, with the player's name left out of paths.
 pub fn zip_logs() -> std::io::Result<PathBuf> {
     let data = shared()?;
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = of("LARP_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("tequila")));
+    let home = crate::settings::home();
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("logs")));
     let mut logs: Vec<_> = home.iter().map(|home| ("logs", home.join("logs"))).chain(beside.map(|at| ("logs-beside-the-game", at))).collect();
     let to = home.map_or_else(|| data.to_owned(), |home| home.join("logs"));

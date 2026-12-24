@@ -270,4 +270,4 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

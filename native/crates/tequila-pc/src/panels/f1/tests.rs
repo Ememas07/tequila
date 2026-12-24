@@ -1,7 +1,7 @@
 use super::*;
 
 /// One picture as a PNG file, over a grey that stands for the game.
-fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
+pub(in crate::panels) fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
     let [w, h] = output;
     let mut rows = Vec::new();
     for y in 0..h {
@@ -40,6 +40,7 @@ fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
 /// (The menu and its settings are there once in a program, so all of it is one test.)
 #[test]
 fn the_menu_opens_changes_what_it_shows_and_closes() {
+    let _theirs = crate::panels::tequila::tests::Theirs::new();
     let folder = std::env::temp_dir().join(format!("tequila-menu-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("menu_style.ini"), "language = en\n").unwrap();

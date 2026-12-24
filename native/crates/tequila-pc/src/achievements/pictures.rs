@@ -1,5 +1,5 @@
 //! The page's pictures, one an achievement, and what lies behind them: built into the program (`build.rs`, from a folder outside the
-//! repository) or read from Darner's folder (`%LOCALAPPDATA%\darner\Achievements\icons\<number>.png`, `background.png` beside it). Windows
+//! repository) or read from the player's folder (`Achievements\icons\<number>.png` beside the settings, `background.png` beside it). Windows
 //! decodes them. (Darner's `achievements/icons.rs`, GPL-3.0-or-later.)
 
 use std::path::Path;

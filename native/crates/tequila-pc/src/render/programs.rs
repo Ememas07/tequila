@@ -194,6 +194,12 @@ impl Programs {
         self.pipelines.stats().waiting
     }
 
+    /// Those there are, and those to come.
+    pub(super) fn pipelines_are(&self) -> [u64; 2] {
+        let s = self.pipelines.stats();
+        [s.made.saturating_sub(s.gone), s.waiting]
+    }
+
     /// How draws wait, for the player ([`crate::panels::building`]).
     pub(super) fn waits(&self) -> crate::panels::building::Counts {
         let s = self.pipelines.stats();

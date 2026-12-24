@@ -122,6 +122,13 @@ pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
 }
 
+static WORLD_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// ... and since when.
+pub(super) fn world_for() -> Option<Duration> {
+    WORLD_SINCE.get().map(Instant::elapsed)
+}
+
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     BEGUN.fetch_add(1, Relaxed) + 1
@@ -135,6 +142,7 @@ pub(super) fn ends(draws: u64) {
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
     if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
+        WORLD_SINCE.get_or_init(Instant::now);
     }
     super::cardawake::frame(of_it);
 }
@@ -188,6 +196,8 @@ impl Given {
 
 /// The window was given a picture: one of the engine's, or a generated one between two of them.
 pub(super) fn given(generated: bool) {
+    // (The panels count them as they come.)
+    if generated { tequila_overlay::generated_frame() } else { tequila_overlay::frame(DRAWN.load(Relaxed)) }
     GIVEN.lock().unwrap_or_else(PoisonError::into_inner).one(Instant::now(), generated);
 }
 

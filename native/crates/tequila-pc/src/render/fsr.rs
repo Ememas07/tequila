@@ -242,7 +242,7 @@ pub(super) fn install(device: &ID3D12Device) {
         return;
     };
     if own {
-        let home = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join("tequila"));
+        let home = crate::settings::home();
         match home.ok_or("there is no folder for it".to_owned()).and_then(|home| with_own(&home, &folder)) {
             Ok(made) => {
                 tracing::info!("FSR: with the player's own upscaler (FSR 4 INT8 model), in {}", made.display());

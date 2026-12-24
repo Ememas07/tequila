@@ -6,7 +6,7 @@
 //!
 //! What the engine reports in the first minute of all is what the save had already: it is written down and not announced.
 //!
-//! `LARP_ACHIEVEMENTS=0`: none of this. `LARP_ACHIEVEMENT_TOASTS=on|off`: say it when one is got, or never; without it another program's notices of them
+//! Only with `LARP_ACHIEVEMENTS=1`, as in Tequila: none of this without it. `LARP_ACHIEVEMENT_TOASTS=on|off`: say it when one is got, or never; without it another program's notices of them
 //! come first. `LARP_ACHIEVEMENT_PROGRESS=1`: say a quarter, a half and three quarters too. `LARP_ACHIEVEMENT_VOLUME=0..100`: of the sound (50).
 //! (List and rules from Darner, `darner-hle` `achievements.rs`; file, notices and sound from Tequila, `larp-hle` `achievements/`; GPL-3.0-or-later.)
 use std::path::{Path, PathBuf};
@@ -94,8 +94,7 @@ impl Notices {
 
 /// Something the menu keeps of its own about them: the pinned ones, pictures.
 fn beside(name: &str) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
-    Some(PathBuf::from(local).join("tequila").join("Achievements").join(name))
+    Some(crate::settings::home()?.join("Achievements").join(name))
 }
 
 /// The value of `key` in one of the files of texts, which have one text a line.
@@ -311,14 +310,19 @@ fn seconds() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The player wants them kept.
+pub(crate) fn wanted() -> bool {
+    std::env::var("LARP_ACHIEVEMENTS").is_ok_and(|v| v.trim() == "1")
+}
+
 /// Begins to listen. Without it the game runs as well.
 ///
 /// # Safety
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet.
 /// `storage`: the folder of the game's own files, beside which Tequila has the file.
 pub(crate) unsafe fn install(base: usize, storage: &Path) {
-    if std::env::var("LARP_ACHIEVEMENTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
-        return tracing::info!("achievements: none are kept (LARP_ACHIEVEMENTS)");
+    if !wanted() {
+        return tracing::info!("achievements: none are kept (LARP_ACHIEVEMENTS=1 keeps them)");
     }
     let begin = || -> Result<PathBuf, String> {
         let file = storage.with_file_name("achievements.json");

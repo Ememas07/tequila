@@ -477,6 +477,17 @@ const RAYS_F: u32 = 6;
 const OURS: u32 = u32::MAX;
 static MODEL: AtomicU32 = AtomicU32::new(OURS);
 
+/// The letter of the model that works (`rays`: Ray Reconstruction's); none: the library picks one.
+pub(super) fn model_letter(rays: bool) -> Option<String> {
+    let model = match MODEL.load(Relaxed) {
+        _ if rays => rr::model(),
+        OURS if super::upscaler::part().is_some_and(|part| part >= 1.0) => PRESET_K,
+        OURS => PRESET_M,
+        model => model,
+    };
+    (1..=26).contains(&model).then(|| char::from(b'A' + model as u8 - 1).to_string())
+}
+
 /// The model the player wants, by the library's number.
 pub(crate) fn ask_model(model: Option<u32>) {
     MODEL.store(model.unwrap_or(OURS), Relaxed);

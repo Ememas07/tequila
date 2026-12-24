@@ -392,6 +392,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tequila-overlay"
+version = "0.6.0"
+dependencies = [
+ "smallvec",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "tequila-pc"
 version = "0.1.0"
 dependencies = [
@@ -405,6 +415,7 @@ dependencies = [
  "larp-pe",
  "memchr",
  "tequila-input",
+ "tequila-overlay",
  "tequila-sound",
  "tracing",
  "windows",

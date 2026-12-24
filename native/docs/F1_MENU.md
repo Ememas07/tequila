@@ -1,5 +1,7 @@
 # The F1 menu: everything Darner's has
 
+The player does not meet this menu: Tequila's own panels are the ones on F9 (figures), F10 (settings) and F11 (puts an alert away), drawn by `crates/tequila-overlay` from the same sources as the classic way's (`crates/tequila-pc/src/panels/tequila`). `LARP_F1_MENU=1` puts the menu below on F1, with F2 to F4; without it those keys are the game's. Which way the game runs is the launcher's choice, not the row "engine".
+
 Made from Darner's source (`settings/look.rs`, `extra.rs`, `menu.rs`, `neural.rs`, `studio.rs`, `tools.rs`, `keybinds.rs`, `online.rs`, `trainer.rs`) and the native program at f31793634, 2026-12-23. "works": the native program's settings or bindings.ini do it today, by its code, not by a run. "nat-xx": that branch adds it; "(to be asked)": it fits there, but nothing there shows it yet. "nobody": no branch has it.
 
 The last column is the plan from before the menu was merged. Which rows are dim now, and what they say, is in `crates/tequila-pc/src/panels/f1/base/ready.rs` (`not_ready`).
@@ -69,7 +71,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Texture LOD bias | menu `mip_bias` | works |
 | Anisotropic filtering | menu `aniso` | nat-menu (the native program reads `LARP_ANISO` at its start; the row has to hand it over) |
 | Temporal anti-aliasing | `taa` | works |
-| Draw distance | `draw_distance` | works |
+| Draw distance | `draw_scale` | works |
 
 ### World
 
@@ -270,31 +272,31 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | Texture quality | `texture_quality` | works |
-| Decoration texture shift | `decoration_texture_shift` | works |
+| Decoration texture shift | `decoration_resolution_shift` | works |
 | Grass detail distance | `grass_lod` | works |
-| Object detail distance | `object_detail_distance` | works |
-| Texture distance, all | `texture_distance_all` | works |
-| Texture distance, high mat. | `texture_distance_high_mat` | works |
-| Texture distance, medium mat. | `texture_distance_medium_mat` | works |
-| Texture distance, low mat. | `texture_distance_low_mat` | works |
-| Texture distance, buildings | `texture_distance_buildings` | works |
-| Texture distance, objects | `texture_distance_objects` | works |
-| Texture distance, HD models | `texture_distance_hd_models` | works |
-| Texture distance, lone HD | `texture_distance_lone_hd` | works |
-| Texture distance, distant | `texture_distance_distant` | works |
-| Texture distance, far 1 | `texture_distance_far_1` | works |
-| Texture distance, far 2 | `texture_distance_far_2` | works |
-| Texture distance, far 3 | `texture_distance_far_3` | works |
-| Texture distance, far 4 | `texture_distance_far_4` | works |
+| Object detail distance | `lod_scale` | works |
+| Texture distance, all | `tex_lod_scale_global` | works |
+| Texture distance, high mat. | `tex_lod_scale_mat_high` | works |
+| Texture distance, medium mat. | `tex_lod_scale_mat_med` | works |
+| Texture distance, low mat. | `tex_lod_scale_mat_low` | works |
+| Texture distance, buildings | `tex_lod_scale_buildings` | works |
+| Texture distance, objects | `tex_lod_scale_objects` | works |
+| Texture distance, HD models | `tex_lod_scale_hd` | works |
+| Texture distance, lone HD | `tex_lod_scale_orphan_hd` | works |
+| Texture distance, distant | `tex_lod_scale_lod` | works |
+| Texture distance, far 1 | `tex_lod_scale_slod1` | works |
+| Texture distance, far 2 | `tex_lod_scale_slod2` | works |
+| Texture distance, far 3 | `tex_lod_scale_slod3` | works |
+| Texture distance, far 4 | `tex_lod_scale_slod4` | works |
 | Small object cull size | `small_cull_threshold` | works |
-| Texture upgrades a frame | `texture_upgrades_a_frame` | works |
+| Texture upgrades a frame | `max_tex_upgrades_per_frame` | works |
 | Texture streaming quality | `texture_streaming_quality` | works |
-| People texture limit | `people_texture_limit` | works |
-| People props texture limit | `people_props_texture_limit` | works |
+| People texture limit | `ped_max_texture_quality` | works |
+| People props texture limit | `ped_prop_max_texture_quality` | works |
 | Vehicle detail bias | `vehicle_lod_bias` | works |
-| Vehicle texture limit | `vehicle_texture_limit` | works |
-| Weapon texture limit | `weapon_texture_limit` | works |
-| Texture level bias | `texture_level_bias` | works |
+| Vehicle texture limit | `vehicle_max_texture_quality` | works |
+| Weapon texture limit | `weapon_max_texture_quality` | works |
+| Texture level bias | `manual_mip_bias` | works |
 
 ## Frame generation
 

@@ -185,6 +185,28 @@ fn note(now: Now) {
     NOW.store(now as u8, Relaxed);
 }
 
+/// The same for the figures: how it stands, how old what the last picture was turned for was (milliseconds), and by how many degrees.
+pub(super) fn stands() -> Option<(tequila_overlay::WarpState, f32, f32)> {
+    use tequila_overlay::WarpState as Is;
+    if !ASKED.load(Relaxed) {
+        return None;
+    }
+    let is = if !offered() || GAVE_UP.load(Relaxed) {
+        Is::NgxFailed
+    } else if library().is_err() {
+        Is::MissingDll
+    } else {
+        match NOW.load(Relaxed) {
+            n if n == Now::Turns as u8 => Is::Active,
+            n if n == Now::Aside as u8 => Is::BlockedByFg,
+            n if n == Now::FieldRefused as u8 => Is::FieldRefused,
+            n if n == Now::Learns as u8 => Is::CalibratingMouse,
+            _ => Is::Ready,
+        }
+    };
+    Some((is, f32::from_bits(AGE.load(Relaxed)), f32::from_bits(DEGREES.load(Relaxed))))
+}
+
 /// How it stands, for a menu; nothing while it is off.
 pub(crate) fn status() -> String {
     if !ASKED.load(Relaxed) {

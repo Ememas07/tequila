@@ -315,11 +315,12 @@ pub(crate) fn changed_by_another() -> bool {
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet.
-pub(crate) unsafe fn install(base: usize) {
-    if !entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref()) {
-        return tracing::info!("pause menu entries: none (LARP_PAUSE_ENTRIES=0)");
+/// `size`: of the game's program as it was; the one that runs has something of ours behind it, which its own head counts too.
+pub(crate) unsafe fn install(base: usize, size: usize) {
+    if !entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref(), super::wanted()) {
+        return tracing::info!("pause menu entries: none (LARP_PAUSE_ENTRIES=1 puts them there)");
     }
-    if !layout_ok(base, crate::scripthook::image_size(base)) {
+    if !layout_ok(base, size) {
         CHANGED.store(true, O);
         return tracing::warn!("pause menu entries: none: the program is another one here, as a mod's changes would make it");
     }
@@ -1132,8 +1133,12 @@ pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     Look::Ours
 }
 
-fn entries_on(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
+/// Whether there are entries: where the achievements are kept, for Tequila has none in the game's menu by itself. `LARP_PAUSE_ENTRIES` says otherwise.
+fn entries_on(value: Option<&str>, achievements: bool) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => !matches!(value, "0" | "off" | "false"),
+        None => achievements,
+    }
 }
 
 #[cfg(test)]
@@ -1142,10 +1147,10 @@ mod tests {
 
     #[test]
     fn the_pause_menu_entries_are_on_unless_switched_off() {
-        assert!(entries_on(None));
-        assert!(entries_on(Some("1")));
-        assert!(!entries_on(Some(" 0 ")));
-        assert!(!entries_on(Some("off")));
+        assert!(entries_on(None, true) && !entries_on(None, false) && !entries_on(Some(""), false));
+        assert!(entries_on(Some("1"), false));
+        assert!(!entries_on(Some(" 0 "), true));
+        assert!(!entries_on(Some("off"), true));
     }
 
     #[test]

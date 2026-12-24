@@ -113,6 +113,15 @@ pub(crate) fn configure(options: Options) {
     }
 }
 
+/// Whether it is wanted, and whether it made a picture lately.
+pub(super) fn asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
+pub(super) fn works() -> bool {
+    asked() && held(&SESSION).last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+}
+
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
     if !ASKED.load(Relaxed) {

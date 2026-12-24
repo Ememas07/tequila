@@ -9,9 +9,13 @@
 //! wins over it.
 mod controller;
 mod file;
+mod held;
+mod late;
 mod shape;
 
 pub use controller::{bind_pad, keep_macro};
+#[allow(unused_imports)]
+pub(crate) use held::trees_mended;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -76,7 +80,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
-    if text.eq_ignore_ascii_case("default") {
+    if of.is_default_value(text) {
         return Some(None);
     }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
@@ -99,6 +103,21 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     let word = text.to_ascii_lowercase();
     match of.target {
         // (Any rate, not only those of the menus.)
+        Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
+        // (A percentage may stand there without its sign.)
+        Target::PanelScale => match text.parse::<f64>() {
+            Ok(percent) if (75.0..=200.0).contains(&percent) => Some(percent / 100.0),
+            _ => part(text, 0.75, 2.0),
+        },
+        Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
+        Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
+        // (Only its own words: `raw` names another mode, which is not here.)
+        Target::BeerRr => match word.as_str() {
+            "0" | "off" => Some(0.0),
+            "beer" => Some(1.0),
+            _ => None,
+        },
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
@@ -111,18 +130,22 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             text.parse().ok().filter(|n| (0.0..=16.0).contains(n))
         }
         Target::Ours(Ours::SpeakerVolume) => part(text, 0.0, 8.0),
+        Target::Ours(Ours::HdrBrightness) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| n.clamp(0.25, 4.0)),
+        // (The least the title is told of is 100.)
+        Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
         Target::FrameWarpReach => text.trim_end_matches('°').trim().parse().ok().filter(|v| (0.5..=15.0).contains(v)),
         // (As a number: how many pictures there are then for each the engine makes.)
         Target::FrameGeneration if text.parse::<u32>().is_ok() => match text.parse().unwrap_or(0) {
             0u32 => Some(0.0),
-            n @ 1..=6 => Some(f64::from(n.max(2) - 1)),
+            n @ 1..=4 => Some(f64::from(n.max(2) - 1)),
             _ => None,
         },
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
             (Ok(n @ 0..=15), _) => Some(f64::from(n)),
+            (_, b"auto") => Some(0.0),
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
@@ -166,6 +189,14 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             continue;
         };
+        // (As in Tequila: the size is given at the start, not in this file.)
+        if o.def.at_launch() {
+            if !e.value.eq_ignore_ascii_case("default") {
+                let by = o.def.env.unwrap_or_default();
+                tracing::warn!("settings: {at}: {} is given at the start ({by}), not in this file; it does not count", e.key);
+            }
+            continue;
+        }
         match choice(o.def, e.value) {
             Some(pick) => o.pick = pick,
             None if anothers_value(e.key, e.value) => {
@@ -271,6 +302,12 @@ pub fn load(path: PathBuf) {
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
 }
 
+/// The player's own folder: where the settings are, and beside them the saves. (Tequila has no other one: `LARP_DATA_DIR`, which its launcher names,
+/// else a folder `data` beside the program, else `%LOCALAPPDATA%\larp\data`; `larp-core` finds it.)
+pub(crate) fn home() -> Option<PathBuf> {
+    state().as_ref().and_then(|s| Some(s.path.parent()?.to_owned()))
+}
+
 /// What the player should know of the file.
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
@@ -331,6 +368,8 @@ fn tell(o: &Opt) {
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
+        Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
@@ -339,8 +378,6 @@ fn tell(o: &Opt) {
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
-        // (Every weather in turn is a change of the engine's code: `engine::weathers`.)
-        Target::WeatherLook => engine::rain::set(value.filter(|&v| v > 0.0).map(|_| true)),
         Target::Upscaler => crate::render::upscaler::ask(value.map(|v| v as u32)),
         Target::UpscalerScale => crate::render::upscaler::ask_part(value),
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
@@ -352,8 +389,22 @@ fn tell(o: &Opt) {
         Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),
         Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         _ => {}
     }
+}
+
+/// Rain that falls: by the row `weather`, else by `rain_fix`, else as the launcher says, which has it on unless `LARP_RAIN_FIX` is off, as Tequila
+/// does. (Every weather in turn is a change of the engine's code: `engine::weathers`.)
+fn tell_rain(of: Target, value: Option<f64>) {
+    static SAID: Mutex<[Option<f64>; 2]> = Mutex::new([None; 2]);
+    let [weather, rain] = {
+        let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        said[usize::from(of == Target::RainFix)] = value;
+        *said
+    };
+    let usual = || !std::env::var("LARP_RAIN_FIX").is_ok_and(|v| ["0", "off", "false"].contains(&v.trim().to_ascii_lowercase().as_str()));
+    engine::rain::set(Some(weather.is_some_and(|v| v > 0.0) || rain.map_or_else(usual, |v| v != 0.0)));
 }
 
 /// (What is only asked for, [`wanted`], needs no word: the threads' and the pictures' folder.)
@@ -375,11 +426,13 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             // (Before the engine is there its code is not known yet: `install` asks again.)
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
+        Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
         Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
     }
 }
 
-/// Which folder pictures of the screen go to, as the file names it: `darner`, `pictures` or `captures`. (`LARP_SCREENSHOT_DIR` comes before it, and may
+/// Which folder pictures of the screen go to, as the file names it: `tequila`, `pictures` or `captures`. (`LARP_SCREENSHOT_DIR` comes before it, and may
 /// name any folder.)
 pub fn screenshot_folder() -> &'static str {
     match wanted(Target::Ours(Ours::ScreenshotFolder)) {
@@ -422,7 +475,12 @@ pub(crate) fn panel_left() -> bool {
 }
 
 pub(crate) fn panel_scale() -> f32 {
-    wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.25, 4.0) as f32)
+    wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
+}
+
+/// How dense their background is.
+pub(crate) fn panel_opacity() -> f32 {
+    wanted(Target::PanelOpacity).map_or(0.8, |v| v.clamp(0.2, 1.0) as f32)
 }
 
 /// An option as a menu shows it.
@@ -463,9 +521,10 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
 }
 
 /// This program has nothing for it to change (yet).
-fn idle(_of: &Setting) -> bool {
-    // (Every option has something by now.)
-    false
+fn idle(of: &Setting) -> bool {
+    // (Max Ray Tracing is Ray Reconstruction with the other renderer's own replacements for the engine's programs. The figures are always on the left,
+    // as Tequila has them. And what has one choice is no choice.)
+    matches!(of.target, Target::BeerRr | Target::PanelSide) || of.choices.len() < 2
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -473,6 +532,11 @@ fn idle(_of: &Setting) -> bool {
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     let (path, def) = take(key, pick)?;
     keep_chosen(&path, def)
+}
+
+/// An option gets another of its choices until the game ends. (While the player goes through them.)
+pub(crate) fn try_pick(key: &str, pick: Option<usize>) -> Result<(), String> {
+    take(key, pick).map(|_| ())
 }
 
 /// An option gets another value until the game ends, as the file would name it. (For scenes.)
@@ -502,7 +566,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     tell(o);
-    if def.target.in_block() && !matches!(def.when, When::Start(_)) {
+    if (def.target.in_block() && !matches!(def.when, When::Start(_))) || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
@@ -603,7 +667,9 @@ impl Block {
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
 fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     Some(match key {
-        "object_detail_distance" if own > 0.0 => (own * scale).clamp(0.15, 4.0),
+        // (All as it is: nothing of it is ours then.)
+        _ if (scale - 1.0).abs() <= 1e-4 => return None,
+        "lod_scale" if own > 0.0 => (own * scale).clamp(0.15, 4.0),
         "grass_lod" if own > 0.0 => (own * scale).clamp(0.1, 4.0),
         // (From which size on something is left out: it goes the other way, and only things closer than usual are.)
         "small_cull_threshold" if scale < 1.0 && own > 0.0 => (own / scale).min(4.0),
@@ -614,7 +680,7 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 
 /// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
 fn tell_distance(opts: &[Opt], scale: Option<f64>) {
-    let o = opts.iter().find(|o| o.def.key == "object_detail_distance");
+    let o = opts.iter().find(|o| o.def.key == "lod_scale");
     engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
 }
 
@@ -630,8 +696,12 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     unsafe {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
+            // (The engine is just being given another black level for a moment: [`late`].)
+            if o.def.key == "hdr_black_level" && late::keeps(was) {
+                continue;
+            }
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let now = held::held(o.def.key, o.value(), Some(own)).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -713,7 +783,7 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// all of them anew, and there is not room for many sets of them.
 const GIVEN_UP: u64 = 512 << 20;
 /// What the option for how far things are drawn changes ([`at_distance`]).
-const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cull_threshold"];
+const BY_DISTANCE: [&str; 3] = ["lod_scale", "grass_lod", "small_cull_threshold"];
 
 /// Puts what the player changed into a copy of the engine's settings. What it was, for the log.
 ///
@@ -721,14 +791,16 @@ const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cu
 /// As for [`applying`].
 unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
-    let farther = changed.contains(&"draw_distance");
+    let farther = changed.contains(&"draw_scale");
+    // (An upscaler is no setting of the engine's; what fits it is.)
+    let larger = changed.contains(&"upscaler");
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     tell_distance(&s.opts, scale);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
-        let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
+        let v = held::held(key, o.value(), Some(own)).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
@@ -739,6 +811,12 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
+    if late::step_is() != late::Step::Done
+        && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
+    {
+        // SAFETY: as below.
+        unsafe { hdr_again(manager, m) };
+    }
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
@@ -751,12 +829,82 @@ extern "system" fn asked(manager: usize) -> u64 {
     original(manager)
 }
 
+/// The moment with another black level in HDR ([`late`]).
+///
+/// # Safety
+/// As for [`hand_over`].
+unsafe fn hdr_again(manager: usize, m: &SettingsManager) {
+    use late::Step;
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let step = late::step_is();
+    if step == Step::Waits {
+        if !late::wanted() {
+            return late::step_goes(Step::Done);
+        }
+        let mut since = SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !crate::render::hdr::on() || !crate::render::frames::world_drawn() {
+            *since = None;
+            return;
+        }
+        if since.get_or_insert_with(std::time::Instant::now).elapsed() < Duration::from_secs(2) {
+            return;
+        }
+    }
+    let Some(at) = SETTINGS.iter().find(|s| s.key == "hdr_black_level").and_then(|s| if let Target::Field { at, .. } = s.target { Some(at) } else { None }) else { return };
+    // SAFETY: by contract; as many bytes on both sides, and the copy is ours alone.
+    unsafe {
+        if waits(manager, m) {
+            return;
+        }
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = Block(copy.as_mut_ptr().cast::<u8>());
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block.0, BLOCK_SIZE);
+        let level = block.get(at, Kind::U32) as u32;
+        let to = if step == Step::Waits {
+            late::step_goes(Step::Given);
+            Some(late::off(level))
+        } else {
+            late::step_goes(Step::Done);
+            late::back(level)
+        };
+        let Some(to) = to else { return tracing::info!("settings: HDR: the black level is {level} meanwhile, and stays") };
+        block.put(at, Kind::U32, f64::from(to));
+        let took = give(manager, m, block);
+        if !took {
+            late::step_goes(Step::Done);
+        }
+        let why = if step == Step::Waits { "for a moment, so that the picture takes its HDR settings" } else { "again" };
+        tracing::info!("settings: HDR: the black level goes from {level} to {to} {why}{}", if took { "" } else { " (the engine changes nothing)" });
+    }
+}
+
+/// Whether the engine is still at the change before.
+///
+/// # Safety
+/// As for [`hand_over`].
+unsafe fn waits(manager: usize, m: &SettingsManager) -> bool {
+    // SAFETY: by contract.
+    [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0)
+}
+
+/// Gives the engine a block; whether it changes anything.
+///
+/// # Safety
+/// As for [`hand_over`]; `block` is a whole one.
+unsafe fn give(manager: usize, m: &SettingsManager, block: Block) -> bool {
+    // SAFETY: the function in the keeper's own table; it copies the block.
+    unsafe {
+        let table = (manager as *const usize).read();
+        let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
+        take(manager, block.0) & 1 != 0
+    }
+}
+
 /// # Safety
 /// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
 unsafe fn hand_over(manager: usize, m: &SettingsManager) {
     // SAFETY: by contract.
-    let waits = [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0);
-    if waits {
+    if unsafe { waits(manager, m) } {
         // (It is still at the change before: with the next frame, then.)
         return;
     }
@@ -775,12 +923,8 @@ unsafe fn hand_over(manager: usize, m: &SettingsManager) {
     if given.is_empty() {
         return;
     }
-    // SAFETY: the function in the keeper's own table; it copies the block.
-    let took = unsafe {
-        let table = (manager as *const usize).read();
-        let take: extern "system" fn(usize, *const u8) -> u8 = std::mem::transmute(((table + m.set_slot) as *const usize).read());
-        take(manager, block) & 1 != 0
-    };
+    // SAFETY: by contract; the block is a whole one of ours.
+    let took = unsafe { give(manager, m, Block(block)) };
     tracing::info!("settings: the engine {}: {given}", if took { "changes" } else { "has already" });
 }
 
@@ -872,9 +1016,18 @@ mod tests {
             ("hud_placement", "Screen Edges", Some(1.0)),
             ("frame_generation", "1", Some(1.0)),
             ("frame_generation", "4", Some(3.0)),
-            ("frame_generation", "6x", Some(5.0)),
+            ("frame_generation", "4x", Some(3.0)),
             ("frame_generation", "7", None),
-            ("draw_distance", "50%", Some(0.5)),
+            ("draw_scale", "50%", Some(0.5)),
+            ("panel_scale", "120", Some(1.2)),
+            ("panel_scale", "1.2", Some(1.2)),
+            ("panel_scale", "60%", None),
+            ("panel_opacity", "20%", Some(0.2)),
+            ("hdr_paper_white", "203", Some(203.0)),
+            ("hdr_paper_white", "9000", Some(500.0)),
+            ("upscaler_mode", "0.5", Some(0.5)),
+            ("upscaler_mode", "0.2", None),
+            ("ray_reconstruction", "yes", Some(1.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
@@ -897,29 +1050,32 @@ mod tests {
         assert_eq!(missing, want);
     }
 
-    /// What Darner writes: its names of today and of before, its own values, its other sections.
+    /// One file for both ways to run the game: what this program does not know stays as it is, and so does the size of the picture.
     #[test]
-    fn a_file_of_darners_is_read_and_kept() {
-        let theirs = "[picture]\nresolution = 2560x1440\ndraw_distance = 70%\nupscaler = dittosr\nframe_generator = mvfg\nframe_generation = 6x\nnvapi_cvv = on\nframe_warp = on\nframe_warp_reach = 2.5°\n\
-            [untested]\ntexture_distance_all = 2\n[layer]\npipeline_cache_dir = D:\\a\n[controller]\nbind_a = b\n";
+    fn a_file_of_tequilas_is_read_and_kept() {
+        let theirs = "[picture]\nresolution = 2560x1440\ndraw_scale = 70%\nupscaler = xess\nupscaler_mode = auto\nframe_generation = 4x\nframe_warp = on\nframe_warp_reach = 2.5\nbeer_rr = off\n\
+            hdr_paper_white = 203\npanel_opacity = 65%\nperf_alerts = always\nrain_fix = off\nsomething_new = 7\n[untested]\ntex_lod_scale_global = 2\n[layer]\npipeline_cache_dir = D:\\a\n";
         let mut all = opts(theirs);
         let mut value = |key: &str| opt(&mut all, key).value();
-        assert_eq!((value("resolution"), value("draw_distance"), value("texture_distance_all")), (Some(size(2560, 1440)), Some(0.7), Some(2.0)));
-        assert_eq!((value("nvapi_cvv"), value("frame_warp"), value("frame_warp_reach")), (Some(1.0), Some(1.0), Some(2.5)));
-        assert_eq!((value("upscaler"), value("frame_generator"), value("frame_generation")), (None, None, Some(5.0)));
+        assert_eq!((value("resolution"), value("draw_scale"), value("tex_lod_scale_global")), (None, Some(0.7), Some(2.0)));
+        assert_eq!((value("frame_warp"), value("frame_warp_reach"), value("frame_generation")), (Some(1.0), Some(2.5), Some(3.0)));
+        assert_eq!((value("upscaler"), value("upscaler_mode"), value("hdr_paper_white")), (Some(3.0), None, Some(203.0)));
+        assert_eq!((value("panel_opacity"), value("perf_alerts"), value("rain_fix")), (Some(0.65), Some(2.0), Some(0.0)));
         let mut file = file::File::parse(theirs);
-        // (Nobody is warned: each key and value is known here, or known to be another's.)
-        for e in file.entries() {
-            let known = SETTINGS.iter().find(|s| s.key == e.key).map_or(anothers_key(e.key), |s| choice(s, e.value).is_some() || anothers_value(e.key, e.value));
-            assert!(known, "{} = {}", e.key, e.value);
-        }
         assert_eq!(file.strays().count(), 0);
-        file.set("draw_distance", "50%", "picture");
+        file.set("draw_scale", "50%", "picture");
         assert_eq!(file.text(), theirs.replace("70%", "50%"));
-        // The names from before.
-        let mut all = opts("lod_scale = 2\ndraw_scale = 50%\n");
-        assert_eq!((opt(&mut all, "object_detail_distance").value(), opt(&mut all, "draw_distance").value()), (Some(2.0), Some(0.5)));
-        assert!(!anothers_key("who"));
+    }
+
+    /// Every option Tequila's own file has stands in a new one, in the same section and order, and nothing of the size.
+    #[test]
+    fn a_new_file_has_every_option_at_its_default() {
+        let text = file::default_text();
+        let file = file::File::parse(&text);
+        let keys: Vec<_> = file.entries().map(|e| (e.key, e.value)).collect();
+        let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch()).map(|s| (s.key, "default"));
+        assert_eq!(keys, of(larp_game::settings::Page::Picture).chain(of(larp_game::settings::Page::Untested)).collect::<Vec<_>>());
+        assert!(opts(&text).iter().all(|o| o.value().is_none()));
     }
 
     #[test]
@@ -969,7 +1125,7 @@ mod tests {
             Target::Field { at, kind } => (at, kind),
             _ => panic!("{key} is no field"),
         };
-        let (rate, lod, grass, small) = (field("frame_rate"), field("object_detail_distance"), field("grass_lod"), field("small_cull_threshold"));
+        let (rate, lod, grass, small) = (field("frame_rate"), field("lod_scale"), field("grass_lod"), field("small_cull_threshold"));
         let Target::OutputSize { width_at, height_at } = setting("resolution").target else { panic!() };
         // SAFETY: a block of this test's.
         unsafe {
@@ -984,7 +1140,7 @@ mod tests {
             };
             fill();
             let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new() };
-            opt(&mut s.opts, "draw_distance").env = Some(0.5);
+            opt(&mut s.opts, "draw_scale").env = Some(0.5);
             let said = applying(&mut s, b).unwrap();
             assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
             let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} {b}");
@@ -1008,9 +1164,15 @@ mod tests {
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
-        let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));
+        let of = |text: &str| {
+            let (size, rest) = text.split_once('\n').unwrap();
+            let mut all = opts(rest);
+            let o = opt(&mut all, "resolution");
+            o.env = size.strip_prefix("resolution = ").and_then(|size| meant(o.def, size));
+            chosen(&all).map(|(shape, _)| (shape.output, shape.smaller))
+        };
         assert_eq!(of("resolution = 3440x1440\n"), Some(((3440, 1440), None)));
-        assert_eq!(of("aspect_ratio = 21:9\n"), None);
+        assert_eq!(of("\naspect_ratio = 21:9\n"), None);
         if std::env::var_os("LARP_CONSOLE").is_none() {
             assert_eq!(of("resolution = 2560x1440\naspect_ratio = 21:9\n"), Some(((3440, 1440), None)));
             assert_eq!(of("resolution = 2560x1440\nsupersampling = 1.5\n"), Some(((3840, 2160), Some((2560, 1440)))));
@@ -1029,7 +1191,7 @@ mod tests {
         let get = |key: &str| unsafe { block.get(at(key).0, at(key).1) };
         let put = |key: &str, v| unsafe { block.put(at(key).0, at(key).1, v) };
         put("frame_rate", 30.0);
-        put("object_detail_distance", 1.0);
+        put("lod_scale", 1.0);
         put("small_cull_threshold", 1.0);
         let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new() };
         // SAFETY: as above.
@@ -1048,14 +1210,14 @@ mod tests {
         pick(&mut s, "frame_rate", "default");
         assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
         // How far things are drawn is three fields, except what the player has set by itself.
-        pick(&mut s, "draw_distance", "50%");
+        pick(&mut s, "draw_scale", "50%");
         pick(&mut s, "small_cull_threshold", "4");
         turn(&mut s);
-        assert_eq!((get("object_detail_distance"), get("small_cull_threshold"), get("grass_lod")), (0.5, 4.0, 0.0));
-        pick(&mut s, "draw_distance", "default");
+        assert_eq!((get("lod_scale"), get("small_cull_threshold"), get("grass_lod")), (0.5, 4.0, 0.0));
+        pick(&mut s, "draw_scale", "default");
         pick(&mut s, "small_cull_threshold", "default");
         turn(&mut s);
-        assert_eq!((get("object_detail_distance"), get("small_cull_threshold")), (1.0, 1.0));
+        assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
     }
 

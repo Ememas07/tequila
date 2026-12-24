@@ -50,7 +50,7 @@ const BEST_MODES: Tuned = Tuned {
 };
 const OTHERS: [Tuned; 3] = [
     Tuned { weight: 0.8, values: &[&[("texture_detail", "full")], &[("texture_detail", "1 level down")], &[("texture_detail", "2 levels down")]] },
-    Tuned { weight: 0.7, values: &[&[("draw_distance", "100%")], &[("draw_distance", "80%")], &[("draw_distance", "60%")]] },
+    Tuned { weight: 0.7, values: &[&[("draw_scale", "100%")], &[("draw_scale", "80%")], &[("draw_scale", "60%")]] },
     Tuned {
         weight: 0.6,
         values: &[
@@ -430,7 +430,7 @@ mod tests {
         assert!(b.decide().is_err(), "nothing was checked");
         assert!(Bench::new(0, PathBuf::new(), |_| true).decide().is_err(), "nothing was measured");
         // What cannot be changed here is left out.
-        assert_eq!(Bench::new(0, PathBuf::new(), |key| key == "draw_distance").times.len(), 3);
+        assert_eq!(Bench::new(0, PathBuf::new(), |key| key == "draw_scale").times.len(), 3);
     }
 
     #[test]

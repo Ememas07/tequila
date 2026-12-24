@@ -4,7 +4,6 @@ use std::path::Path;
 
 /// The rows, the variables, and what the variable gets for a value of the row where that is another text.
 const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
-    ("hdr_paper_white", "LARP_HDR_PAPER_WHITE", &[]),
     ("hdr_max_nits", "LARP_HDR_MAX_NITS", &[]),
     ("perf_overlay", "LARP_PERF_OVERLAY", &[]),
     ("cutscene_bars", "LARP_CUTSCENE_BARS", &[]),
@@ -70,7 +69,6 @@ pub(crate) fn rows(settings: &Path) {
         give("LARP_MNK", "0", "mouse and keyboard are off");
     }
     super::at_once::begins(&kept);
-    super::engine::choose(kept.get("engine").map_or("native", String::as_str));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
 }
 

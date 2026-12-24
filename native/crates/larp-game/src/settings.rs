@@ -1,5 +1,5 @@
 //! The title's graphics settings the layer offers the player (the
-//! settings file and the menu over the game, `larp_hle::settings`):
+//! settings file and the menu over the game):
 //! where each lies in the title's settings block, its type, the values
 //! offered, and when a change reaches the picture.
 //!
@@ -22,7 +22,7 @@ pub enum Kind {
     F32,
 }
 
-/// What an option sets.
+/// What an option sets. (First Tequila's, then those of this program alone.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// A field of the title's settings block, at this offset.
@@ -74,6 +74,16 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Ray Reconstruction works on light that is not filtered yet: 0 off, 1 on. (Nothing here for it: the row is not shown.)
+    BeerRr,
+    /// How bright the interface's white is on an HDR10 output, in nits.
+    HdrPaperWhite,
+    /// Rain under roofs (`tequila-pc` `engine::rain`): 0 as the title has it, 1 kept out; not chosen: as the launcher says.
+    RainFix,
+    /// When warnings lie over the game: 0 never, 1 when they are due, 2 always.
+    PerfAlerts,
+    /// How dense the panels' background is, as a part.
+    PanelOpacity,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -117,7 +127,7 @@ pub enum Target {
     Ours(Ours),
 }
 
-/// What the PC program does for the player around the title: rows of Darner's F1 menu, under Darner's keys.
+/// What the PC program does for the player around the title. (The keys are those of the source of these rows, see ATTRIBUTION.md.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ours {
     /// The card to draw with, by its place in the list of them (1 to 4).
@@ -152,6 +162,10 @@ pub enum Ours {
     CutsceneBars,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
+    /// The light of the finished picture on a screen in HDR, times this.
+    HdrBrightness,
+    /// The most nits the title makes a picture for, whatever the screen says (0: what that says).
+    HdrPeak,
 }
 
 impl Target {
@@ -162,7 +176,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
@@ -175,7 +189,7 @@ impl Target {
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
-            Target::FrameWarpReach => Some("1.9°"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::NvapiCvv => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -191,6 +205,11 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
+            Target::BeerRr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
+            Target::RainFix => Some("launcher"),
+            Target::PerfAlerts => Some("auto"),
+            Target::PanelOpacity => Some("80%"),
             Target::Ours(ours) => Some(ours.usual()),
         }
     }
@@ -233,6 +252,11 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelSide
+            | Target::BeerRr
+            | Target::HdrPaperWhite
+            | Target::RainFix
+            | Target::PerfAlerts
+            | Target::PanelOpacity
             | Target::Ours(_) => false,
         }
     }
@@ -247,6 +271,8 @@ impl Ours {
             Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
             Ours::PreloadWorkers => "auto",
+            Ours::HdrBrightness => "1.00x",
+            Ours::HdrPeak => "Display",
             Ours::ScreenshotFolder => "tequila",
             Ours::SpeakerVolume => "100%",
             Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
@@ -447,6 +473,12 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// Whether the text in the file means that nothing is chosen.
+    pub fn is_default_value(&self, value: &str) -> bool {
+        value.eq_ignore_ascii_case("default")
+            || (self.target == Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
+    }
+
     /// Parsed and preserved in settings.ini, never listed by either settings UI.
     pub const fn ini_only(&self) -> bool {
         false
@@ -474,7 +506,7 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 // Keep the INI text and the slider's numeric steps identical.
-macro_rules! degrees {
+macro_rules! numbers {
     ($($angle:literal),+ $(,)?) => {
         &[$(c(stringify!($angle), $angle as f64)),+]
     };
@@ -498,22 +530,33 @@ const DRAW_SCALE: &[Choice] = &[
     c("150%", 1.50),
 ];
 const PANEL_SCALES: &[Choice] = &[
-    c("50%", 0.50),
-    c("60%", 0.60),
-    c("70%", 0.70),
     c("75%", 0.75),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+    c("200%", 2.0),
+];
+const PANEL_OPACITIES: &[Choice] = &[
+    c("30%", 0.30),
+    c("50%", 0.50),
+    c("65%", 0.65),
     c("80%", 0.80),
     c("90%", 0.90),
     c("100%", 1.0),
-    c("110%", 1.10),
-    c("120%", 1.20),
-    c("125%", 1.25),
-    c("130%", 1.30),
-    c("140%", 1.40),
-    c("150%", 1.50),
-    c("200%", 2.0),
-    c("250%", 2.5),
 ];
+/// `perf_alerts`, in the order the launcher and F10 offer them.
+const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+/// Nits for the title's HDR peak brightness.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 
 const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
@@ -575,39 +618,6 @@ const fn ours(key: &'static str, label: &'static str, about: &'static str, what:
     Setting { key, page: Page::Picture, label, about, target: Target::Ours(what), choices, when, env }
 }
 
-/// Keys of options renamed so that the file's key spells the menu's label
-/// (old key, current key). A settings file with an old key still loads: the
-/// line is read, and saved again, under the current key.
-pub const RENAMED_KEYS: &[(&str, &str)] = &[
-    ("draw_scale", "draw_distance"),
-    ("lod_scale", "object_detail_distance"),
-    ("tex_lod_scale_global", "texture_distance_all"),
-    ("tex_lod_scale_mat_high", "texture_distance_high_mat"),
-    ("tex_lod_scale_mat_med", "texture_distance_medium_mat"),
-    ("tex_lod_scale_mat_low", "texture_distance_low_mat"),
-    ("tex_lod_scale_buildings", "texture_distance_buildings"),
-    ("tex_lod_scale_objects", "texture_distance_objects"),
-    ("tex_lod_scale_hd", "texture_distance_hd_models"),
-    ("tex_lod_scale_orphan_hd", "texture_distance_lone_hd"),
-    ("tex_lod_scale_lod", "texture_distance_distant"),
-    ("tex_lod_scale_slod1", "texture_distance_far_1"),
-    ("tex_lod_scale_slod2", "texture_distance_far_2"),
-    ("tex_lod_scale_slod3", "texture_distance_far_3"),
-    ("tex_lod_scale_slod4", "texture_distance_far_4"),
-    ("max_tex_upgrades_per_frame", "texture_upgrades_a_frame"),
-    ("decoration_resolution_shift", "decoration_texture_shift"),
-    ("manual_mip_bias", "texture_level_bias"),
-    ("ped_max_texture_quality", "people_texture_limit"),
-    ("ped_prop_max_texture_quality", "people_props_texture_limit"),
-    ("vehicle_max_texture_quality", "vehicle_texture_limit"),
-    ("weapon_max_texture_quality", "weapon_texture_limit"),
-];
-
-/// The current key of a renamed option's old key; none for any other key.
-pub fn renamed_key(key: &str) -> Option<&'static str> {
-    RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
-}
-
 /// Keys other programs that share the file keep there, which this one has nothing for: they stay as they are, and nobody is warned of them.
 /// (`bind_` and `macro_`: buttons of the pad.)
 pub fn anothers_key(key: &str) -> bool {
@@ -627,17 +637,25 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
 }
 
+/// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
+pub const TEQUILAS: usize = 124;
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and, of the
+/// HDR fields, whether HDR is on (`hdr` decides), the defaults the title's
+/// own menu starts from, and the filmic switch.
+///
+/// Tequila's rows are the truth: they stand first, as `crates/larp-game` of
+/// the repository's root has them (a test compares the two). The rows after
+/// them are this program's alone.
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it). Sizes wider or less wide than 16:9 change the title's own list of them.",
+        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list ([`TITLE_SIZES`]; one not in it
@@ -650,7 +668,6 @@ pub const SETTINGS: &[Setting] = &[
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
-            c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
@@ -686,6 +703,63 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
     },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply. Their effect was
+    // measured on HDR10 captures (Game Bar, scRGB in nits) of one scene,
+    // switching through F10 a few seconds apart, as below.
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.",
+        // graphics.hdrPeakBrightness (the title's default,
+        // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
+        // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
+        // the 99th percentile to 240, 370 and 480, while the median
+        // stayed near 50.
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
+        // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        // graphics.hdrIntensity: the median went to about 9, 55 and 91
+        // nits at 0, 50 and 100; the brightest pixel stayed under the
+        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
     Setting {
         key: "frame_rate",
         page: Page::Picture,
@@ -695,9 +769,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        // (Hustler, 12-12: up to 240 in the menu too, for frame generation's headroom; the launch's
-        // LARP_FRAME_RATE already took any value. Added after the console's four, which keep their places.)
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("144", 144.0), c("240", 240.0), c("unlimited", 1000.0)],
+        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -705,7 +777,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS or FSR to change the render scale (XeSS needs libxess.dll in the folder xess beside the program).",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
@@ -715,7 +787,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -754,9 +826,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpener",
         page: Page::Picture,
         label: "DLSS sharpener",
-        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default), AMD CAS (contrast-adaptive micro-contrast) or NVIDIA Image Scaling (follows edges). Switches live.",
+        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
         target: Target::Sharpener,
-        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
+        choices: &[c("rcas", 0.0), c("cas", 1.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
     },
@@ -771,40 +843,20 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RR"),
     },
     Setting {
-        key: "rr_preset",
+        key: "beer_rr",
         page: Page::Picture,
-        label: "Ray Reconstruction preset",
-        about: "The model Ray Reconstruction works with. Default: the one NVIDIA's library picks for this driver.",
-        target: Target::RrPreset,
-        choices: &[c("d", 4.0), c("e", 5.0)],
-        when: When::Now,
-        env: Some("LARP_RR_PRESET"),
-    },
-    Setting {
-        key: "dlss_preset",
-        page: Page::Picture,
-        label: "DLSS model",
-        about: "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
-        target: Target::DlssPreset,
-        choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0)],
-        when: When::Now,
-        env: Some("LARP_DLSS_PRESET"),
-    },
-    Setting {
-        key: "fsr4_int8",
-        page: Page::Picture,
-        label: "FSR 4 INT8 model",
-        about: "FSR with your own amd_fidelityfx_upscaler_dx12.dll from %LOCALAPPDATA%\\tequila\\fsr4-int8 in the place of AMD's.",
-        target: Target::Fsr4Int8,
+        label: "Max Ray Tracing",
+        about: "Beer RR reflections: sharper on water, wet roads, glass and cars. Needs an RTX card, DLSS and Ray Reconstruction.",
+        target: Target::BeerRr,
         choices: SWITCH,
-        when: When::Start("AMD's library is loaded once, before the game begins"),
-        env: Some("LARP_FSR4_INT8"),
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_RR_RAW_TITLE"),
     },
     Setting {
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Needs DLSS or FSR as the upscaler, a card and driver that have it, and NVIDIA's own nvngx_dlssnr.dll, which you put into the dlss folder.",
+        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
         target: Target::NeuralRendering,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
@@ -816,61 +868,17 @@ pub const SETTINGS: &[Setting] = &[
         label: "Neural Rendering resolution",
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
         when: When::Now,
         env: None,
-    },
-    Setting {
-        key: "hud_placement",
-        page: Page::Picture,
-        label: "HUD placement",
-        about: "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
-        target: Target::HudPlacement,
-        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
-        when: When::Now,
-        env: Some("LARP_HUD_PLACEMENT"),
-    },
-    Setting {
-        key: "hud_scale",
-        page: Page::Picture,
-        label: "HUD scale",
-        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160, where the engine draws the interface into the picture itself.",
-        target: Target::HudScale,
-        choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
-        when: When::Now,
-        env: Some("LARP_HUD_SCALE"),
-    },
-    Setting {
-        key: "exposure",
-        page: Page::Picture,
-        label: "Exposure (EV)",
-        about: "Makes the finished picture brighter or darker, not the interface over it (-2.0 to +2.0 EV).",
-        target: Target::Exposure,
-        choices: &[
-            c("-2.0", -2.0),
-            c("-1.5", -1.5),
-            c("-1.0", -1.0),
-            c("-0.75", -0.75),
-            c("-0.5", -0.5),
-            c("-0.25", -0.25),
-            c("0.0", 0.0),
-            c("+0.25", 0.25),
-            c("+0.5", 0.5),
-            c("+0.75", 0.75),
-            c("+1.0", 1.0),
-            c("+1.5", 1.5),
-            c("+2.0", 2.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_EXPOSURE"),
     },
     Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x with DLSS where the card can; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -878,7 +886,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside tequila.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -897,32 +905,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "NVIDIA Frame Warp",
-        about: "Right before each picture is shown, it is turned a little to where the mouse or the stick looks by then, so a turn shows sooner. Needs an RTX card and NVIDIA's nvngx_latewarp.dll (your own copy, in dlss\\ beside the program). With DLSS frame generation the generated pictures follow. The edges a turn brings in show a mirror of the picture's edge.",
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Alone or with DLSS FG, not FSR/XeSS FG. Off by default.",
         target: Target::FrameWarp,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
-        env: Some("LARP_FRAME_WARP"),
+        env: None,
     },
     Setting {
         key: "frame_warp_reach",
         page: Page::Picture,
         label: "Frame Warp reach",
-        about: "How far Frame Warp turns a picture at the most. Up to 1.9° NVIDIA's warp stays clean; more follows fast turns further but can leave holes and grain at the edges of things.",
+        about: "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.",
         target: Target::FrameWarpReach,
-        choices: &[c("1.0°", 1.0), c("1.5°", 1.5), c("1.9°", 1.9), c("2.5°", 2.5), c("3.0°", 3.0), c("4.0°", 4.0)],
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
-    },
-    Setting {
-        key: "nvapi_cvv",
-        page: Page::Picture,
-        label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "For an NVIDIA card with Resizable BAR where Windows has no memory of the card the processor writes (RTX 20, or Windows before 11 24H2): NVIDIA's driver gives it. Changes nothing where Windows has it.",
-        target: Target::NvapiCvv,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("the card's memory is taken once, at the start"),
-        env: Some("LARP_CVV"),
     },
     Setting {
         key: "texture_detail",
@@ -960,7 +958,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
-        choices: degrees![
+        choices: numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
@@ -1009,6 +1007,353 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object, grass and nearby texture detail distances. Default 100%. Higher values increase CPU and VRAM use.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "scaling_mode",
+        page: Page::Picture,
+        label: "Render scale (title's)",
+        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
+        target: field(0x594, Kind::I32),
+        choices: &[
+            c("1/1", 0.0),
+            c("1/2", 1.0),
+            c("2/3", 2.0),
+            c("3/4", 3.0),
+            c("4/5", 4.0),
+            c("5/6", 5.0),
+            c("7/8", 6.0),
+            c("9/10", 7.0),
+            c("11/12", 8.0),
+            c("14/15", 9.0),
+            c("29/30", 10.0),
+        ],
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "taa",
+        page: Page::Picture,
+        label: "Temporal anti-aliasing",
+        about: "0 turns TAA off. External temporal upscalers use 1 instead of 0 to preserve camera jitter.",
+        // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
+        target: field(0x4CC, Kind::I32),
+        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "motion_blur",
+        page: Page::Picture,
+        label: "Motion blur",
+        about: "The title's motion blur.",
+        // advancedGraphics.motionBlur: frame_settings_apply_motion_blur.
+        target: field(0x56C, Kind::Bool),
+        choices: SWITCH,
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "motion_blur_limit",
+        page: Page::Picture,
+        label: "Motion blur limit",
+        about: "Longest blur, the limit of the motion blur's length (the title's default is 16).",
+        // advancedGraphics.motionBlurLimit: read every frame by
+        // frame_settings_apply_motion_blur.
+        target: field(0x570, Kind::F32),
+        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "motion_blur_scale",
+        page: Page::Picture,
+        label: "Motion blur scale",
+        about: "Strength of the motion blur, a factor on its length (the title's default is 1).",
+        target: field(0x574, Kind::F32),
+        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "gamma",
+        page: Page::Picture,
+        label: "Gamma",
+        about: "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).",
+        // graphics.gamma: frame_render_settings_init_q at the renderer's
+        // start, and frame_settings_listener_gamma_q, a listener of the
+        // settings manager's, at every apply that changes it.
+        target: field(0x490, Kind::U32),
+        choices: &[
+            c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+            c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0), c("12", 12.0), c("13", 13.0), c("14", 14.0),
+            c("15", 15.0), c("16", 16.0), c("17", 17.0), c("18", 18.0), c("19", 19.0), c("20", 20.0), c("21", 21.0),
+            c("22", 22.0), c("23", 23.0), c("24", 24.0), c("25", 25.0), c("26", 26.0), c("27", 27.0), c("28", 28.0),
+            c("29", 29.0), c("30", 30.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sync_interval",
+        page: Page::Picture,
+        label: "Sync interval",
+        about: "Every picture stays for so many refreshes of the screen; default shows each as soon as it is there.",
+        // video.vSync: frame_settings_target_fps.
+        target: field(0x664, Kind::U32),
+        choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Reset,
+        env: None,
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain Fix override (F10)",
+        about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "panel_scale",
+        page: Page::Picture,
+        label: "Performance overlay size",
+        about: "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.",
+        target: Target::PanelScale,
+        choices: PANEL_SCALES,
+        when: When::Now,
+        env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "panel_opacity",
+        page: Page::Picture,
+        label: "Performance overlay opacity",
+        about: "How solid the F9 overlay's background is. Lower lets more of the game show through.",
+        target: Target::PanelOpacity,
+        choices: PANEL_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_PANEL_OPACITY"),
+    },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Perf Alerts",
+        about: "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.",
+        target: Target::PerfAlerts,
+        choices: PERF_ALERTS,
+        when: When::Now,
+        env: None,
+    },
+    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
+    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
+    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
+    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
+    untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
+    untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
+    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
+    untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
+    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
+    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+    untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
+    untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
+    untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
+    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
+    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
+    untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
+    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
+    untested("tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
+    untested("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
+    untested("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
+    untested("tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
+    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
+    untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
+    untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
+    untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
+    untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    // The scene these are traced in (0x84CEA58) is made once, at the start, with 33 instance lists above Low and
+    // one at Low. The title reads the field again at any frame reset (0x5B28110): turned up, the passes read past
+    // the one list (0x4EAB820); turned down, the bit lists shrink to Low's size (0x5B28160) under a scene that still
+    // has more (0x3283045), and the heap breaks. From VODKA v0.9.0 (f00685be4), GPL-3.0-or-later.
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title makes the scene they are traced in once, at start")),
+    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
+    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
+    untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
+    untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
+    // Restart-only after larp-more-better (GPL-3.0-or-later): a live toggle
+    // corrupts tree geometry. The default (the title's) is left alone.
+    untested(
+        "tree_tessellation_enabled",
+        "Tree tessellation",
+        "Tessellation of trees. Off can reduce tree flicker and GPU load; needs a restart.",
+        0x5cc,
+        Kind::Bool,
+        SWITCH,
+        When::Start("tessellation changes require a restart to avoid geometry corruption"),
+    ),
+    untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
+    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
+    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
+    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
+    untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
+    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
+    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
+    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
+    untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
+    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
+    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
+    untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
+    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
+    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
+    untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
+    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // Rows of this program alone: Tequila's settings have none of these.
+    Setting {
+        key: "rr_preset",
+        page: Page::Picture,
+        label: "Ray Reconstruction preset",
+        about: "The model Ray Reconstruction works with. Default: the one NVIDIA's library picks for this driver.",
+        target: Target::RrPreset,
+        choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_PRESET"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS model",
+        about: "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
+        target: Target::DlssPreset,
+        choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
+        key: "fsr4_int8",
+        page: Page::Picture,
+        label: "FSR 4 INT8 model",
+        about: "FSR with your own amd_fidelityfx_upscaler_dx12.dll from the folder fsr4-int8 beside settings.ini in the place of AMD's.",
+        target: Target::Fsr4Int8,
+        choices: SWITCH,
+        when: When::Start("AMD's library is loaded once, before the game begins"),
+        env: Some("LARP_FSR4_INT8"),
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160 with LARP_UI_PLANE_4K=0, where the engine draws the interface into the picture itself.",
+        target: Target::HudScale,
+        choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
+    },
+    Setting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Makes the finished picture brighter or darker, not the interface over it (-2.0 to +2.0 EV).",
+        target: Target::Exposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.25", -0.25),
+            c("0.0", 0.0),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "nvapi_cvv",
+        page: Page::Picture,
+        label: "NVAPI CPU-Visible VRAM (CVV)",
+        about: "For an NVIDIA card with Resizable BAR where Windows has no memory of the card the processor writes (RTX 20, or Windows before 11 24H2): NVIDIA's driver gives it. Changes nothing where Windows has it.",
+        target: Target::NvapiCvv,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the card's memory is taken once, at the start"),
+        env: Some("LARP_CVV"),
     },
     Setting {
         key: "ray_tracing",
@@ -1203,143 +1548,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_WEATHER"),
     },
     Setting {
-        key: "draw_distance",
-        page: Page::Picture,
-        label: "Draw distance",
-        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
-        target: Target::DrawScale,
-        choices: DRAW_SCALE,
-        when: When::Now,
-        env: Some("LARP_DRAW_DISTANCE"),
-    },
-    Setting {
-        key: "crowd_density",
-        page: Page::Picture,
-        label: "Crowd density",
-        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).",
-        target: Target::CrowdDensity,
-        choices: DENSITY_SCALE,
-        when: When::Now,
-        env: Some("LARP_CROWD_DENSITY"),
-    },
-    Setting {
-        key: "traffic_density",
-        page: Page::Picture,
-        label: "Traffic density",
-        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).",
-        target: Target::TrafficDensity,
-        choices: DENSITY_SCALE,
-        when: When::Now,
-        env: Some("LARP_TRAFFIC_DENSITY"),
-    },
-    Setting {
-        key: "scaling_mode",
-        page: Page::Picture,
-        label: "Render scale (title's)",
-        about: "How large the title draws for its own upscaler, as a part of the output size; DLSS and FSR have their own.",
-        // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
-        target: field(0x594, Kind::I32),
-        choices: &[
-            c("1/1", 0.0),
-            c("1/2", 1.0),
-            c("2/3", 2.0),
-            c("3/4", 3.0),
-            c("4/5", 4.0),
-            c("5/6", 5.0),
-            c("7/8", 6.0),
-            c("9/10", 7.0),
-            c("11/12", 8.0),
-            c("14/15", 9.0),
-            c("29/30", 10.0),
-        ],
-        when: When::Start("the title's upscaler is set up once, at start"),
-        env: None,
-    },
-    Setting {
-        key: "taa",
-        page: Page::Picture,
-        label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
-        // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
-        target: field(0x4CC, Kind::I32),
-        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
-        when: When::Reset,
-        env: None,
-    },
-    Setting {
-        key: "motion_blur",
-        page: Page::Picture,
-        label: "Motion blur",
-        about: "The title's motion blur.",
-        // advancedGraphics.motionBlur: frame_settings_apply_motion_blur.
-        target: field(0x56C, Kind::Bool),
-        choices: SWITCH,
-        when: When::Reset,
-        env: None,
-    },
-    Setting {
-        key: "motion_blur_limit",
-        page: Page::Picture,
-        label: "Motion blur limit",
-        about: "Longest blur, the limit of the motion blur's length (the title's default is 16).",
-        // advancedGraphics.motionBlurLimit: read every frame by
-        // frame_settings_apply_motion_blur.
-        target: field(0x570, Kind::F32),
-        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "motion_blur_scale",
-        page: Page::Picture,
-        label: "Motion blur scale",
-        about: "Strength of the motion blur, a factor on its length (the title's default is 1).",
-        target: field(0x574, Kind::F32),
-        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "gamma",
-        page: Page::Picture,
-        label: "Gamma",
-        about: "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).",
-        // graphics.gamma: frame_render_settings_init_q at the renderer's
-        // start, and frame_settings_listener_gamma_q, a listener of the
-        // settings manager's, at every apply that changes it.
-        target: field(0x490, Kind::U32),
-        choices: &[
-            c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
-            c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0), c("12", 12.0), c("13", 13.0), c("14", 14.0),
-            c("15", 15.0), c("16", 16.0), c("17", 17.0), c("18", 18.0), c("19", 19.0), c("20", 20.0), c("21", 21.0),
-            c("22", 22.0), c("23", 23.0), c("24", 24.0), c("25", 25.0), c("26", 26.0), c("27", 27.0), c("28", 28.0),
-            c("29", 29.0), c("30", 30.0),
-        ],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "sync_interval",
-        page: Page::Picture,
-        label: "Sync interval",
-        about: "Every picture stays for so many refreshes of the screen; default shows each as soon as it is there.",
-        // video.vSync: frame_settings_target_fps.
-        target: field(0x664, Kind::U32),
-        choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
-        when: When::Reset,
-        env: None,
-    },
-    Setting {
-        key: "panel_scale",
-        page: Page::Picture,
-        label: "Performance overlay size",
-        about: "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.",
-        target: Target::PanelScale,
-        choices: PANEL_SCALES,
-        when: When::Now,
-        env: Some("LARP_PANEL_SCALE"),
-    },
-    Setting {
         key: "panel_side",
         page: Page::Picture,
         label: "F9 panel side",
@@ -1349,87 +1557,57 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
-    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
-    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
-    untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
-    untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
-    untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
-    untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
-    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
-    untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
-    untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
-    untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
-    untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
-    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
-    untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("object_detail_distance", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_all", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_high_mat", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("texture_distance_medium_mat", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
-    untested("texture_distance_low_mat", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_hd_models", "Texture distance, HD models", "Texture detail distance scale, high-detail models.", 0x540, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_lone_hd", "Texture distance, lone HD", "Texture detail distance scale, high-detail models without a parent.", 0x544, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_distance_distant", "Texture distance, distant", "Texture detail distance scale, distant models.", 0x548, Kind::F32, &[c("0.5", 0.5), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("texture_distance_far_1", "Texture distance, far 1", "Texture detail distance scale, far models, level 1.", 0x54c, Kind::F32, &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("16", 16.0)], When::Now),
-    untested("texture_distance_far_2", "Texture distance, far 2", "Texture detail distance scale, far models, level 2.", 0x550, Kind::F32, &[c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("32", 32.0)], When::Now),
-    untested("texture_distance_far_3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
-    untested("texture_distance_far_4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
-    untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_upgrades_a_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
-    untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
-    untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
-    untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
-    untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
-    untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
-    untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
-    untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
-    untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
-    untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
-    untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
-    untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
-    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
-    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
-    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
-    untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
-    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
-    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
-    untested("weapon_texture_limit", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
-    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
-    untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // (Tequila has these two in its menu only, for as long as the game runs.)
+    ours(
+        "hdr_brightness_multiplier",
+        "HDR Brightness Multiplier",
+        "Scale HDR scene exposure from 0.25x to 4x. HUD brightness stays the same.",
+        Ours::HdrBrightness,
+        &[
+            c("0.25x", 0.25),
+            c("0.50x", 0.5),
+            c("0.75x", 0.75),
+            c("0.875x", 0.875),
+            c("1.00x", 1.0),
+            c("1.125x", 1.125),
+            c("1.25x", 1.25),
+            c("1.50x", 1.5),
+            c("1.75x", 1.75),
+            c("2.00x", 2.0),
+            c("2.50x", 2.5),
+            c("3.00x", 3.0),
+            c("3.50x", 3.5),
+            c("4.00x", 4.0),
+        ],
+        When::Now,
+        Some("LARP_HDR_BRIGHTNESS"),
+    ),
+    ours(
+        "hdr_peak_nits",
+        "HDR Peak Nits",
+        "The brightest the game makes its HDR picture for. Display follows the peak the screen reports.",
+        Ours::HdrPeak,
+        &[
+            c("Display", 0.0),
+            c("400", 400.0),
+            c("500", 500.0),
+            c("600", 600.0),
+            c("700", 700.0),
+            c("800", 800.0),
+            c("900", 900.0),
+            c("1000", 1000.0),
+            c("1200", 1200.0),
+            c("1400", 1400.0),
+            c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("2000", 2000.0),
+            c("3000", 3000.0),
+            c("4000", 4000.0),
+            c("10000", 10000.0),
+        ],
+        When::Start("the title is told of the screen once"),
+        Some("LARP_HDR_PEAK_NITS"),
+    ),
     ours(
         "adapter",
         "Graphics card",
@@ -1604,7 +1782,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || [(3440, 1440), (5120, 1440)].contains(&(w, h)), "{w}x{h}");
+                assert!(w * 10 == h * 16 || [(3440, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1651,27 +1829,48 @@ mod tests {
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("LARP_PANEL_SCALE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
-        assert_eq!(def.choices.len(), 7);
-        for (choice, percent) in def.choices.iter().zip([50, 75, 100, 125, 150, 200, 250]) {
+        assert_eq!(def.choices.len(), 5);
+        for (choice, percent) in def.choices.iter().zip([75, 100, 125, 150, 200]) {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
     }
 
+    /// Tequila's table, as its own crate has it.
+    #[allow(dead_code)]
+    #[path = "../../../../../../crates/larp-game/src/settings.rs"]
+    mod tequila;
+
     #[test]
-    fn panel_side_is_a_live_picture_setting_beside_the_size() {
-        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
-        assert_eq!(at("panel_side"), at("panel_scale") + 1);
-        let def = &SETTINGS[at("panel_side")];
-        assert_eq!(def.page, Page::Picture);
-        assert_eq!(def.target, Target::PanelSide);
-        assert_eq!(def.target.layer_default(), Some("left"));
-        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
-        assert_eq!(def.when, When::Now);
-        assert_eq!(def.env, Some("LARP_HUD_SIDE"));
-        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
-        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
-        assert_eq!(choices, [("left", 0.0), ("right", 1.0)]);
+    fn tequilas_rows_come_first_and_are_the_truth() {
+        // Its renderer reads these once, at the start; here they count at once, and say so.
+        let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
+        assert!(SETTINGS.len() > tequila::SETTINGS.len());
+        assert_eq!(TEQUILAS, tequila::SETTINGS.len());
+        for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
+            let key = theirs.key;
+            assert_eq!((ours.key, ours.label, ours.env), (key, theirs.label, theirs.env));
+            assert_eq!(format!("{:?}", ours.page), format!("{:?}", theirs.page), "{key}");
+            assert_eq!(format!("{:?}", ours.target), format!("{:?}", theirs.target), "{key}");
+            assert_eq!(ours.target.layer_default(), theirs.target.layer_default(), "{key}");
+            assert_eq!(ours.target.in_block(), theirs.target.in_block(), "{key}");
+            let values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), values, "{key}");
+            if live.contains(&key) {
+                assert_eq!(ours.when, When::Now, "{key}");
+            } else {
+                assert_eq!(format!("{:?}", ours.when), format!("{:?}", theirs.when), "{key}");
+                assert!(key == "sync_interval" || ours.about == theirs.about, "{key}");
+            }
+        }
+    }
+
+    /// (No value of ours could be taken for one of Tequila's.)
+    #[test]
+    fn the_rows_after_them_are_unknown_to_tequila() {
+        for ours in &SETTINGS[tequila::SETTINGS.len()..] {
+            assert!(tequila::SETTINGS.iter().all(|s| s.key != ours.key), "{}", ours.key);
+        }
     }
 
     #[test]

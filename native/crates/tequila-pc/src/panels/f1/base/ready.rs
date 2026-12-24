@@ -11,10 +11,11 @@ use super::super::{State, extra, lighting};
 /// Rows of the menu's own file that do what they say here: the menu's own, the figures of F9, and the mouse's.
 const WORKS: &[&str] =
     &["perf_overlay", "panel_shown", "menu_layout", "menu_graphs", "picture_preset", "graphics_preset", "sensitivity", "invert_y", "vehicle_auto_center", "cutscene_gate", "cutscene_bars", "lt_strength", "rt_strength",
-      "strength_step", "trigger_vibration_strength", "engine", "preload_workers"];
+      "strength_step", "trigger_vibration_strength", "preload_workers"];
 
 /// Rows whose question this program does not have: what it always does.
 const ALWAYS: &[(&str, &str)] = &[
+    ("engine", "The launcher says which way the game runs."),
     ("fg_backend", "The game's own window shows the generated pictures, at even times. NVIDIA's Streamline is not in this version."),
     ("movie_gate", "Always on: no pictures are generated for a film."),
     ("mfg_unlocker", "DLSS makes as many pictures as it offers for your card. No unlocker is part of this version."),
@@ -27,7 +28,7 @@ const ALWAYS: &[(&str, &str)] = &[
 fn of_option(key: &str) -> &'static str {
     match key {
         "hud_placement" => "The picture is not wider than 16:9, so the interface is at its edges already.",
-        "hud_scale" => "At 3840x2160 the game draws the interface into the picture itself, so it cannot be scaled.",
+        "hud_scale" => "At 3840x2160 with LARP_UI_PLANE_4K=0 the game draws the interface into the picture itself, so it cannot be scaled.",
         _ => LATER,
     }
 }

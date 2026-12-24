@@ -301,7 +301,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_scale",
         store: Store::Menu,
-        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        values: &[("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%")],
         first: Some("LARP_PANEL_SCALE"),
     },
     Start {
@@ -318,7 +318,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("80", "80%"), ("30", "30%"), ("50", "50%"), ("65", "65%"), ("90", "90%"), ("100", "100%")],
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
@@ -349,11 +349,11 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
-    // `LARP_HDR_PAPER_WHITE` / `LARP_HDR_MAX_NITS` (`crate::panels::f1::base::gpu::hdr`), from the next start.
+    // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
         key: "hdr_paper_white",
         store: Store::Menu,
-        values: &[("150", "look.nits.150"), ("80", "look.nits.80"), ("100", "look.nits.100"), ("200", "look.nits.200"), ("250", "look.nits.250"), ("300", "look.nits.300"), ("400", "look.nits.400"), ("500", "look.nits.500")],
+        values: &[("150", "look.nits.150"), ("80", "look.nits.80"), ("100", "look.nits.100"), ("203", "203"), ("250", "look.nits.250"), ("300", "look.nits.300"), ("400", "look.nits.400"), ("500", "look.nits.500")],
         first: Some("LARP_HDR_PAPER_WHITE"),
     },
     Start {
@@ -472,7 +472,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("LARP_CUTSCENE_GATE") },
     Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("LARP_FORCE_MFG_RTX40") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("LARP_ADVISOR") },
-    Start { key: "fps_line", store: Store::Menu, values: ON_OFF, first: Some("LARP_FPS_LINE") },
+    Start { key: "fps_line", store: Store::Menu, values: OFF_ON, first: Some("LARP_FPS_LINE") },
     // Darner's Stats rows: what the panel (F3) shows, at once (`LARP_PANEL_*`).
     Start {
         key: "stats_see",
@@ -503,8 +503,8 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "record_side", store: Store::Menu, values: OFF_ON, first: Some("LARP_RECORD_SIDE") },
     // F1 > Display and info > Achievements: off, none are kept or shown and the
     // pause menu has no Achievements entry (`crate::panels::f1::base::achievements::enabled`), from the next start.
-    Start { key: "achievements", store: Store::Menu, values: ON_OFF, first: Some("LARP_ACHIEVEMENTS") },
-    Start { key: "pause_entries", store: Store::Menu, values: ON_OFF, first: Some("LARP_PAUSE_ENTRIES") },
+    Start { key: "achievements", store: Store::Menu, values: OFF_ON, first: Some("LARP_ACHIEVEMENTS") },
+    Start { key: "pause_entries", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAUSE_ENTRIES") },
     // F1 > Display and info > Screenshots: where the screenshot key saves
     // (`crate::panels::f1::base::modules::display`, read at each shot).
     Start {
@@ -585,7 +585,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "sharpener",
         store: Store::Menu,
-        values: &[("nis", "NIS"), ("cas", "CAS"), ("rcas", "RCAS")],
+        values: &[("rcas", "RCAS"), ("cas", "CAS")],
         first: Some("LARP_SHARPENER"),
     },
     Start { key: "mip_bias", store: Store::Menu, values: MIP_BIASES, first: Some("LARP_MIP_BIAS") },
@@ -976,6 +976,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "hdr_paper_white",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only
@@ -1163,9 +1164,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::render::generate::rest_in_cutscenes(value == "1");
         return;
     }
-    if o.key == "engine" {
-        super::base::engine::choose(value);
-    }
     if live_row(o.key) {
         set_live_row(s, o, to);
         tracing::info!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
@@ -1206,7 +1204,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     if o.key == "haptics_gain" {
-        if let Ok(db) = value.parse::<f32>() {
+        // (By itself it follows what else the player has: only a choice of theirs is said.)
+        if to != default_of(o)
+            && let Ok(db) = value.parse::<f32>()
+        {
             crate::panels::f1::base::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         tracing::info!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
@@ -1371,8 +1372,8 @@ fn restart_with(switch: Option<&str>, forget: Option<&str>) -> bool {
 /// [`restart_with`], and with `profile` the new start plays as that profile.
 fn restart_full(switch: Option<&str>, forget: Option<&str>, profile: Option<&str>) -> bool {
     let Ok(own) = std::env::current_exe() else { return false };
-    let exe = super::base::engine::program(own);
-    let mut cmd = std::process::Command::new(exe);
+    // (This way to run the game stays the one: which it is, the launcher says.)
+    let mut cmd = std::process::Command::new(own);
     cmd.args(std::env::args_os().skip(1));
     if let Some(forget) = forget {
         cmd.env_remove(forget);

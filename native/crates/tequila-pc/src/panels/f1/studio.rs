@@ -414,7 +414,7 @@ pub(in crate::panels::f1) fn bench_steps(s: &State, goal: usize) -> Vec<crate::p
         steps.extend(opt_step(s, "upscaler_mode", 1.0, modes));
     }
     steps.extend(opt_step(s, "texture_detail", 0.8, &["full", "1 level down", "2 levels down"]));
-    steps.extend(opt_step(s, "draw_distance", 0.7, &["100%", "80%", "60%"]));
+    steps.extend(opt_step(s, "draw_scale", 0.7, &["100%", "80%", "60%"]));
     // Crowd and traffic as one step: both take load off the CPU in the same streets.
     let crowd = opt_step(s, "crowd_density", 0.6, &["100%", "65%", "40%"]);
     let traffic = opt_step(s, "traffic_density", 0.6, &["100%", "65%", "40%"]);

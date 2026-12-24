@@ -19,7 +19,7 @@ const FETCHED: [&str; 8] =
 pub(super) fn folders() -> Vec<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
-    let home = of("TEQUILA_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("tequila")));
+    let home = of("TEQUILA_HOME");
     in_order(there(of("LARP_DLSS_PATH"), of("LARP_STREAMLINE_DIR"), program, home), signed)
 }
 

@@ -60,7 +60,7 @@ const SHOWS: u8 = 1;
 const REFUSED: u8 = 2;
 
 /// Whether the window shows it.
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     told().is_some() && WINDOW.load(Relaxed) != REFUSED
 }
 
@@ -127,9 +127,16 @@ fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 /// How many nits of a picture made for a screen in HDR an ordinary one shows as white (BT.2408's reference white).
 pub(super) const ORDINARY: f32 = 203.0;
 
-/// `LARP_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits. Read for each present: a menu may set it while the game runs.
+/// How bright the interface's white is (the setting `hdr_paper_white` or `LARP_HDR_PAPER_WHITE`), 80 to 500 nits, as bits; nought: nobody has said.
+/// Read for each present: the player may change it while the game runs.
+static WHITE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_white(nits: Option<f32>) {
+    WHITE.store(nits.map_or(0, |n| n.clamp(80.0, 500.0).to_bits()), Relaxed);
+}
+
 fn white_asked() -> Option<f32> {
-    nits(std::env::var("LARP_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0)
+    Some(WHITE.load(Relaxed)).filter(|&bits| bits != 0).map(f32::from_bits)
 }
 
 pub(super) fn white() -> f32 {
@@ -142,10 +149,22 @@ pub(super) fn first_white() -> f32 {
     *FIRST.get_or_init(white)
 }
 
-/// `LARP_HDR_BRIGHTNESS`: what the light of the engine's picture is multiplied by on a screen in HDR, 0.25 to 4; 1 by itself.
+/// What the light of the engine's picture is multiplied by on a screen in HDR (the setting `hdr_brightness_multiplier` or `LARP_HDR_BRIGHTNESS`), 0.25 to
+/// 4, as bits. Counts at once.
+static BRIGHTNESS: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// The brightest the picture gets, whatever the screen can do (`hdr_peak_nits` or `LARP_HDR_PEAK_NITS`), as bits; 0: what that can. For the start.
+static PEAK: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_brightness(times: f32) {
+    BRIGHTNESS.store(times.clamp(0.25, 4.0).to_bits(), Relaxed);
+}
+
+pub(crate) fn set_peak(nits: f32) {
+    PEAK.store(nits.to_bits(), Relaxed);
+}
+
 pub(super) fn brightness() -> f32 {
-    static ASKED: OnceLock<f32> = OnceLock::new();
-    *ASKED.get_or_init(|| nits(std::env::var("LARP_HDR_BRIGHTNESS").ok().as_deref(), 0.25, 4.0).unwrap_or(1.0))
+    f32::from_bits(BRIGHTNESS.load(Relaxed))
 }
 
 /// Where the engine keeps how bright white in its interface is on a screen in HDR, in nits: it works that out from the brightest, the brightness and the
@@ -195,9 +214,7 @@ fn range(screen: &DXGI_OUTPUT_DESC1) -> Result<[f32; 3], String> {
         return Err(format!("HDR is not on in Windows for the screen the window is on (its colours are of kind {})", screen.ColorSpace.0));
     }
     let most = nits(std::env::var("LARP_HDR_MAX_NITS").ok().as_deref(), 200.0, 10_000.0);
-    // The brightest the picture gets, whatever the screen can do; 0: what that can.
-    let peak = std::env::var("LARP_HDR_PEAK_NITS").ok();
-    let peak = nits(peak.as_deref(), 0.0, 10_000.0).filter(|&n| n > 0.0).map(|n| n.max(100.0));
+    let peak = Some(f32::from_bits(PEAK.load(Relaxed))).filter(|&n| n > 0.0).map(|n| n.max(100.0));
     Ok(usable([screen.MinLuminance, screen.MaxLuminance, screen.MaxFullFrameLuminance], peak.or(most)))
 }
 

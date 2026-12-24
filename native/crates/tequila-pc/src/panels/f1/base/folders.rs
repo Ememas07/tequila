@@ -34,9 +34,9 @@ pub const MOVE_HOME_FROM: &str = "MOVE_HOME_FROM";
 pub const MOVE_CACHE_FROM: &str = "MOVE_CACHE_FROM";
 pub const CACHE_IN_HOME: &str = "cache-next";
 
-/// `%LOCALAPPDATA%\darner`: the default Darner folder, where [`FILE`] is.
+/// The default folder, where [`FILE`] is: beside the settings.
 pub fn default_home() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|base| PathBuf::from(base).join("tequila"))
+    crate::settings::home()
 }
 
 /// `%LOCALAPPDATA%\darner\folders.txt`.
