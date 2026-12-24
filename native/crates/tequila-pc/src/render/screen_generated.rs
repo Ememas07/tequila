@@ -186,12 +186,11 @@ unsafe fn copy(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID
 
 impl State {
     /// How many are made to each frame from here on; what changes is said, and what is not needed any more goes.
-    fn each(&mut self) -> u32 {
+    fn each(&mut self, (count, who): (u32, Generator)) -> u32 {
         generate::sweep();
-        let (count, who) = generate::asked();
-        let wanted = generate::wanted();
+        let wanted = generate::wanted_by((count, who));
         // (Intel's come from the window's own buffers: nothing of this is at work.)
-        let each = if generate::by_intel() { 0 } else { wanted.clone().unwrap_or(0) };
+        let each = if who == Generator::Xess { 0 } else { wanted.clone().unwrap_or(0) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {
@@ -237,13 +236,13 @@ impl State {
     }
 
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
-    pub(super) fn generates(&mut self, of: &Engines, plain: bool) -> Result<bool, String> {
-        let each = self.each();
+    pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator)) -> Result<bool, String> {
+        let each = self.each(request);
         if each == 0 {
             return Ok(false);
         }
         let now = Instant::now();
-        let who = generate::asked().1;
+        let who = request.1;
         let (since, stalled) = self.generated.pace.frame(now);
         // (Whatever ends this early leaves the next frame without one before it.)
         let earlier = self.generated.earlier.take();

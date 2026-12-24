@@ -187,7 +187,11 @@ pub(super) fn asked() -> (u32, Generator) {
 
 /// Intel's are asked for, and can be had: the window's buffers are to be its. (Also while none are made: it is not made anew for each cutscene.)
 pub(super) fn by_intel() -> bool {
-    ASKED.load(Relaxed) > 0 && generator() == Generator::Xess && super::xefg::why_not().is_none()
+    intel_chain(asked(), || super::xefg::why_not().is_none())
+}
+
+pub(super) fn intel_chain((count, who): (u32, Generator), available: impl FnOnce() -> bool) -> bool {
+    count > 0 && who == Generator::Xess && available()
 }
 
 /// How many are made to each frame, or why none.

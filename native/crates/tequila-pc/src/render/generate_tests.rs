@@ -13,6 +13,15 @@ fn steady(every: u64) -> (Pace, Instant) {
 }
 
 #[test]
+fn xess_owns_only_enabled_frames_and_can_change_count_on_the_same_chain() {
+    use Generator::*;
+    let requests = [(1, Dlss), (1, Xess), (3, Xess), (0, Xess), (2, Xess), (1, Fsr)];
+    assert_eq!(requests.map(|r| intel_chain(r, || true)), [false, true, true, false, true, false]);
+    assert!(!intel_chain((2, Xess), || false));
+    assert!(!intel_chain((0, Xess), || panic!("an idle generator should not load the library")));
+}
+
+#[test]
 fn a_frame_s_pictures_come_at_even_steps_and_its_own_last() {
     for each in 1..=3 {
         let (mut pace, now) = steady(24);
