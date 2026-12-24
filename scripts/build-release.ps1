@@ -20,6 +20,11 @@ Runtimes page or scripts\get-runtimes.ps1 installs one.
 .PARAMETER Lto
 How the programs are linked: fat, as every published build is, or thin, which takes minutes instead of
 the better part of an hour and is for trying the package only. The closing line names it.
+.PARAMETER PipelineList
+A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
+"tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
+them compiled before play; without it only those that need no list, and the first session stutters. It
+holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -35,6 +40,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
+    [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -215,6 +221,10 @@ foreach ($path in @($D3D12Core, $d3d12License)) {
 if ((Get-FileHash -LiteralPath $D3D12Core -Algorithm SHA256).Hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
     throw "'$D3D12Core' is not the D3D12Core.dll of the Agility SDK 1.620.2, which the native version asks Windows for."
 }
+if ($PipelineList) {
+    $PipelineList = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PipelineList)
+    if (-not (Test-Path -LiteralPath $PipelineList -PathType Leaf)) { throw "Missing '$PipelineList' (-PipelineList)." }
+}
 $nativeFiles = [ordered]@{
     'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
     'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
@@ -288,6 +298,7 @@ if ($SkipBuild) {
     # the native version's render.pack from the player's game.
     Invoke-Build $repo ($plainPaths + @{
         TEQUILA_NATIVE_DIR = $nativeOutput
+        TEQUILA_NATIVE_LIST = $PipelineList
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
@@ -692,4 +703,5 @@ if ($stalePins) {
 }
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote"
+$listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"
