@@ -313,8 +313,12 @@ impl Submission {
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
     pub(crate) fn signal(&self, which: usize, word: &Arc<Word>, value: u64) {
         let card = &self.cards[which];
+        let at = Instant::now();
         let mut g = lock(&card.going);
         self.flush(which, &mut g);
+        if which == 0 {
+            super::tickhold::sent(&card.queue, at);
+        }
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);

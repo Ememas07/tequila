@@ -71,6 +71,8 @@ pub(super) struct Engines<'a> {
     pub(super) picture: &'a Arc<Tex>,
     pub(super) bright: bool,
     pub(super) over: Option<&'a (Arc<Tex>, DXGI_FORMAT, bool)>,
+    /// The interface is not in the picture.
+    pub(super) apart: bool,
     pub(super) size: [u32; 2],
     /// Where it lies in the window.
     pub(super) canvas: Canvas,
@@ -219,7 +221,7 @@ impl State {
         }
         let mut keeps = warp::Keeps::new();
         let turned = warp::Picture { texture: &pictures.real, size: of.size, format: of.format };
-        let field = self.warp.before_generated(&self.device, &list, turned, &inputs, &view, reset, &mut keeps);
+        let field = self.warp.before_generated(&self.device, &list, turned, &inputs, &view, reset, of.apart, &mut keeps);
         let feature = match self.generated.feature.clone().filter(|f| f.of == made_for) {
             Some(feature) => Ok(feature),
             None => Feature::new(&list, made_for).map(Arc::new),
@@ -245,6 +247,7 @@ impl State {
         flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
         flight.keeps.append(&mut keeps);
         self.air.fly(n, &self.queue)?;
+        tickhold::sent(&self.queue, now);
         let g = &mut self.generated;
         g.worked = worked;
         match feature {
@@ -325,12 +328,19 @@ impl State {
             barrier(&list, buffer, Use::Target, Use::Shown);
         }
         self.air.all[n].keeps.push(Box::new(pictures.clone()));
+        let sent = Instant::now();
         self.air.fly(n, &self.queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
         let first = one == One::Generated(0) || one == One::Real && !frame.begun;
+        // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)
+        let number = if first { tickhold::sent(&self.queue, sent) } else { 0 };
         let marked = if first { reflex::present_begin() } else { 0 };
+        tickhold::presented(marked, number);
+        tickhold::synced_to(None);
+        let began = Instant::now();
         let done = chain.present(true);
+        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
         reflex::present_end(marked);
         done?;
         if let Some(frame) = &mut self.generated.frame {

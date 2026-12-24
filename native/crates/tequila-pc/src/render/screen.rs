@@ -25,7 +25,7 @@ use super::laid::Wanted;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, hdr, pictures, reflex, refresh, warp};
+use super::{frames, hdr, pictures, reflex, refresh, tickhold, warp};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -215,6 +215,8 @@ impl State {
         let (picture, format) = texture(&planes[under])?;
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        // (Also when nobody is to see it.)
+        let apart = planes.len() > 1;
         let size = [picture.title.width as u32, picture.title.height];
         super::parts::shows(size);
         let shown = hdr::buffers(format);
@@ -247,7 +249,7 @@ impl State {
             chain.change(&self.device, size, shown)?;
         }
         let panes = (self.over)(size);
-        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
+        let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
         if self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
@@ -276,7 +278,7 @@ impl State {
             let turned = if self.generated.on() {
                 None
             } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
+                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps)
             };
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
@@ -308,7 +310,9 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
+        let sent = Instant::now();
         self.air.fly(n, &self.queue)?;
+        let number = tickhold::sent(&self.queue, sent);
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle(&self.queue)?;
@@ -316,7 +320,11 @@ impl State {
             self.shots.take(frame, shot);
         }
         let marked = reflex::present_begin();
+        tickhold::presented(marked, number);
+        tickhold::synced_to(refresh::waited(chain.window));
+        let began = Instant::now();
         let done = chain.present(self.generated.on());
+        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
         reflex::present_end(marked);
         done?;
         frames::given(false);

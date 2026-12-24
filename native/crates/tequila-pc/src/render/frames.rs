@@ -56,9 +56,11 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
-    if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
+    let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
+    if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
     }
+    super::cardawake::frame(of_it);
 }
 
 /// How many the window has shown.
