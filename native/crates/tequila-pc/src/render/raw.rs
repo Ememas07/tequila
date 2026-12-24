@@ -41,7 +41,6 @@ use super::upscaler::{self, Who};
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// The player's choice in the settings; it counts at the next start.
-#[allow(dead_code)] // until `larp-game`'s settings have the row
 pub(crate) fn ask(on: bool) {
     ASKED.store(on, Relaxed);
 }
@@ -166,7 +165,6 @@ pub(super) fn held_by(wish: Who) -> Who {
 }
 
 /// How it stands, for the menu.
-#[allow(dead_code)] // until `larp-game`'s settings have the row
 pub(crate) fn status() -> &'static str {
     if REFUSED.load(Relaxed) || GIVEN_UP.load(Relaxed) {
         "Not active: turn on DLSS and Ray Reconstruction, then restart the game. The log says what was missing."

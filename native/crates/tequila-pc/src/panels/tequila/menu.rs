@@ -110,7 +110,7 @@ fn page_of(def: &Setting) -> usize {
 /// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("rr_preset", "ray_reconstruction"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -187,6 +187,7 @@ fn status(o: &Shown) -> String {
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale => render::neural::status(),
+        Target::BeerRr => render::raw::status().into(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }

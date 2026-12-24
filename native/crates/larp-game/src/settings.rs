@@ -1275,7 +1275,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "The model Ray Reconstruction works with. Default: the one NVIDIA's library picks for this driver.",
+        about: "The model Ray Reconstruction works with, until the game closes. Auto: E, and F for Performance and Ultra Performance where the driver has it.",
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
