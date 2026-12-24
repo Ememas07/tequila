@@ -22,7 +22,45 @@ fn the_model_works_at_even_sizes_no_larger_than_the_picture() {
     assert_eq!(worked_at([2560, 1440], 0.75), [1920, 1080]);
     assert_eq!(worked_at([1920, 1080], 0.5), [960, 540]);
     assert_eq!(worked_at([1921, 1081], 0.75), [1440, 810]);
-    assert_eq!(worked_at([1, 1], 0.5), [2, 2]);
+    assert_eq!((worked_at([1, 1], 0.5), worked_at([200, 100], 0.25)), ([1, 1], [64, 64]));
+}
+
+#[test]
+fn a_part_counts_once_it_has_stood() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut settles = Settles { counts: 1.0, wish: None };
+    let seen = [(0.75, 0), (0.5, 100), (0.5, 300), (0.5, 350), (0.25, 400), (0.5, 900), (0.25, 1000), (0.25, 1250)].map(|(part, ms)| settles.to(part, at(ms)));
+    assert_eq!(seen, [1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.25]);
+}
+
+#[test]
+fn a_full_card_has_the_model_go_and_come_back_with_room() {
+    let (gib, room) = (1u64 << 30, 12u64 << 30);
+    let mut r = Room::NEW;
+    // Without figures, or a little over for a moment: it stays. Longer: it goes.
+    assert!(!r.lacks(true, None, 0, false) && !r.lacks(true, Some([room + 1, room]), 0, false));
+    let over = Some([room + SLACK + 1, room]);
+    assert_eq!((0..STRAINED).filter(|_| r.lacks(true, over, 0, false)).count(), 1);
+    // Room for what it needs and some to spare, so many frames in a row.
+    let good = Some([room - gib, room]);
+    assert!((0..ROOMY_FRAMES - 1).all(|_| r.lacks(false, good, gib / 2, true)) && r.lacks(false, good, gib, true));
+    assert_eq!((0..FRAMES + 1).position(|_| !r.lacks(false, good, gib / 2, false)), Some(FRAMES as usize - 1));
+    // Far over at once, and just after it came back: slowly.
+    assert!(r.lacks(true, Some([room + FAR_OVER + 1, room]), 0, false));
+    assert_eq!((0..1000).position(|_| !r.lacks(false, good, 0, true)), Some(SLOW_FRAMES as usize - 1));
+    // One that is not made yet does not begin on a full card.
+    assert!(Room::NEW.lacks(false, Some([room + 1, room]), 0, false));
+}
+
+#[test]
+fn it_is_made_ahead_once_for_a_picture_that_stays() {
+    let key = Key { epoch: 1, size: [1920, 1080], work: [1920, 1080], format: 24, hdr: true };
+    let mut ahead = Ahead::NEW;
+    assert!(!(1..AHEAD_AFTER).any(|_| ahead.due(key)));
+    let other = Key { size: [3840, 2160], ..key };
+    assert!(!(1..AHEAD_AFTER).any(|_| ahead.due(other)) && ahead.due(other) && !(0..200).any(|_| ahead.due(other)));
+    assert_eq!((0..200).position(|_| ahead.due(Key { epoch: 2, ..key })), Some(AHEAD_AFTER as usize - 1));
 }
 
 #[test]

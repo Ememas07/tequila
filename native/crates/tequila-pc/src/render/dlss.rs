@@ -637,6 +637,11 @@ fn keeps_both() -> bool {
     said.unwrap_or_else(|| super::card::get().is_some_and(|card| card.memory > KEEPS_BOTH) && !super::card::short())
 }
 
+/// Whether the engine has begun with its upscaler.
+pub(super) fn has_context() -> bool {
+    held(&CONTEXTS).as_ref().is_some_and(|all| !all.is_empty())
+}
+
 /// Makes what the first picture would wait for, a fifth of a second and more, on a thread of its own: the engine begins with its upscaler long before
 /// the world is there, and seconds before the next picture after a change of size. `LARP_UPSCALER_AHEAD=0` leaves it to that picture.
 fn make_ahead(asked: &Asked, output: [u32; 2]) {
@@ -675,29 +680,34 @@ fn make_ahead(asked: &Asked, output: [u32; 2]) {
 
 /// A feature made with a list and a queue of its own. The card is through with that when this comes back.
 fn feature_alone(device: &ID3D12Device, request: Request, rays: bool) -> Result<Feature, String> {
-    use crate::d3d::err;
     let ngx = NGX.get().ok_or("DLSS is not there")?;
+    on_a_list_of_ours(device, |list| {
+        let _one = held(&ONE);
+        feature(ngx, list.as_raw(), request, rays)
+    })
+}
+
+/// Has the card run what `record` puts into a list, on a queue of its own, and waits for that.
+pub(super) fn on_a_list_of_ours<T>(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList7) -> Result<T, String>) -> Result<T, String> {
+    use crate::d3d::err;
     let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
     // SAFETY: plain creations; what the list names stays until the card has run it.
     unsafe {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue of ours"))?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("memory for a list of ours"))?;
-        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list of ours"))?;
+        let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list of ours"))?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence of ours"))?;
-        let made = {
-            let _one = held(&ONE);
-            feature(ngx, list.as_raw(), request, rays)?
-        };
+        let made = record(&list)?;
         let run = list.Close().map_err(err("a feature made ahead")).and_then(|()| {
             queue.ExecuteCommandLists(&[list.cast().ok()]);
             queue.Signal(&fence, 1).map_err(err("the end of a feature made ahead"))
         });
         if let Err(why) = run {
-            leave(Some(made));
             // (The card may still be at it.)
-            std::mem::forget((queue, allocator, list));
+            std::mem::forget((queue, allocator, list, made));
             return Err(why);
         }
+        // (A device that is gone says it is through with everything.)
         while fence.GetCompletedValue() < 1 {
             std::thread::sleep(Duration::from_millis(1));
         }
