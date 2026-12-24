@@ -185,13 +185,20 @@ fn pauses(sleeps: Sleeps, limited: bool, each: u32) -> bool {
 /// The processor is the limit, says [`cpubound`].
 static LIMITED: AtomicBool = AtomicBool::new(false);
 
+// Tequila's larp-gpu/src/reflex.rs::effective: DLSS generation needs Reflex,
+// but the player's Off must still count when generation stops.
+fn effective(wanted: u8, intel: bool, dlss: bool) -> u8 {
+    if intel { OFF } else if dlss && wanted == OFF { ON } else { wanted }
+}
+
 /// What the driver should have been told.
 fn meant() -> u8 {
     // (Intel's generated pictures come with a latency library of their own. `LARP_REFLEX_WITH_XEFG=1`: both.)
     static BOTH: OnceLock<bool> = OnceLock::new();
     let intel = super::generate::by_intel() && !*BOTH.get_or_init(|| std::env::var("LARP_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
-    let mode = if intel { OFF } else { WANTED.load(Relaxed) };
-    let each = super::generate::wanted().unwrap_or(0);
+    let asked = super::generate::asked();
+    let each = super::generate::wanted_by(asked).unwrap_or(0);
+    let mode = effective(WANTED.load(Relaxed), intel, each > 0 && asked.1 == super::generate::Generator::Dlss);
     let who = if mode == OFF {
         0
     } else if own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up()) {
@@ -581,6 +588,15 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_generation_promotes_only_off_and_only_while_needed() {
+        for wanted in [OFF, ON, BOOST] {
+            assert_eq!(effective(wanted, false, true), if wanted == OFF { ON } else { wanted });
+            assert_eq!(effective(wanted, false, false), wanted);
+            assert_eq!(effective(wanted, true, true), OFF);
+        }
+    }
 
     #[test]
     fn the_setting_has_three_values_and_is_on_by_itself() {

@@ -192,7 +192,10 @@ pub(super) fn by_intel() -> bool {
 
 /// How many are made to each frame, or why none.
 pub(super) fn wanted() -> Result<u32, String> {
-    let (count, who) = asked();
+    wanted_by(asked())
+}
+
+pub(super) fn wanted_by((count, who): (u32, Generator)) -> Result<u32, String> {
     if count > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays() {
         return Ok(0);
     }
