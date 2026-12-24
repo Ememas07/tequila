@@ -908,7 +908,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp",
-        about: "Experimental. Warps the 3D view to your aim. Needs an upscaler; uses nvngx_latewarp.dll on RTX if there. Not with FSR/XeSS FG. Off by default.",
+        about: "Experimental. Warps the 3D view to your aim. Needs an upscaler. Uses Tequila's warp unless LARP_FRAME_WARP_BACKEND=ngx. Off with FSR or XeSS frame generation.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
