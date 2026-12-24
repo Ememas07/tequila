@@ -448,6 +448,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let _ = STATE.set(State::new(base, looks));
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
+    // (With a mod: it may change these places itself.)
+    if asked.is_some_and(|v| v.trim() == "0") {
+        return Ok(());
+    }
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         if at_a_word && call.at != ASKS.at {
             continue;

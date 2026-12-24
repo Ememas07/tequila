@@ -2,13 +2,15 @@
 //!
 //! The engine lays its threads out for fourteen equal processors. A PC may have two kinds, and one of the slower ones is no place for a thread a frame
 //! waits for. So where the faster kind has fourteen processors or more, all of the game's threads stay on it, and Windows spreads them there. Of an
-//! AMD with two halves it is the half with the larger cache, or the first. Pipelines made ahead while one plays go to the others.
+//! AMD with two halves it is the half with the larger cache, or the first. Pipelines made ahead while one plays go to the others. Where the halves have
+//! twelve processors each (7900X, 7900X3D), the renderer's own threads go to the others too, as in Tequila. Where nothing is bound, the threads had
+//! better stay off slow cores that are away from the large cache (Intel's Core Ultra).
 //!
 //! - `LARP_CORES`, on what Tequila's names stand for here:
 //!   - `auto` or `ccd`: the above. `fast`: the same without the second half of an AMD, which stays idle.
 //!   - `split` (AMD with two halves): the engine's threads on one half, even one of twelve processors, and the renderer's own, with the work that can wait,
-//!     on the other. By itself it is no choice here: Tequila has a dozen threads of its own for that half, this version two.
-//!   - `no-lpe` (Intel): where nothing is bound, the threads had better stay off the slow cores that are away from the large cache.
+//!     on the other.
+//!   - `no-lpe` (Intel): as `fast`, and off the slow cores that are away from the large cache.
 //!   - `primary`: one processor of each core.
 //!   - `title`: each of the console's fourteen processors is a core here, and threads go where the engine puts them. (Not with fewer than fourteen cores.)
 //!   - `free`: nothing is bound.
@@ -113,14 +115,15 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     // One large enough by itself, of several alike; else all of them.
     let enough = |mask: u64| mask.count_ones() >= CONSOLE_PROCESSORS;
     let one = over.iter().map(|c| c.1 & fast).find(|&mask| enough(mask & allowed));
+    let halved = mode == Mode::Split || mode == Mode::Auto && one.is_none();
     let whole = match over.first() {
-        // (Two of twelve, of which the engine gets one.)
-        Some(first) if mode == Mode::Split && one.is_none() => first.1 & fast,
+        // (Two of twelve, of which the engine gets one, if the other is there and no other kind.)
+        Some(first) if halved && one.is_none() && (fast & allowed & !first.1).count_ones() >= 8 && known & !fast == 0 => first.1 & fast,
         _ => one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast)),
     };
     let better = if whole & allowed != 0 { whole & allowed } else { fast & allowed };
     let rest = fast & allowed & !better;
-    if mode == Mode::Split && rest.count_ones() >= 8 && known & !fast == 0 && (better == whole || enough(better)) {
+    if halved && rest.count_ones() >= 8 && known & !fast == 0 && (better == whole || enough(better)) {
         return Placement { bound: Some(better as usize), ours: Some(rest as usize), behind: Some(rest as usize), ..Default::default() };
     }
     let bound = match mode {
@@ -144,7 +147,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     let recording = (ahead && bound.is_none() && slower && many).then_some(fast as usize);
     // Slow ones beside the large cache, and slower ones away from it.
     let near = shared & allowed;
-    let away = mode == Mode::NoLpe && bound.is_none() && slow != 0 && near != allowed && enough(near);
+    let away = matches!(mode, Mode::Auto | Mode::NoLpe) && bound.is_none() && slow != 0 && near != allowed && enough(near);
     Placement { bound, recording, behind, slower, ours: None, better: away.then_some(near as usize) }
 }
 
@@ -422,12 +425,16 @@ fn wider(at: Placement, asked: Option<&str>) -> Option<usize> {
     if all && at.slower { Some(at.bound? | at.behind?) } else { None }
 }
 
+/// How many processors the engine's threads have.
+pub(crate) fn frame_threads() -> usize {
+    placement().bound.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |mask| mask.count_ones() as usize)
+}
+
 /// How high a thread may stand. Where there are few processors, the engine's many far above the rest would leave the driver's none.
 pub(crate) fn at_most(wish: i32) -> i32 {
     static MOST: OnceLock<Option<i32>> = OnceLock::new();
     let most = *MOST.get_or_init(|| {
-        let processors = placement().bound.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |mask| mask.count_ones() as usize);
-        most(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(), processors)
+        most(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(), frame_threads())
     });
     if wish >= THREAD_PRIORITY_TIME_CRITICAL { wish } else { most.map_or(wish, |most| wish.min(most)) }
 }
@@ -502,8 +509,15 @@ mod tests {
         assert_eq!(of(32, 96).bound, Some(high as usize));
         assert_eq!(of(32, 32).bound, Some(low as usize));
         assert_eq!(wider(of(96, 32), Some("all")), None, "the other half has a cache of its own");
-        // Halves of six are too small for the game; one half has nothing to choose.
-        assert_eq!(placed(&[cores(0, 0, 12, 2)], &[(32, 0xFFF), (32, 0xFF_F000)]), Placement::default());
+        // Halves of six: the engine on one, the renderer on the other. One half has nothing to choose.
+        for (a, b, first) in [(32, 32, 0xFFF), (96, 32, 0xFFF), (32, 96, 0xFF_F000)] {
+            let at = placed(&[cores(0, 0, 12, 2)], &[(a, 0xFFF), (b, 0xFF_F000)]);
+            let rest = Some(0xFF_FFFF & !first);
+            assert_eq!(at, Placement { bound: Some(first), ours: rest, behind: rest, ..Default::default() });
+        }
+        assert_eq!(select(&cores(0, 0, 12, 2), &[(32, 0xFFF), (32, 0xFF_F000)], 0xFF_FFFF, Mode::Fast), Placement::default());
+        // (Only a part of the first half is the process's.)
+        assert_eq!(select(&cores(0, 0, 12, 2), &[(32, 0xFFF), (32, 0xFF_F000)], 0xFF_F003, Mode::Auto).bound, None);
         assert_eq!(placed(&[cores(0, 0, 8, 2)], &[(96, low)]), Placement::default());
     }
 
@@ -562,6 +576,7 @@ mod tests {
         let all = [cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)].concat();
         let of = |mode| select(&all, &[(24, 0xF_FFFF)], 0x3F_FFFF, mode);
         assert_eq!((of(Mode::NoLpe).bound, of(Mode::NoLpe).better, of(Mode::Fast).better), (None, Some(0xF_FFFF), None));
+        assert_eq!((of(Mode::Auto).bound, of(Mode::Auto).better), (None, Some(0xF_FFFF)));
     }
 
     #[test]
