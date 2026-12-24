@@ -1209,6 +1209,27 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
 }
 
 #[test]
+fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
+    let Some(mut d) = Desk::new("copy-after-read", &[], &[]) else { return };
+    let (texture, object, desc) = d.texture(28, TARGET, 1, false, 0);
+    d.r.textures.of(object, &desc).unwrap();
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+    // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.tracker.emit_said(&d.rec.list());
+    let before = d.rec.tracker.counts.emitted;
+    d.rec.inbox.put([Said::Texture {
+        sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],
+    }]);
+    d.copy(to, from);
+    assert_eq!(d.rec.tracker.counts.emitted, before + 1, "the copy must wait even without a change of layout");
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
 fn texture_changes_between_split_lists_reach_the_next_command() {
     let Some(mut d) = Desk::new("split", &[], &[]) else { return };
     let (_, a, _) = d.texture(28, UNORDERED, 1, false, 0);
