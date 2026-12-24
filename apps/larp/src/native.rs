@@ -25,6 +25,7 @@ mod parts;
 mod prepare;
 #[cfg(feature = "native-pack")]
 mod programs;
+mod rr;
 mod saves;
 mod window;
 
@@ -318,6 +319,7 @@ impl Native<'_> {
         if unset("LARP_MNK_BINDINGS") && keys.is_file() {
             run.env("LARP_MNK_BINDINGS", keys);
         }
+        rr::forward(run, unset("LARP_DLSS_RR_PRESET"), std::env::var("LARP_RR_PRESET").ok().as_deref());
         // What `tequila run` takes on its command line, where the environment says nothing. (Series X is what the program takes for itself.)
         let given = [
             ("LARP_CONSOLE", self.run.series_s.then(|| "series-s".to_owned())),

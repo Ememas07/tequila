@@ -65,6 +65,13 @@ struct Live {
 
 static LIVE: OnceLock<Live> = OnceLock::new();
 
+// LIVE is already set while placing the hooks. Only the last patch changes the count.
+static EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn expanded() -> bool {
+    EXPANDED.load(Ordering::Acquire)
+}
+
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
 fn element(by: By, k: usize, index: u8) -> usize {
@@ -280,11 +287,11 @@ mod tests {
     }
 
     #[test]
-    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), Some(6));
-        assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
+    fn default_recording_workers_keep_five_below_sixteen_logical_processors() {
+        assert_eq!(default_workers(8, 8), None);
+        assert_eq!(default_workers(8, 12), None);
+        assert_eq!(default_workers(8, 14), None);
+        assert_eq!(default_workers(8, 15), None);
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -295,9 +302,9 @@ mod tests {
         assert_eq!(resolve_workers(Some("5"), 8, 16), None);
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), None);
         for auto in [None, Some("auto"), Some(" AUTO "), Some("")] {
-            assert_eq!([12, 16, 24].map(|n| resolve_workers(auto, 8, n)), [Some(6), Some(8), Some(8)]);
+            assert_eq!([12, 16, 24].map(|n| resolve_workers(auto, 8, n)), [None, Some(8), Some(8)]);
             assert_eq!(resolve_workers(auto, 5, 16), None);
         }
     }
@@ -815,17 +822,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
-/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
-/// 6 physical cores with 8 recording threads alongside 6 deferred-list
-/// translators and trims added-slot thunk/setter-replay work from 3 threads
-/// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
-/// switch remains unchanged unless the user explicitly asks for `5`.
+/// From Tequila 0.6.0's apps/larp/src/subrender.rs: keep the title's five
+/// below 16 logical processors. An explicit count still takes precedence.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
-        return None;
-    }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    (most > BUILT && logical_frame_threads >= 16).then_some(most)
 }
 
 /// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
@@ -908,6 +908,7 @@ pub fn recording_threads(base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            EXPANDED.store(true, Ordering::Release);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
