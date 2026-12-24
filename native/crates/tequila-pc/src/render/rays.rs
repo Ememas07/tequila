@@ -298,6 +298,11 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
+    /// Lists of builds that ran beside the graphics queue, times builds were recorded in the engine's order, and the bytes the first kind had
+    /// copied to read them undisturbed.
+    pub(super) apart: AtomicU64,
+    pub(super) in_line: AtomicU64,
+    pub(super) copied: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -737,7 +742,7 @@ impl Rays {
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
-             {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
+             {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built",
             n(&c.built),
             n(&c.of_files),
@@ -748,6 +753,9 @@ impl Rays {
             n(&c.made_small),
             n(&c.unpacked),
             n(&c.triangles),
+            n(&c.apart),
+            n(&c.copied) >> 10,
+            n(&c.in_line),
             pieces >> 20,
             stretch >> 20,
             taken >> 20,

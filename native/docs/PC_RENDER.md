@@ -544,6 +544,14 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   none: the program has a path for it.
 * **Smaller copies.** A finished size is written into the engine's own buffer for it; nought there means "not yet, ask again". On NVIDIA cards an update
   neither carries the flag for this nor asks for a size: the driver may hang.
+* **Beside the graphics queue.** The builds of a graphics list wait for its end (`Recorder::build_apart`) and go to a compute queue of our own, in a list
+  of their own (`Order::Beside`), while the graphics queue goes on with shadow maps and depth. Everything a build reads is put on the recorder's
+  bench by the graphics list in front of it: unpacked triangles and corners, the cleaned list of instances, and copies of corners it could have read
+  where the engine has them, as the engine may have the card write there again. So nobody has to know who writes a build's inputs. A list
+  that binds, copies or builds structures says so (`Open::traces`), and the graphics queue waits for the builds before the first such list and before any
+  word it writes, which is all another queue can wait for. The end of a batch is told to the engine only when the builds that were sent in it are
+  through too. A structure used in the list it is built in is built there, as before.
+  `LARP_T4_P78_BUILDS=0` builds in the engine's order. (The idea is the classic version's, `crates/larp-gpu/src/t4.rs`.)
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
 * **An entry's address says nothing about which structure it is.** The engine keeps its entries (one a structure) in two pairs of hash tables and
   carries those in use over from one half to the other each frame, so the place an entry stood in belongs to somebody else soon after. What was not
@@ -621,7 +629,7 @@ least so much, write a word, tell when the card is here. Our recorder's lists ar
 engine's own code, which calls the list's methods for them. When the engine gives a list to its queue the row is taken out at once: it uses the list
 again right after the call.
 
-The queues: one for graphics and four for computing, each a queue of the card's. `Submission::go` works the rows off: what follows one another without a
+The queues: one for graphics and four for computing, each a queue of the card's, and a sixth of our own for builds of structures. `Submission::go` works the rows off: what follows one another without a
 wait goes to the card in one call (110 calls a frame before, about 5 now).
 
 * **Words.** The engine's waits compare for "at least", and its values only rise; each word is a place in the title's memory. A write behind work of ours
@@ -750,7 +758,9 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * Every `LARP_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
   whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
-* `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more.
+* `LARP_PC_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more. With work on several queues it
+  also says how long each of them worked and how long the graphics queue did so beside another. `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
+  last 1700 lists before each report to a file: queue, begin, end and length in microseconds, and what was in it.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
@@ -832,6 +842,7 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_T4_P78_BUILDS=0` | structures for rays are built in the engine's order on the graphics queue, not beside it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |

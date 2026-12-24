@@ -40,16 +40,26 @@ struct Run {
     groups: u32,
 }
 
+/// Bytes of the engine's that a build reads as they are: from which title address, to where on the bench, how many.
+struct Taken {
+    from: u64,
+    to: u64,
+    len: u64,
+}
+
 /// Builds that can run beside each other, and what has to run before them.
 #[derive(Default)]
 struct Batch {
+    /// Its builds may run apart ([`Recorder::goes_apart`]): all they read is on the bench.
+    apart: bool,
+    taken: Vec<Taken>,
     unpacking: Vec<Run>,
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
 }
 
-struct Build {
+pub(super) struct Build {
     to: u64,
     of: Inputs,
     again: bool,
@@ -109,6 +119,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.traces();
             let r = self.shared();
             let list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
@@ -140,6 +151,8 @@ impl Recorder {
     /// # Safety
     /// As [`Recorder::begin`].
     pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+        // SAFETY: the caller's.
+        unsafe { self.traces() };
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
@@ -181,8 +194,15 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            if self.apart.is_empty() {
+                // (From the start of the bench: builds of an earlier list that work there have to be through.)
+                self.traces();
+                if let Some(b) = &mut self.bench {
+                    b.used = 0;
+                }
+            }
             let r = self.shared();
-            let mut batch = Batch::default();
+            let mut batch = Batch { apart: self.goes_apart(), ..Default::default() };
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
                     r.why(&why);
@@ -223,6 +243,7 @@ impl Recorder {
                 return;
             }
             self.barriers();
+            self.traces();
             let (list, r) = (self.list(), self.shared());
             self.tracker.memory();
             self.tracker.emit(&list);
@@ -296,7 +317,12 @@ impl Recorder {
             unsafe { self.look_at(job) };
         }
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
-        let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        // (What the builder would read where the engine has it is taken from there first: a build that runs apart may still read when the card
+        // writes the next corners there.)
+        let apart = batch.apart;
+        let taken = |g: &Geometry, i: usize| if apart && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
+        let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
+        let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
@@ -315,8 +341,13 @@ impl Recorder {
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
                 batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
-            } else if g.turned() {
-                r.why("a geometry whose triangles are turned and not packed");
+            } else {
+                if g.turned() {
+                    r.why("a geometry whose triangles are turned and not packed");
+                }
+                if numbers_at != 0 && taken(g, 0) != 0 {
+                    numbers_at = self.take(batch, g.numbers_at(), g.bytes()[0]);
+                }
             }
             if corners != 0 {
                 let to = self.bench(corners);
@@ -325,6 +356,8 @@ impl Recorder {
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
                 batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
                 corners_at = to;
+            } else if corners_at != 0 && taken(g, 1) != 0 {
+                corners_at = self.take(batch, g.corners_at(), g.bytes()[1]);
             }
             // (Rows of four floats, in the record itself.)
             let rows = match g.transform() {
@@ -418,9 +451,12 @@ impl Recorder {
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.builds.iter().any(|b| b.to == to) {
+        if full || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to) {
             // SAFETY: the caller's.
-            unsafe { self.finish(batch) };
+            unsafe {
+                self.finish(batch);
+                self.build_here();
+            }
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
@@ -435,18 +471,92 @@ impl Recorder {
         Ok(())
     }
 
-    /// Records everything of a batch.
-    unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+    /// Whether what is built now can run on another queue, beside the lists that follow this one.
+    fn goes_apart(&self) -> bool {
+        // (A frame that is written down has everything in its lists.)
+        !self.compute_queue && beside_on() && !listing::on() && self.shared().lists.beside()
+    }
+
+    /// Bytes at a title address, taken to the bench. Where they are then.
+    fn take(&mut self, batch: &mut Batch, from: u64, len: u64) -> u64 {
+        let to = self.bench(len);
+        batch.taken.push(Taken { from, to, len });
+        to
+    }
+
+    /// What comes next in the list reads or changes structures: those that are being built are waited for ([`Open::traces`]), and those that
+    /// wait for the list's end are built now.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(super) unsafe fn traces(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.traces = true;
+        }
+        if !self.apart.is_empty() {
+            // SAFETY: the caller's.
+            unsafe { self.build_here() };
+        }
+    }
+
+    /// Records the builds that wait into the open list. (They change nothing that is set for draws or dispatches.)
+    unsafe fn build_here(&mut self) {
+        let groups = std::mem::take(&mut self.apart);
+        if !groups.is_empty() && self.open.is_some() {
+            rays::barrier(&self.list());
+            // SAFETY: the caller's.
+            unsafe { self.builds(&groups) };
+            self.tracker.memory();
+            self.shared().rays.counts.in_line.fetch_add(1, Relaxed);
+        }
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
+    }
+
+    /// The builds that wait, in a list by itself for the queue beside the graphics queue. It runs behind the list that was just sent, which
+    /// put everything they read on the bench; whoever reads or changes structures waits for it.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`]; no list is open.
+    pub(super) unsafe fn build_apart(&mut self, mut open: Open) {
+        let groups = std::mem::take(&mut self.apart);
+        let r = self.shared();
+        open.name = listing::number();
+        work::begins(&open);
+        self.open = Some(open);
+        // (What the builds before these wrote.)
+        rays::barrier(&self.list());
+        // SAFETY: the caller's.
+        unsafe { self.builds(&groups) };
+        let Some(mut open) = self.open.take() else { return };
+        if let Some(clock) = clock::running() {
+            clock.close(&mut open);
+        }
+        work::ends(&open);
+        // SAFETY: a list of ours, recorded on this thread.
+        if let Err(e) = unsafe { open.list.Close() } {
+            r.why(&format!("a list of builds that does not close: {e}"));
+            r.lists.waste(open);
+            return;
+        }
+        crash::sent(&mut open);
+        r.rays.counts.apart.fetch_add(1, Relaxed);
+        r.lists.send_beside(open, self.token);
+    }
+
+    /// Records everything of a batch but its builds. Those wait for the list's end, or come right behind it.
+    unsafe fn finish(&mut self, batch: &mut Batch) {
+        let next = Batch { apart: batch.apart, ..Default::default() };
+        let batch = std::mem::replace(batch, next);
         if batch.builds.is_empty() {
             return;
         }
         let r = self.shared();
         let list = self.list();
-        self.mark(clock::STRUCTURES, || "structures for rays".into());
+        if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
+            self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
+        }
         self.tracker.memory();
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
@@ -471,13 +581,56 @@ impl Recorder {
                 self.state = 0;
                 self.sets[1] = Set::default();
             }
-            if !batch.unpacking.is_empty() {
-                run(&batch.unpacking);
+            if let Some(bench) = &self.bench {
+                for t in &batch.taken {
+                    r.rays.counts.copied.fetch_add(t.len, Relaxed);
+                    let (mut from, mut to, mut len) = (r.space.title_address(t.from), t.to - bench.va, t.len);
+                    while len != 0 {
+                        let Some((buffer, at)) = r.space.place(from) else {
+                            r.why("corners that are nowhere by now");
+                            break;
+                        };
+                        let run = r.space.run(from, len);
+                        list.CopyBufferRegion(&bench.buffer, to, buffer, at, run);
+                        (from, to, len) = (from + run, to + run, len - run);
+                    }
+                }
+            }
+            run(&batch.unpacking);
+            if !batch.unpacking.is_empty() || !batch.taken.is_empty() {
                 rays::barrier(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
-            for b in &batch.builds {
+        }
+        self.tracker.memory();
+        self.worked = true;
+        self.apart.push(batch.builds);
+        if !batch.apart {
+            // SAFETY: the caller's.
+            unsafe { self.build_here() };
+        }
+    }
+
+    /// Records builds, each group behind the one before it.
+    unsafe fn builds(&mut self, groups: &[Vec<Build>]) {
+        let list = self.list();
+        for group in groups {
+            // SAFETY: the caller's.
+            unsafe { self.group(&list, group) };
+        }
+    }
+
+    unsafe fn group(&mut self, list: &ID3D12GraphicsCommandList7, builds: &[Build]) {
+        let r = self.shared();
+        // SAFETY: the caller's list; buffers that live as long as it runs.
+        unsafe {
+            for b in builds {
+                if b.of.kind == TOP {
+                    self.mark(clock::TOPS, || "structures for rays: of instances".into());
+                } else {
+                    self.mark(clock::STRUCTURES, || "structures for rays".into());
+                }
                 self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
@@ -493,10 +646,10 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::barrier(&list);
+            rays::barrier(list);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in batch.builds.iter().filter_map(|b| b.size) {
+            for (at, object) in builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 if let Some(p) = r.space.pointer(address) {
@@ -510,12 +663,21 @@ impl Recorder {
                 copied = true;
             }
             if copied {
-                rays::barrier(&list);
+                rays::barrier(list);
             }
         }
-        self.tracker.memory();
-        self.worked = true;
     }
+}
+
+/// Whether builds may run on a queue of their own beside the graphics queue (`LARP_T4_P78_BUILDS=0`: they do not). The idea and its switch are
+/// the classic version's (`crates/larp-gpu/src/t4.rs`).
+pub(super) fn beside_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("0" | "off" | "false" | "no"));
+        tracing::info!("PC renderer: structures for rays are built {}", if on { "beside the graphics queue" } else { "in the engine's order" });
+        on
+    })
 }
 
 /// (The least a packed buffer is, for a source that says nothing.)

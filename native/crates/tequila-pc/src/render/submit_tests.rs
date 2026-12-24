@@ -274,6 +274,67 @@ fn a_missing_tail_needs_a_wait_before_an_independent_list() {
     b.quiet();
 }
 
+/// Builds beside the graphics queue: they run behind what was sent before them, lists that do not trace go on meanwhile, the first that does waits,
+/// and so does what the engine is told of the batch whose memory they read.
+#[test]
+fn who_traces_waits_for_builds_beside_the_graphics_queue() {
+    let Some(b) = Bench::new() else { return };
+    let beside = |from, to| match b.copy(true, from, to) {
+        Order::Run(o) => Order::Beside(o),
+        _ => unreachable!(),
+    };
+    let traces = |from, to| match b.copy(false, from, to) {
+        Order::Run(mut o) => {
+            o.traces = true;
+            Order::Run(o)
+        }
+        _ => unreachable!(),
+    };
+    let done: Arc<Word> = Arc::default();
+    let completed = |card: usize| unsafe { b.s.cards[card].done.GetCompletedValue() };
+    b.put(&[7, 0, 0, 9, 0, 0, 0]);
+    // The queue for builds stands still until this test lets it go.
+    // SAFETY: plain calls; the fence lives as long as the test.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { b.s.cards[BESIDE].queue.Wait(&hold, 1) }.unwrap();
+    b.s.go(0, vec![b.copy(false, 0, 1), beside(1, 2), b.copy(false, 3, 4)]);
+    b.s.signal(0, &done, 1);
+    b.until("the lists that do not trace", || completed(0) == 1);
+    b.s.land();
+    assert_eq!((b.has(5), done.now(), lock(&b.s.free[0]).len()), (vec![7, 7, 0, 9, 9], 0, 0), "the builds still read memory of the batch");
+    b.s.go(0, vec![traces(2, 5)]);
+    b.s.signal(0, &done, 2);
+    std::thread::sleep(Duration::from_millis(50));
+    b.s.land();
+    assert_eq!((completed(0), done.now()), (1, 0), "nothing is traced before it is built");
+    // SAFETY: as above.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("all of it", || done.now() == 2);
+    assert_eq!(b.has(6), [7, 7, 7, 9, 9, 7]);
+    let count = |c: &AtomicU64| c.load(Relaxed);
+    assert_eq!([&b.s.counts.joined, &b.s.counts.over].map(count), [1, 0]);
+
+    // Builds that are through by then are not waited for; and a word that others wait for is not written before they are.
+    b.s.go(0, vec![beside(0, 6)]);
+    b.until("builds alone", || completed(BESIDE) == 2);
+    b.s.go(0, vec![traces(6, 5)]);
+    assert_eq!([&b.s.counts.joined, &b.s.counts.over].map(count), [1, 1]);
+    unsafe { b.s.cards[BESIDE].queue.Wait(&hold, 2) }.unwrap();
+    let word = Box::new(AtomicU64::new(0));
+    b.s.go(0, vec![beside(3, 6), Order::Write { address: word.as_ptr() as u64, value: 5 }]);
+    b.s.signal(0, &done, 3);
+    std::thread::sleep(Duration::from_millis(50));
+    b.s.land();
+    assert_eq!((word.load(Relaxed), done.now(), count(&b.s.counts.joined)), (0, 2, 2));
+    unsafe { hold.Signal(2) }.unwrap();
+    b.until("the word", || done.now() == 3 && word.load(Relaxed) == 5);
+    assert_eq!(b.has(7)[5..], [7, 9]);
+    // Only the graphics queue has one beside it.
+    b.s.go(1, vec![beside(0, 1)]);
+    assert_eq!(count(&b.s.counts.wrong), 1);
+    b.quiet();
+}
+
 #[test]
 fn a_list_cannot_resume_a_split_that_was_thrown_away() {
     let Some(b) = Bench::new() else { return };
@@ -316,7 +377,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0 run in 4+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0 run in 4+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 
