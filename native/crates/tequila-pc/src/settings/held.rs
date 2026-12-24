@@ -76,7 +76,7 @@ fn switch(name: &'static str, read: fn(&str) -> bool) -> bool {
 /// The value the engine gets for `key`: `chosen` by the player or none, `own` the engine's. None: its own stays.
 pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> Option<f64> {
     if key == "async_compute_enabled" {
-        return async_compute(chosen, crate::engine::threads::expanded());
+        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), ASYNC_BY_ITSELF);
     }
     if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
         // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
@@ -95,10 +95,44 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     }
 }
 
+/// Whether the title computes beside the graphics queue where the player says nothing. (Its own value is off. It takes the title's own five recording
+/// threads, so this also settles how many there are: [`begins_async`].)
+const ASYNC_BY_ITSELF: bool = false;
+
+/// `LARP_ASYNC_COMPUTE=0` leaves graphics queues for all: there is nothing beside them.
+fn has_queues() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(crate::render::submit::computes_beside)
+}
+
 // As in larp-hle's effective_block_value_with: the engine has only twelve
 // context slots. Keep its settings in step with the switch in engine/threads.
-fn async_compute(chosen: Option<f64>, expanded: bool) -> Option<f64> {
-    if expanded { Some(0.0) } else { chosen }
+fn async_compute(chosen: Option<f64>, expanded: bool, queues: bool, by_itself: bool) -> Option<f64> {
+    if expanded || !queues { Some(0.0) } else { chosen.or(by_itself.then_some(1.0)) }
+}
+
+fn at_start(chosen: Option<f64>, queues: bool, by_itself: bool) -> bool {
+    async_compute(chosen, false, queues, by_itself).is_some_and(|v| v != 0.0)
+}
+
+/// Whether the title is to begin with asynchronous compute. That is settled together with the number of its recording threads, before it runs: with
+/// more than its own five there are no places for the contexts of it.
+pub(crate) fn begins_async() -> bool {
+    at_start(super::value_of("async_compute_enabled"), has_queues(), ASYNC_BY_ITSELF)
+}
+
+/// Why a change of that setting does not count in this run, if it does not.
+pub(super) fn async_waits() -> Option<&'static str> {
+    waits(crate::engine::threads::expanded(), crate::engine::threads::counted(), has_queues())
+}
+
+fn waits(expanded: bool, counted: bool, queues: bool) -> Option<&'static str> {
+    match (expanded, counted, queues) {
+        (.., false) => Some("and only without LARP_ASYNC_COMPUTE=0"),
+        (true, true, _) => Some("and only if no more than five recording threads are asked for"),
+        (true, false, _) => Some("with the title's own five recording threads instead of eight"),
+        (false, ..) => None,
+    }
 }
 
 fn at_most(chosen: Option<f64>, own: Option<f64>, most: f64) -> Option<f64> {
@@ -161,9 +195,27 @@ mod tests {
     #[test]
     fn extra_recording_threads_hold_async_compute_off_even_after_an_edit() {
         for chosen in [None, Some(1.0), Some(0.0), None] {
-            assert_eq!(async_compute(chosen, true), Some(0.0));
-            assert_eq!(async_compute(chosen, false), chosen);
+            for by_itself in [false, true] {
+                assert_eq!(async_compute(chosen, true, true, by_itself), Some(0.0));
+                assert_eq!(async_compute(chosen, false, false, by_itself), Some(0.0));
+            }
+            assert_eq!(async_compute(chosen, false, true, false), chosen);
         }
+    }
+
+    #[test]
+    fn the_player_s_word_for_async_compute_comes_before_ours() {
+        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| async_compute(chosen, false, true, true)), [Some(1.0), Some(0.0), Some(1.0)]);
+        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, true)), [true, false, true]);
+        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, false)), [false, false, true]);
+        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, false, true)), [false; 3]);
+    }
+
+    #[test]
+    fn the_menu_says_when_async_compute_waits_for_the_next_start() {
+        assert_eq!([waits(false, false, true), waits(false, true, true)], [None; 2]);
+        let whys = [waits(true, false, true), waits(true, true, true), waits(false, false, false)].map(|w| w.expect("it is held at off"));
+        assert!(whys[0].contains("instead of eight") && whys[1].contains("asked for") && whys[2].contains("LARP_ASYNC_COMPUTE"));
     }
 
     #[test]

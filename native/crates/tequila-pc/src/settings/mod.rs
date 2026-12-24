@@ -15,7 +15,7 @@ mod shape;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
-pub(crate) use held::trees_mended;
+pub(crate) use held::{begins_async, trees_mended};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -73,7 +73,15 @@ impl Opt {
 
 /// Tequila's F10 special case: a frame reset does not rebuild all the lighting.
 pub(crate) fn when_of(def: &Setting) -> When {
-    if def.key == "global_illumination_quality" { When::Start("changing GI during play can cause moving lights") } else { def.when }
+    match def.key {
+        "global_illumination_quality" => When::Start("changing GI during play can cause moving lights"),
+        key => held_until_start(key).map_or(def.when, When::Start),
+    }
+}
+
+/// Why a change of a setting that counts at once otherwise waits for the next start in this run.
+pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
+    if key == "async_compute_enabled" { held::async_waits() } else { None }
 }
 
 struct State {
@@ -497,6 +505,11 @@ pub fn screenshot_folder() -> &'static str {
         Some(2.0) => "captures",
         _ => "tequila",
     }
+}
+
+/// What the player chose for an option, if he did.
+fn value_of(key: &str) -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.value()
 }
 
 pub(crate) fn wanted(target: Target) -> Option<f64> {

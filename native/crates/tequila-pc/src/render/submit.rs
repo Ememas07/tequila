@@ -259,6 +259,11 @@ fn dispatch_type(value: Option<&str>) -> D3D12_COMMAND_LIST_TYPE {
     }
 }
 
+/// Whether the engine's compute queues are queues of that kind.
+pub(crate) fn computes_beside() -> bool {
+    dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()) == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
 impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
     pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {

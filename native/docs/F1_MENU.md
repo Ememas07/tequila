@@ -104,7 +104,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Particle quality | `particle_quality` | works |
 | Subsurface scattering | `subsurface_scatter_quality` | works |
 | Tessellation | `tessellation` | works |
-| Asynchronous compute | `async_compute_enabled` | works |
+| Asynchronous compute | `async_compute_enabled` | works; at once where the title runs with its own five recording threads. With more the row says "next start": whoever has it on gets five then, unless `LARP_SUBRENDER_WORKERS` or the row "Recording threads" asks for a number |
 | Light through thin surfaces | `alpha_transmission` | works |
 | Ray-tracing structure quality | `bvh_quality` | works |
 | Damage models | `damage_models_enabled` | works |
