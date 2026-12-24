@@ -35,6 +35,12 @@ not taken: the translation runs, and the maker says so. `577248728544d74b` is ta
 that wants waves wider than the card's not either. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
 version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
 
+### Measured (2026-12-24, NVIDIA, 32 lanes)
+
+25,904 containers in 579 s with 14 threads and the validator; 1.09 GB. 12,067 pixel programs and as many with the quad mask, 2,192 vertex, 8,765 mesh and
+2,682 compute, 158 of them ours; 326 joined halves; 5, 11 and 151 of the second forms. The validator refuses none. 198 containers are not made: they hold
+no program of a stage the renderer has. All 88,977 pipelines of a list recorded with the classic version get a root signature.
+
 ### Second forms (80 to 95)
 
 A setting can want a program otherwise than the pack's usual form. Such a one stands in the pack whole, with bindings of its own, under the hash and
@@ -45,7 +51,7 @@ stage of the usual form: `Pack::second(hash, stage, form)`.
 | 80 `REFLECTIONS` | `fd8393c7f4e0e3da` opaque, `049459e0c78e0d50` water, `11276d0c8bbe180a` water with screen reflections, `03e3e26783a5799b` cull, `f0c91b4d2578f5bf` material | Max Ray Tracing (`beer_rr`, `LARP_RR_RAW_TITLE=beer`), while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the sun's | `ffd9788ba9fec033`, `693d1d787d4a22eb`, `7ec122fc9eedf367`, `c256ba4a5ae07ebe`, `58eaf4a171102e0a` | `LARP_RAW_SHADOWS=sun` or `1`, while Ray Reconstruction upscales |
 | 81 `RAW_SHADOWS`, the lamps' | `96ccb14ef981fd85`, `0e64f14fae060d04`, `002e93a6cc2aa355`, `dbdbf36298727135`, `b1eb5db361c10621`, `c07823591d4c66c0` | `LARP_RAW_SHADOWS=1`, while Ray Reconstruction upscales |
-| 82 `TITLES` | the translation of every compute, pixel, vertex and mesh program that has one of ours as its usual form, where it translates | see below |
+| 82 `TITLES`, the title's own | all 141 compute and 10 pixel programs of `shaders/replace` that the pack takes, but for the seven named below | see below |
 
 * **80** is made with the keep mask `0x444`, the classic version's; another one (`LARP_RR_RAW_KEEP`, diagnostics alone) needs another pack. The five go
   together, and only with the passes the classic version adds around them (`larp-gpu/src/rrraw*`): alone they are a noisier picture. The stock form of
@@ -54,6 +60,9 @@ stage of the usual form: `Pack::second(hash, stage, form)`.
   Off by default.
 * **82** is for `LARP_SHADER_REPLACE_SKIP`, for `LARP_STEADY_SHADOW_EDGES=0` (`191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127`), and for
   `ab5455fc6abb804f` on NVIDIA's Blackwell cards with drivers 616 to 620, whose compiler makes ours wrong (`needs_shadow_od`).
+
+  There is none for `002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `caf96a3229145fa6`, `dbdbf36298727135` and
+  `e4a9f58e3acfcf7b`: their translations read the game's memory by address, which the renderer does not serve, or do not translate.
 
 Not carried: the screen effects taken out of programs (`with_postfx_strips`: depth of field, vignette, dark edges, heat haze), so the pack has the
 title's effects; and the classic version's trimming of mesh programs for each pixel program at run time (`meshtrim`).
