@@ -344,6 +344,11 @@ passed on, a little lower where there are few processors. What the engine's arit
 nothing. The process asks for waits as short as a millisecond, for its own pixels, and for full speed behind other windows. With `record_side` the
 engine's threads that record and send the drawing are as important as those of its jobs.
 
+`system/naps.rs`. The engine's sleeps and waits of one or two milliseconds go by a timer of each thread's own (`LARP_SHORT_SLEEP_HIRES=0`: by Windows'),
+so do the mixer's of up to ten (`LARP_AUDIO_PACER_HIRES=0`). While a save loads, the main thread's sleeps between two looks are set to 800 microseconds
+(`LARP_LOAD_POLL_US`), and at the hand-over of each tick of the loading screen the main thread and the render thread wake each other
+(`LARP_LOAD_HAND_OVER=0`: they do not). The places in the engine's code are the ones of Tequila's `waits.rs`.
+
 ## The network
 
 `system/network.rs`. None. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
