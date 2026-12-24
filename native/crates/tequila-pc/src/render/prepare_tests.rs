@@ -120,8 +120,8 @@ fn nobody_begins_without_the_compute_programs() {
     assert!(!Far::default().enough() && !Far { missing: 0, first: 0, ..far }.enough(), "nobody knows yet what is missing");
     assert!(!far.enough() && Far { first: 0, ..far }.enough());
     assert_eq!((far.early().work, far.early().done, Far { done: 700, ..far }.early().done), (400, 100, 400));
-    let draws = |pixel| Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(pixel), graphics: None };
-    let computes = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+    let draws = |pixel| Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(pixel), graphics: None, form: 0 };
+    let computes = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
     let wanted = [(0, (draws(900), false)), (0, (computes(5), false)), (3, (computes(70), false)), (3, (computes(80), false))];
     let missing: Vec<_> = (0..4).map(|i| (i, Missing::Whole)).collect();
     let work = |p: &Pipeline| p.compute.or(p.pixel).unwrap() as u32;
