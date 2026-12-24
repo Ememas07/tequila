@@ -10,14 +10,14 @@ goes away where the game calls it.
 
 ## The program
 
-`hustler pc-program <the game's exe> <out> [<the version's name>]` (`system/program.rs`) writes a copy of the exe with two sections added at its end.
+`tequila-native pc-program <the game's exe> <out> [<the version's name>]` (`system/program.rs`) writes a copy of the exe with two sections added at its end.
 No byte of the game's code moves.
 
 - `.pcdata`: what our library needs of the original (its hash, its headers' values), what this version is called, a new import table, exports. The name
   is there so that no two versions have the same file: what is new in one is in our library, and launchers tell programs apart by their files.
 - `.pctext`: one jump, to our beginning.
 
-The new import table begins with our library (`tequila_game.dll`, function `tequila_start`) and goes on with every function of the original's
+The new import table begins with our library (`tequila_native.dll`, function `tequila_start`) and goes on with every function of the original's
 that this Windows has: 437 of 587, asked of Windows when the program is made. Their addresses go straight into the game's own slots, before
 any code of the game's runs. That matters: Windows calls the program's thread callbacks for every new thread, ours included, and they call
 plain functions of the C library.
@@ -33,8 +33,34 @@ Windows starts it; our library sets everything up on the program's first thread 
 game's program, so its thread-local storage, its exception tables and its handle are the real ones: 53,246 rewritten reads of the thread's
 storage, which mapping the exe like a library needed, are gone.
 
-The program needs beside it: `tequila_game.dll` (`apps/game`) and `render.pack` with its list `render.pipelines` (PC_RENDER.md). The game's folder is
+Library and tool are built one after the other, `cargo build --release -p tequila-game --lib` and then `--bin tequila-native`: at once they write over
+each other's passing files.
+
+The program needs beside it: `tequila_native.dll` (`apps/game`) and `render.pack` with its list `render.pipelines` (PC_RENDER.md). The game's folder is
 the program's own or `LARP_GAME_DIR`.
+
+## Who starts it
+
+A player starts `tequila.exe run <the game's exe> --execute`, as for the classic version (`apps/larp/src/native.rs`). `LARP_ENGINE` says which version:
+`native`, `classic`, or `auto`: then `engine` in `menu_style.ini` beside `settings.ini`, then `DEFAULT` in that file. For the native one it
+
+1. looks at the game's build and at the card, the latter in a process of its own, for a driver may fail there;
+2. writes the parts it carries (`TEQUILA_NATIVE_DIR` when it is built; a release may bring them as files instead) and `D3D12Core.dll` to `native\` beside
+   itself;
+3. has the pack made there from the game's files (feature `native-pack`), the list of pipelines, and the program, `native\tequila.exe`;
+4. has the pipelines compiled into the cache (PC_RENDER.md, "Pipelines before play"), with a window in which the player can go on without;
+5. starts the program, and stays until it is over, also when it begins anew.
+
+Each of these can be stopped at any time and goes on at the next start. None writes to the game's folder, and none begins without the room it needs and
+4 GiB more. Where one fails, a line `native: not used: <why>` says so and the classic version starts. That holds until ten seconds after the program has said
+in its log that the game begins; what goes wrong later is no reason to start another game.
+
+The two processes know of each other by `TEQUILA_STARTER` (two inherited handles). If `tequila.exe` is ended, the game ends in good order
+(`system/ending.rs`). If the player chooses the classic version in the menu, the game sets an event and ends, and `tequila.exe` goes on with that. The
+classic version holds the same file of the saves as this one (`system/alone.rs`), so only one of them plays.
+
+The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its name>-native.log`; without one it is
+`<data>/7952987A/logs/tequila-native.log`, and is said on the console too.
 
 ## The start
 
@@ -47,7 +73,7 @@ the program's own or `LARP_GAME_DIR`.
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
-5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `darner.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `darner.exe` comes first. `LARP_NO_MODS=1`: no folder is read.
+5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `tequila.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `tequila.exe` comes first. `LARP_NO_MODS=1`: no folder is read.
 6. The settings, for the next steps ask for them.
 7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
 8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.

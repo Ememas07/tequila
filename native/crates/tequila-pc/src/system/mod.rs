@@ -39,7 +39,7 @@ use windows::core::HRESULT;
 
 pub use alone::alone;
 pub use ending::{after_the_one_before, end};
-pub(crate) use ending::{again, gone, lost};
+pub(crate) use ending::{again, ends_with_its_start, gone, lost};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
