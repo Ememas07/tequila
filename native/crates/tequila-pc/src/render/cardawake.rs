@@ -88,9 +88,11 @@ impl Watch {
     }
 }
 
-/// How often [`COUNTS`] goes round: about 8 ms at 2,700 MHz, for every card
-/// alike, since one step waits for the last.
+/// How often [`COUNTS`] goes round. The full dispatch took 42 ms here on a 4080, long enough to hold up
+/// a graphics fence for two menu frames even on a separate queue. Keep the boost and send shorter bursts
+/// until the first frame of the world. Later black screens keep their usual load.
 const ROUNDS: u32 = 4_000_000;
+const START_ROUNDS: u32 = ROUNDS / 16;
 
 /// One group that only counts. Its sum goes to a buffer nobody reads, so that no compiler leaves it out.
 const COUNTS: &[u8] = include_bytes!("../../shaders/awake.dxil");
@@ -100,6 +102,7 @@ const COUNTS: &[u8] = include_bytes!("../../shaders/awake.dxil");
 struct Load {
     queue: ID3D12CommandQueue,
     list: ID3D12CommandList,
+    start: ID3D12CommandList,
     fence: ID3D12Fence,
     sent: u64,
     /// What the list needs as long as it is sent.
@@ -146,15 +149,19 @@ impl Load {
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
-            list.SetComputeRootSignature(&root);
-            list.SetComputeRoot32BitConstant(0, ROUNDS, 0);
-            list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
-            list.Close()?;
+            let record = |rounds| -> windows::core::Result<ID3D12CommandList> {
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRoot32BitConstant(0, rounds, 0);
+                list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.Close()?;
+                list.cast()
+            };
             Ok(Self {
                 queue,
-                list: list.cast()?,
+                list: record(ROUNDS)?,
+                start: record(START_ROUNDS)?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 sent: 0,
                 _kept: (allocator, root, pso, sums),
@@ -163,14 +170,15 @@ impl Load {
     }
 
     /// Sends it again unless the last one still runs: whether it was sent.
-    fn send(&mut self) -> windows::core::Result<bool> {
+    fn send(&mut self, starting: bool) -> windows::core::Result<bool> {
         // SAFETY: a closed list whose last run the fence says is over, and objects
         // that live as long as `self`.
         unsafe {
             if self.fence.GetCompletedValue() < self.sent {
                 return Ok(false);
             }
-            self.queue.ExecuteCommandLists(&[Some(self.list.clone())]);
+            let list = if starting { &self.start } else { &self.list };
+            self.queue.ExecuteCommandLists(&[Some(list.clone())]);
             self.sent += 1;
             self.queue.Signal(&self.fence, self.sent)?;
         }
@@ -188,7 +196,7 @@ fn count() {
             .inspect_err(|e| tracing::warn!(error = %e, "the card is given nothing to do on black screens"))
             .ok()
     });
-    if let Some(Err(e)) = kept.as_mut().map(Load::send) {
+    if let Some(Err(e)) = kept.as_mut().map(|l| l.send(!super::frames::world_drawn())) {
         tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
         *kept = None;
     }
@@ -200,7 +208,7 @@ fn parts() -> (bool, bool) {
     static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let (boost, load) = parse(&std::env::var("LARP_CARD_AWAKE").unwrap_or_default());
-        tracing::info!(boost, load, "the card stays awake behind menus and black screens (LARP_CARD_AWAKE)");
+        tracing::info!(boost, load, start_rounds = START_ROUNDS, "the card stays awake behind menus and black screens (LARP_CARD_AWAKE)");
         (boost, load)
     })
 }
@@ -302,14 +310,37 @@ mod tests {
         }
     }
 
-    /// Counts on the PC's own card for a moment and prints how long one count took.
+    /// Compare the two dispatches and a graphics copy alone. No speed assertion: queue scheduling depends on the driver.
+    #[test]
+    #[ignore = "measures queue overlap on the PC's card"]
+    fn graphics_beside_a_count() {
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        let mut load = Load::new(&gpu.device).unwrap();
+        let buffer = super::super::testgpu::committed;
+        let from = buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE);
+        let to = buffer(&gpu.device, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE);
+        for rounds in [0, ROUNDS, START_ROUNDS, ROUNDS, START_ROUNDS, 0] {
+            let began = Instant::now();
+            if rounds != 0 {
+                assert!(load.send(rounds == START_ROUNDS).unwrap());
+            }
+            // SAFETY: separate buffers, alive through the graphics fence and the counter's own fence.
+            unsafe {
+                gpu.run(|list| list.CopyBufferRegion(&to, 0, &from, 0, 256));
+                let copy = began.elapsed();
+                load.fence.SetEventOnCompletion(load.sent, Default::default()).unwrap();
+                println!("{rounds} rounds, graphics {copy:?}, both {:?}", began.elapsed());
+            }
+        }
+    }
+
     #[test]
     fn a_count_ends_and_is_sent_again() {
         let Some(device) = crate::d3d::tests::device() else { return };
         let mut load = Load::new(&device).unwrap();
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(500) {
-            load.send().unwrap();
+            load.send(false).unwrap();
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("{} counts in half a second", load.sent);
