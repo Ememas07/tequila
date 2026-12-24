@@ -2,6 +2,16 @@ use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
 
+#[test]
+fn the_cpu_profile_can_turn_async_dispatches_off() {
+    for text in ["0", " off ", "FALSE", "no", "OFF", "false", "NO"] {
+        assert_eq!(dispatch_type(Some(text)), D3D12_COMMAND_LIST_TYPE_DIRECT);
+    }
+    for text in [None, Some("1"), Some(""), Some("auto"), Some("Off")] {
+        assert_eq!(dispatch_type(text), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    }
+}
+
 /// Numbers in a buffer that lists copy from place to place: what is in the last says in which order they ran.
 struct Bench {
     gpu: Gpu,

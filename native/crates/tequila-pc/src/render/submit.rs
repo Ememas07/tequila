@@ -222,8 +222,18 @@ pub(crate) struct Submission {
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
+    dispatch_type: D3D12_COMMAND_LIST_TYPE,
     signals: Signals,
     pub(crate) counts: Counts,
+}
+
+// Tequila's larp-gpu/src/queues.rs::compute_type. Keep the engine's independent
+// fence timelines even when the dispatch queues and lists are direct.
+fn dispatch_type(value: Option<&str>) -> D3D12_COMMAND_LIST_TYPE {
+    match value.map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => D3D12_COMMAND_LIST_TYPE_DIRECT,
+        _ => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    }
 }
 
 impl Submission {
@@ -234,13 +244,16 @@ impl Submission {
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
             Ok(Card { queue, kind, done, going: Mutex::default(), landing: Mutex::default() })
         };
+        let dispatch_type = dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+        tracing::info!("dispatch queues: async compute {}", if dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "on" } else { "off" });
         let compute = || {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: dispatch_type, ..Default::default() };
             // SAFETY: a plain creation.
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            dispatch_type,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -589,7 +602,7 @@ impl Lists for Submission {
             (p.begun, p.since) = (true, Instant::now());
             return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None });
         }
-        let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
+        let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, self.dispatch_type][kind];
         // SAFETY: plain creations.
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind_of).map_err(err("memory for a list"))?;
