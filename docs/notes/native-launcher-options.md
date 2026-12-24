@@ -88,7 +88,4 @@ keys they write.
 when native learns one of the launch options noted in `nativeNotes` (`launcher/src/controls.ts`).
 `settings_noted_as_classic_only_are_missing_in_natives_table` does the same for the `settings.ini`
 keys. Remove the row there and change this table. Neither covers `LARP_MFG_UNLOCKER`, whose name
-native's menu has already.
-
-Still noted there although native has them: `dlssInt8`, `useMfgUnlocker`, `mfgUnlocker`. In the first
-test's list `dlssInt8` and `shaderReplace` have to go with them.
+native's menu has already, nor `LARP_SHADER_REPLACE`: natively only `0` counts, not a folder.
