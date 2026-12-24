@@ -296,7 +296,10 @@ mod tests {
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
-        assert_eq!(resolve_workers(None, 8, 12), Some(6));
+        for auto in [None, Some("auto"), Some(" AUTO "), Some("")] {
+            assert_eq!([12, 16, 24].map(|n| resolve_workers(auto, 8, n)), [Some(6), Some(8), Some(8)]);
+            assert_eq!(resolve_workers(auto, 5, 16), None);
+        }
     }
 }
 
@@ -819,9 +822,9 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
-/// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
+/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
-    let Some(text) = asked else {
+    let Some(text) = asked.filter(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case("auto")) else {
         return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
@@ -839,7 +842,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
         Err(_) => {
             let fallback = default_workers(most, logical_frame_threads);
             let shown = fallback.unwrap_or(BUILT);
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {shown}");
             fallback
         }
     }

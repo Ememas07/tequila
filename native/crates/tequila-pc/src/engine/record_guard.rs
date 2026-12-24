@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use larp_game::hooks::RecordSetGuard;
@@ -51,6 +51,8 @@ static AFTER_BAD: AtomicU64 = AtomicU64::new(0);
 static LAST_LINE: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 /// Lines about broken sets written.
+/// It only says what it would do.
+static REPORTS: AtomicBool = AtomicBool::new(false);
 static BROKEN_TOLD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -111,18 +113,27 @@ fn live(recs: &[(u64, u8, u8)]) -> u32 {
     recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum()
 }
 
-/// Which records to kill, the oldest live first, so that the live bytes are
-/// at most `keep`: their addresses, and the live bytes left.
+/// The one record type the title keeps any number of; of the others its
+/// compaction keeps one for each key.
+const UNLIMITED: u8 = 0x1A;
+
+/// Which records to kill so that the live bytes are at most `keep`: their
+/// addresses, and the live bytes left. The oldest of type [`UNLIMITED`], which
+/// are what fills a set, and only if those are not enough the oldest of any
+/// other: another type's record is its key's only value, and one set once and
+/// still in use is the oldest of all. (Tequila, `larp-hle/src/recguard.rs`.)
 fn oldest_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
     let mut left = live(recs);
     let mut kill = Vec::new();
-    for &(at, size, ty) in recs.iter().rev() {
-        if left <= keep {
-            break;
-        }
-        if ty != 0 {
-            kill.push(at);
-            left -= u32::from(size);
+    for unlimited in [true, false] {
+        for &(at, size, ty) in recs.iter().rev() {
+            if left <= keep {
+                break;
+            }
+            if ty != 0 && (ty == UNLIMITED) == unlimited {
+                kill.push(at);
+                left -= u32::from(size);
+            }
         }
     }
     (kill, left)
@@ -194,6 +205,13 @@ unsafe extern "C" fn pushing(regs: *mut larp_loader::callhook::Regs) {
             return;
         }
     };
+    if REPORTS.load(Relaxed) {
+        let n = PREVENTED.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!("record guard: set {c:#x} is near the 16-bit limit (count {} used {:#x}); {} records would go; {n} so far, nothing changed (LARP_RECSET_GUARD=report)", h.count, h.used, kill.len());
+        }
+        return;
+    }
     let _ = BUSY.try_with(|b| b.set(true));
     // SAFETY: the title's own kill and compaction (their bytes compared at
     // install), on the pushing thread, on live records of this set (walked
@@ -233,14 +251,19 @@ unsafe extern "C" fn pushing(regs: *mut larp_loader::callhook::Regs) {
     }
 }
 
-/// Whether `LARP_RECORD_GUARD=0` asks to leave the title's code as it is.
+/// Whether `LARP_RECSET_GUARD` (or `LARP_RECORD_GUARD`) asks to leave the title's code as it is.
 fn off() -> bool {
-    off_for(std::env::var("LARP_RECORD_GUARD").ok().as_deref())
+    ["LARP_RECSET_GUARD", "LARP_RECORD_GUARD"].iter().any(|name| off_for(std::env::var(name).ok().as_deref()))
 }
 
-/// [`off`] for the variable's value: only `0` turns the guard off.
+/// [`off`] for a variable's value.
 fn off_for(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "0")
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_RECSET_GUARD=report`: it looks and says, and changes nothing.
+fn reports_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("report"))
 }
 
 /// The places of `t` whose bytes in the image at `base` differ, as text.
@@ -294,6 +317,7 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
     }
     let _ = TABLE.set((t, base));
     let _ = START.get_or_init(Instant::now);
+    REPORTS.store(reports_for(std::env::var("LARP_RECSET_GUARD").ok().as_deref()), Relaxed);
     let f = &t.pusher;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`,
     // and no title code runs yet; `hook_entry` compares the prologue, which is
@@ -344,7 +368,8 @@ mod tests {
         assert!(!off_for(Some("1")));
         assert!(!off_for(Some("")));
         assert!(off_for(Some("0")));
-        assert!(off_for(Some(" 0 ")));
+        assert!(off_for(Some(" 0 ")) && off_for(Some("Off")));
+        assert!(reports_for(Some(" Report ")) && !reports_for(None) && !off_for(Some("report")));
     }
 
     #[test]
@@ -374,6 +399,15 @@ mod tests {
         assert!(left <= KEEP && left + 0x30 > KEEP);
         assert_eq!(kill[0], recs.last().unwrap().0, "the oldest first");
         assert_eq!(kill.len() + (left / 0x30) as usize, 1364);
+    }
+
+    /// A record of another type is its key's only value: it stays while there
+    /// are enough of the type that fills the set, however old it is.
+    #[test]
+    fn other_records_go_last() {
+        let recs = [(1, 0x30, 0x1A), (2, 0x30, 0x1A), (3, 0x30, 0), (4, 0x30, 0x1A), (5, 0x20, 0x05)];
+        assert_eq!(oldest_to_kill(&recs, 0x50), (vec![4, 2], 0x50));
+        assert_eq!(oldest_to_kill(&recs, 0x10), (vec![4, 2, 1, 5], 0));
     }
 
     /// Near the limit but mostly dead: the title's own compaction will do.

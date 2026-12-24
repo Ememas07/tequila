@@ -201,6 +201,14 @@ struct State {
 #[repr(align(128))]
 struct Alone(AtomicU32);
 
+/// The frames so far.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames there were: it stands still when the engine does.
+pub(super) fn frames() -> u64 {
+    SHOWN.load(Relaxed)
+}
+
 static STATE: OnceLock<State> = OnceLock::new();
 
 fn ticks() -> u64 {
@@ -293,6 +301,11 @@ impl State {
 
 /// A frame of the world's was shown, so long after the one before it.
 pub(crate) fn frame(took: Duration) {
+    SHOWN.fetch_add(1, Relaxed);
+    super::draw_distance::frame();
+    super::ultra::frame();
+    super::jobpool::say_waits();
+    super::view_guard::flipped();
     if let Some(state) = STATE.get() {
         state.frame(took);
     }
@@ -377,23 +390,33 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
     }
 }
 
-/// The engine's own, and what it took.
-unsafe extern "system" fn sleep(event: usize) -> u32 {
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
+/// A worker sleeps at `event`, and what it took.
+pub(super) fn slept<R>(event: usize, sleep: impl FnOnce() -> R) -> R {
+    let answer = sleep();
     let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
     count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
     answer
 }
 
-/// The engine's own, and what it took.
-unsafe extern "system" fn wake(event: usize) -> i32 {
+/// The worker at `event` is woken, and what it took.
+pub(super) fn woke<R>(event: usize, wake: impl FnOnce() -> R) -> R {
     let begun = ticks();
     woken(event).store(begun, Relaxed);
-    // SAFETY: the function this stands in for, with its argument.
-    let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) };
+    let answer = wake();
     count([(What::Woke, 1), (What::Waking, ticks().saturating_sub(begun))]);
     answer
+}
+
+/// The engine's own.
+unsafe extern "system" fn sleep(event: usize) -> u32 {
+    // SAFETY: the function this stands in for, with its argument.
+    slept(event, || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) })
+}
+
+/// The engine's own.
+unsafe extern "system" fn wake(event: usize) -> i32 {
+    // SAFETY: the function this stands in for, with its argument.
+    woke(event, || unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> i32>(WAKE.load(Relaxed))(event) })
 }
 
 /// # Safety
@@ -408,7 +431,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
+    // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
+    let at_a_word = super::futex::install(crate::title::BUILD, base);
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
+        if at_a_word && call.at != ASKS.at {
+            continue;
+        }
         engines.store(base + call.to, Release);
         // SAFETY: by contract; the bytes are compared, and ours take and give what the engine's do.
         unsafe { larp_loader::call_site(base + call.at, &call.is, ours) }.map_err(|e| format!("the engine: its workers at +{:#x}: {e}", call.at))?;
