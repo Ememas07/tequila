@@ -78,8 +78,10 @@ engine lets go of its object (`Hears::gone`), and no thread has to look for thos
 
 `pace.rs`. The engine tells its device how long a frame is to be and waits for events: the beginning of a frame, which it only looks at, and the
 turn of the picture, for which it does wait before each present. One clock stands for both. It ticks once in the length of a frame, counted from
-its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. The
-engine's settings end at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
+its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. A
+picture that comes after its tick begins the count anew, so that no short frame follows the long one (`LARP_FLIP_REBASE=0`: it does not). The end of a
+wait is not slept, but only as much of it as Windows was late with the last ones (`LARP_ADAPTIVE_SPIN=0`: always 1.5 ms). The engine's settings end
+at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
 for the same number of them. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
