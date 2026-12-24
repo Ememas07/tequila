@@ -880,10 +880,9 @@ engine begins with its upscaler (`LARP_UPSCALER_AHEAD=0`: by the first picture).
 
 ## Frame Warp
 
-`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on any card. Right before a picture is shown it is turned to where the camera looks by then. The
-player's own `nvngx_latewarp.dll`, version 310, does it on cards with DLSS; it is looked for where DLSS's libraries are, and in the folder
-`LARP_LATEWARP_PATH`. Where it is missing or fails, and always in the first person, programs of our own do it, those of Tequila 0.6.0 (`warp/own.rs`,
-`warp_own.hlsl`). `LARP_FRAME_WARP_BACKEND=native` asks for ours everywhere. (Tequila uses its own unless `LARP_FRAME_WARP_BACKEND=ngx` is set.)
+`warp.rs`, for `frame_warp = on`, turns a picture just before showing it. Tequila 0.6.0's own programs (`warp/own.rs`, `warp_own.hlsl`) run by default.
+`LARP_FRAME_WARP_BACKEND=ngx` requests the player's own `nvngx_latewarp.dll`, version 310, on cards with DLSS. It is looked for beside DLSS's libraries
+and in `LARP_LATEWARP_PATH`. If it is missing or fails, and always in the first person, Tequila uses its own programs.
 
 * What the mouse and the right stick said after the engine read its camera comes from `tequila-input`'s `aim.rs`; `warp/foretell.rs` makes an angle of it. By
   how much a count of the mouse turns the camera is checked against the camera itself, and until that is known nothing is turned.

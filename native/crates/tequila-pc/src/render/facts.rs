@@ -1,5 +1,5 @@
 //! What the panels say of the renderer ([`crate::panels`]), in the words `tequila-overlay` has for it.
-use tequila_overlay::{Now, Warp};
+use tequila_overlay::Now;
 
 use super::{card, dlss, frames, generate, hdr, hooks, neural, reflex, rr, upscaler, warp};
 
@@ -30,7 +30,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         hdr: hdr::on(),
         reflex: reflex::now() != 0,
         series_s: std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s")),
-        warp: warp::stands().map(|(state, age_ms, warp_deg)| Warp { state, with_fg: true, gpu_us: 0, age_ms, warp_deg }),
+        warp: warp::stands(),
         memory: card::groups(),
         card_memory: super::card_memory(),
         card: super::card_name().unwrap_or_default(),
