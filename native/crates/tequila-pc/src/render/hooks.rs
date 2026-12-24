@@ -99,9 +99,9 @@ pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
 }
 
-/// Pipelines there are, and those asked for and not made yet.
-pub(super) fn pipelines() -> [u64; 2] {
-    STATE.get().map_or([0; 2], |s| s.r.programs.pipelines_are())
+/// Pipelines retained, being made, and outstanding (including those being made).
+pub(super) fn pipelines() -> [u64; 3] {
+    STATE.get().map_or([0; 3], |s| s.r.programs.pipelines_are())
 }
 
 pub(super) fn pictures_given_up() -> u64 {

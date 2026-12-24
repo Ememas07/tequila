@@ -13,7 +13,6 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         upscaler::Who::Own => 0,
     };
     let drawn = upscaler::draws_for(output);
-    let [made, waiting] = hooks::pipelines();
     let (count, by) = (generate::wanted().unwrap_or(0), generate::asked().1);
     let size = (output[0] > 0).then_some((output[0], output[1]));
     Now {
@@ -34,7 +33,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         memory: card::groups(),
         card_memory: super::card_memory(),
         card: super::card_name().unwrap_or_default(),
-        pipelines: [made, 0, waiting],
+        pipelines: hooks::pipelines(),
         starting: false,
         world_for: frames::world_for(),
         window,

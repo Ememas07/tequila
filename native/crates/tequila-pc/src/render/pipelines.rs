@@ -309,6 +309,8 @@ pub struct Stats {
     pub failed: u64,
     /// Asked for and not made yet.
     pub waiting: u64,
+    /// Of those waiting, the ones a thread has taken on.
+    pub making: u64,
     /// What the threads spent on them, all together and for the slowest one.
     pub milliseconds: f64,
     pub longest_milliseconds: f64,
@@ -316,6 +318,13 @@ pub struct Stats {
     pub gone: u64,
     pub signatures: usize,
     pub plans: usize,
+}
+
+impl Stats {
+    pub(super) fn for_panel(self) -> [u64; 3] {
+        // A worker may have started or finished between the counter reads.
+        [self.made.saturating_sub(self.gone), self.making.min(self.waiting), self.waiting]
+    }
 }
 
 /// The pipelines of one device.
@@ -347,6 +356,7 @@ struct Shared {
     /// Something is in the queues, or it is over.
     work: Condvar,
     asked: AtomicU64,
+    making: AtomicU64,
     made: AtomicU64,
     failed: AtomicU64,
     micros: AtomicU64,
@@ -401,6 +411,7 @@ impl Pipelines {
             queues: Mutex::default(),
             work: Condvar::new(),
             asked: AtomicU64::new(0),
+            making: AtomicU64::new(0),
             made: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             micros: AtomicU64::new(0),
@@ -474,6 +485,7 @@ impl Pipelines {
             made,
             failed,
             waiting: asked.saturating_sub(made + failed),
+            making: s.making.load(Ordering::Acquire),
             milliseconds: micros as f64 / 1000.0,
             longest_milliseconds: longest as f64 / 1000.0,
             gone: s.gone.load(Ordering::Acquire),
@@ -770,6 +782,7 @@ impl Shared {
     fn make_one(&self, made: &Arc<Made>) {
         let now = made.asked.load(Ordering::Acquire) == NOW;
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
+        self.making.fetch_add(1, Ordering::AcqRel);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
@@ -799,6 +812,7 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
+        self.making.fetch_sub(1, Ordering::AcqRel);
         made.finish(result);
         if there {
             lock(&self.there).push(made.clone());
@@ -1272,6 +1286,14 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------
     // Without a card.
     // -------------------------------------------------------------------
+
+    #[test]
+    fn the_panel_counts_active_builds_once() {
+        let s = Stats { made: 10, gone: 3, making: 2, waiting: 6, ..Stats::default() };
+        assert_eq!(s.for_panel(), [7, 2, 6]);
+        assert_eq!(Stats { waiting: 1, ..s }.for_panel(), [7, 1, 1]);
+        assert_eq!(Stats { waiting: 0, ..s }.for_panel(), [7, 0, 0]);
+    }
 
     fn described(vertex: u64, pixel: Option<u64>, graphics: Graphics) -> Pipeline {
         Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics), form: 0 }
