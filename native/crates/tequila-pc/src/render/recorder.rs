@@ -46,7 +46,7 @@ use super::resources::{self, Name, What};
 use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
-use super::textures::{Shape, Tex, Textures};
+use super::textures::{COMPUTE, Shape, Tex, Textures};
 use super::waits::{self, Wait};
 use super::work;
 use super::views::{BLOCK, Blocks, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
@@ -891,7 +891,11 @@ impl Recorder {
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
                 for t in &read {
-                    self.put_in_place(&open.list, t);
+                    if t.in_place.as_ref().is_some_and(|p| p.wanted()) {
+                        self.put_in_place(&open.list, t);
+                    } else {
+                        r.textures.left_out(t, COMPUTE);
+                    }
                 }
             } else {
                 r.textures.wrote(read);

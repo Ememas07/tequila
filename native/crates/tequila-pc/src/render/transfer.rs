@@ -377,7 +377,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through.
+    /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through. (Those of
+    /// which it does not know where they lie stay as they are: `Textures::choose`.)
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -385,6 +386,7 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
+        self.r.textures.choose();
         // SAFETY: the caller's.
         if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
@@ -420,6 +422,7 @@ impl Recorder {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
             return false;
         }
+        self.r.textures.brought(t);
         true
     }
 

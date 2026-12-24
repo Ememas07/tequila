@@ -1222,6 +1222,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         rays::install(base)?;
         super::rings::install(base)?;
         on256::install(base)?;
+        super::asked::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())
