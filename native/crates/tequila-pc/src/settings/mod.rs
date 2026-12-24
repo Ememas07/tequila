@@ -1134,6 +1134,33 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
+        let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let key = "global_illumination_quality";
+        let initial = "global_illumination_quality = medium\n";
+        std::fs::write(&path, initial).unwrap();
+        let before = state().replace(State {
+            path: path.clone(), unread: None, turned_off: None, opts: opts(initial), output: Some((1920, 1080)), changed: Vec::new(),
+        });
+        let high = named(key, "high").unwrap();
+        choose(key, high).unwrap();
+        // A later edit fails. F10 puts back the previously saved choice.
+        state().as_mut().unwrap().path = folder.clone();
+        assert!(choose(key, None).is_err());
+        try_pick(key, high).unwrap();
+        let mut current = std::mem::replace(&mut *state(), before).unwrap();
+        assert!(current.changed.is_empty());
+        let running = opt(&mut current.opts, key);
+        assert_eq!((running.pick, running.value()), (high, Some(1.0)));
+        let mut reloaded = opts(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(opt(&mut reloaded, key).value(), Some(2.0));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
     fn the_last_good_value_counts_and_the_environment_before_it() {
         let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
         assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
