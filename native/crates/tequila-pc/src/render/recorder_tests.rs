@@ -38,6 +38,7 @@ struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
     wasted: usize,
+    refuse_next: bool,
 }
 
 struct AtOnce {
@@ -49,6 +50,9 @@ struct AtOnce {
 
 impl Lists for AtOnce {
     fn open(&self, compute: bool) -> Result<Open, String> {
+        if std::mem::take(&mut self.ran.lock().unwrap().refuse_next) {
+            return Err("no list this time".into());
+        }
         let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
         // SAFETY: plain creations.
         unsafe {
@@ -1224,6 +1228,21 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
 }
 
 #[test]
+fn a_readback_survives_failure_to_open_its_list() {
+    let Some(mut d) = Desk::new("readback-retry", &[], &[]) else { return };
+    let (_, _, mut desc) = d.texture(28, TARGET, 1, false, 0);
+    desc[11] = 0x100;
+    let object = api::plain(desc, d.m.take(4096) as u64);
+    let tex = d.r.textures.of(object, &desc).unwrap();
+    assert!(tex.in_place.is_some());
+    d.rec.tracker.wrote(&tex);
+    d.ran.lock().unwrap().refuse_next = true;
+    // SAFETY: the context's thread. No recording can take place.
+    unsafe { d.rec.rows_in_place() };
+    assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [tex.id]);
+}
+
+#[test]
 fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
     let Some(mut d) = Desk::new("copy-after-read", &[], &[]) else { return };
     let (texture, object, desc) = d.texture(28, TARGET, 1, false, 0);
@@ -1373,8 +1392,10 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     unsafe { d.rec.clear(1, false, false) };
     d.rec.end();
     assert_eq!(copied(&d), 0, "it goes there at the frame's end");
+    let ran = d.ran.lock().unwrap().tokens.len();
     frame(&mut d);
     assert_eq!(copied(&d), 0, "the card has memory of its own there");
+    assert_eq!(d.ran.lock().unwrap().tokens.len(), ran, "a deferred readback alone must not submit an empty list");
     // (Nobody writes the texture again: it goes there as soon as it can.)
     for _ in 0..8 {
         d.r.space.frame();
