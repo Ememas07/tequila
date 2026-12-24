@@ -88,17 +88,10 @@ export const nativeNotes: Record<string, string> = {
   dlssInt8: noNativeEffect,
   useMfgUnlocker: noNativeEffect,
   mfgUnlocker: noNativeEffect,
-  ultrawide: noNativeEffect,
   shaderReplace: noNativeEffect,
   cpuProfile: 'With the native engine only the worker count applies.',
   prepareMode: 'For the classic engine. The native one prepares itself before play.',
   // settings.ini
-  beer_rr: noNativeEffect,
-  hdr_black_level: noNativeEffect,
-  hdr_brightness: noNativeEffect,
-  hdr_peak_brightness: noNativeEffect,
-  perf_alerts: noNativeEffect,
-  rain_fix: noNativeEffect,
   rr_mode: noNativeEffect,
 }
 

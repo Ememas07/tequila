@@ -11,6 +11,15 @@ use super::making::Task;
 /// The programs that could not be made, each with its reason; beside the pack, for a report of a fault.
 const MISSING: &str = "render.pack.missing.txt";
 
+/// What of this program a pack comes from (the translator, our own programs, the crate that makes it), in a word: a pack another one made may draw a
+/// little otherwise. It sets the translator for that card, in the whole process: ask in one of its own (`tequila native-by`).
+pub(super) fn by(card: &str) -> Result<String> {
+    let card = card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{card}`"))?;
+    let mut word = String::new();
+    larp_pack::identity(card)[..8].iter().for_each(|b| _ = write!(word, "{b:02x}"));
+    Ok(word)
+}
+
 pub(super) fn make(task: &Task) -> Result<()> {
     let card = task.card.parse().map_err(|()| anyhow!("no kind of card to make programs for: `{}`", task.card))?;
     // (One thread is left to the window, and to whatever else the player does meanwhile.)

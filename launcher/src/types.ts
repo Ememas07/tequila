@@ -276,6 +276,8 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  /** Game files: a folder near the chosen one that holds all of them. */
+  folder?: string | null
 }
 
 export interface SaveSource {

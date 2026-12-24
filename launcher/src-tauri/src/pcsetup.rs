@@ -8,7 +8,7 @@
 //! applied by the frontend, which owns the launcher config and settings.ini.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     thread,
@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::Config, process::command};
+use crate::{config::{Config, GAME_EXE}, process::command};
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
@@ -44,11 +44,13 @@ pub struct Check {
     pub admin: bool,
     /// The fix takes effect after a restart of Windows.
     pub reboot: bool,
+    /// (Game files) A folder near the chosen one that holds all of them.
+    pub folder: Option<PathBuf>,
 }
 
 impl Check {
     fn new(id: &'static str, title: &'static str, status: Status, detail: impl Into<String>) -> Self {
-        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false }
+        Self { id, title, status, detail: detail.into(), fix: None, admin: false, reboot: false, folder: None }
     }
     fn fix(mut self, label: &'static str, admin: bool, reboot: bool) -> Self {
         if self.status != Status::Ok {
@@ -501,23 +503,100 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     })
 }
 
-/// Files of the game dump whose absence the title asserts on.
-const GAME_FILES: &[(&str, &str)] = &[
-    ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
-];
+/// The game's program, and files of the game beside it whose absence it stops on.
+const GAME_FILES: [&str; 3] = [GAME_EXE, "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
+/// So many entries of a folder are looked at for the right one.
+const LOOKED_AT: usize = 2000;
 
-fn check_game_files(game_dir: &Path) -> Check {
+/// What there is of the game in a folder.
+#[derive(Debug)]
+pub(crate) enum GameFolder {
+    Whole,
+    /// It is not there itself.
+    Gone,
+    /// Windows does not let it be read.
+    Closed(io::Error),
+    /// These files are there, and Windows does not let them be read.
+    ClosedFiles(Vec<&'static str>, io::Error),
+    Lacks(Vec<&'static str>),
+}
+
+fn game_file(dir: &Path, name: &str) -> PathBuf {
+    name.split('\\').fold(dir.to_owned(), |path, part| path.join(part))
+}
+
+fn is_gone(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+pub(crate) fn game_folder(dir: &Path) -> GameFolder {
+    // (Drives that are not connected are "not found" too.)
+    match fs::read_dir(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return GameFolder::Gone,
+        Err(error) => return GameFolder::Closed(error),
+        Ok(_) => {}
+    }
+    let (mut lacks, mut closed, mut why) = (Vec::new(), Vec::new(), None);
+    for name in GAME_FILES {
+        let file = game_file(dir, name);
+        match fs::metadata(&file).and_then(|about| if about.is_file() { fs::File::open(&file).map(|_| true) } else { Ok(false) }) {
+            Ok(true) => {}
+            Ok(false) => lacks.push(name),
+            Err(error) if is_gone(&error) => lacks.push(name),
+            // (A game that runs may hold it for itself.)
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {}
+            Err(error) => {
+                closed.push(name);
+                why.get_or_insert(error);
+            }
+        }
+    }
+    match why {
+        _ if !lacks.is_empty() => GameFolder::Lacks(lacks),
+        Some(error) => GameFolder::ClosedFiles(closed, error),
+        None => GameFolder::Whole,
+    }
+}
+
+/// A folder that holds all of the game's files: the one above `dir`, one in `dir`, or one beside it.
+pub(crate) fn game_nearby(dir: &Path) -> Option<PathBuf> {
+    let whole = |dir: &PathBuf| GAME_FILES.iter().all(|name| game_file(dir, name).is_file());
+    let folders_of = |dir: &Path| -> Vec<PathBuf> {
+        let mut found: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(LOOKED_AT)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        found.sort();
+        found
+    };
+    let above = dir.parent().filter(|above| !above.as_os_str().is_empty());
+    let beside = || above.map(folders_of).unwrap_or_default().into_iter().filter(|other| other != dir);
+    above.map(Path::to_owned).into_iter().chain(folders_of(dir)).find(whole).or_else(|| beside().find(whole))
+}
+
+pub fn check_game_files(game_dir: &Path) -> Check {
     let title = "Game files";
+    let choose = "Choose game folder";
     if game_dir.as_os_str().is_empty() {
-        return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
+        return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.").fix(choose, false, false);
     }
-    let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
-    if missing.is_empty() {
-        Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there.")
-    } else {
-        Check::new("gamefiles", title, Status::Bad, format!("Missing: {}. Re-copy your game dump.", missing.join(", ")))
-    }
+    let at = game_dir.display();
+    let detail = match game_folder(game_dir) {
+        GameFolder::Whole => return Check::new("gamefiles", title, Status::Ok, "The files the game checks at start are there."),
+        GameFolder::Gone => format!("The chosen game folder is not there: {at}. If it is on another drive, connect that drive. Otherwise choose the folder again."),
+        GameFolder::Closed(error) => format!("The chosen game folder cannot be read: {at}. Windows says: {error}"),
+        GameFolder::ClosedFiles(names, error) => format!("Windows does not let these game files be read: {}. The chosen game folder is {at}. Windows says: {error}", names.join(", ")),
+        GameFolder::Lacks(names) => {
+            format!("Not in the chosen game folder {at}: {}. If your copy of the game is complete, it is in another folder: choose the one with these files.", names.join(", "))
+        }
+    };
+    let mut check = Check::new("gamefiles", title, Status::Bad, detail).fix(choose, false, false);
+    check.folder = game_nearby(game_dir);
+    check
 }
 
 include!("../../../crates/larp-gpu/src/retired_shaders.rs");
@@ -569,8 +648,8 @@ pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
 /// Opt-in variant builds of release shaders: none in this release (PR245 and
 /// the facing walk ship in the plain builds).
 const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "b6554c617fa83cb6711804563674ff80114ad578cefd2747e81f0fc1c5ec3473";
-const PACK_OD_SHA256: &str = "7c82943bcccd5d07f1d41f5620f3b332be470206338b2e6045ac095d5d3b2b4a";
+const PACK_SHA256: &str = "eb1f39e0bbc89ce30287f3e6180a0085ec9e61ce4fe1011e760141b3b702c6e2";
+const PACK_OD_SHA256: &str = "0cdd498c7a42ce02e7c84b916722c972244deb8b012fcd22bdd89ebd39e6b844";
 
 macro_rules! bundled_sidecars {
     ($($name:literal),+ $(,)?) => {
@@ -723,9 +802,6 @@ const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
     "7c649c422f6208e4.pixel.cbvs",
     "7c649c422f6208e4.pixel.srvs",
     "7c649c422f6208e4.pixel.tsrvs",
-    "7e39ed4b99383eeb.pixel.cbvs",
-    "7e39ed4b99383eeb.pixel.srvs",
-    "7e39ed4b99383eeb.pixel.tsrvs",
     "7ec122fc9eedf367.compute.views",
     "804b342cb4b9d1e9.compute.cbvs",
     "804b342cb4b9d1e9.compute.srvs",
@@ -1127,9 +1203,14 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     if !config.paths.shader_replace.as_os_str().is_empty() {
         return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
     }
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    [root.join("shader-replace"), source_shaders]
+    // (A release names nobody's checkout.)
+    #[cfg(debug_assertions)]
+    let source_shaders = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"));
+    #[cfg(not(debug_assertions))]
+    let source_shaders = None;
+    [Some(root.join("shader-replace")), source_shaders]
         .into_iter()
+        .flatten()
         .find(|p| p.is_dir())
 }
 
@@ -1573,6 +1654,63 @@ mod tests {
             vec!["G:"]
         );
         assert_eq!(managed_pagefile_drives(r"?:\pagefile.sys", None, "C:"), vec!["C:"]);
+    }
+
+    fn game_in(dir: &Path) {
+        for name in GAME_FILES {
+            let file = game_file(dir, name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn the_game_check_says_which_folder_it_looked_in_and_what_is_wrong_with_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("games").join("exe alone");
+        let check = check_game_files(&dir);
+        assert_eq!((check.status, check.fix, check.folder), (Status::Bad, Some("Choose game folder"), None));
+        assert!(check.detail.starts_with(&format!("The chosen game folder is not there: {}. ", dir.display())), "{}", check.detail);
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(GAME_EXE), b"x").unwrap();
+        let check = check_game_files(&dir);
+        assert_eq!(check.status, Status::Bad);
+        assert_eq!(
+            check.detail,
+            format!(
+                "Not in the chosen game folder {}: appdata0.rpf, data\\ttdb\\graphics\\ttdb_graphics.ttpf. If your copy of the game is complete, it is in another folder: choose the one with these files.",
+                dir.display()
+            )
+        );
+
+        // A file in the place of the folder: Windows' own words.
+        let file = temp.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        let check = check_game_files(&file);
+        assert!(check.detail.starts_with("The chosen game folder cannot be read: ") && check.detail.contains(" Windows says: "), "{}", check.detail);
+
+        game_in(&dir);
+        let check = check_game_files(&dir);
+        assert_eq!((check.status, check.fix, check.folder), (Status::Ok, None, None));
+        assert_eq!(check_game_files(Path::new("")).fix, Some("Choose game folder"));
+    }
+
+    #[test]
+    fn the_right_folder_is_found_above_below_and_beside() {
+        let temp = tempfile::tempdir().unwrap();
+        let games = temp.path().join("games");
+        let whole = games.join("vi");
+        game_in(&whole);
+        for wrong in [whole.join("bin"), games.clone(), games.join("VODKA"), games.join("not there")] {
+            let _ = (wrong != games.join("not there")).then(|| fs::create_dir_all(&wrong));
+            assert_eq!(check_game_files(&wrong).folder.as_deref(), Some(&*whole), "{}", wrong.display());
+        }
+        // Not one that lacks a file itself, nor any further away.
+        fs::remove_file(whole.join("appdata0.rpf")).unwrap();
+        assert_eq!(game_nearby(&games.join("VODKA")), None);
+        game_in(&whole);
+        assert_eq!(game_nearby(temp.path()), None);
     }
 
     #[test]

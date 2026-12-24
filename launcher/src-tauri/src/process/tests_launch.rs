@@ -32,7 +32,7 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
                     );
                     assert_eq!(
                         env("LARP_ULTRAWIDE"),
-                        Some(OsStr::new(if ultrawide { "1" } else { "0" }))
+                        ultrawide.then(|| OsStr::new("1"))
                     );
                 }
             }

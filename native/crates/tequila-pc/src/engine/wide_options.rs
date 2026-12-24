@@ -109,14 +109,28 @@ fn read_in(folder: &Path) -> Options {
     o
 }
 
+/// The folder of the player's file, for a program in `folder`: the classic version's, beside `tequila.exe`. That is one up from this program, whose
+/// folder is called `native`; one that stands elsewhere has its own.
+fn beside(folder: &Path) -> std::path::PathBuf {
+    let ours = folder.file_name().is_some_and(|name| name.eq_ignore_ascii_case("native"));
+    folder.parent().filter(|_| ours).unwrap_or(folder).join("ultrawide")
+}
+
 pub(super) fn read() -> Options {
-    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("ultrawide")));
-    beside.map(|folder| read_in(&folder)).unwrap_or_default()
+    let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
+    program.map(|folder| read_in(&beside(&folder))).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_versions_have_one_file() {
+        let of = |folder: &str| beside(Path::new(folder));
+        assert_eq!(of("C:/games/Tequila/native"), Path::new("C:/games/Tequila/ultrawide"));
+        assert_eq!(of("C:/games/Tequila"), Path::new("C:/games/Tequila/ultrawide"));
+    }
 
     #[test]
     fn the_file_is_made_once_and_read_as_the_classic_version_does() {

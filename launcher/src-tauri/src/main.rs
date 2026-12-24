@@ -381,6 +381,14 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
         .map_err(|error| error.to_string())
 }
 
+/// The row of PC Setup about the game folder alone: it takes no time, unlike the others.
+#[tauri::command]
+async fn check_game_folder(game_dir: PathBuf) -> Reply<pcsetup::Check> {
+    async_runtime::spawn_blocking(move || pcsetup::check_game_files(&game_dir))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
@@ -741,6 +749,7 @@ fn main() {
             discord_rpc_status,
             open_discord_regions,
             pc_checks,
+            check_game_folder,
             pc_fix,
             native_state,
             clean_native,

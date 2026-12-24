@@ -610,7 +610,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "tequila.exe" | "tequila-launcher.exe" | "LICENSE" | "README.md"
+            "tequila.exe" | "tequila-launcher.exe" | "LICENSE" | "ATTRIBUTION.md" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
@@ -1374,6 +1374,43 @@ mod tests {
             assert_eq!(fs::read(dir.join(name)).unwrap(), b"old");
         }
         assert!(!dir.join(format!("nvidia-od/{stem}.dxil")).exists());
+    }
+
+    /// A package as scripts/build-release.ps1 made it, over an older install: everything in it arrives, what it no longer
+    /// has goes, and what is the player's stays. TEQUILA_TEST_ZIP names the package.
+    #[test]
+    #[ignore = "needs a built package"]
+    fn a_built_package_updates_an_older_install() {
+        let zip = std::env::var_os("TEQUILA_TEST_ZIP").expect("TEQUILA_TEST_ZIP");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let put = |name: &str, bytes: &[u8]| {
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), bytes).unwrap();
+        };
+        let mine = ["native/render.pack", "native/render.pack.from", "native/tequila.exe", "native/prepared.txt", "mods/some.dll", "dlss/nvngx_dlss.dll", "ultrawide/uw-options.ini", "bindings.ini"];
+        let retired = ["dxil", "cbvs", "srvs", "tsrvs"].map(|ext| format!("shader-replace/7e39ed4b99383eeb.pixel.{ext}"));
+        let shipped = crate::native::SHIPPED;
+        for name in mine.into_iter().chain(retired.iter().map(String::as_str)).chain(shipped).chain(["tequila.exe"]) {
+            put(name, b"old");
+        }
+        let (launcher, installed) = apply_archive(File::open(&zip).unwrap(), root).unwrap();
+        assert!(installed && launcher.is_some_and(|bytes| bytes.starts_with(b"MZ")));
+        let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        let (mut arrived, mut left_out) = (0, Vec::new());
+        for i in 0..archive.len() {
+            let mut member = archive.by_index(i).unwrap();
+            let (name, mut bytes) = (member.name().to_owned(), Vec::new());
+            member.read_to_end(&mut bytes).unwrap();
+            if fs::read(root.join(&name)).is_ok_and(|there| there == bytes) { arrived += 1 } else { left_out.push(name) }
+        }
+        assert_eq!(left_out, ["tequila-launcher.exe"], "(that one is replaced on its own)");
+        assert!(arrived > 400, "{arrived}");
+        assert!(retired.iter().all(|name| !root.join(name).exists()));
+        assert!(mine.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
+        recover(root, None).unwrap();
+        assert!(retired.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
+        assert!(shipped.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
     }
 
     #[test]

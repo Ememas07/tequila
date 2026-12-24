@@ -6,8 +6,10 @@
 //! this process' own output each time another hundredth is done, for the launcher and for a console:
 //!
 //! ```text
-//! PROGRESS 1234/5678 Converting the game's shaders (step 1 of 1), 21 %
+//! PROGRESS 1234/5678 Converting the game's shaders (step 1 of 2), 21 %
 //! ```
+//!
+//! A first start has two such windows, one after the other, and counts their steps through ([`show`]'s `among`): the player sees one preparation.
 //!
 //! Everything else it prints goes there as it is, and so into the launcher's log. Drawn by hand with GDI, so it needs no manifest and no common
 //! controls, in the colours of the launcher's theme (`LARP_OVERLAY_THEME`), as the menus over the game are. From Darner's `preload_ui.rs`
@@ -58,7 +60,9 @@ const PACE_SHARE: u64 = 20;
 
 #[derive(Clone)]
 struct Progress {
-    /// 0 before the first line, then from 1, and of how many.
+    /// So many steps of the same preparation were shown before this window's, and so many come after them.
+    among: (usize, usize),
+    /// 0 before the first line, then from 1, and of how many: of all.
     step: usize,
     steps: usize,
     label: &'static str,
@@ -80,6 +84,7 @@ struct Progress {
 
 impl Progress {
     const NEW: Progress = Progress {
+        among: (0, 0),
         step: 0,
         steps: 0,
         label: "",
@@ -128,7 +133,8 @@ fn read_step(text: &str, p: &mut Progress) -> Option<()> {
     let words: Vec<&str> = text.split(' ').collect();
     let (&[step, steps, label, done, total], rest) = words.split_first_chunk::<5>()?;
     let label = LABELS.into_iter().find(|l| l.0 == label)?.1;
-    let (step, steps, done, total) = (step.parse().ok()?, steps.parse().ok()?, done.parse().ok()?, total.parse().ok()?);
+    let (step, steps, done, total): (usize, usize, _, _) = (step.parse().ok()?, steps.parse().ok()?, done.parse().ok()?, total.parse().ok()?);
+    let (step, steps) = (step + p.among.0, steps + p.among.0 + p.among.1);
     p.pipelines = match rest {
         [made, of] => Some((made.parse().ok()?, of.parse().ok()?)),
         _ => None,
@@ -196,7 +202,8 @@ fn time_left(p: &Progress, now: Instant) -> Option<String> {
         return None;
     }
     let left = secs * (p.total - p.done) as f64 / (p.done - was) as f64;
-    Some(if left < 90.0 { "about a minute left".into() } else { format!("about {:.0} min left", left / 60.0) })
+    let of = if p.step < p.steps { " in this step" } else { "" };
+    Some(if left < 90.0 { format!("about a minute left{of}") } else { format!("about {:.0} min left{of}", left / 60.0) })
 }
 
 /// "7:05" or "1:02:09".
@@ -230,6 +237,7 @@ fn lines(p: &Progress, now: Instant) -> (String, String, String) {
     }
     let still = p.changed.map(|c| now.duration_since(c)).filter(|quiet| *quiet >= STILL_AFTER);
     let doing = match (p.pipelines, still) {
+        (None, _) if p.among.1 > 0 && p.step + p.among.1 == p.steps => "Next: building pipelines. You can leave those for later and play.".into(),
         (None, _) => String::new(),
         (_, None) => "Making pipelines. A slow one can take seconds.".into(),
         (_, Some(quiet)) => format!("Still working: no new count for {} s. Large pipelines take a while.", quiet.as_secs()),
@@ -245,14 +253,15 @@ fn read_lines(from: impl Read, mut each: impl FnMut(&str)) {
     }
 }
 
-/// Runs the process and shows how far it is until it ends or the player chooses. Without a window (none could be made) it runs to its end.
-pub(super) fn show(mut command: Command, look: &'static Look) -> Outcome {
+/// Runs the process and shows how far it is until it ends or the player chooses. Without a window (none could be made) it runs to its end. `among`: so
+/// many steps of the same preparation came before, and so many come after.
+pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usize)) -> Outcome {
     use std::os::windows::process::CommandExt;
     // The player's other programs go first.
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
     *lock(&LOOK) = Some(look);
     *lock(&WHY) = None;
-    *lock(&PROGRESS) = Progress::NEW;
+    *lock(&PROGRESS) = Progress { among, ..Progress::NEW };
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
     HOVER.store(0, Ordering::Relaxed);
@@ -754,6 +763,19 @@ mod tests {
     }
 
     #[test]
+    fn two_windows_count_as_one_preparation() {
+        let now = Instant::now();
+        let mut first = Progress { among: (0, 1), ..Progress::NEW };
+        assert_eq!(note(&step_line(1, 1, PROGRAMS, (210, 1000), None), &mut first).unwrap(), "PROGRESS 210/1000 Converting the game's shaders (step 1 of 2), 21 %");
+        let ago = now.checked_sub(Duration::from_secs(100)).map(|when| (when, 0));
+        let (step, count, doing) = lines(&Progress { pace: [ago, None], ..first }, now);
+        assert!(step.starts_with("Step 1 of 2: ") && count == "21 %  about 6 min left in this step" && doing.starts_with("Next: "), "{step} | {count} | {doing}");
+        let mut second = Progress { among: (1, 0), ..Progress::NEW };
+        assert!(note(&step_line(1, 1, PIPELINES, (1, 100), Some((5, 500))), &mut second).unwrap().ends_with("Building pipelines (step 2 of 2), 1 %"));
+        assert!(lines(&second, now).2.starts_with("Making pipelines"));
+    }
+
+    #[test]
     fn the_window_says_how_long() {
         let now = Instant::now();
         let from = |secs, was| [now.checked_sub(Duration::from_secs(secs)).map(|when| (when, was)), None];
@@ -817,8 +839,10 @@ mod tests {
         let now = Instant::now();
         let (w, h) = (gdi::scaled(gdi::SIZE.0), gdi::scaled(gdi::SIZE.1));
         let half = after(&[&step_line(1, 1, PIPELINES, (500, 1000), Some((41000, 83559)))]);
-        for (n, p) in [Progress::NEW, half, after(&[STEPS_DONE])].into_iter().enumerate() {
-            let look = if n == 1 { &super::super::PREPARING } else { &super::super::MAKING };
+        let pace = [now.checked_sub(Duration::from_secs(100)).map(|when| (when, 0)), None];
+        let first = Progress { among: (0, 1), step: 1, steps: 2, label: LABELS[0].1, done: 300, total: 1000, pace, ..Progress::NEW };
+        for (n, p) in [Progress::NEW, half, after(&[STEPS_DONE]), first].into_iter().enumerate() {
+            let look = [&super::super::MAKING_FIRST, &super::super::PREPARING, &super::super::MAKING, &super::super::UPDATING][n];
             let mut pixels = vec![0u32; (w * h) as usize];
             // SAFETY: a memory DC with a bitmap of that size, read into as many pixels, all given back here.
             unsafe {

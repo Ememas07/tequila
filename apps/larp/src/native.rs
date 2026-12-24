@@ -100,8 +100,15 @@ static MAKING_FIRST: Look = Look {
     play: "Start classic",
     play_about: "Start classic keeps what is made and starts the classic version this time.",
 };
+/// The same where a file of an earlier Tequila is there, which will do.
+static UPDATING: Look = Look {
+    title: "Preparing the game",
+    about: "The game's shaders here were made by another Tequila. This one makes its own.",
+    play: "Play now",
+    play_about: "Play now keeps what is made and uses the old shaders; the next start goes on.",
+};
 static PREPARING: Look = Look {
-    title: "Preparing shaders",
+    title: "Preparing the game",
     about: "Built once, so the game does not stop to make them while you play.",
     play: "Play now",
     play_about: "Play now keeps what is built; the rest is built after you close the game.",
@@ -224,10 +231,13 @@ impl Native<'_> {
         println!("native         {card}");
         // (Its programs are made for one kind of card, and again when another is put in.)
         let made_for = format!("{build} {}", card::kind(&card));
+        let by = made_by(card::kind(&card));
+        let source = making::Source { build: &made_for, by: &by };
         let logs = self.logs.log.parent().context("the log's folder")?;
         std::fs::create_dir_all(logs).with_context(|| format!("making {}", logs.display()))?;
         let log = Some(self.logs.log.with_file_name(format!("{}-pipelines.log", self.logs.log.file_stem().unwrap_or_default().to_string_lossy())));
         let job = prepare::Job { program: program.clone(), threads: self.threads, log, card, cache: config.cache_dir.clone() };
+        let mut steps = 0;
         if !runs(&program) {
             let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
             std::fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
@@ -242,8 +252,8 @@ impl Native<'_> {
                 println!("native         Windows lacks {}: the game's own go beside its program", put.join(", "));
             }
             make_list(folder, game, &list::lists_in(&config.cache_dir.join("pipelines")));
-            match make(game, folder, &made_for, &job)? {
-                Next::On => {}
+            match make(game, folder, &source, &job)? {
+                Next::On(made) => steps = made,
                 Next::Skip => {
                     println!("{CHOSEN}");
                     return Ok(Start::Classic);
@@ -266,7 +276,7 @@ impl Native<'_> {
             } else {
                 let mut other = job.command("native-prepare")?;
                 self.around(&mut other);
-                match window::show(other, &PREPARING) {
+                match window::show(other, &PREPARING, (steps, 0)) {
                     Outcome::Finished(Ok(ended)) if ended.success() => later = first.then_some(true),
                     Outcome::Finished(ended) => println!("native         not every pipeline was made before play: {}", failed(ended)),
                     Outcome::PlayNow => later = Some(true),
@@ -413,7 +423,8 @@ fn cannot(log: &str) -> Option<String> {
 
 /// Whether to go on with the native start.
 enum Next {
-    On,
+    /// So many files were made for it now.
+    On(usize),
     Skip,
     Quit,
 }
@@ -433,22 +444,64 @@ fn make_list(folder: &Path, game: &Path, from: &[PathBuf]) {
     }
 }
 
-/// Has the files made that are missing or of another version, in a process of its own, with the window.
-fn make(game: &Path, folder: &Path, build: &str, job: &prepare::Job) -> Result<Next> {
-    let missing = making::missing(folder, build, &making::STEPS);
+/// Has the files made that are missing or of another version, in a process of its own, with the window. Those of an earlier Tequila are used where the
+/// new ones cannot be made, or the player does not want to wait for them.
+fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job) -> Result<Next> {
+    let missing = making::missing(folder, source, &making::STEPS);
     if missing.is_empty() {
-        return Ok(Next::On);
+        return Ok(Next::On(0));
     }
-    making::can(folder, build, &missing)?;
-    println!("native         made from the game's files now: {}", missing.iter().map(|step| step.file).collect::<Vec<_>>().join(", "));
+    let will_do = making::will_do(folder, source, &making::STEPS);
+    let names = missing.iter().map(|step| step.file).collect::<Vec<_>>().join(", ");
+    if let Err(why) = making::can(folder, source, &missing) {
+        if !will_do {
+            return Err(why);
+        }
+        println!("native         {names}: that of an earlier Tequila stays in use: {why:#}");
+        return Ok(Next::On(0));
+    }
+    println!("native         made from the game's files now{}: {names}", if will_do { ", for it is of an earlier Tequila" } else { "" });
     let mut other = Command::new(std::env::current_exe()?);
-    other.arg("native-make").args([game, folder]).arg(build);
-    Ok(match window::show(other, if job.has_list() { &MAKING } else { &MAKING_FIRST }) {
-        Outcome::Finished(Ok(ended)) if ended.success() => Next::On,
+    other.arg("native-make").args([game, folder]).args([source.build, source.by]);
+    let look = if will_do {
+        &UPDATING
+    } else if job.has_list() {
+        &MAKING
+    } else {
+        &MAKING_FIRST
+    };
+    // (The pipelines come behind it: they are of the new files.)
+    Ok(match window::show(other, look, (0, usize::from(job.no_room().is_none()))) {
+        Outcome::Finished(Ok(ended)) if ended.success() => Next::On(missing.len()),
+        Outcome::Finished(ended) if will_do => {
+            println!("native         {names}: that of an earlier Tequila stays in use: {}", failed(ended));
+            Next::On(0)
+        }
         Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),
+        Outcome::PlayNow if will_do => Next::On(0),
         Outcome::PlayNow => Next::Skip,
         Outcome::Quit => Next::Quit,
     })
+}
+
+/// The maker of the game's files that this program carries, for [`making::Source`], in a process of its own ([`programs::by`]). Empty where it does not
+/// say: then no file is made again for its sake.
+fn made_by(card: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    if !cfg!(feature = "native-pack") {
+        return String::new();
+    }
+    let said = std::env::current_exe().and_then(|own| {
+        Command::new(own).args(["native-by", card]).env_remove("LARP_LOG_FILE").stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()
+    });
+    said.ok().and_then(|said| read_by(&String::from_utf8_lossy(&said.stdout))).unwrap_or_default()
+}
+
+const MADE_BY: &str = "made by: ";
+
+fn read_by(said: &str) -> Option<String> {
+    let by = said.lines().find_map(|line| line.strip_prefix(MADE_BY))?.trim();
+    (by.len() == 16 && by.bytes().all(|b| b.is_ascii_hexdigit())).then(|| by.to_owned())
 }
 
 /// Why the work the window showed last is not done.
@@ -474,7 +527,15 @@ pub(crate) fn helper() -> Option<i32> {
             println!("{}", card::look());
             Ok(0)
         }
-        ("native-make", [game, folder, build]) => making::all(game, folder, &build.to_string_lossy(), &making::STEPS).map(|()| 0),
+        #[cfg(feature = "native-pack")]
+        ("native-by", [card]) => programs::by(&card.to_string_lossy()).map(|by| {
+            println!("{MADE_BY}{by}");
+            0
+        }),
+        ("native-make", [game, folder, build, by]) => {
+            let source = making::Source { build: &build.to_string_lossy(), by: &by.to_string_lossy() };
+            making::all(game, folder, &source, &making::STEPS).map(|()| 0)
+        }
         ("native-prepare", job) => prepare::Job::read(job).and_then(|job| job.before_play()),
         ("native-later", job) => prepare::Job::read(job).and_then(|job| job.behind_the_game()),
         _ => return None,
@@ -610,6 +671,18 @@ mod tests {
         if ["LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_CONSOLE", "LARP_STREAM_BUDGET_MB"].iter().all(|name| std::env::var_os(name).is_none()) {
             assert_eq!((of("LARP_DLSS_PATH"), of("LARP_FSR_PATH")), (Some(at.0.join("dlss")), None));
             assert_eq!((of("LARP_CONSOLE"), of("LARP_STREAM_BUDGET_MB"), of("LARP_CARD_BUDGET_MB")), (Some("series-s".into()), Some("3000".into()), None));
+        }
+    }
+
+    #[test]
+    fn the_maker_is_one_word_or_nothing() {
+        assert_eq!(read_by("INFO something\r\nmade by: 0123456789abcdef\r\n").as_deref(), Some("0123456789abcdef"));
+        assert_eq!([read_by(""), read_by("made by: \n"), read_by("made by: 0123 56789abcdef")], [None, None, None]);
+        #[cfg(feature = "native-pack")]
+        {
+            let [one, other] = ["nvidia-32", "amd-64"].map(|card| programs::by(card).unwrap());
+            assert_eq!(read_by(&format!("{MADE_BY}{one}")).as_ref(), Some(&one));
+            assert!(one != other && one == programs::by("nvidia-32").unwrap() && programs::by("").is_err());
         }
     }
 

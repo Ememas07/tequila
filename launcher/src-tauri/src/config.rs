@@ -703,10 +703,18 @@ pub fn is_launcher_exe(path: &Path) -> bool {
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     match key {
         "gameDir" => {
-            ensure!(
-                absolute(path)?.join(GAME_EXE).is_file(),
-                "Select the folder containing {GAME_EXE}"
-            );
+            let dir = absolute(path)?;
+            if !dir.join(GAME_EXE).is_file() {
+                match fs::read_dir(&dir) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        anyhow::bail!("This folder is not there: {}", dir.display())
+                    }
+                    Err(error) => {
+                        anyhow::bail!("This folder cannot be read: {}. Windows says: {error}", dir.display())
+                    }
+                    Ok(_) => anyhow::bail!("Select the folder containing {GAME_EXE}"),
+                }
+            }
         }
         "larpExe" => {
             ensure!(

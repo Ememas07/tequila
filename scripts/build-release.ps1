@@ -17,6 +17,14 @@ Microsoft's D3D12Core.dll of the Agility SDK 1.620.2, with its LICENSE.txt besid
 native\D3D12 of the package, where the game's program looks for it. Defaults to
 TEQUILA_D3D12CORE, then D3D12\D3D12Core.dll in the checkout. Never downloaded here: the launcher's
 Runtimes page or scripts\get-runtimes.ps1 installs one.
+.PARAMETER Lto
+How the programs are linked: fat, as every published build is, or thin, which takes minutes instead of
+the better part of an hour and is for trying the package only. The closing line names it.
+.PARAMETER PipelineList
+A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
+"tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
+them compiled before play; without it only those that need no list, and the first session stutters. It
+holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -31,6 +39,8 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
+    [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
+    [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -149,6 +159,11 @@ function Join-RustFlags([string]$Repo, [string[]]$Flags) {
     (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
 }
 
+# The same for the C sources (libopus names its file in every check): MSVC takes the checkout off
+# the front of __FILE__. Quoted, and read so by the cc crate with CC_SHELL_ESCAPED_FLAGS, for a
+# path with spaces.
+$plainPaths = @{ CC_SHELL_ESCAPED_FLAGS = '1'; CFLAGS = "'/d1trimfile:$((Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName)\'" }
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
@@ -205,6 +220,10 @@ foreach ($path in @($D3D12Core, $d3d12License)) {
 # (the same file the launcher installs: launcher/src-tauri/src/runtimes.rs)
 if ((Get-FileHash -LiteralPath $D3D12Core -Algorithm SHA256).Hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
     throw "'$D3D12Core' is not the D3D12Core.dll of the Agility SDK 1.620.2, which the native version asks Windows for."
+}
+if ($PipelineList) {
+    $PipelineList = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PipelineList)
+    if (-not (Test-Path -LiteralPath $PipelineList -PathType Leaf)) { throw "Missing '$PipelineList' (-PipelineList)." }
 }
 $nativeFiles = [ordered]@{
     'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
@@ -264,8 +283,9 @@ if ($SkipBuild) {
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $nativeTargetDir
+        CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
-    }
+    } + $plainPaths
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
     foreach ($name in $nativeBuilt) {
@@ -274,18 +294,19 @@ if ($SkipBuild) {
         }
     }
 
-    # tequila.exe: fat LTO and one codegen unit, as the published builds are. native-pack: it can make
+    # tequila.exe: fat LTO and one codegen unit, as the published builds are (-Lto thin: a test's). native-pack: it can make
     # the native version's render.pack from the player's game.
-    Invoke-Build $repo @{
+    Invoke-Build $repo ($plainPaths + @{
         TEQUILA_NATIVE_DIR = $nativeOutput
+        TEQUILA_NATIVE_LIST = $PipelineList
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
         TEQUILA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
+    }) { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
 
     # Embed the web UI built above.
     $launcherEnv = @{
@@ -494,6 +515,30 @@ if (Test-Path -LiteralPath $release) {
     }
 }
 
+# The launcher restores lost declarations only in the pack it knows by its fingerprint
+# (launcher/src-tauri/src/pcsetup.rs): the same sum here, over the names in the order of their bytes,
+# each with a NUL and the SHA-256 of its file. Another compiler (dxc) makes another one.
+function Get-PackFingerprint([string[]]$Names) {
+    $sorted = [string[]]$Names.Clone()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $rows = New-Object IO.MemoryStream
+        foreach ($name in $sorted) {
+            $row = [Text.Encoding]::ASCII.GetBytes("$name`0") + $sha.ComputeHash([IO.File]::ReadAllBytes($shaderFiles[$name].FullName))
+            $rows.Write($row, 0, $row.Length)
+        }
+        [BitConverter]::ToString($sha.ComputeHash($rows.ToArray())).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+$pinSource = Get-Content -Raw (Join-Path $launcherDir 'src-tauri\src\pcsetup.rs')
+$stalePins = @(foreach ($pin in @(
+        @{ Name = 'PACK_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' }) }
+        @{ Name = 'PACK_OD_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' -or $_ -eq $shadowVariant }) })) {
+    $made = Get-PackFingerprint $pin.Files
+    if ($pinSource -cnotmatch "const $($pin.Name): &str = `"$made`";") { "$($pin.Name) = $made" }
+})
+
 try {
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     foreach ($folder in $subfolders.Keys) {
@@ -652,5 +697,11 @@ try {
     }
 }
 
+if ($stalePins) {
+    Write-Warning ("launcher/src-tauri/src/pcsetup.rs does not know this shader pack: its launcher cannot restore lost " +
+        "declarations. For a release, set these there and build again: $($stalePins -join ', ').")
+}
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+$ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
+$listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"
