@@ -570,15 +570,20 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         let went = |d: &Desk| d.ran.lock().unwrap().tokens.len();
         d.rec.split();
         assert_eq!(went(&d), count, "nothing was open");
+        // Leave a depth plane on its twin. The otherwise empty continuation must copy it back.
+        let (_, depth, _) = d.texture(53, DEPTH | UNORDERED, 1, false, 0);
+        d.rec.first_use(depth, [0xffff; 3], true);
         d.set(constants + 8, 80u32);
         d.rec.dispatch([1, 1, 1], None);
         d.rec.split();
         assert_eq!(went(&d), count + 1);
         d.rec.split();
         d.rec.end();
-        assert_eq!(went(&d), count + 2, "everything goes home");
+        let ended = count + 1 + usize::from(lean());
+        assert_eq!(went(&d), ended, "everything goes home");
         d.rec.end();
-        assert_eq!(went(&d), count + 2);
+        assert_eq!(went(&d), ended);
+        d.rec.segment();
         want[0] = 80;
         assert_eq!(d.results(want.len()), want);
         d.set(constants + 8, 78u32);
