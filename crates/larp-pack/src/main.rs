@@ -96,10 +96,14 @@ fn run() -> Result<(), String> {
         },
     )?;
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.kept);
+    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} raw, {} of the game's beside ours, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.raw, went.titles, went.kept);
+    went.notes.iter().for_each(|(hash, note)| println!("  {hash:016x}: {note}"));
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);
-    println!("{} not made", went.missing.len());
+    let list: String = went.missing.iter().map(|m| format!("{:016x} {}: {}\n", m.hash, m.stage.map_or("no stage".to_owned(), |s| format!("{s:?}")), m.why)).collect();
+    let beside = format!("{to}.missing.txt");
+    std::fs::write(&beside, list).map_err(|e| format!("{beside}: {e}"))?;
+    println!("{} not made ({beside})", went.missing.len());
     why.iter().for_each(|(why, n)| println!("  {n}: {why}"));
     let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());
     if check {

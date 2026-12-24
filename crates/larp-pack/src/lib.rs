@@ -1,7 +1,8 @@
 //! Makes `render.pack` from the player's own game files: every program of the game as a PC program (docs/MAKING_THE_PACK.md).
 //!
-//! The game's programs go through Darner's converter (`larp-shader`); for those it has a better one for, our own is taken ([`ours`]). A
-//! program that cannot be made is told with its reason and left out, and the others go on.
+//! The game's programs go through the translator of the classic version (`larp-shader`) as they do there, and where `shaders/replace` has a
+//! program, that is taken ([`ours`]): so both versions draw the same picture. A program that cannot be made is told with its reason and left
+//! out, and the others go on. (The pack and its maker come from Darner, `darner-pack`, GPL-3.0-or-later.)
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom, Write};
@@ -11,11 +12,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use larp_shader::emit::handed::{self, Value};
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 
 pub mod bindings;
+mod handed;
 mod ours;
 
 const TAG: &[u8; 8] = b"HUSTLER2";
@@ -76,14 +77,21 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`] or [`JOINED`].
+    /// Its form: [`USUAL`], [`JOINED`], [`RAW`] or [`TITLES`].
     pub form: u8,
+    /// Something to say of it, though it is made: why ours was not taken.
+    pub note: Option<String>,
 }
 
 pub const USUAL: u8 = 0;
 /// Half of a pair that hands on only what is read: a pixel program under its hash, or a mesh program under a key ([`numbered`]). What it binds
 /// stands with the usual form.
 pub const JOINED: u8 = 2;
+/// The version of a shadow program that leaves the noise of its rays to Ray Reconstruction (`shaders/replace/raw`): its code alone, what it
+/// binds stands with the usual form.
+pub const RAW: u8 = 3;
+/// The translation of the game's own program where the usual form is one of ours: for whoever wants that one left out.
+pub const TITLES: u8 = 4;
 
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
@@ -100,6 +108,11 @@ pub struct Went {
     pub ours: usize,
     /// Joined forms, of mesh and of pixel programs.
     pub joined: usize,
+    /// Raw versions of ours, and translations beside ours.
+    pub raw: usize,
+    pub titles: usize,
+    /// Programs that were made otherwise than they should have been, and why.
+    pub notes: Vec<(u64, String)>,
     /// Of all, those a start before this one had made.
     pub kept: usize,
     pub missing: Vec<Missing>,
@@ -122,18 +135,29 @@ pub fn hash(container: &[u8]) -> u64 {
     u64::from_be_bytes(*blake3::hash(container).as_bytes().first_chunk().expect("thirty-two are more"))
 }
 
+/// A digest of everything the programs of a pack come from but the game's files and the card: the translator, its switches (`LARP_*` in the
+/// environment), our own programs and this crate. A pack made with another one is to be made again.
+pub fn identity(card: Card) -> [u8; 32] {
+    set_card(card);
+    let mut all = blake3::Hasher::new();
+    let mut part = |b: &[u8]| {
+        all.update(&(b.len() as u64).to_le_bytes()).update(b);
+    };
+    part(card.to_string().as_bytes());
+    larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
+    part(&emit::settings_hash(&emit::effective_settings()));
+    part(&ours::digest());
+    [include_str!("lib.rs"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")].iter().for_each(|s| part(s.as_bytes()));
+    *all.finalize().as_bytes()
+}
+
 /// Says for which card programs are made from now on, in the whole process, and how the renderer lays out its heap.
 pub fn set_card(card: Card) {
     emit::set_view_heap_limit(LAST_VIEW);
     emit::set_view_title_limit(NULL_VIEW);
-    emit::set_no_root_lists();
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
     emit::set_host_max_wave(card.lanes);
-    // (Compared with a ready pack's on this kind of card alone.)
-    emit::set_lean(card.nvidia);
-    // (The renderer starts on no card without them.)
-    emit::set_host_ray_queries(true);
 }
 
 fn native(container: &[u8]) -> Result<NativeProgram, String> {
@@ -151,52 +175,70 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
-/// Runs `f` with what a program names at fixed places of its tables in the root signature, or with all of it behind the tables' lists: the
-/// renderer serves both.
-fn bound<R>(rooted: bool, f: impl FnOnce() -> R) -> R {
-    emit::with_rooted(rooted, || emit::with_tables(rooted, f))
+/// The translation of the program in `container`, a pixel program also with the quad mask; `heap`: with every view looked up in the heap,
+/// nothing of the tables in the root signature.
+fn translated(container: &[u8], quad: bool, heap: bool) -> Result<HostShader, String> {
+    let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
+    guarded(|| if heap { emit::with_promote_cbvs_disabled(made) } else { made() }.map_err(|e| e.to_string()))
 }
 
-/// The program of `container` as the renderer wants it, a pixel program also with the quad mask. A mesh program that hands on more than a
-/// PC's may hands on the position alone; [`joined`] makes its others. ([`set_card`] first.)
+/// As the classic version chooses (`larp-gpu`, `pipeline.rs`, `unbounded_cbv`): a program that reads constants at places its code works out
+/// would read past them through a root view, which has no bound, so it has its views in the heap. And whether it is that.
+fn chosen(container: &[u8], quad: bool) -> Result<(HostShader, bool), String> {
+    let usual = translated(container, quad, false)?;
+    if usual.unbounded_promoted_cbv().is_none() { Ok((usual, false)) } else { translated(container, quad, true).map(|host| (host, true)) }
+}
+
+/// The program of `container` as the renderer wants it, a pixel program also with the quad mask, and before them their other forms. A mesh
+/// program that hands on more than a PC's may hands on the position alone; [`joined`] makes its others. ([`set_card`] first.)
 pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
     let native = match guarded(|| native(container)) {
         Ok(native) => native,
         Err(why) => return vec![Err(Missing { hash, stage: None, why })],
     };
-    let translated = |quad: bool, rooted: bool| {
-        let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-        guarded(|| bound(rooted, made).map_err(|e| e.to_string()))
+    let stage = match native.stage {
+        HwStage::Vs => Stage::Vertex,
+        HwStage::Ms => Stage::Mesh,
+        HwStage::Cs => Stage::Compute,
+        _ => Stage::Pixel,
     };
-    let whole = |stage| -> Result<Made, Missing> {
-        let made = || -> Result<Made, String> {
-            let finish = |host: HostShader, structures: &[bindings::Structure], ours| {
-                Ok(Made { hash, stage, bindings: bindings::written(&host, &native, structures)?, code: host.dxil, ours, form: USUAL })
-            };
-            // (With the quad mask it is the translation's: ours leave no pixels out.)
-            match ours::of(hash, native.stage).filter(|_| stage != Stage::Quad) {
-                Some(own) if own.has_registers() => finish(own.put_into_registers(translated(false, true)?)?, &[], true),
-                Some(own) => {
-                    let host = translated(false, false).or_else(|why| own.interface(&native).map_err(|e| format!("{why}; {e}")))?;
-                    let (host, structures) = own.put_into(host)?;
-                    finish(host, &structures, true)
+    let titles = |stage: Stage, form: u8, note: Option<String>| -> Result<Made, String> {
+        let (host, _) = chosen(container, stage == Stage::Quad)?;
+        Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: false, form, note })
+    };
+    let missing = |why: String| Missing { hash, stage: Some(stage), why };
+    let mut out = Vec::new();
+    match ours::of(hash, native.stage).map(|own| replaced(own, container, &native)) {
+        None => out.push(titles(stage, USUAL, None).map_err(missing)),
+        Some(Ok(host)) => {
+            let made = |code: Vec<u8>, bindings, form| Made { hash, stage, bindings, code, ours: true, form, note: None };
+            match bindings::written(&host, &native) {
+                Ok(bindings) => {
+                    if let Some(code) = ours::raw(hash) {
+                        let raw = ours::fits(code, &host).map(|()| made(code.to_vec(), Vec::new(), RAW));
+                        out.push(raw.map_err(missing));
+                    }
+                    // (Of a program that does not translate there is none.)
+                    out.extend(titles(stage, TITLES, None).ok().map(Ok));
+                    out.push(Ok(made(host.dxil, bindings, USUAL)));
                 }
-                None if stage == Stage::Mesh && too_much(container)? => finish(handed::with(Vec::new(), || translated(false, true))?, &[], false),
-                None => finish(translated(stage == Stage::Quad, true)?, &[], false),
+                Err(why) => out.push(Err(missing(why))),
             }
-        };
-        made().map_err(|why| Missing { hash, stage: Some(stage), why })
-    };
-    match native.stage {
-        HwStage::Vs => vec![whole(Stage::Vertex)],
-        HwStage::Ms => vec![whole(Stage::Mesh)],
-        HwStage::Cs => vec![whole(Stage::Compute)],
-        _ => vec![whole(Stage::Pixel), whole(Stage::Quad)],
+        }
+        // As in the classic version, the translation runs where ours does not fit.
+        Some(Err(why)) => out.push(titles(stage, USUAL, Some(format!("ours is not taken: {why}"))).map_err(|e| missing(format!("{e}; ours: {why}")))),
     }
+    if stage == Stage::Pixel {
+        // (With the quad mask it is the translation's: ours leave no pixels out.)
+        out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
+    }
+    out
 }
 
-fn too_much(container: &[u8]) -> Result<bool, String> {
-    guarded(|| handed::too_much(container).map_err(|e| e.to_string()))
+/// Our own program in the place of the translation.
+fn replaced(own: &ours::Ours, container: &[u8], native: &NativeProgram) -> Result<HostShader, String> {
+    let host = translated(container, false, false).or_else(|why| own.interface(native).map_err(|e| format!("{why}; {e}")))?;
+    own.put_into(host)
 }
 
 /// The key of the `n`th joined form of mesh program `hash` that a pack made here has, as `render/joined.rs` looks for it.
@@ -210,17 +252,17 @@ struct Whole<'c> {
     /// What its usual form binds, by its stage; the renderer binds that for its other form too.
     binds: Vec<(Stage, Vec<u8>)>,
     /// The values it hands on (a mesh program) or takes (a pixel program), as the console's program declares them.
-    declares: Vec<Value>,
-    /// Those a pixel program reads.
-    reads: Vec<Value>,
+    declares: Vec<(String, u32, u8)>,
+    /// The translation, whose signature says what it takes and reads.
+    code: Vec<u8>,
 }
 
-/// One half of a pair to make: a mesh or a pixel program with only what is read.
+/// One half of a pair to make: a mesh program that hands on what `pixel` reads, or a pixel program that takes only that.
 struct Half<'a> {
     hash: u64,
     stage: Stage,
     of: &'a Whole<'a>,
-    reads: &'a [Value],
+    pixel: &'a Whole<'a>,
 }
 
 impl Half<'_> {
@@ -229,12 +271,19 @@ impl Half<'_> {
             let container = self.of.container;
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
             let native = guarded(|| native(container))?;
-            let translate = || if self.stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-            let host = handed::with(self.reads.to_vec(), || guarded(|| bound(true, translate).map_err(|e| e.to_string())))?;
-            if bindings::written(&host, &native, &[])? != usual.1 {
-                return Err("it binds something else than the usual form".to_owned());
-            }
-            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: JOINED })
+            let link = |heap: bool| -> Result<HostShader, String> {
+                guarded(|| match self.stage {
+                    Stage::Mesh => emit::link_mesh(container, &self.of.code, &self.pixel.code, heap).map_err(|e| e.to_string())?.ok_or_else(|| "it hands on all it has".to_owned()),
+                    stage => emit::link_pixel(container, stage == Stage::Quad, heap).map_err(|e| e.to_string()),
+                })
+            };
+            // (Bound as the usual form is, whichever way that was: see `chosen`.)
+            let same = |host: &HostShader| bindings::written(host, &native).is_ok_and(|b| b == usual.1);
+            let host = match link(false)? {
+                host if same(&host) => host,
+                _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
+            };
+            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: JOINED, note: None })
         };
         made().map_err(|why| Missing { hash: self.hash, stage: Some(self.stage), why: format!("half of a pair: {why}") })
     }
@@ -247,25 +296,25 @@ impl Half<'_> {
 /// of a pair together: the pixel program declares the very values the mesh program hands on. That finds all 85 pairs a list of 99,168 of its
 /// pipelines has, and some that never come.
 fn pairs<'a>(large: &'a BTreeMap<u64, Whole<'a>>, pixels: &'a HashMap<u64, Whole<'a>>, missing: &mut Vec<Missing>) -> Vec<Half<'a>> {
-    let mut by_values: BTreeMap<&[Value], Vec<u64>> = BTreeMap::new();
+    let mut by_values: BTreeMap<&[(String, u32, u8)], Vec<u64>> = BTreeMap::new();
     pixels.iter().for_each(|(&hash, p)| by_values.entry(&p.declares).or_default().push(hash));
     let (mut out, mut behind) = (Vec::new(), BTreeSet::new());
     for (&hash, of) in large {
         let mut forms = BTreeMap::new();
         for pixel in by_values.get(&of.declares[..]).into_iter().flatten() {
-            match guarded(|| handed::columns(of.container, &pixels[pixel].reads).map_err(|e| e.to_string())) {
+            match handed::columns(of.container, &pixels[pixel].code) {
                 Ok(columns) => {
-                    forms.entry(columns).or_insert(&pixels[pixel].reads[..]);
+                    forms.entry(columns).or_insert(&pixels[pixel]);
                     behind.insert(*pixel);
                 }
                 Err(why) => missing.push(Missing { hash, stage: Some(Stage::Mesh), why }),
             }
         }
-        out.extend(forms.into_values().map(|reads| Half { hash, stage: Stage::Mesh, of, reads }));
+        out.extend(forms.into_values().map(|pixel| Half { hash, stage: Stage::Mesh, of, pixel }));
     }
     for hash in behind {
         let of = &pixels[&hash];
-        out.extend([Stage::Pixel, Stage::Quad].map(|stage| Half { hash, stage, of, reads: &of.reads }));
+        out.extend([Stage::Pixel, Stage::Quad].map(|stage| Half { hash, stage, of, pixel: of }));
     }
     out
 }
@@ -341,7 +390,7 @@ impl Pack {
             }
             (at, whole) = (at + size, whole + ENTRY);
             // (Pairs are made again: they are numbered in one go.)
-            if key.2 == USUAL {
+            if key.2 != JOINED {
                 list.insert(key, entry);
             }
         }
@@ -368,8 +417,8 @@ impl Pack {
             self.file.seek(SeekFrom::Start(entry.at))?;
             self.file.read_exact(&mut bindings)?;
             self.file.read_exact(&mut code)?;
-            let ours = stage != Stage::Quad && ours::has(hash);
-            out.push(Made { hash, stage, bindings, code, ours, form: USUAL });
+            let ours = stage != Stage::Quad && self.list.contains_key(&(hash, stage, TITLES));
+            out.push(Made { hash, stage, bindings, code, ours, form: USUAL, note: None });
         }
         self.file.seek(SeekFrom::Start(self.at))?;
         Ok(Some(out))
@@ -438,7 +487,10 @@ impl State<'_> {
         }
         self.went.made[m.stage as usize] += usize::from(m.form == USUAL);
         self.went.joined += usize::from(m.form == JOINED);
-        self.went.ours += usize::from(m.ours);
+        self.went.raw += usize::from(m.form == RAW);
+        self.went.titles += usize::from(m.form == TITLES);
+        self.went.ours += usize::from(m.ours && m.form == USUAL);
+        self.went.notes.extend(m.note.map(|note| (m.hash, note)));
         self.went.kept += usize::from(is_kept);
     }
 }
@@ -518,18 +570,18 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         let is_kept = kept.is_some();
         let made = kept.map_or_else(|| program(hash, container).into_iter().map(|m| checked(m, check)).collect(), |kept| kept.into_iter().map(Ok).collect::<Vec<_>>());
         // (Ours are the whole program and stand in no pair that needs this.)
-        let good = || made.iter().filter_map(|m| m.as_ref().ok());
+        let good = || made.iter().filter_map(|m| m.as_ref().ok()).filter(|m| m.form == USUAL);
         let first = good().next().filter(|m| !m.ours);
         let pixel = first.filter(|m| m.stage == Stage::Pixel);
-        let large = first.is_some_and(|m| m.stage == Stage::Mesh) && too_much(container).unwrap_or(false);
-        let whole = (large || pixel.is_some()).then(|| {
-            let declares = guarded(|| handed::declared(container, large).map_err(|e| e.to_string()))?;
-            let reads = pixel.map_or(Ok(Vec::new()), |m| handed::read(&m.code).map_err(|e| e.to_string()))?;
-            Ok::<_, String>(Whole { container, binds: good().map(|m| (m.stage, m.bindings.clone())).collect(), declares, reads })
+        let large = first.filter(|m| m.stage == Stage::Mesh && handed::too_much(container, &m.code).unwrap_or(false));
+        let large_one = large.is_some();
+        let whole = large.or(pixel).map(|m| {
+            let binds = good().map(|m| (m.stage, m.bindings.clone())).collect();
+            handed::declared(container, large_one).and_then(|declares| Ok(Whole { container, binds, declares, code: handed::signatures(&m.code)? }))
         });
         let mut state = hold();
         match whole {
-            Some(Ok(whole)) if large => drop(state.large.insert(hash, whole)),
+            Some(Ok(whole)) if large_one => drop(state.large.insert(hash, whole)),
             Some(Ok(whole)) => drop(state.pixels.insert(hash, whole)),
             _ => {}
         }
@@ -594,7 +646,7 @@ mod tests {
     }
 
     fn one(hash: u64, stage: Stage, code: &[u8]) -> Made {
-        Made { hash, stage, bindings: vec![7; 5], code: code.to_vec(), ours: false, form: USUAL }
+        Made { hash, stage, bindings: vec![7; 5], code: code.to_vec(), ours: false, form: USUAL, note: None }
     }
 
     #[test]
@@ -660,6 +712,6 @@ mod tests {
     /// All of ours name structures that can be read, and say what they bind.
     #[test]
     fn our_own_programs_are_whole() {
-        assert!(ours::all(), "one of ours cannot be read");
+        assert_eq!(ours::faults(), Vec::<String>::new());
     }
 }

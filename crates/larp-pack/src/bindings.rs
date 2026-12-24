@@ -1,15 +1,17 @@
-//! What a program reads, written as the renderer reads it (`hustler-pc`, `render/bindings.rs`: tag `VSH5`).
-use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS};
-use larp_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_VIEW_ADDRESS, WHOLE_LIST};
-use larp_shader::{HwStage, NativeProgram, ResourceType, RootType};
+//! What a program reads, written as the renderer reads it (`tequila-pc`, `render/bindings.rs`: tag `VSH5`).
+//!
+//! It is the entry of the classic version's shader cache (`larp-gpu`, `shader_cache.rs`, `encode`) without the code: the same lists in the
+//! same order with the same numbers. What differs is what the two renderers serve, and stands at each list below.
+use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_POOL, SLOT_RTAS, SLOT_RT_COUNTS, USER_RTAS};
+use larp_shader::emit::{
+    EVERY_ENTRY, HostShader, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_PROMOTED_SRV_SHIFTS, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+};
+use larp_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType};
 
 /// Words of a view's record in a table.
 const RECORD: u32 = 8;
 const FROM_US: u32 = 6;
-/// The renderer's word of nought.
-const ZERO: u32 = FROM_US + 0x10a;
-/// The renderer's word of how early the raw views begin that a program's own registers show.
-const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 
 /// A structure for rays a program traces: `t<248 + k>`, at an entry of a table. `places`: it looks up the triangles it hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +29,8 @@ impl Words {
         self.0.extend(w.to_le_bytes());
     }
 
-    fn rows<const N: usize>(&mut self, rows: &[[u32; N]]) {
+    fn rows<const N: usize>(&mut self, rows: impl IntoIterator<Item = [u32; N]>) {
+        let rows: Vec<_> = rows.into_iter().collect();
         self.word(rows.len() as u32);
         rows.iter().flatten().for_each(|&w| self.word(w));
     }
@@ -44,8 +47,22 @@ fn entries(native: &NativeProgram, slot: u8) -> impl Iterator<Item = u32> + '_ {
     views.map(|u| u.table_offset_dwords / RECORD)
 }
 
+/// The structures `s` traces, from the words that name them.
+fn structures(s: &HostShader) -> Vec<Structure> {
+    let mut out: Vec<Structure> = Vec::new();
+    for u in &s.user_data {
+        let RootType::Other(n) = u.root else { continue };
+        let Some(k) = n.checked_sub(USER_RTAS).filter(|&k| k < u32::from(RTAS_VIEWS)) else { continue };
+        let k = k as u8;
+        if s.root_srvs.contains(&(SLOT_RTAS + k)) && !out.iter().any(|t| t.k == k) {
+            out.push(Structure { k, slot: u.slot, entry: u.dword / RECORD, places: s.root_uavs.contains(&(SLOT_RTAS + k)) });
+        }
+    }
+    out
+}
+
 /// The binding data of `s`, made from `native`. An error where the renderer has nothing for what the program reads.
-pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure]) -> Result<Vec<u8>, String> {
+pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String> {
     let stage = match s.stage {
         HwStage::Vs => 4,
         HwStage::Ps => 5,
@@ -53,49 +70,35 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
         HwStage::Cs => 7,
         other => return Err(format!("a program of stage {other:?}")),
     };
-    if s.root_uavs.contains(&SLOT_FAULTS) {
+    if s.root_uavs.contains(&SLOT_FAULTS) || s.root_srvs.contains(&SLOT_MEMORY) {
         return Err("it reads the game's memory by address, which the renderer has no list for".to_owned());
     }
-    // The structures its own walks were replaced by, and those its replacement declares.
-    let mut structures = structures.to_vec();
+    if let Some(what) = undeclared(s)? {
+        return Err(format!("its code binds {what}, which nothing here fills"));
+    }
+    let structures = structures(s);
+    let traced = s.root_srvs.iter().filter(|&&r| (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&r)).count();
+    if traced != structures.len() {
+        return Err(format!("{traced} structures for rays, of which {} say where they are", structures.len()));
+    }
     let mut user = Vec::with_capacity(s.user_data.len());
     for u in &s.user_data {
         let (from, dword) = match u.root {
             RootType::Constants => (0, u.dword),
             RootType::Table => (2, u.dword),
-            RootType::Other(n) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n) => {
-                let k = (n - USER_RTAS) as u8;
-                if !structures.iter().any(|t| t.k == k) {
-                    structures.push(Structure { k, slot: u.slot, entry: u.dword / RECORD, places: false });
-                }
-                (ZERO, 0)
-            }
-            RootType::Other(USER_RAW_SHIFTS) => (RAW_SHIFTS, 0),
-            RootType::Other(n @ (USER_GROUP_BASE | USER_QUAD_MASK)) => (FROM_US + n, 0),
+            // (Not read: they name the structures, which have rows of their own below.)
+            RootType::Other(n) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n) => (FROM_US + USER_ZERO, 0),
+            // How far a root view begins early: nought, the renderer binds the very address.
+            RootType::Other(USER_VIEW_BIAS) => (FROM_US + USER_ZERO, 0),
+            RootType::Other(n @ (USER_GROUP_BASE | USER_QUAD_MASK | USER_ZERO | USER_PROMOTED_SRV_SHIFTS)) => (FROM_US + n, 0),
             RootType::Other(n) if n == USER_VIEW_ADDRESS || n == USER_VIEW_ADDRESS + 1 => (FROM_US + n, u.dword),
-            // How far a root view begins early: nought, the renderer binds the very address. Darner's reflections, glass and screen effects:
-            // nought is the game's own way.
-            RootType::Other(_) => (ZERO, 0),
             other => return Err(format!("a word from {other:?}")),
         };
         user.push([u.index, u32::from(u.slot), from, dword]);
     }
-    structures.retain(|t| s.root_srvs.contains(&(SLOT_RTAS + t.k)));
-    if s.rooted.iter().any(|r| r.1 == WHOLE_LIST) {
-        return Err("a list behind a root view".to_owned());
-    }
-    let rooted: Vec<[u32; 3]> = s.rooted.iter().zip(u32::from(ROOTED_CBV)..).map(|(&(slot, entry), b)| [b, u32::from(slot), entry]).collect();
-    let mut cbvs = s.root_cbvs.clone();
-    cbvs.extend(rooted.iter().map(|r| r[0] as u8));
-    cbvs.sort_unstable();
-    cbvs.dedup();
     let mut uavs = s.root_uavs.clone();
-    // (Darner names them for its own binding; the renderer has what each structure wants from its row.)
-    uavs.retain(|&u| u < SLOT_RTAS);
-    if structures.iter().any(|t| t.places) {
-        uavs.extend(structures.iter().filter(|t| t.places).map(|t| SLOT_RTAS + t.k));
-        uavs.push(254);
-    }
+    // (The counters are for the classic version's log; no code of a pack binds them, `undeclared` has seen to that.)
+    uavs.retain(|&u| u != SLOT_RT_COUNTS);
     let mut slot_views = Vec::new();
     for &(slot, entry) in &s.slot_views {
         if entry != EVERY_ENTRY {
@@ -110,43 +113,130 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
     let mut out = Words(b"VSH5".to_vec());
     out.word(stage);
     out.bytes(&[]);
-    out.rows(&user);
-    out.rows(&s.samplers);
-    let samplers: Vec<[u32; 10]> = s
-        .static_samplers
-        .iter()
-        .map(|t| {
-            let [u, v, w] = t.address;
-            [t.filter, u, v, w, t.mip_lod_bias.to_bits(), t.max_anisotropy, t.comparison, t.border, t.min_lod.to_bits(), t.max_lod.to_bits()]
-        })
-        .collect();
-    out.rows(&samplers);
-    out.bytes(&cbvs);
+    out.rows(user);
+    out.rows(s.samplers.iter().copied());
+    out.rows(s.static_samplers.iter().map(|t| {
+        let [u, v, w] = t.address;
+        [t.filter, u, v, w, t.mip_lod_bias.to_bits(), t.max_anisotropy, t.comparison, t.border, t.min_lod.to_bits(), t.max_lod.to_bits()]
+    }));
+    out.bytes(&s.root_cbvs);
     out.bytes(&s.root_srvs);
     out.bytes(&uavs);
     // (Views chosen by a root constant: every view is in its slot at all times here, so nobody has to know them before.)
-    out.rows::<5>(&[]);
-    out.rows(&s.half_views.iter().map(|&(slot, word)| [u32::from(slot), word]).collect::<Vec<_>>());
+    out.rows::<5>([]);
+    out.rows(s.half_views.iter().map(|&(slot, word)| [u32::from(slot), word]));
     out.word(s.half_accesses);
-    out.word(s.lds_meetings[0]);
-    out.word(s.lds_meetings[1]);
-    out.rows(&s.constant_reads.iter().map(|&(slot, word, end, more)| [u32::from(slot), word, end, more]).collect::<Vec<_>>());
-    out.rows(&slot_views);
-    out.rows(&rooted);
+    s.lds_meetings.iter().for_each(|&n| out.word(n));
+    out.rows(s.constant_reads.iter().map(|&(slot, word, end, more)| [u32::from(slot), word, end, more]));
+    out.rows(slot_views);
+    out.rows(s.promoted_cbvs.iter().map(|&(b, slot, entry)| [u32::from(b), u32::from(slot), entry]));
     // (Raw buffers bound by their address, and the structures.)
-    let mut addressed: Vec<[u32; 4]> = s.tables.raw.iter().map(|&(t, slot, entry, end)| [u32::from(t), u32::from(slot), entry, end]).collect();
-    addressed.extend(structures.iter().map(|t| [u32::from(SLOT_RTAS + t.k), u32::from(t.slot), t.entry, u32::from(t.places)]));
-    out.rows(&addressed);
+    let addressed = s.promoted_srvs.iter().map(|&(t, slot, entry, end)| [u32::from(t), u32::from(slot), entry, end]);
+    out.rows(addressed.chain(structures.iter().map(|t| [u32::from(SLOT_RTAS + t.k), u32::from(t.slot), t.entry, u32::from(t.places)])));
+    // By rising register, the reader wants them; and those that share a table are the last of the list, which are the highest.
     let four = |rows: &[(u8, u8, u32, u8)]| -> Vec<[u32; 4]> {
         rows.iter().map(|&(register, slot, entry, kind)| [u32::from(register), u32::from(slot), entry, u32::from(kind)]).collect()
     };
-    out.rows(&four(&s.tables.views));
-    out.word(u32::from(s.tables.shared));
-    out.rows(&four(&s.tables.samplers));
-    out.rows(&four(&s.tables.unordered));
-    out.word(u32::from(s.tables.packed));
-    out.word(u32::from(s.tables.unordered_shift_base));
-    // (A digest with the key of the tool that made the first pack, which nobody checks.)
+    let sorted = |rows: &[(u8, u8, u32, u8)]| {
+        let mut rows = four(rows);
+        rows.sort_unstable();
+        rows
+    };
+    out.rows(four(&s.promoted_table_srvs));
+    out.word(u32::from(s.promoted_bundle));
+    out.rows(sorted(&s.promoted_samplers));
+    out.rows(sorted(&s.promoted_table_uavs));
+    out.word(u32::from(s.packed_shifts));
+    out.word(u32::from(s.raw_uav_shift_base));
+    // (The classic version's digest is keyed by its cache; nobody checks one here.)
     out.0.extend([0; 32]);
     Ok(out.0)
+}
+
+/// A resource a compiled program binds by register, as its `PSV0` lists it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Declared {
+    /// 1 a sampler, 2 constants, 3 to 5 read (typed, raw, structured), 6 to 9 written (the same, and with a counter).
+    pub(crate) kind: u32,
+    pub(crate) space: u32,
+    first: u32,
+    last: u32,
+    /// DXIL's kind of resource.
+    shape: Option<u32>,
+}
+
+/// DXIL's kind of a structure for rays.
+const STRUCTURE: u32 = 16;
+
+impl Declared {
+    pub(crate) fn registers(&self) -> std::ops::RangeInclusive<u32> {
+        self.first..=self.last
+    }
+
+    fn structure(&self) -> bool {
+        self.shape == Some(STRUCTURE)
+    }
+
+    /// Whether it is a view of `shape`, as the lists of a [`HostShader`] have it.
+    fn is(&self, shape: u8) -> bool {
+        let shape = u32::from(shape & 0x7f);
+        matches!(self.kind, 4 | 7) == (shape == 11) && self.shape.is_none_or(|k| k == shape)
+    }
+}
+
+/// What `code` binds.
+pub(crate) fn declared(code: &[u8]) -> Result<Vec<Declared>, String> {
+    let c = Container::parse(code).map_err(|e| e.to_string())?;
+    let psv = c.part(FourCC::PSV0).ok_or("the code does not say what it binds")?.data;
+    let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four"))).ok_or("the code's list of what it binds is cut short");
+    let at = 4 + word(0)? as usize;
+    let count = word(at)? as usize;
+    let size = if count == 0 { 0 } else { word(at + 4)? as usize };
+    (0..count)
+        .map(|n| {
+            let row = |b: usize| word(at + 8 + n * size + b);
+            Ok(Declared { kind: row(0)?, space: row(4)?, first: row(8)?, last: row(12)?, shape: if size >= 24 { Some(row(16)?) } else { None } })
+        })
+        .collect()
+}
+
+/// The first register `s`'s code binds that its lists do not have. (After `larp-gpu`, `shader_replace.rs`, `declared`.)
+pub(crate) fn undeclared(s: &HostShader) -> Result<Option<String>, String> {
+    let named = |d: &Declared, r: u32| {
+        let Ok(r) = u8::try_from(r) else { return false };
+        let table = |rows: &[(u8, u8, u32, u8)]| d.space == PROMOTED_TABLE_SRV_SPACE && rows.iter().any(|v| v.0 == r && d.is(v.3));
+        let root = |rows: &[u8]| d.space == ROOT_CBV_SPACE && rows.contains(&r);
+        match d.kind {
+            1 if d.space == SAMPLER_SPACE => usize::from(r) < s.static_samplers.len(),
+            1 => d.space == PROMOTED_TABLE_SRV_SPACE && s.promoted_samplers.iter().any(|v| (u32::from(v.0)..u32::from(v.0) + u32::from(v.3)).contains(&u32::from(r))),
+            2 => (d.space == USER_DATA_SPACE && r == 0 && s.user_data_dwords() > 0) || (root(&s.root_cbvs) && (r < PROMOTED_CBV_BASE || s.promoted_cbvs.iter().any(|v| v.0 == r))),
+            3 => table(&s.promoted_table_srvs),
+            4 if d.structure() => root(&s.root_srvs) && (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(&r),
+            4 => table(&s.promoted_table_srvs) || (root(&s.root_srvs) && (!(PROMOTED_SRV_BASE..SLOT_RTAS).contains(&r) || s.promoted_srvs.iter().any(|v| v.0 == r))),
+            6 => table(&s.promoted_table_uavs),
+            7 => (root(&s.root_uavs) && r != SLOT_RT_COUNTS) || table(&s.promoted_table_uavs),
+            _ => false,
+        }
+    };
+    for d in declared(&s.dxil)? {
+        let endless = d.last < d.first || d.last - d.first > 255;
+        if let Some(r) = if endless { Some(d.first) } else { d.registers().find(|&r| !named(&d, r)) } {
+            return Ok(Some(format!("register {r} of space {} as a resource of kind {}", d.space, d.kind)));
+        }
+    }
+    Ok(None)
+}
+
+/// Takes from `s` the root views its code does not bind. For our own programs, which stand in for a translation that may bind more.
+pub(crate) fn only_declared(s: &mut HostShader) -> Result<(), String> {
+    let all = declared(&s.dxil)?;
+    let binds = |kinds: &[u32], space: u32, r: u8| all.iter().any(|d| kinds.contains(&d.kind) && d.space == space && d.registers().contains(&u32::from(r)));
+    // (A structure's row stands for the place of its triangles too, which a program that looks those up binds.)
+    s.root_cbvs.retain(|&r| binds(&[2], ROOT_CBV_SPACE, r));
+    s.root_srvs.retain(|&r| binds(&[4], ROOT_CBV_SPACE, r));
+    s.root_uavs.retain(|&r| binds(&[7], ROOT_CBV_SPACE, r));
+    if s.root_uavs.contains(&SLOT_POOL) != s.root_uavs.iter().any(|r| (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).contains(r)) {
+        return Err("it looks up triangles, but not where they are".to_owned());
+    }
+    Ok(())
 }
