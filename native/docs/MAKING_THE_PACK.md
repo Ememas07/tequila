@@ -35,6 +35,10 @@ not taken: the translation runs, and the maker says so. `577248728544d74b` is ta
 that wants waves wider than the card's not either. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
 version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
 
+Ours stand in the translation *without* views in the root signature, as in the classic version (`replacement_abi`). The usual one leaves out the word of a
+table whose views are all up there, and ours read their tables themselves: put into that one, `eae3498e6553afa8` and `b8f3f7979d6bbc50` found no table and
+the sun's shadow had no tiles.
+
 ### What the classic version decides at run time, or not at all
 
 * **The sun's tiles** (`2f03a2df10503cef`, `9991e29feaa26e3e`): with views in the root signature whole tiles of 16 x 16 lit pixels come out in shadow. The

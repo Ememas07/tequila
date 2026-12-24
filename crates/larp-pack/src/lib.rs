@@ -265,8 +265,12 @@ fn reflections(hash: u64, container: &[u8], native: &NativeProgram) -> Option<Re
 }
 
 /// Our own program in the place of the translation.
+///
+/// That is the translation with every view looked up in the heap: ours were written for its words (`larp-gpu`, `shader_cache.rs`,
+/// `replacement_abi`). The usual one leaves out the word of a table whose views it has all in the root signature, and ours then read the table
+/// at nought: the lists of the sun's shadow tiles came out empty.
 fn replaced(own: &ours::Ours, container: &[u8], native: &NativeProgram) -> Result<HostShader, String> {
-    let host = translated(container, false, false).or_else(|why| own.interface(native).map_err(|e| format!("{why}; {e}")))?;
+    let host = translated(container, false, true).or_else(|why| own.interface(native).map_err(|e| format!("{why}; {e}")))?;
     own.put_into(host)
 }
 
@@ -327,6 +331,8 @@ impl Half<'_> {
 fn pairs<'a>(large: &'a BTreeMap<u64, Whole<'a>>, pixels: &'a HashMap<u64, Whole<'a>>, missing: &mut Vec<Missing>) -> Vec<Half<'a>> {
     let mut by_values: BTreeMap<&[(String, u32, u8)], Vec<u64>> = BTreeMap::new();
     pixels.iter().for_each(|(&hash, p)| by_values.entry(&p.declares).or_default().push(hash));
+    // (Which one stands for its like is the same in every pack.)
+    by_values.values_mut().for_each(|hashes| hashes.sort_unstable());
     let (mut out, mut behind) = (Vec::new(), BTreeSet::new());
     for (&hash, of) in large {
         let mut forms = BTreeMap::new();
