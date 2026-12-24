@@ -76,6 +76,19 @@ pub(super) fn lost() {
     }
 }
 
+/// The run crashed in the model's library: the next start is without the model, or it would crash again and again. (Tequila leaves it out after any
+/// run that ended without saying goodbye while it was on, the Task Manager's doing too: `nr-session.lock`.) `LARP_NR_GUARDRAILS=0`: it stays on.
+pub(super) fn crashed(place: &str) {
+    if ASKED.load(Relaxed) && guarded() && is_the_models(place) {
+        crate::settings::off_after_loss("neural_rendering");
+    }
+}
+
+fn is_the_models(place: &str) -> bool {
+    let library = place.split('+').next().unwrap_or_default();
+    library.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case(LIBRARY))
+}
+
 /// How the model works, as Darner's menu has it (`skin` below nought: as the model likes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Options {
@@ -966,12 +979,18 @@ impl Made {
     }
 }
 
+/// At the picture's own size each pixel the model sees is one of the picture's. `LARP_NR_ENCODE_ONE_TAP=0`: it is the mean of four times that one.
+fn one_tap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| says("LARP_NR_ENCODE_ONE_TAP"))
+}
+
 fn constants(key: Key, white: Option<f32>, resolve: bool) -> Constants {
     Constants {
         resolve: resolve.into(),
         hdr: key.hdr.into(),
         first: 0,
-        same_size: (key.size == key.work).into(),
+        same_size: (key.size == key.work && (resolve || one_tap())).into(),
         size: key.size,
         work: key.work,
         white: white.unwrap_or(1.0).max(80.0),

@@ -25,12 +25,13 @@ fn a_step_gets_steeper_and_a_plain_picture_stays() {
     gpu.write_buffer(&upload, 0, &bytes);
     let [from, to] = [(); 2].map(|_| texture(&gpu.device, SIZE, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap());
     gpu.copy_rows(&from, &upload, DXGI_FORMAT_R16G16B16A16_FLOAT, SIZE, PITCH, true);
-    for (n, code) in PROGRAMS.iter().take(4).enumerate() {
-        let mut pass = Pass::new(&gpu.device, code, 3, 1, 1).unwrap();
+    let mut all = Vec::new();
+    for n in [0, 1, 2, 3, TILE] {
+        let mut pass = Pass::new(&gpu.device, PROGRAMS[n], 4, 1, 1).unwrap();
         gpu.run(|l| {
             turn(l, &from, Is::Home, Is::Read);
             turn(l, &to, Is::Home, Is::Written);
-            let constants = constants(if n >= 2 { Kind::Cas } else { Kind::Rcas }, 1.0, SIZE, n % 2 == 1);
+            let constants = constants(if n == 2 || n == 3 { Kind::Cas } else { Kind::Rcas }, 1.0, SIZE, n % 2 == 1);
             pass.run(&gpu.device, l, &constants, &[Some((&from, DXGI_FORMAT_R16G16B16A16_FLOAT))], &[(&to, DXGI_FORMAT_R16G16B16A16_FLOAT)], SIZE.map(|s| s.div_ceil(8)));
             turn(l, &from, Is::Read, Is::Home);
             turn(l, &to, Is::Written, Is::Home);
@@ -45,14 +46,18 @@ fn a_step_gets_steeper_and_a_plain_picture_stays() {
         // (Halves above nought are in the order of their bits; the last of them may differ by the way through [0, 1].)
         assert!(at(15, 4) + 8 < low && at(16, 4) > high + 8, "program {n}: {:#x} {:#x}", at(15, 4), at(16, 4));
         assert!(at(4, 12).abs_diff(low) <= 2 && at(24, 4).abs_diff(high) <= 2, "program {n}: {:#x} {:#x}", at(4, 12), at(24, 4));
+        // (Only the picture itself: what lies past its 32 pixels in a row is nobody's.)
+        all.push((0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect::<Vec<_>>());
     }
+    // RCAS for light makes the same picture whether each pixel reads its neighbours or the group reads them once.
+    assert_eq!(all[1], all[4]);
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
 #[test]
 fn a_strength_is_what_each_program_takes_for_it() {
-    let first = |kind, strength| f32::from_bits(constants(kind, strength, SIZE, false)[0]);
-    assert_eq!([first(Kind::Rcas, 0.5), first(Kind::Cas, 0.5), first(Kind::Cas, 0.0)], [0.5, -0.1, 0.0]);
+    assert_eq!([Kind::Rcas, Kind::Cas].map(|kind| constants(kind, 0.5, SIZE, false)), [(); 2].map(|_| vec![32, 16, 0.5f32.to_bits(), 0]));
+    assert_eq!([(Kind::Rcas, true, true), (Kind::Rcas, false, true), (Kind::Cas, true, true), (Kind::Rcas, true, false)].map(|(k, h, t)| which(k, h, t)), [TILE, 0, 3, 1]);
     let nis = of_nis(0.5, SIZE, false);
     assert_eq!((f32::from_bits(nis[8]), &nis[18..]), (0.4, &[0, 0, 32, 16, 0, 0, 31, 15, 0, 0][..]));
 }

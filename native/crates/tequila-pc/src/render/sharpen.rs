@@ -1,5 +1,5 @@
-//! The picture DLSS made, sharpened: with AMD's RCAS or CAS or NVIDIA's Image Scaling (NIS), small programs of public sources (`shaders/rcas.hlsl`,
-//! `cas.hlsl`, `nis.hlsl`). DLSS has no
+//! The picture DLSS made, sharpened: with AMD's RCAS or CAS or NVIDIA's Image Scaling (NIS), small programs: Tequila's own
+//! (`shaders/sharpen.hlsl`) and NVIDIA's (`nis.hlsl`). DLSS has no
 //! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Darner (GPL-3.0-or-later).
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
@@ -47,23 +47,33 @@ pub(super) fn strength() -> f32 {
     f32::from_bits(STRENGTH.load(Relaxed))
 }
 
-/// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light.
-const PROGRAMS: [&[u8]; 6] = [
+/// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light. The last is RCAS for light once more ([`TILE`]).
+const PROGRAMS: [&[u8]; 7] = [
     include_bytes!("../../shaders/rcas.dxil"),
     include_bytes!("../../shaders/rcas_hdr.dxil"),
     include_bytes!("../../shaders/cas.dxil"),
     include_bytes!("../../shaders/cas_hdr.dxil"),
     include_bytes!("../../shaders/nis.dxil"),
     include_bytes!("../../shaders/nis_hdr.dxil"),
+    include_bytes!("../../shaders/rcas_hdr_tile.dxil"),
 ];
 
-/// What the programs take for a strength, and the size: RCAS a part of its most, CAS what a neighbour weighs (a fifth less than nothing at the most),
-/// NIS a good deal more ([`of_nis`]).
+/// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
+const TILE: usize = 6;
+
+fn which(kind: Kind, hdr: bool, tile: bool) -> usize {
+    if tile && hdr && kind == Kind::Rcas { TILE } else { 2 * kind as usize + usize::from(hdr) }
+}
+
+fn tiled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHARPEN_RCAS_TILE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
+}
+
+/// What the programs take: the size and the strength, NIS a good deal more ([`of_nis`]).
 fn constants(kind: Kind, strength: f32, size: [u32; 2], hdr: bool) -> Vec<u32> {
-    let of = |first: f32| vec![first.to_bits(), size[0], size[1]];
     match kind {
-        Kind::Rcas => of(strength),
-        Kind::Cas => of(-0.2 * strength),
+        Kind::Rcas | Kind::Cas => vec![size[0], size[1], strength.to_bits(), 0],
         Kind::Nis => of_nis(strength, size, hdr).to_vec(),
     }
 }
@@ -109,7 +119,7 @@ struct Between {
 
 #[derive(Default)]
 struct All {
-    passes: [Option<Pass>; 6],
+    passes: [Option<Pass>; PROGRAMS.len()],
     between: Option<Between>,
     /// Those that lists on their way may still use.
     left: Vec<(Instant, ID3D12Resource)>,
@@ -153,7 +163,7 @@ pub(super) fn ahead(device: &ID3D12Device, hdr: bool) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
     let kind = Kind::now();
-    let which = 2 * kind as usize + usize::from(hdr);
+    let which = which(kind, hdr, tiled());
     if strength() > 0.0 && all.passes[which].is_none() {
         // (If it fails, the first picture says so.)
         all.passes[which] = Pass::new(device, PROGRAMS[which], constants(kind, strength(), [1, 1], hdr).len() as u32, 1, 1).ok();
@@ -165,7 +175,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
     let kind = Kind::now();
-    let which = 2 * kind as usize + usize::from(hdr);
+    let which = which(kind, hdr, tiled());
     let constants = constants(kind, strength(), size, hdr);
     turn(list, from, Is::Written, Is::Read);
     if all.passes[which].is_none() {

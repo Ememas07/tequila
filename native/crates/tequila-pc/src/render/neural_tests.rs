@@ -26,6 +26,11 @@ fn the_model_works_at_even_sizes_no_larger_than_the_picture() {
 }
 
 #[test]
+fn only_a_crash_in_its_own_library_leaves_the_model_out() {
+    assert_eq!(["nvngx_dlssnr.dll+0x12", r"C:\x\NVNGX_DLSSNR.dll+0x1", "nvngx_dlss.dll+0x12", "0x1234", ""].map(is_the_models), [true, true, false, false, false]);
+}
+
+#[test]
 fn a_part_counts_once_it_has_stood() {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);

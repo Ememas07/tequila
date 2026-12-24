@@ -374,13 +374,13 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
-/// The card's device is gone, and this option, which is on, may be why: the next start turns it off. (The program ends now.)
+/// The card's device is gone, or a library crashed, and this option, which is on, may be why: the next start turns it off. (The program ends now.)
 pub(crate) fn off_after_loss(key: &str) {
     // (Whoever has the settings now may never give them back.)
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
     match std::fs::write(&path, key) {
-        Ok(()) => tracing::warn!("settings: the card was lost with {key} on: the next start turns it off"),
-        Err(e) => tracing::warn!("settings: the card was lost with {key} on, which the next start does not know: {e}"),
+        Ok(()) => tracing::warn!("settings: the run ends with {key} on, which may be why: the next start turns it off"),
+        Err(e) => tracing::warn!("settings: the run ends with {key} on, which the next start does not know: {e}"),
     }
 }
 
@@ -393,10 +393,10 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
     o.pick = choice(o.def, "off")?;
     o.running = o.pick;
-    let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
+    let said = format!("{} is off: with it on the graphics card stopped, or its library crashed, in the last run. You can turn it on again here.", o.def.label);
     tracing::warn!("settings: {said}");
     // (Seen as soon as there is a picture: nobody looks into the log for a row that went off by itself.)
-    crate::panels::notice(format!("{} is off now", o.def.label), "The graphics card stopped with it on last time. F10 has the switch.");
+    crate::panels::notice(format!("{} is off now", o.def.label), "The last run ended because of it. F10 has the switch.");
     if let Err(e) = keep(path, o.def, "off") {
         tracing::warn!("settings: {} = off is not kept: {e}", o.def.key);
     }
