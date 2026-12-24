@@ -156,7 +156,7 @@ fn usual(line: &str) -> &'static str {
 }
 
 /// The lines that Darner's file makes different from the usual `bindings.ini` (or the same: who writes them looks). Which layout the file is for is
-/// told as Darner tells it: by its `profile`; without one, no keys at all are the Classic layout.
+/// told as Darner tells it: by its `profile`; without one, no keys at all are the usual layout.
 pub(crate) fn rows(said: &Said) -> Vec<(&'static str, String)> {
     let any = MADE_OF.iter().flat_map(|(_, parts)| *parts).any(|names| said_of(said, names).is_some());
     match said.get("profile").and_then(|name| Layout::parse(name)) {
@@ -177,7 +177,8 @@ pub(crate) fn rows(said: &Said) -> Vec<(&'static str, String)> {
             lines
         }
         Some(Layout::Classic) => composed(said, CLASSIC),
-        None if !any => composed(said, CLASSIC),
+        // (Darner would take the Classic layout. Here nobody chose it: the file may only be there for its vibration.)
+        None if !any => Vec::new(),
         _ => composed(said, MODERN),
     }
 }

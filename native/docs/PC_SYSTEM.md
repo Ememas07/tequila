@@ -157,6 +157,8 @@ which the game handles everywhere, and the log says once who asked:
 
     the game asks for a service there is none of: +55dce7c, asked at +5a75f9e
 
+One object it does find: the one for screenshots, which Photo Mode asks for (`player/photos.rs`). Its pictures go to `Pictures\Grand Theft Auto VI`.
+
 **The online service's library is part of the exe** (+0x55EA000 to +0x5640000, with its own HTTP client). It is begun by one call (+0x55EA1B0), whose
 answer the game does not look at. That call does nothing here. Everything else in the library checks whether it was begun and says that it was not;
 the game takes that as "no service". With it go the calls that made up more than half of the services' traffic.
@@ -389,6 +391,7 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 `crates/tequila-sound`. The engine mixes on the processor and plays through Windows by itself. Three things it had left to hardware are ours, on three
 threads at the mixer's importance: its waves (XMA2), its streams (Opus), its reverb. The mixer never waits for a decoder; when a voice is about to fall
 silent it decodes a frame itself. Every ten seconds the log says how many voices began, and how often something was late.
+The mixer's own thread is put under Windows' "Pro Audio" (`scheduling.rs`; `LARP_AUDIO_MMCSS=0` leaves it out).
 
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds

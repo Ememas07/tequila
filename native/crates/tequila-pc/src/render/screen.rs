@@ -1060,26 +1060,39 @@ impl Shots for Asked {
     }
 
     fn take(&self, frame: u64, shot: Shot) {
+        let bend = pictures::photo(frame);
+        pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+}
+
+impl Asked {
+    fn texels(shot: &Shot, bend: bool) -> Result<([u32; 2], Vec<u8>), String> {
         let [width, height] = shot.size.map(|n| n as usize);
         let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
-        let texels = plain(&shot).map(|rows| {
+        let texels = ordinary(shot, bend).map(|rows| {
             let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
             rows.flat_map(|t| order.map(|c| t[c])).collect()
         });
         let why = || format!("a picture of format {} is not written down", shot.format.0);
-        pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
+        texels.map(|texels| (shot.size, texels)).ok_or_else(why)
     }
 }
 
 /// The picture with eight bits a colour, as an ordinary screen would show it.
+#[cfg(test)]
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
+    ordinary(shot, false)
+}
+
+/// The same; `bend`: what is brighter than white in HDR still differs, for which the brighter half gives way.
+fn ordinary(shot: &Shot, bend: bool) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
             let word = |w: &[u8]| {
                 let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                 let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
+                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white), bend) } else { c }.map(|c| (c * 255.0).round() as u8);
                 [r, g, b, 255]
             };
             Some(shot.rows.chunks_exact(4).flat_map(word).collect())
@@ -1088,15 +1101,21 @@ fn plain(shot: &Shot) -> Option<Vec<u8>> {
     }
 }
 
-/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white.
-fn dimmed(c: [f64; 3], white: f64) -> [f64; 3] {
+/// Light of a picture in HDR, 1 being white, for one that has no more than that: as it is up to half of it, then bent. (Tequila's, `larp-gpu/src/capture.rs`.)
+fn bent(light: f64) -> f64 {
+    const KNEE: f64 = 0.5;
+    if light <= KNEE { light } else { KNEE + (1.0 - KNEE) * (light - KNEE) / (1.0 - 2.0 * KNEE + light) }
+}
+
+/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white, unless they are to `bend`.
+fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
     let nits = c.map(|c| {
         let p = c.powf(1.0 / 78.84375);
         10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
     });
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
-    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).clamp(0.0, 1.0).powf(1.0 / 2.2))
+    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).max(0.0)).map(|light| if bend { bent(light) } else { light }.min(1.0).powf(1.0 / 2.2))
 }
 
 #[cfg(test)]

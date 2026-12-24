@@ -2,11 +2,23 @@
 //!
 //! They begin with a button that alone opens the map or pauses the game. One of those pressed alone waits a moment: if the combination comes, the
 //! game never sees it, and otherwise it gets the press late (a tap too, held long enough to count). From Darner's `chord_gate.rs`.
+//!
+//! Only with `LARP_OVERLAY_PAD_CHORD=1`, as in Tequila: without it the game gets View and Menu at once, and they only close it. (The pause menu has an entry for the menu.)
 
 use std::time::{Duration, Instant};
 
 use crate::hotkeys::CREATE;
 use crate::pad::{LEFT_SHOULDER, MENU, PadState, RIGHT_SHOULDER, VIEW};
+
+/// Whether the player wants them.
+pub(crate) fn wanted() -> bool {
+    static WANTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| wanted_by(std::env::var("LARP_OVERLAY_PAD_CHORD").ok().as_deref()));
+    *WANTED
+}
+
+fn wanted_by(set: Option<&str>) -> bool {
+    set.is_some_and(|set| set.trim() == "1")
+}
 
 /// How long View or Menu alone waits for the rest.
 const WAIT: Duration = Duration::from_millis(120);
@@ -84,6 +96,11 @@ mod tests {
             let made = gate.step(&mut pad, begin + Duration::from_millis(ms));
             (pad.buttons, made)
         })
+    }
+
+    #[test]
+    fn they_are_only_there_if_asked_for() {
+        assert!(wanted_by(Some(" 1 ")) && ![None, Some(""), Some("0"), Some("on")].map(wanted_by).contains(&true));
     }
 
     #[test]

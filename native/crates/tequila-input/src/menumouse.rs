@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+use crate::keys::{Keys, MOUSE};
 use crate::pad::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
 /// What the mouse is for now.
@@ -107,6 +108,8 @@ fn clear_map_inputs() {
 /// Discard any gesture interrupted by focus loss or a panel of ours.
 pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
+    // A hover waiting for the title's next frame belongs to the old menu.
+    HOVER_TAKEN.store(HOVER_SEQ.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller
@@ -161,6 +164,14 @@ impl Held {
         self.last = at;
         self.last_norm = norm;
         Some(((at.0 - from.0.0, at.1 - from.0.1), from.1))
+    }
+}
+
+/// A newly pressed key takes navigation back from the mouse. Check the UI
+/// only on a keyboard edge, never for a held key or a mouse button.
+pub(super) fn on_keys(keys: Keys, previous: Keys, mode: impl FnOnce() -> UiMode) {
+    if !keys.without(previous).without(MOUSE).is_empty() && mode() != UiMode::None {
+        on_pad_activity();
     }
 }
 
@@ -551,8 +562,53 @@ mod tests {
         assert_eq!(after(&mut ui, 5000), 0);
     }
 
+    // These tests exercise the shared window and poll state.
+    static CURSOR_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn keyboard_recovers_map_cursor_only_on_a_new_press() {
+        let _guard = lock(&CURSOR_TEST);
+        let move_mouse = || {
+            for x in [100, 110] {
+                window_message(UiMode::Map, std::ptr::null_mut(), wm::WM_MOUSEMOVE, 0, x);
+            }
+            assert!(map_cursor_active());
+        };
+        move_mouse();
+        ZOOM_WHEEL.store(120, Ordering::Relaxed);
+        let of = |keys: &[u8]| -> Keys { keys.iter().copied().collect() };
+        let down = 0x28;
+        on_keys(of(&[down]), of(&[]), || UiMode::Map);
+        assert!(!map_cursor_active());
+        assert_eq!(take_zoom_wheel(), 0);
+
+        move_mouse();
+        on_keys(of(&[down]), of(&[down]), || UiMode::Map);
+        assert!(map_cursor_active());
+        on_keys(of(&[down, b'W']), of(&[down]), || UiMode::Map);
+        assert!(!map_cursor_active());
+        cancel();
+    }
+
+
+    #[test]
+    fn mouse_buttons_and_a_panels_navigation_leave_map_input_alone() {
+        let _guard = lock(&CURSOR_TEST);
+        let of = |keys: &[u8]| -> Keys { keys.iter().copied().collect() };
+        set_map_cursor_active(true);
+        on_keys(of(&[1, 2, 4, 5, 6]), of(&[]), || UiMode::Map);
+        assert!(map_cursor_active());
+        // The world and a panel of ours both report UiMode::None.
+        on_keys(of(&[0x28]), of(&[]), || UiMode::None);
+        assert!(map_cursor_active());
+        on_keys(of(&[1, 0x28]), of(&[]), || UiMode::Menu);
+        assert!(!map_cursor_active());
+    }
+
+
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let _guard = lock(&CURSOR_TEST);
         let mut ui = Ui::default();
         assert!(!ui.note_move_xy(500, 300));
         assert!(!ui.note_move_xy(500, 300));

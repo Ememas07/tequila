@@ -201,11 +201,12 @@ fn set_up() -> Result<Option<usize>, String> {
         render::install(base, &places)?;
         panels::install();
         advice::begins();
-        achievements::install(base);
+        achievements::install(base, &game.storage);
         achievements::pause::install(base);
         update_check::start();
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
+        player::photos::install(base);
         system::install(title::BUILD, base, game)?;
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();

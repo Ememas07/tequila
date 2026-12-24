@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(["A", "X", "Y", "Menu", "RT", "RB", "Walk"].map(|n| line(&text, n)), ["LShift, Enter", "Space, Mouse4", "G", "Esc, P, M", "Mouse1, X", "none", "LAlt"]);
         assert_eq!(["Horn", "MoveUp", "B"].map(|n| line(&text, n)), ["N", "W", "R, Backspace"], "what it does not say, or not so that it is known");
         assert_eq!(["AimSensitivity", "InvertY", "KeyboardDriving", "VehicleAutoCenter", "AutoPadLayout", "WalkScale"].map(|n| line(&text, n)), ["0.00300", "1", "0", "off", "0", "0.3"]);
-        assert_eq!(text.lines().count(), USUAL.lines().count() + 1, "WalkScale has no line in the usual file");
+        assert_eq!(text.lines().count(), USUAL.lines().count() + 2, "Walk and WalkScale have no line in the usual file");
     }
 
     #[test]
@@ -172,9 +172,9 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_keys_is_the_classic_layout_as_darner_reads_it() {
+    fn a_file_without_keys_leaves_the_usual_layout() {
         let (text, _) = taken_over("sensitivity = 2\n", USUAL);
-        assert_eq!(["Y", "Walk", "QuickThrow", "AimSensitivity"].map(|n| line(&text, n)), ["F, E", "G", "none", "0.00300"]);
+        assert_eq!(["Y", "QuickThrow", "AimSensitivity"].map(|n| line(&text, n)), ["F", "G", "0.00300"]);
     }
 
     #[test]

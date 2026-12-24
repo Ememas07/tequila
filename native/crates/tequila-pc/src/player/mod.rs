@@ -2,6 +2,7 @@
 //! begun anew. The menu's rows call these; each of them comes back at once or after some reading and writing, and none asks anybody anything: what
 //! could lose something says [`Done::AsksFirst`] until it is called with `sure`.
 pub mod logs;
+pub(crate) mod photos;
 pub mod profiles;
 pub mod save_share;
 pub mod zip;

@@ -10,10 +10,12 @@
 
 pub mod actions;
 pub mod aim;
+mod band;
 mod chord_gate;
 mod controls_ini;
 mod engine;
 mod feedback;
+mod feel;
 pub mod flight;
 mod frame;
 mod generic;
@@ -31,6 +33,7 @@ mod native_actions;
 pub mod pad;
 pub mod pads;
 pub mod pad_bindings;
+mod padlights;
 mod playstation;
 #[cfg(test)]
 mod program_tests;
@@ -41,10 +44,12 @@ mod script;
 mod sdl;
 mod stadia;
 pub mod strength;
+mod taps;
 mod touchpad;
 mod vehicle;
 pub mod vibration;
 pub mod ways;
+mod xbox_led;
 mod xinput;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -55,8 +60,9 @@ use larp_loader::LoadedImage;
 use feedback::Feedback;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
-pub use haptics::set_gain_db as set_haptics_gain_db;
+pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
+pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 
 /// The one build of the game that this is made for (BLAKE3).
@@ -183,11 +189,13 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     pads::start(darners.get("pad_buttons").map(String::as_str));
     impulse::start();
     rumble::start();
+    xbox_led::start();
+    frame::watch();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {
         prompts::install(&image);
         playstation::install_hook(base, image.info().size_of_image as usize);
-        haptics::install(base);
+        haptics::install(base, image.info().size_of_image as usize);
         mouselook::install_asked(base);
         linearlook::install(base, image.info().size_of_image as usize);
         vehicle::install(base);
@@ -275,6 +283,7 @@ pub fn shut_down() {
     rumble::stop();
     impulse::stop();
     playstation::stop_rumble();
+    xbox_led::shutdown();
 }
 
 /// Whether this is the process of its own that `test` (by its path) wants, because it changes for good what other tests need as it was. Anywhere
