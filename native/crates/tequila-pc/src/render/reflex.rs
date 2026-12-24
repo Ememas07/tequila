@@ -187,8 +187,10 @@ static LIMITED: AtomicBool = AtomicBool::new(false);
 
 /// What the driver should have been told.
 fn meant() -> u8 {
-    // (Intel's generated pictures come with a latency library of their own.)
-    let mode = if super::generate::by_intel() { OFF } else { WANTED.load(Relaxed) };
+    // (Intel's generated pictures come with a latency library of their own. `LARP_REFLEX_WITH_XEFG=1`: both.)
+    static BOTH: OnceLock<bool> = OnceLock::new();
+    let intel = super::generate::by_intel() && !*BOTH.get_or_init(|| std::env::var("LARP_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
+    let mode = if intel { OFF } else { WANTED.load(Relaxed) };
     let each = super::generate::wanted().unwrap_or(0);
     let who = if mode == OFF {
         0
