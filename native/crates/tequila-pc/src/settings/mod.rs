@@ -164,7 +164,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
-        Target::FrameWarpReach => text.trim_end_matches('°').trim().parse().ok().filter(|v| (0.5..=15.0).contains(v)),
+        // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
+        Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
         // (As a number: how many pictures there are then for each the engine makes.)
         Target::FrameGeneration if text.parse::<u32>().is_ok() => match text.parse().unwrap_or(0) {
             0u32 => Some(0.0),
@@ -1165,6 +1166,12 @@ mod tests {
             ("frame_generation", "4", Some(3.0)),
             ("frame_generation", "4x", Some(3.0)),
             ("frame_generation", "7", None),
+            ("frame_warp_reach", " -2 ", Some(0.5)),
+            ("frame_warp_reach", "17", Some(15.0)),
+            ("frame_warp_reach", "1.9", Some(f64::from(1.9f32))),
+            ("frame_warp_reach", "2°", None),
+            ("frame_warp_reach", "1e50", None),
+            ("frame_warp_reach", "NaN", None),
             ("draw_scale", "50%", Some(0.5)),
             ("panel_scale", "120", Some(1.2)),
             ("panel_scale", "1.2", Some(1.2)),

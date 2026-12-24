@@ -66,9 +66,7 @@ pub(crate) fn ask(on: bool) {
 
 /// How far it may turn a picture, in degrees; none: as usual.
 pub(crate) fn ask_reach(degrees: Option<f64>) {
-    // (`LARP_FRAME_WARP_MAX_DEG` goes before the menu's, as in Tequila.)
-    let said = std::env::var("LARP_FRAME_WARP_MAX_DEG").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
-    let reach = said.or(degrees).map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
+    let reach = degrees.map_or(USUAL_REACH, |d| d as f32).clamp(0.5, 15.0);
     if REACH.swap(reach.to_bits(), Relaxed) != reach.to_bits() {
         tracing::info!("Frame Warp: at most {reach}° from here on");
     }
