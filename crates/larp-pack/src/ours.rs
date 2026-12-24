@@ -49,8 +49,12 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 }
 
 /// The version of program `hash` that hands Ray Reconstruction its shadows raw (`shaders/replace/raw`).
-pub(crate) fn raw(hash: u64) -> Option<&'static [u8]> {
-    RAW.iter().find(|r| r.0 == hash).map(|r| r.1).filter(|code| waves(code))
+/// Beside it stands what stands beside ours for that program, if there is one; if not, it binds what the translation does.
+pub(crate) fn raw(hash: u64) -> Option<Ours> {
+    let code = RAW.iter().find(|r| r.0 == hash)?.1;
+    let none = Ours { hash, stage: "compute", code, views: None, interface: None, cbvs: None, srvs: None, tsrvs: None, tuavs: None };
+    let own = OURS.iter().find(|o| o.hash == hash && o.stage == "compute").map_or(none, |o| Ours { code, ..*o });
+    own.allowed().then_some(own)
 }
 
 /// A digest of all of ours, with what they bind.
@@ -230,12 +234,12 @@ impl Ours {
         host.promoted_table_srvs = named.tsrvs;
         host.promoted_bundle = 0;
         host.promoted_table_uavs = named.tuavs;
-        self.code_of(self.code, host)
+        self.code_of(host)
     }
 
-    /// `host` with `code`, which binds no more than it has.
-    fn code_of(&self, code: &[u8], mut host: HostShader) -> Result<HostShader, String> {
-        host.dxil = code.to_vec();
+    /// `host` with our code, which binds no more than it has.
+    fn code_of(&self, mut host: HostShader) -> Result<HostShader, String> {
+        host.dxil = self.code.to_vec();
         if let Some(what) = bindings::undeclared(&host)? {
             return Err(format!("our code binds {what}, which nothing here fills"));
         }
@@ -336,13 +340,6 @@ impl Ours {
         host.user_data.sort_by_key(|u| u.index);
         Ok(host)
     }
-}
-
-/// Whether raw version `code` can run with what is bound for `usual`, the program it stands in for.
-pub(crate) fn fits(code: &[u8], usual: &HostShader) -> Result<(), String> {
-    let mut host = usual.clone();
-    host.dxil = code.to_vec();
-    bindings::undeclared(&host)?.map_or(Ok(()), |what| Err(format!("the raw version binds {what}, which is not there for the usual one")))
 }
 
 /// What of ours cannot be read: what it names, and what it binds but does not name.

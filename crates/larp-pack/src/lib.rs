@@ -213,16 +213,18 @@ pub fn program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>> {
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
     let mut out: Vec<_> = reflections(hash, container, &native).map(|made| made.map_err(missing)).into_iter().collect();
+    if let Some(raw) = ours::raw(hash).filter(|_| stage == Stage::Compute) {
+        let raw = replaced(&raw, container, &native).and_then(|host| {
+            Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: true, form: RAW, note: None })
+        });
+        out.push(raw.map_err(|why| missing(format!("its raw version: {why}"))));
+    }
     match ours::of(hash, native.stage).map(|own| replaced(own, container, &native)) {
         None => out.push(titles(stage, USUAL, None).map_err(missing)),
         Some(Ok(host)) => {
             let made = |code: Vec<u8>, bindings, form| Made { hash, stage, bindings, code, ours: true, form, note: None };
             match bindings::written(&host, &native) {
                 Ok(bindings) => {
-                    if let Some(code) = ours::raw(hash) {
-                        let raw = ours::fits(code, &host).map(|()| made(code.to_vec(), bindings.clone(), RAW));
-                        out.push(raw.map_err(missing));
-                    }
                     // (Of a program that does not translate there is none.)
                     out.extend(titles(stage, TITLES, None).ok().map(Ok));
                     out.push(Ok(made(host.dxil, bindings, USUAL)));
