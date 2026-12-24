@@ -352,6 +352,7 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
+    crate::render::generate::at_start();
     *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
 }
 

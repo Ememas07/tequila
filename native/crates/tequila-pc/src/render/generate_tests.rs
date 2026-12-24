@@ -13,6 +13,13 @@ fn steady(every: u64) -> (Pace, Instant) {
 }
 
 #[test]
+fn the_launchers_xess_multiplier_overrides_only_the_initial_request() {
+    assert_eq!(["", " 2 ", "3X", "4x", "0", "5"].map(|v| xess_start(v, 3)), [None, Some(1), Some(2), Some(3), Some(0), Some(0)]);
+    assert_eq!(xess_start("off", 1), None);
+    assert_eq!(xess_start("2", 2), Some(1));
+}
+
+#[test]
 fn xess_owns_only_enabled_frames_and_can_change_count_on_the_same_chain() {
     use Generator::*;
     let requests = [(1, Dlss), (1, Xess), (3, Xess), (0, Xess), (2, Xess), (1, Fsr)];
