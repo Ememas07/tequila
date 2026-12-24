@@ -76,6 +76,25 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## The Native Version (optional)
+
+Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
+
+- **Turn it on:** launcher → **Play** → **Game engine** → **Native**. Saves, `settings.ini`, key bindings and mods are the same for both.
+- **The first start prepares the game once.** A window shows both steps and the time left:
+  1. *Converting the game's shaders*, about 10 minutes on a fast processor. **Start classic** plays the classic version meanwhile.
+  2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
+- **You can stop at any time.** What is made is kept, and the next start goes on from there. Later starts have nothing to prepare.
+- **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
+- **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
+- **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
+- **Not there yet:** FSR Frame Generation, DLSS INT8 for RTX 20/30 and the MFG Unlocker. The launcher says so at every option that does nothing with the native version.
+- **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
+
+The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).
+
+---
+
 ## Building from Source (Windows x64)
 
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
@@ -86,4 +105,4 @@ $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```
 
-The compiled engine binary is output to `target\release\tequila.exe`.
+The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
