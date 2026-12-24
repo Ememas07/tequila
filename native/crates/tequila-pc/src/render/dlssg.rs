@@ -269,7 +269,7 @@ mod tests {
             Said { render, vectors_size: render, vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: false, planes: [0.1, 1000.0], fov: 1.0, inverted: true, vectors_jittered: false };
         let same: M4 = std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
         let view = View { to_world: same, from_world: same, to_clip: same, from_clip: same, near: 0.1, far: 1000.0, fov: 1.0, aspect: 16.0 / 9.0 };
-        let inputs = Inputs { copies, said, view: None, consumed: Default::default() };
+        let inputs = Inputs { copies, moves: true, said, view: None, consumed: Default::default() };
         let mut feature = Err(String::new());
         gpu.run(|l| feature = Feature::new(l, For { size, format, render }));
         let feature = feature.expect("a feature");

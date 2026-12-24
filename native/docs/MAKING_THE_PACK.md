@@ -11,13 +11,31 @@ his numbers. **Tequila's maker** (`crates/larp-pack`) differs in what stands und
 `make-pack <the game's folder> <render.pack> [--check] [--threads n] [--amd | --other]` builds it with the translator (`crates/larp-shader`) and the
 programs written by hand (`shaders/replace`) of the classic version, so both draw the same picture.
 
-* **The translator is not changed for it.** The digest of its sources keys the classic version's shader cache, so any edit there would throw every
-  player's cache away. The pack needs nothing new from it: constants, raw buffers, views and samplers in the root signature are its own
+* **The translator is changed as little as can be.** The digest of its sources keys the classic version's shader cache, so any edit there throws every
+  player's cache away. One was worth it: `emit::translate_packed` ("Packed pairs"). Else the pack needs nothing new from it: constants, raw buffers, views and samplers in the root signature are its own
   (`emit/abi.rs`), and what it writes is what the reader reads. A program whose constants could be read past their end has all its views in the heap, as in
   the classic version (`unbounded_promoted_cbv`).
 * **Joined pairs** are made by `emit::link_mesh` and `emit::link_pixel`; `larp-pack/src/handed.rs` only finds which belong together.
 * **`larp_pack::identity(card)`** is a digest of the translator, its `LARP_*` switches in the environment, our programs and the maker: a pack made under
   another one is out of date.
+
+### Packed pairs
+
+On the console a value of 16 bits goes from the mesh to the pixel program as one half of a dword. The usual translation hands each on as a real number of
+32 bits. NVIDIA's cards keep room for all a mesh program declares, for each of 128 vertices, so every column costs groups that could run at the same time
+([PC_RENDER.md](PC_RENDER.md), "Outputs that nothing reads"). Asking for `half` in the signature does not help: a column takes the same room (measured on
+an RTX 4080).
+
+So a pair can have a second form, 3: the mesh program hands on whole numbers with two halves in each, constant over the triangle, and the pixel program takes
+those of the three corners and weighs them itself, as the console's does. Which values go so follows from the title's own signature, the same on both sides
+(`packs` in `emit/lower.rs`), so any two that the title compiled together fit. A value that shared a register with one the card weighs moves to one of its
+own, for the values of a register are weighed alike.
+
+* **Which programs have it** (`Tight`): those of pairs that hand on more than eight components, among them a value of 16 bits. For NVIDIA alone.
+* **What it binds** stands with form 0. A program that would bind something else in this form has none.
+* **Of ours**, a pixel program has it if its source asks for `PACKED_HALVES` (`shaders/replace/packed_halves.hlsli`); it is then compiled twice.
+* **The renderer** (`Programs::code`) takes both programs of a pair in this form or neither, and only where the card then holds more groups.
+  `LARP_MESH_PACK=0`: never.
 
 ### Programs written by hand
 
@@ -58,6 +76,9 @@ the sun's shadow had no tiles.
 25,904 containers in 579 s with 14 threads and the validator; 1.09 GB. 12,067 pixel programs and as many with the quad mask, 2,192 vertex, 8,765 mesh and
 2,682 compute, 157 of them ours; 326 joined halves; 5, 11 and 150 of the second forms. The validator refuses none. 198 containers are not made: they hold
 no program of a stage the renderer has. All 88,977 pipelines of a list recorded with the classic version get a root signature.
+
+With packed pairs: 13,883 more programs, 1.59 GB, none refused; what stands under the forms there were is the same as before. At the usual spot by day (4K, DLSS
+Quality, Ray Reconstruction) a frame takes 25.6 ms instead of 26.4 (three pairs of runs in turns: 25.58/26.42, 25.58/26.32, 25.62/26.50).
 
 ### Second forms (80 to 95)
 
@@ -104,7 +125,8 @@ Little endian. `HUSTLER2`, number of programs (u32), nought (u32). For each prog
 * **Hash**: the first 8 bytes, read big endian, of the BLAKE3 of the whole console container as the engine passes it (`created::hash`). Darner's
   `created-shaders.bin` and the names in `shaders/replace` use the same one. So a container out of `shaders.rpf` must be the same bytes, header
   and all, as the one the engine hands over.
-* **Form**: 0 the program as it is, 2 one half of a joined pair (below): its code alone, without binding data; what it binds stands with form 0. 80 to 95 are Tequila's second forms (above). 1, 16, 32, 48, 64 and 128 are in the ready file too (144 programs); the
+* **Form**: 0 the program as it is, 2 one half of a joined pair (below): its code alone, without binding data; what it binds stands with form 0. 3 the same of
+  a packed pair (above). 80 to 95 are Tequila's second forms (above). 1, 16, 32, 48, 64 and 128 are in the ready file too (144 programs); the
   reader skips them, so they need not be made.
 * **Code**: a DXIL container, shader model 6.6, with its digest set.
 

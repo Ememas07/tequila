@@ -514,6 +514,19 @@ instead, and writes how long each took into `trial.csv` there, and what it could
 `_LIBRARY=write` or a file: with a library of Direct3D's; `_WAITS=0`: ends without waiting for the driver's own threads. It says nothing true about a first
 time in a program at a path that was there before.
 
+### Outputs that nothing reads
+
+NVIDIA's cards keep room for all that a mesh program *declares*, for every vertex and primitive it may give out, from the start of a group until its triangles
+are set up. Measured on an RTX 4080: a pair of processors (38 of them) holds `49152 / (vertices × components × 4 + primitives × 3)` groups. The title's programs
+declare 128 of both, so with 25 components it is three groups, from 48 on it is one, and the processors stay nearly empty while those wait for their loads.
+A program of the title's writes what any of its pixel programs reads. `meshtrim.rs` takes what this pixel program does not read out of the finished
+code of both, where the card then holds more groups and held fewer than eight. The other instructions stay as they are. Such a pipeline is kept
+under a name of its own. `LARP_MESH_TRIM=0`: none; `all`: also those that hold more. `LARP_PC_RENDER_MESH_VERTICES=1` is for measuring only: the programs say
+that they have as many triangles as vertices, so that a listing's counts tell how many vertices the groups have (the picture is nonsense).
+
+Where that is not enough, a pair may have a form with its 16-bit values two to a dword ([MAKING_THE_PACK.md](MAKING_THE_PACK.md), "Packed pairs"), out of which
+what is not read is taken as well. `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM`.
+
 ### Samplers in programs
 
 Most of the game's programs have samplers of their own ("static" ones, in the root signature). NVIDIA's driver has a table of all different ones, in the
@@ -653,9 +666,9 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
-With generated pictures, with Frame Warp and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
+With generated pictures, with neural rendering beside the engine's frame and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
-of the next frame. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
+of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
 
 **Beside the next frame.** Neural rendering and DLSS's generated pictures only compute, and together they take about 13 ms at 4K on an RTX 4080. On the engine's queue
 the engine's next frame waits for them. So that queue only copies what they work on (picture, interface, depth, movements), and they run on a queue for
@@ -872,6 +885,8 @@ shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, a
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
+| `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
+| `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |

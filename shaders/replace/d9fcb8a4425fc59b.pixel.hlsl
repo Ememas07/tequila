@@ -151,6 +151,46 @@ struct PSOutput
     float2 rt2 : SV_Target2;
 };
 
+#ifdef PACKED_HALVES
+#include "packed_halves.hlsli"
+
+// As `PSInput`, its 16-bit values two to a dword.
+struct PackedInput
+{
+    linear float         clip0  : SV_ClipDistance0; // reg 0 x
+    noperspective float4 pos    : SV_Position;      // reg 1
+    nointerpolation uint4 pk    : TEXCOORD0;        // reg 2: packed halves
+    nointerpolation uint2 tan_u  : TEXCOORD1;
+    nointerpolation uint2 tan_v  : TEXCOORD2;
+    linear float2        prev   : TEXCOORD4;        // reg 5 xy
+    linear float2        uv     : TEXCOORD5;        // reg 5 zw
+    linear float3        view   : TEXCOORD6;        // reg 6 xyz
+    linear float         prev_w : TEXCOORD7;        // reg 6 w
+    nointerpolation uint front  : SV_IsFrontFace;   // reg 7 x
+    linear float3        bary   : SV_Barycentrics;
+};
+
+PSOutput shade(PSInput i);
+
+PSOutput main(PackedInput p)
+{
+    PSInput i;
+    i.clip0 = p.clip0;
+    i.pos = p.pos;
+    i.pk = p.pk;
+    i.tan_u = WEIGHED(p, tan_u);
+    i.tan_v = WEIGHED(p, tan_v);
+    i.prev = p.prev;
+    i.uv = p.uv;
+    i.view = p.view;
+    i.prev_w = p.prev_w;
+    i.front = p.front;
+    i.bary = p.bary;
+    return shade(i);
+}
+#define main shade
+#endif
+
 PSOutput main(PSInput i)
 {
     PSOutput o; // a discarded lane writes nothing; SV_Target1.w is not written (as translated)

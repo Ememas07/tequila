@@ -43,6 +43,30 @@ pub(crate) fn declared(container: &[u8], outputs: bool) -> Result<Vec<(String, u
     Ok(out)
 }
 
+/// Whether the program in `container` is a mesh program (it hands on values) or a pixel program (it takes some); `None`: another one.
+pub(crate) fn stage(container: &[u8]) -> Option<bool> {
+    // (The kind of a program stands in the upper half of the first word of its part.)
+    let c = Container::parse(container).ok()?;
+    let kind = u32::from_le_bytes(*c.part(FourCC::DXIL)?.data.first_chunk()?) >> 16;
+    match kind {
+        0 => Some(false),
+        13 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether any of the values between the two stages has 16 bits (what `larp_shader`'s signatures call one).
+pub(crate) fn halves(container: &[u8], outputs: bool) -> bool {
+    let kinds = || {
+        let c = Container::parse(container).ok()?;
+        let part = c.part(if outputs { FourCC::OSG1 } else { FourCC::ISG1 })?.data;
+        let word = |at: usize| Some(u32::from_le_bytes(*part.get(at..)?.first_chunk()?));
+        let (count, first) = (word(0)? as usize, word(4)? as usize);
+        (0..count).map(|i| Some((word(first + 32 * i + 12)?, word(first + 32 * i + 16)?))).collect::<Option<Vec<_>>>()
+    };
+    kinds().is_some_and(|all| all.iter().any(|&(system, kind)| system == 0 && kind == 6))
+}
+
 /// Whether the translation `code` of the mesh program in `container` hands on less than that does: too much for a PC.
 pub(crate) fn too_much(container: &[u8], code: &[u8]) -> Result<bool, String> {
     Ok(of(container, FourCC::OSG1)?.len() > of(code, FourCC::OSG1)?.len())
@@ -87,11 +111,11 @@ pub(crate) fn columns(container: &[u8], pixel: &[u8]) -> Result<Vec<u32>, String
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A signature part of (name, index, hardware's number, row, mask, read).
-    fn part(all: &[(&str, u32, u32, u32, u8, u8)]) -> Vec<u8> {
+    pub(crate) fn part(all: &[(&str, u32, u32, u32, u8, u8)]) -> Vec<u8> {
         let mut out = [all.len() as u32, 8].map(u32::to_le_bytes).concat();
         let mut name = 8 + 32 * all.len();
         for v in all {
@@ -106,15 +130,21 @@ mod tests {
     }
 
     fn container(fourcc: &[u8; 4], part: &[u8]) -> Vec<u8> {
-        let mut out = b"DXBC".to_vec();
-        out.extend([0; 16]);
-        out.extend([1, 0, 0, 0]);
-        out.extend((0x24 + 8 + part.len() as u32).to_le_bytes());
-        out.extend(1u32.to_le_bytes());
-        out.extend(0x24u32.to_le_bytes());
-        out.extend(fourcc);
-        out.extend((part.len() as u32).to_le_bytes());
-        out.extend(part);
+        parts(&[(fourcc, part)])
+    }
+
+    pub(crate) fn parts(all: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let first = 0x20 + 4 * all.len();
+        let size = first + all.iter().map(|(_, part)| 8 + part.len()).sum::<usize>();
+        let mut out = [&b"DXBC"[..], &[0; 16], &[1, 0, 0, 0], &(size as u32).to_le_bytes(), &(all.len() as u32).to_le_bytes()].concat();
+        let mut at = first;
+        for (_, part) in all {
+            out.extend((at as u32).to_le_bytes());
+            at += 8 + part.len();
+        }
+        for (fourcc, part) in all {
+            out.extend([&fourcc[..], &(part.len() as u32).to_le_bytes(), part].concat());
+        }
         out
     }
 
@@ -128,6 +158,20 @@ mod tests {
         let position = container(b"OSG1", &part(&[("SV_Position", 0, 1, 0, 15, 0)]));
         assert_eq!(declared(&signatures(&mesh).unwrap(), true), declared(&mesh, true));
         assert!(too_much(&mesh, &position).unwrap() && !too_much(&mesh, &mesh).unwrap());
+    }
+
+    #[test]
+    fn halves_are_told_by_their_kind() {
+        let mut p = part(&[("SV_Position", 0, 1, 0, 15, 0), ("TEXCOORD", 0, 0, 1, 15, 0)]);
+        assert!(!halves(&container(b"OSG1", &p), true));
+        // (The hardware's own do not count.)
+        p[8 + 16] = 6;
+        assert!(!halves(&container(b"OSG1", &p), true));
+        p[8 + 32 + 16] = 6;
+        assert!(halves(&container(b"OSG1", &p), true) && !halves(&container(b"OSG1", &p), false));
+        let of = |kind: u32| stage(&container(b"DXIL", &(kind << 16 | 0x66).to_le_bytes()));
+        assert_eq!([0, 13, 1, 5].map(of), [Some(false), Some(true), None, None]);
+        assert_eq!(stage(b"no container"), None);
     }
 
     #[test]

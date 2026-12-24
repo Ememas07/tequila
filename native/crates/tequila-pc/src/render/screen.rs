@@ -214,7 +214,9 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with Frame Warp and on cards with less than 10 GB.
+/// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with neural rendering beside the
+/// engine's frame and on cards with less than 10 GB. (Not for Frame Warp alone: what it goes by is taken when its list is recorded, and the engine's
+/// queue, which else waits for the window's before each frame, stands still 0.2 ms less.)
 fn presents_apart() -> bool {
     static SAID: OnceLock<Option<bool>> = OnceLock::new();
     let said = SAID.get_or_init(|| {
@@ -223,7 +225,7 @@ fn presents_apart() -> bool {
     });
     // (Asked for, not made now: in films there may be none, and the window is not to change with each of them.)
     said.unwrap_or_else(|| {
-        super::generate::asked().0 > 0 || warp::wanted() || generated::beside() && super::neural::asked() || super::card::get().is_some_and(|c| c.memory < 10 << 30)
+        super::generate::asked().0 > 0 || generated::beside() && super::neural::asked() || super::card::get().is_some_and(|c| c.memory < 10 << 30)
     })
 }
 
@@ -364,7 +366,7 @@ impl State {
                 barrier(&list, &bare.0, Use::Target, Use::Home);
                 let kept = generate::take();
                 // (With black beside the picture the movements would not lie where the window has them.)
-                let of = kept.as_ref().filter(|_| drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
+                let of = kept.as_ref().filter(|k| k.moves && drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
                 let many = generate::wanted_by(request).unwrap_or(0);
                 proxy.frame(&list, &bare.0, size, many, of.filter(|_| many > 0));
                 flight.keeps.push(Box::new((bare.0.clone(), kept.map(|k| k.copies))));

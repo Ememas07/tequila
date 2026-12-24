@@ -31,7 +31,7 @@ impl<'a> Scene<'a> {
             own: Own::default(),
             picture: texture(FORMAT),
             into: texture(FORMAT),
-            inputs: Inputs { copies, said, view: None, consumed: ConsumedInput::default() },
+            inputs: Inputs { copies, said, moves: true, view: None, consumed: ConsumedInput::default() },
             buffer: committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(PITCH) * 37, D3D12_RESOURCE_FLAG_NONE),
             frame: 0,
         }

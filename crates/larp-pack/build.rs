@@ -61,14 +61,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (usual, raw) = (sources(&root), sources(&root.join("raw")));
-    // Where each goes, and its source.
-    let mut jobs: Vec<(PathBuf, &str, &Path)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from)).collect();
-    jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from)));
+    // (Those with a version for values two to a dword: `shaders/replace/packed_halves.hlsli`.)
+    let packed: Vec<_> = usual.iter().filter(|(_, from)| std::fs::read_to_string(from).expect("a source").contains("#ifdef PACKED_HALVES")).collect();
+    // Where each goes, its source and what it is built with.
+    let mut jobs: Vec<(PathBuf, &str, &Path, &str)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from, "")).collect();
+    jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from, "")));
+    jobs.extend(packed.iter().map(|(name, from)| (out.join(format!("{name}.packed.dxil")), &**name, &**from, "PACKED_HALVES=1")));
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some((to, name, from)) = jobs.get(next.fetch_add(1, Relaxed)) {
+                while let Some((to, name, from, with)) = jobs.get(next.fetch_add(1, Relaxed)) {
                     // What the ray programs count for the classic version's log: nobody binds a place for that here.
                     let text = std::fs::read_to_string(from).expect("a source");
                     let counts = |l: &str| l.trim_start().starts_with("rt_counts.") || l.contains("rt_counts : register(u252");
@@ -83,6 +86,7 @@ fn main() {
                         .args(["-nologo", "-T", profile(name), "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
                         // (The sun's shadow blocks written whole: `sun_block.hlsli`. The classic version is built without.)
                         .args(["-D", "LARP_SUN_BLOCK=1"])
+                        .args(if with.is_empty() { vec![] } else { vec!["-D", with] })
                         .arg("-I")
                         .arg(from.parent().expect("a folder"))
                         .arg(&source)
@@ -111,6 +115,11 @@ fn main() {
             list += &format!(", {kind}: {text}");
         }
         list += " },\n";
+    }
+    list += "];\npub(crate) static PACKED: &[(u64, &[u8])] = &[\n";
+    for (name, _) in &packed {
+        let hash = name.strip_suffix(".pixel").expect("a packed version is of a pixel program");
+        list += &format!("(0x{hash}, include_bytes!({:?})),\n", out.join(format!("{name}.packed.dxil")));
     }
     list += "];\npub(crate) static RAW: &[(u64, &[u8])] = &[\n";
     for (name, _) in &raw {
