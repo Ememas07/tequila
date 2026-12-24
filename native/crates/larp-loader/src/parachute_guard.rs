@@ -1,4 +1,4 @@
-//! Opt-in recovery for the Series X 1.0.2.1 parachute stage.
+//! Recovery for the Series X 1.0.2.1 parachute stage, on unless `LARP_PARACHUTE_GUARD=0`.
 //! The stage can clear its optional object before one unchecked virtual call.
 //! Other exceptions continue through the ordinary crash diagnostics.
 

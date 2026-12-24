@@ -17,6 +17,8 @@ pub(super) fn lay_out() -> Laid {
     // SAFETY: memory of the test's own, as large as the program says.
     let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
     assert_ne!(base, 0);
+    // SAFETY: the headers lie in front of the first section.
+    unsafe { std::ptr::copy_nonoverlapping(file.as_ptr(), base as *mut u8, 0x400.min(file.len())) };
     for section in &info.sections {
         let n = section.file_size.min(section.virtual_size) as usize;
         let from = &file[section.file_offset as usize..][..n];
@@ -105,6 +107,7 @@ const CHANGED: &[(usize, &str)] = &[
     (0x04D9_F2F8, "a division by four"),
     (0x04DA_9EC0, "the look through a sparse table"),
     (0x4B40, "the engine's lock"),
+    (0x0031_F12B, "the view through the eyes, looked at"),
     (0x04D9_DA60, "the queue of jobs"),
     (0x00DC_576F, "where a tree becomes flat"),
     (0x0005_1C8C, "which of a tree's meshes"),
@@ -123,6 +126,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
     let laid = lay_out();
     // SAFETY: the program of this build, of which nothing ever runs.
     unsafe {
+        larp_loader::taken_for_own_program();
         super::threads::recording_threads(laid.base);
         super::install(laid.base).unwrap();
         super::finish(laid.base, &laid.info);
@@ -134,6 +138,13 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         let w = super::places().unwrap().weather.unwrap();
         for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
             assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);
+        }
+        // Last, as nothing calls it yet; and once more over what is there.
+        for _ in 0..2 {
+            super::raw_reflections::arm(own.base).unwrap();
+            for (rva, new) in super::raw_reflections::places_changed() {
+                assert_eq!(&at(own.base, rva)[..new.len().min(10)], &new[..new.len().min(10)]);
+            }
         }
     }
 }

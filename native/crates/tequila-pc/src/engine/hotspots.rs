@@ -1273,17 +1273,12 @@ mod win32 {
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const MEM_RESERVE: u32 = 0x2000;
     pub const MEM_RELEASE: u32 = 0x8000;
-    pub const PAGE_READWRITE: u32 = 0x04;
-    pub const PAGE_EXECUTE_READ: u32 = 0x20;
     pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn VirtualAlloc(address: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
         pub fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
-        pub fn VirtualProtect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> i32;
-        pub fn FlushInstructionCache(process: *mut c_void, address: *const c_void, size: usize) -> i32;
-        pub fn GetCurrentProcess() -> *mut c_void;
     }
 }
 

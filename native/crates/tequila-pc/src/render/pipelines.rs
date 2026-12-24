@@ -715,6 +715,7 @@ impl Shared {
                 // SAFETY: this thread's own priority.
                 let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
             }
+            crate::engine::placement::behind(ahead);
             self.make_one(&made);
             if ahead {
                 lock(&self.queues).at_ahead -= 1;

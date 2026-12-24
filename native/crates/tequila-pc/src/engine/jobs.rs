@@ -209,6 +209,20 @@ pub(super) fn frames() -> u64 {
     SHOWN.load(Relaxed)
 }
 
+/// Whether the world is being drawn, as opposed to loaded: the last frame was a moment ago.
+pub(super) fn plays() -> bool {
+    let last = LAST_SHOWN.load(Relaxed);
+    last != 0 && now_millis().saturating_sub(last) < 2_000
+}
+
+/// When that was ([`now_millis`]).
+static LAST_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+fn now_millis() -> u64 {
+    // SAFETY: a plain question.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
 static STATE: OnceLock<State> = OnceLock::new();
 
 fn ticks() -> u64 {
@@ -302,6 +316,7 @@ impl State {
 /// A frame of the world's was shown, so long after the one before it.
 pub(crate) fn frame(took: Duration) {
     SHOWN.fetch_add(1, Relaxed);
+    LAST_SHOWN.store(now_millis(), Relaxed);
     super::draw_distance::frame();
     super::ultra::frame();
     super::jobpool::say_waits();

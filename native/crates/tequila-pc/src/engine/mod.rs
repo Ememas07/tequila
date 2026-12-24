@@ -26,12 +26,14 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod order;
+pub mod placement;
 mod poolfull;
 #[cfg(test)]
 mod program_tests;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod raw_reflections;
 mod record32;
 mod record_guard;
 mod record_room;
@@ -39,6 +41,7 @@ mod repairguard;
 pub mod shapes;
 mod small;
 mod spins;
+mod split;
 mod tables;
 mod textures;
 pub mod threads;
@@ -49,6 +52,7 @@ mod vehfree;
 mod vehlock;
 pub mod view_angle;
 mod view_guard;
+mod view_watch;
 mod watchdog_table;
 mod weather;
 mod weathers;
@@ -102,6 +106,8 @@ pub(crate) fn thread_block() -> usize {
 pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
     spins::install(base);
     hotspots::install(base, info);
+    // (The thread this runs on is the one the program begins on.)
+    placement::in_front();
 }
 
 /// Puts all of them in place.
@@ -120,7 +126,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
         draw_distance::install(base, hooks)?;
-        order::install(base, hooks)?;
+        view_watch::install(base);
+        // (The lighting in parts comes with an order of its own.)
+        if !split::active() {
+            order::install(base, hooks)?;
+        }
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;

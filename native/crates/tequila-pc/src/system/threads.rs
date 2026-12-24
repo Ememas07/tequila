@@ -1,11 +1,11 @@
 //! The game's threads and the process they run in (docs/PC_SYSTEM.md, "Threads").
 //!
 //! The engine lays its threads out for the console: each on one of fourteen processors, some of them far above the rest. Windows knows better
-//! where they run on a PC, so its wishes for places are not passed on. What its arithmetic counts on is kept: numbers next to nothing are nothing.
+//! where they run on a PC, so its wishes for places are not passed on; `engine::placement` says which kind of processor they have. What its arithmetic counts on is kept: numbers next to nothing are nothing.
 use std::ffi::c_void;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Media::timeBeginPeriod;
@@ -16,6 +16,7 @@ use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, 
 
 use super::imports::Ours;
 use super::tasks::lock;
+use crate::engine::placement;
 
 pub(super) fn imports() -> Vec<Ours> {
     const THREADS: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
@@ -79,70 +80,53 @@ unsafe extern "system" fn create(
     flags: u32,
     number: *mut u32,
 ) -> HANDLE {
+    // SAFETY: the program's base, and what its thread is given, which does not run yet.
+    let what = unsafe { placement::what(super::base(), routine.map_or(0, |r| r as usize), own) };
     let at = Box::into_raw(Box::new(Begins { routine, own }));
-    // SAFETY: as the engine asked, with ours in front.
+    // SAFETY: as the engine asked, with ours in front. It waits until it is known and has its place.
     unsafe {
-        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
+        let mut which = 0;
+        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags | CREATE_SUSPENDED, &mut which);
         if thread.is_null() {
             drop(Box::from_raw(at));
-        } else if HOLDS.load(Relaxed) {
+            return thread;
+        }
+        if !number.is_null() {
+            number.write_unaligned(which);
+        }
+        {
             // (A number that was another thread's before is no longer that one's.)
-            let (which, draws) = (GetThreadId(thread), super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize));
-            let mut held = lock(&HELD);
-            let held = held.get_or_insert_default();
-            if draws && held.insert(which) {
-                SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors()));
-                tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-            } else if !draws {
-                held.remove(&which);
-            }
+            let mut kinds = lock(&KINDS);
+            let kinds = kinds.get_or_insert_default();
+            match what.filter(|&w| placement::has_a_rank(w)) {
+                Some(what) => kinds.insert(which, what),
+                None => kinds.remove(&which),
+            };
+        }
+        placement::begins(thread, what);
+        if flags & CREATE_SUSPENDED == 0 {
+            ResumeThread(thread);
         }
         thread
     }
 }
 
-/// The engine's threads that draw and record are to stand as high as its workers, which spin while they wait.
-static HOLDS: AtomicBool = AtomicBool::new(false);
-static HELD: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+/// The engine's threads that draw and record go before its workers, which spin while they wait ([`placement::rank`]).
+static HOLDS: AtomicBool = AtomicBool::new(true);
+/// What those of its threads are for whose rank changes, by their numbers.
+static KINDS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
 
-/// Before the engine makes its threads. From Darner's `recordside.rs` (GPL-3.0-or-later).
+/// Before the engine makes its threads.
 pub(crate) fn hold_render_threads(on: bool) {
     HOLDS.store(on, Relaxed);
-}
-
-/// Whether a thread that begins at `routine` with `own` is one of those: the engine begins all of its threads at one place, with a block whose first
-/// word is what the thread is for.
-///
-/// # Safety
-/// `base`: the program of the build this is for; `own`: what it gives the thread.
-unsafe fn draws(base: usize, routine: usize, own: usize) -> bool {
-    const BEGINS: usize = 0x221_5EA0;
-    const DRAWS: usize = 0x23C_EFB0;
-    const RECORDS: usize = 0x43C_4140;
-    // SAFETY: by contract; what begins there reads the same word.
-    routine == base + BEGINS && own != 0 && [DRAWS, RECORDS].contains(&unsafe { (own as *const usize).read_unaligned() }.wrapping_sub(base))
-}
-
-fn processors() -> usize {
-    static PROCESSORS: OnceLock<usize> = OnceLock::new();
-    *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-}
-
-/// How high a thread may stand where there are few processors: the engine's many threads far above the rest would leave the driver's none.
-fn at_most(wish: i32, processors: usize) -> i32 {
-    const FEW: usize = 12;
-    if processors <= FEW && (THREAD_PRIORITY_ABOVE_NORMAL + 1..THREAD_PRIORITY_TIME_CRITICAL).contains(&wish) {
-        THREAD_PRIORITY_ABOVE_NORMAL
-    } else {
-        wish
-    }
 }
 
 extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
     // SAFETY: the engine's thread.
     unsafe {
-        let held = HOLDS.load(Relaxed) && lock(&HELD).as_ref().is_some_and(|held| held.contains(&GetThreadId(thread)));
-        SetThreadPriority(thread, at_most(if held { THREAD_PRIORITY_HIGHEST } else { wish }, processors()))
+        let what = lock(&KINDS).as_ref().and_then(|kinds| kinds.get(&GetThreadId(thread)).copied());
+        placement::widen(thread, what, wish);
+        SetThreadPriority(thread, placement::at_most(if HOLDS.load(Relaxed) { placement::rank(what, wish) } else { wish }))
     }
 }
 
@@ -188,22 +172,15 @@ mod tests {
     }
 
     #[test]
-    fn the_threads_that_draw_are_known_by_what_they_are_for() {
+    fn the_engines_threads_are_known_by_what_they_are_for() {
         const BASE: usize = 0x1_4000_0000;
         let of = |begins: usize, what: usize| {
             let own = [BASE + what, 0];
             // SAFETY: a block of the test's.
-            unsafe { draws(BASE, BASE + begins, own.as_ptr() as usize) }
+            unsafe { placement::what(BASE, BASE + begins, own.as_ptr().cast()) }
         };
-        assert!(of(0x221_5EA0, 0x23C_EFB0) && of(0x221_5EA0, 0x43C_4140));
-        assert!(!of(0x221_5EA0, 0x221_C1F0) && !of(0x1234, 0x23C_EFB0));
-    }
-
-    #[test]
-    fn few_processors_hold_priorities_down() {
-        let all = [-15, -1, 0, 1, 2, 15];
-        assert_eq!(all.map(|wish| at_most(wish, 8)), [-15, -1, 0, 1, 1, 15]);
-        assert_eq!(all.map(|wish| at_most(wish, 16)), all);
+        assert_eq!([0x23C_EFB0, 0x43C_4140, 0x221_C1F0].map(|what| of(0x221_5EA0, what)), [Some(0x23C_EFB0), Some(0x43C_4140), Some(0x221_C1F0)]);
+        assert_eq!(of(0x1234, 0x23C_EFB0), None);
     }
 
     #[test]
