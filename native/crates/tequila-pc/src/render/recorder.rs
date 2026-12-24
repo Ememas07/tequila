@@ -135,8 +135,8 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
             let len = match kind {
-                1 => 64,
-                2 => 40,
+                1 if records != 0 => 64,
+                2 if records != 0 => 40,
                 _ => {
                     said.push(Said::Everything);
                     continue;
