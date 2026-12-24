@@ -873,7 +873,8 @@ impl Recorder {
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
         let read = if split {
             self.tracker.carry();
-            Vec::new()
+            // Readbacks that share an address go in list order, even when the layouts stay.
+            self.tracker.written()
         } else {
             self.tracker.leave()
         };
