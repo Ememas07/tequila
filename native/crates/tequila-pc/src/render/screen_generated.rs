@@ -188,7 +188,11 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                 }
                 _ => {
                     if let Some(one) = s.generated.pace.due(now) {
-                        match s.put(one) {
+                        let began = Instant::now();
+                        let shown = s.put(one);
+                        // (The engine's next picture waits for the window as long.)
+                        slow::spent(On::Screen, began.elapsed());
+                        match shown {
                             Ok(()) if one == One::Generated(0) => {
                                 let n = s.air.n;
                                 s.generated.pace.sent(now, n);

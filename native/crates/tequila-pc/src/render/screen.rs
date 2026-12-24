@@ -167,11 +167,13 @@ impl Screen {
     /// # Safety
     /// As [`Self::show`].
     pub(crate) unsafe fn show_behind(&self, count: u32, first: *const Plane, lists: Option<&Submission>) {
+        let asked = Instant::now();
         let mut s = lock(&self.0);
+        let began = Instant::now();
+        slow::spent(On::Window, began - asked);
         if s.lost || count == 0 || first.is_null() {
             return;
         }
-        let began = Instant::now();
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, lists);
         s.has_pacer(&self.0);
