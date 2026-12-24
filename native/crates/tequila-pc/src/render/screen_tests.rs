@@ -247,6 +247,7 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
             under: Part { texture: &under.resource, format: DXGI_FORMAT(under.format as i32), bright },
             over: over.map(|o| Part { texture: &o.resource, format: DXGI_FORMAT(o.format as i32), bright: false }),
             white,
+            shines: SHINES.get(),
         };
         gpu.run(|l| {
             pass.draw(&gpu.device, l, 0, view, canvas, [under.title.width as u32, under.title.height], format, &laid).unwrap();
@@ -404,6 +405,71 @@ fn dark_parts_of_the_picture_are_lifted() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+thread_local!(static SHINES: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) });
+
+/// Ten bits to nits.
+fn light(c: i32) -> f64 {
+    let p = (f64::from(c) / 1023.0).powf(1.0 / 78.84375);
+    10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+}
+
+/// The interface over a picture in HDR as the engine itself lays it: light over light, of which the power 0.65 of its cover is kept back.
+#[test]
+fn an_interface_is_laid_over_a_bright_picture_as_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let scene = |x: u32, y: u32| 3 << 30 | (300 + x * 20) | (300 + y * 100) << 10 | 500 << 20;
+    // White, half a grey, black that covers half, nothing.
+    let colours = [0xffff_ffffu32, 0x8040_4040, 0x8000_0000, 0];
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, scene);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| *colours.get(x as usize).unwrap_or(&0));
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    SHINES.set(Some(300.0));
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+    SHINES.set(None);
+    for y in 0..4 {
+        for (x, c) in colours.iter().enumerate() {
+            let own = 300.0 * (f64::from(c & 255) / 255.0).powf(2.2);
+            let through = 1.0 - (f64::from(c >> 24) / 255.0).powf(0.65);
+            for (got, had) in ten(at(&shot, x as u32, y)).into_iter().zip(ten(scene(x as u32, y))) {
+                let want = own + through * light(had);
+                assert!((light(got - 2)..=light(got + 2)).contains(&want), "{x} {y}: {} for {want}", light(got));
+            }
+        }
+        assert_eq!(at(&shot, 9, y) & 0x3fff_ffff, scene(9, y) & 0x3fff_ffff, "nothing over it: to the bit");
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The screen refused HDR after the engine was told of it: its picture is brought to an ordinary one, dark, middle and bright in their order.
+#[test]
+fn a_bright_picture_is_shown_on_an_ordinary_screen() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |x, _| 3 << 30 | (x * 64) * 0x10_0401);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x == 15 { 0xff10_90e0 } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 0.0, &under, true, Some(&over));
+    let mut before = -1;
+    for x in 0..15 {
+        let l = light(x * 64) / f64::from(hdr::ORDINARY);
+        let l = if l > 0.75 { 1.0 - 0.25 * ((0.75 - l) * 4.0).exp() } else { l };
+        let want = (l.powf(1.0 / 2.2) * 1023.0).round() as i32;
+        let got = ten(at(&shot, x as u32, 1));
+        assert!(near(got, [want; 3], 3), "{x}: {got:?} for {want}");
+        assert!(got[0] >= before);
+        before = got[0];
+    }
+    assert!(near(ten(at(&shot, 15, 1)), [0xe0, 0x90, 0x10].map(|c| c * 1023 / 255), 1), "the interface is an ordinary one already");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// On a screen in HDR: the engine's picture is made for it, the interface is not.
 #[test]
 fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
@@ -446,7 +512,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
             let part = |t: &'static ID3D12Resource, format: u32, bright| Part { texture: t, format: DXGI_FORMAT(format as i32), bright };
             // (They outlive the call.)
             let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
-            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white };
+            let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white, shines: None };
             pass.draw(&gpu.device, l, 0, view, Canvas::of(SIZE, None), SIZE, FORMAT, &laid).unwrap();
             barrier(l, &target, Use::Target, Use::CopiedFrom);
             read = Some(read_back(&gpu.device, l, &target).unwrap());

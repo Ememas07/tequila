@@ -202,8 +202,8 @@ impl State {
             }
         };
         let reset = inputs.said.reset || earlier.is_none();
-        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright && self.chain.as_ref().is_some_and(|c| c.white > 0.0);
-        let bright_white = self.chain.as_ref().filter(|_| of.bright).map(|c| c.white);
+        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
+        let bright_white = of.bright.then(hdr::first_white);
         let n = self.air.open(&self.device)?;
         let list = self.air.all[n].list.clone();
         // SAFETY: an open list of ours; the engine's picture is at home and kept with the list.
@@ -311,14 +311,14 @@ impl State {
         // SAFETY: a plain query.
         let (buffer, view) = &chain.targets[unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize];
         let over = pictures.over.as_ref().zip(pictures.of.3).map(|(t, (_, format))| Part { texture: t, format, bright: frame.over_bright });
-        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white };
+        let laid = Laid { under: Part { texture, format: pictures.of.1, bright: frame.bright }, over, white: chain.white(), shines: hdr::laid_as_light(chain.bright, pictures.of.0) };
         // SAFETY: an open list of ours; the buffer, our pictures (kept with the list) and the panels' sheets live until it has run.
         unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);
             self.pass.draw(&self.device, &list, n as u32, *view, frame.canvas, pictures.of.0, chain.format, &laid)?;
             for pane in &frame.panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white)) {
+                if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white())) {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }

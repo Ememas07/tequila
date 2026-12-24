@@ -163,16 +163,17 @@ impl Screen {
     pub(crate) fn line(&self) -> String {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
-            let white = if c.white > 0.0 { format!(", in HDR with white at {} nits", c.white) } else { String::new() };
+            let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
         format!(
-            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
+            "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{}",
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
             s.air.all.len(),
-            s.whys
+            s.whys,
+            Some(hdr::status()).filter(|t| !t.is_empty()).map(|t| format!("; HDR: {t}")).unwrap_or_default()
         )
     }
 }
@@ -268,7 +269,7 @@ impl State {
                     flight.keeps.push(Box::new(worked.0.clone()));
                     Some(worked)
                 }
-                None => super::neural::over(&self.device, &list, &picture.resource, bright.then_some(chain.white), &mut flight.keeps),
+                None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let turned = if self.generated.on() {
@@ -280,12 +281,13 @@ impl State {
             let laid = Laid {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white,
+                white: chain.white(),
+                shines: hdr::laid_as_light(chain.bright, picture_is),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
+                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
                 // (The picture is shown without it, then.)
                 if let Err(why) = laid {
                     note(&mut self.whys, format!("a panel: {why}"));
@@ -309,7 +311,7 @@ impl State {
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle(&self.queue)?;
-            let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
+            let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
         let marked = reflex::present_begin();
@@ -608,8 +610,8 @@ struct Chain {
     tears: bool,
     views: ID3D12DescriptorHeap,
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
-    /// As [`Laid::white`].
-    white: f32,
+    /// It shows HDR10.
+    bright: bool,
 }
 
 impl Chain {
@@ -640,7 +642,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), bright: false }
         };
         chain.take(device)?;
         tracing::info!(
@@ -667,7 +669,7 @@ impl Chain {
                 self.targets.push((buffer, view));
             }
         }
-        self.white = hdr::dress(&self.swap);
+        self.bright = hdr::dress(&self.swap, self.format);
         Ok(())
     }
 
@@ -680,6 +682,11 @@ impl Chain {
         self.take(device)?;
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
         Ok(())
+    }
+
+    /// As [`Laid::white`], as the player has it now.
+    fn white(&self) -> f32 {
+        if self.bright { hdr::white() } else { 0.0 }
     }
 
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
@@ -727,6 +734,8 @@ struct Laid<'a> {
     over: Option<Part<'a>>,
     /// On a screen in HDR: how bright white is that nobody made for it (nits). 0: the screen is none.
     white: f32,
+    /// On a screen in HDR: the interface is laid over the picture as light, its white so bright ([`hdr::laid_as_light`]).
+    shines: Option<f32>,
 }
 
 struct Pass {
@@ -744,7 +753,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 15, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 17, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -877,6 +886,9 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
+        const UNDER_IS_BRIGHT: u32 = 8;
+        const OVER_IS_BRIGHT: u32 = 16;
+        const IN_LIGHT: u32 = 32;
         let pipeline = self.pipeline(device, format, false)?;
         let slot = 2 * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
@@ -896,11 +908,19 @@ impl Pass {
             }
             let bright = laid.white > 0.0;
             let mut what = 0;
-            if bright && !laid.under.bright {
-                what |= UNDER_IS_PLAIN;
-            }
+            what |= match laid.under.bright {
+                false if bright => UNDER_IS_PLAIN,
+                true if !bright => UNDER_IS_BRIGHT,
+                _ => 0,
+            };
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED
+                    | match over.bright {
+                        false if bright && laid.shines.is_some() => IN_LIGHT,
+                        false if bright => OVER_IS_PLAIN,
+                        true if !bright => OVER_IS_BRIGHT,
+                        _ => 0,
+                    };
             }
             let wanted = (self.wanted)();
             let size = canvas.picture;
@@ -916,8 +936,9 @@ impl Pass {
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
+            let times = wanted.times() * if bright { hdr::brightness() } else { 1.0 };
             let constants =
-                [slot, slot + 1, what, laid.white.to_bits(), width, height, wanted.times().to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits()];
+                [slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits()];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);

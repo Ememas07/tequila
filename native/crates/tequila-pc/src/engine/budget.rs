@@ -2,7 +2,8 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own of 3840x2160 (none if the output has that size itself).
+//! of its own of 3840x2160 (if the output has that size itself: only with [`apart`]).
+use std::sync::OnceLock;
 
 /// The interface's plane, as the settings have it (`crate::settings`), whatever shape the output has.
 const INTERFACE: (u32, u32) = (3840, 2160);
@@ -12,13 +13,29 @@ const SQUARE_BYTES: u64 = 64 << 10;
 /// What is left must be less than this.
 const STEP: u64 = 2 << 20;
 
-fn bytes(width: u32, height: u32) -> Option<u32> {
+fn bytes(width: u32, height: u32, apart: bool) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(INTERFACE) };
+    let interface = if (width, height) == INTERFACE && !apart { 0 } else { picture(INTERFACE) };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
+}
+
+/// The size the block was made for.
+static FITS: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Whether the interface has a plane of its own at an output of 3840x2160 too, for which the engine by itself draws it into the picture: generated
+/// pictures and Frame Warp would move it with the scene. `LARP_UI_PLANE_4K=0`: it has none. (Tequila's switch, which is off by itself there: that
+/// renderer copies the picture before the interface comes into it instead.)
+pub(crate) fn apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_UI_PLANE_4K").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// Whether there is room for that plane: the engine stops at a block that is not of the size its back buffers need.
+pub(crate) fn has_room_apart() -> bool {
+    apart() && FITS.get() == Some(&INTERFACE)
 }
 
 /// Makes the block fit an output of this size.
@@ -26,8 +43,11 @@ fn bytes(width: u32, height: u32) -> Option<u32> {
 /// # Safety
 /// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
 pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
+    if FITS.get() == Some(&(width, height)) {
+        return Ok(());
+    }
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
-    let bytes = bytes(width, height).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes(width, height, apart()).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     for (rva, opcode, stock) in sites {
         let code = |n: u32| {
             let mut code = [opcode; 5];
@@ -37,13 +57,16 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
         // SAFETY: by contract: only making the back buffers runs this code.
         unsafe { super::change(base, rva, &code(stock), &code(bytes), "the back buffers' block") }?;
     }
+    let _ = FITS.set((width, height));
     tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}", bytes >> 20);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bytes;
+    fn bytes(w: u32, h: u32) -> Option<u32> {
+        super::bytes(w, h, false)
+    }
 
     #[test]
     fn the_block_fits_each_output() {
@@ -52,6 +75,9 @@ mod tests {
         assert_eq!([(2560, 1440), (1664, 936), (1280, 720)].map(|(w, h)| bytes(w, h)), [Some(0x05E0_0000), Some(0x04E0_0000), Some(0x0480_0000)]);
         // Outputs of another shape: as large as in Darner, where they run.
         assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| bytes(w, h)), [Some(106 << 20), Some(124 << 20)]);
+        // 3840x2160 with the interface's beside it: four of that size.
+        assert_eq!(super::bytes(3840, 2160, true), Some(0x0800_0000));
+        assert_eq!(super::bytes(2560, 1440, true), bytes(2560, 1440));
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }
