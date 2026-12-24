@@ -288,8 +288,31 @@ struct Asked {
     /// AMD's or Intel's, if that is who does it.
     other: Option<Other>,
     refused: Option<([u32; 2], [u32; 2], Option<u32>)>,
+    /// The last picture of Ray Reconstruction's.
+    rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+}
+
+/// Where a picture of Ray Reconstruction's is, and how many the window had been given by then.
+#[derive(Clone, Copy)]
+struct Rebuilt {
+    texture: u32,
+    shown: u64,
+}
+
+impl Rebuilt {
+    /// `LARP_RR_HOLD_FRAMES`: when Ray Reconstruction's surfaces are missing for a moment, its last picture stays, for so many pictures (`missed`: which
+    /// one it is) and no more than two that are shown: a loading screen can show hundreds without one that is made large. (From Tequila's `dlss.rs`,
+    /// GPL-3.0-or-later.)
+    fn stays(self, most: u32, missed: u32, texture: u32, shown: u64) -> bool {
+        (1..=most).contains(&missed) && texture == self.texture && shown.checked_sub(self.shown).is_some_and(|gap| gap <= 2)
+    }
+
+    fn most() -> u32 {
+        static SAID: OnceLock<u32> = OnceLock::new();
+        *SAID.get_or_init(|| std::env::var("LARP_RR_HOLD_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8).min(60))
+    }
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -657,10 +680,11 @@ fn letter(model: u32) -> String {
 /// Reconstruction is switched off, while the world's textures are still to come.
 const ROOM: u64 = 2 << 30;
 const ROOM_FOR_BOTH: u64 = 8 << 30;
-/// Cards with more than this keep DLSS's own feature beside Ray Reconstruction's.
-const KEEPS_BOTH: u64 = 14 << 30;
+/// Whom Windows gives as much of the card's memory keeps DLSS's own feature beside Ray Reconstruction's.
+const KEEPS_BOTH: u64 = 10 << 30;
 
-/// `LARP_DLSS_KEEP_SR`: whether DLSS's own feature stays while Ray Reconstruction makes the pictures; not said: by the card's memory.
+/// `LARP_DLSS_KEEP_SR`: whether DLSS's own feature stays while Ray Reconstruction makes the pictures; not said: by the card's memory, and until that is
+/// short.
 fn keeps_both() -> bool {
     static SAID: OnceLock<Option<bool>> = OnceLock::new();
     let said = *SAID.get_or_init(|| match std::env::var("LARP_DLSS_KEEP_SR").ok()?.trim().to_ascii_lowercase().as_str() {
@@ -668,7 +692,7 @@ fn keeps_both() -> bool {
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     });
-    said.unwrap_or_else(|| super::card::get().is_some_and(|card| card.memory > KEEPS_BOTH) && !super::card::short())
+    said.unwrap_or_else(|| super::card::memory_used().is_some_and(|[_, room]| room >= KEEPS_BOTH) && !super::card::short())
 }
 
 /// Whether the engine has begun with its upscaler.
@@ -702,7 +726,7 @@ fn make_ahead(asked: &Asked, output: [u32; 2]) {
         if rays && !gone() && free() >= ROOM {
             made.rays = keep(feature_alone(&card.device, request, true));
         }
-        if !gone() && if rays { made.rays.is_some() && keeps_both() && free() >= ROOM_FOR_BOTH } else { free() >= ROOM } {
+        if !gone() && if rays { made.rays.is_some() && says("LARP_RR_PREWARM_SR") && keeps_both() && free() >= ROOM_FOR_BOTH } else { free() >= ROOM } {
             made.feature = keep(feature_alone(&card.device, request, false));
         }
         let what = [made.rays.is_some(), made.feature.is_some()];
@@ -872,9 +896,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // (Nothing was made without it so far: it is DLSS's turn, and its feature stays then.)
         Some(Err(missing)) => {
             asked.missed = asked.missed.saturating_add(1);
+            let alone = asked.rays.is_some() && asked.feature.is_none() && asked.steady > 0;
+            if alone && !reset && asked.rebuilt.is_some_and(|last| last.stays(Rebuilt::most(), asked.missed, out.id, super::frames::now())) {
+                static HELD: AtomicU64 = AtomicU64::new(0);
+                if HELD.fetch_add(1, Relaxed) < 5 {
+                    tracing::info!("Ray Reconstruction: its last picture stays for one more ({})", missing.why());
+                }
+                // (What it makes next begins anew.)
+                asked.last = None;
+                return Ok(());
+            }
             let (brief, menus) = plain_ones();
             let menu = menus && !reset && missing.since.is_some_and(|since| since <= A_MENU);
-            (None, asked.rays.is_some() && asked.feature.is_none() && asked.steady > 0 && (asked.missed <= brief || menu))
+            (None, alone && (asked.missed <= brief || menu))
         }
         None => (None, false),
     };
@@ -1017,6 +1051,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());
                         asked.last = Some(true);
+                        asked.rebuilt = Some(Rebuilt { texture: out.id, shown: super::frames::now() });
                         asked.steady += 1;
                         // (It has done all of them for a while: the other gives its memory back, where there is not enough for both.)
                         if asked.steady.is_multiple_of(300) && !keeps_both() {
@@ -1084,6 +1119,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cases of Tequila's own test.
+    #[test]
+    fn a_picture_stays_for_a_moment_only() {
+        let last = Rebuilt { texture: 7, shown: 100 };
+        assert!(last.stays(8, 1, 7, 100) && last.stays(8, 8, 7, 102));
+        assert!(!last.stays(8, 9, 7, 101) && !last.stays(8, 1, 7, 103), "too long, by either count");
+        assert!(!last.stays(0, 1, 7, 100) && !last.stays(8, 1, 8, 100), "switched off, or it is in another texture");
+    }
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {

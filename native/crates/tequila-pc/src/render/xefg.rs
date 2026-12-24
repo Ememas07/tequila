@@ -162,22 +162,22 @@ fn went(code: i32, what: &str) -> Result<(), String> {
     if code >= 0 { Ok(()) } else { Err(format!("{what} ({code})")) }
 }
 
+const LATENCY: &str = "libxell.dll";
+const GENERATION: &str = "libxess_fg.dll";
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let named = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).map(|p| p.trim().into());
-    let beside = || crate::mods::beside("xess");
-    let folder: std::path::PathBuf = named.or_else(beside).ok_or("the program's folder is not known")?;
+    // (A folder somebody names may have the upscaler's library alone.)
+    let folder = super::xess::folders().find(|folder| [LATENCY, GENERATION].iter().all(|name| folder.join(name).is_file()));
+    let folder = folder.ok_or_else(|| format!("{LATENCY} and {GENERATION} are not together in the folder xess beside the program, or in LARP_XESS_PATH"))?;
     let open = |name: &str| {
         let path = folder.join(name);
-        if !path.is_file() {
-            return Err(format!("there is no {name} in the folder xess beside the program"));
-        }
         let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         // SAFETY: a path with its end.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         if module.is_null() { Err(format!("{name} does not load")) } else { Ok(module) }
     };
-    let (xell, fg) = (open("libxell.dll")?, open("libxess_fg.dll")?);
+    let (xell, fg) = (open(LATENCY)?, open(GENERATION)?);
     let find = |module, name: &CStr| {
         // SAFETY: a loaded library and a name with its end.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("it has no {}", name.to_string_lossy()))
@@ -264,7 +264,8 @@ pub(super) struct Frame<'a> {
     pub(super) reset: bool,
 }
 
-/// Milliseconds a frame takes, smoothed: off Intel's cards its swap chain sets the steps by that.
+/// Milliseconds a frame takes, smoothed: off Intel's cards its swap chain sets the steps by that. (From Tequila's `crates/larp-gpu/src/pacing.rs`,
+/// GPL-3.0-or-later.)
 #[derive(Default)]
 struct Took {
     last: Option<Instant>,
@@ -275,10 +276,12 @@ impl Took {
     /// A frame is presented. (After a stop it begins anew; 0: not known.)
     fn one(&mut self, now: Instant) -> f32 {
         const STOP: Duration = Duration::from_millis(250);
+        /// One long frame counts as so much longer than usual at the most: the steps of the next ones are not to go by it.
+        const SPREAD: f32 = 1.25;
         self.ms = match self.last.replace(now).map(|last| now.saturating_duration_since(last)) {
             Some(took) if took < STOP => {
-                let took = took.as_secs_f32() * 1000.0;
-                if self.ms == 0.0 { took } else { self.ms + (took - self.ms) / 8.0 }
+                let took = (took.as_secs_f32() * 1000.0).max(1.0);
+                if self.ms == 0.0 { took } else { self.ms + (took.clamp(self.ms / SPREAD, self.ms * SPREAD) - self.ms) / 8.0 }
             }
             _ => 0.0,
         };
@@ -508,7 +511,8 @@ mod tests {
         };
         assert_eq!(after(0), 0.0);
         assert!((after(16) - 16.0).abs() < 0.01 && (after(16) - 16.0).abs() < 0.01);
-        assert!((after(48) - 20.0).abs() < 0.01);
+        // (It counts as a quarter longer than usual at the most.)
+        assert!((after(48) - 16.5).abs() < 0.01);
         assert_eq!(after(3000), 0.0);
         assert!((after(10) - 10.0).abs() < 0.01);
     }

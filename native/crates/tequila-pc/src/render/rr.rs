@@ -352,6 +352,12 @@ pub(super) struct Missing {
     pub(super) since: Option<u64>,
 }
 
+impl Missing {
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
+}
+
 impl<T: Into<String>> From<T> for Missing {
     fn from(why: T) -> Missing {
         Missing { why: why.into(), since: None }
