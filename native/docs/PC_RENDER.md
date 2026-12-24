@@ -792,7 +792,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   also says how long each of them worked and how long the graphics queue did so beside another. "No queue had work" counts the times
   none of our lists ran for a millisecond or longer: then the card waited for the processor. (Shorter ones are left out, as what puts the picture on the
   screen has no clock and takes up to 0.55 ms.) `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
-  last 1700 lists before each report to a file: queue, begin, end and length in microseconds, and what was in it.
+  last 1700 lists before each report to a file: queue, begin, end and length in microseconds, its name (as in the notes of `LARP_PC_RENDER_LABELS=1`,
+  which say who waits for whom), and what was in it.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
 * `LARP_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
