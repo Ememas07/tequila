@@ -756,6 +756,10 @@ impl Textures {
         }
     }
 
+    pub(crate) fn has_written(&self) -> bool {
+        !self.wrote.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// All of those since the last time it was asked.
     pub(crate) fn written(&self) -> Vec<Arc<Tex>> {
         std::mem::take(&mut *self.wrote.lock().unwrap_or_else(|e| e.into_inner()))

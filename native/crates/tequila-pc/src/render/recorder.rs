@@ -889,7 +889,9 @@ impl Recorder {
             }
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
-                read.iter().for_each(|t| self.put_in_place(&open.list, t));
+                for t in &read {
+                    self.put_in_place(&open.list, t);
+                }
             } else {
                 r.textures.wrote(read);
             }

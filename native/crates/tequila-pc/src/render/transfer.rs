@@ -381,11 +381,11 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
         // SAFETY: the caller's.
-        if written.is_empty() || !unsafe { self.begin() } {
+        if !self.r.textures.has_written() || !unsafe { self.begin() } {
             return;
         }
+        let written = self.r.textures.written();
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
@@ -393,17 +393,16 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
-            self.put_in_place(&list, t);
+            self.worked |= self.put_in_place(&list, t);
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
-        self.worked = true;
     }
 
-    /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
+    /// One of those, in a list that has it at home. Whether a copy was recorded.
+    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) -> bool {
         // (One given up since it was written: nobody reads it there.)
-        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
@@ -411,11 +410,13 @@ impl Recorder {
         if shown == Ok(false) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
-            return;
+            return false;
         }
         if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+            return false;
         }
+        true
     }
 
     /// A level of a slice of a texture of ours for an item of the engine's, which its processor reads from: rows at its pitch.
