@@ -381,13 +381,25 @@ pub(super) fn submit_begin() {
 
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
 pub(super) fn present_begin() -> u64 {
+    let frame = submitted();
+    present_start(frame);
+    frame
+}
+
+/// All of a frame was sent, and its present comes later, perhaps by another thread: its number for [`present_start`] (0: the mode is off).
+pub(super) fn submitted() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
     frame
+}
+
+pub(super) fn present_start(frame: u64) {
+    if let Some(api) = api().filter(|_| frame != 0) {
+        mark(api, frame, Kind::PresentStart);
+    }
 }
 
 pub(super) fn present_end(frame: u64) {

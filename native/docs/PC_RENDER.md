@@ -765,6 +765,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
+| `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LARP_CVV=1`) |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |

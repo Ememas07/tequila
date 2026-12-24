@@ -483,7 +483,12 @@ pub(super) enum One {
     Real,
 }
 
-/// The pictures of a frame that wait for their time. The first generated one is shown at once; the others and the engine's own follow at even steps.
+/// The pictures of a frame that wait for their time. The first generated one is shown a step after the last picture before it, or at once if that is
+/// past; the others and the engine's own follow at even steps.
+///
+/// (Shown at once always, all that one frame takes less than another came between two pictures: with frames of 20 ms that vary by 3 the time between
+/// pictures varied by 2.2 ms, and now by 1.4, for 1.9 ms more until the engine's own is seen; steady frames wait for nothing. `generate_tests.rs` has the
+/// comparison. After `later.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, which does not count how long the card takes.)
 #[derive(Default)]
 pub(super) struct Pace {
     waiting: VecDeque<(Instant, One)>,
@@ -492,6 +497,10 @@ pub(super) struct Pace {
     every: Duration,
     /// Until the card has made the first one the steps do not begin: the present's signal, and when it was sent.
     first: Option<(u64, Instant)>,
+    /// How long the card has been taking for the first one, from its present on.
+    late: Duration,
+    /// When the engine's own was last shown.
+    shown: Option<Instant>,
 }
 
 impl Pace {
@@ -500,8 +509,39 @@ impl Pace {
         if let Some(last) = self.last.replace(now) {
             // (Neither a hitch nor two frames at once say how long the next takes.)
             let took = now.saturating_duration_since(last).clamp(Duration::from_millis(4), Duration::from_millis(160));
-            self.every = if self.every.is_zero() { took } else { (self.every + took) / 2 };
+            self.every = if self.every.is_zero() { took } else { (self.every * 3 + took.min(self.every * 2)) / 4 };
         }
+    }
+
+    /// How long the first of `each` pictures waits so that it comes a step after the last one. Never more than half a step, and a little less than
+    /// asked for: otherwise the latest frame of all would have a say for good. (`LARP_FRAME_GENERATION_EVEN=0`: not at all.)
+    pub(super) fn waits(&self, now: Instant, each: u32) -> Duration {
+        static EVEN: OnceLock<bool> = OnceLock::new();
+        /// Not worth another thread's while.
+        const LITTLE: Duration = Duration::from_micros(200);
+        if !*EVEN.get_or_init(|| std::env::var("LARP_FRAME_GENERATION_EVEN").map_or(true, |v| v.trim() != "0")) {
+            return Duration::ZERO;
+        }
+        let step = self.every / (each + 1);
+        let wait = self.shown.map_or(Duration::ZERO, |last| (last + step).saturating_duration_since(now + self.late)).min(step / 2) * 9 / 10;
+        if wait < LITTLE { Duration::ZERO } else { wait }
+    }
+
+    /// All of `each` pictures wait, the first until `at`.
+    pub(super) fn later(&mut self, at: Instant, each: u32) {
+        let step = self.every / (each + 1);
+        self.waiting = (0..each).map(|k| (at + step * k, One::Generated(k as usize))).chain([(at + step * each, One::Real)]).collect();
+        self.first = None;
+    }
+
+    /// The first that waited is on its way with signal `n`.
+    pub(super) fn sent(&mut self, now: Instant, n: u64) {
+        self.first = Some((n, now));
+    }
+
+    /// The engine's own is shown.
+    pub(super) fn ends(&mut self, now: Instant) {
+        self.shown = Some(now);
     }
 
     /// The first of `each` pictures is on its way with signal `n`; the others wait.
@@ -522,6 +562,7 @@ impl Pace {
             return false;
         }
         self.waiting.iter_mut().for_each(|(at, _)| *at += took.min(most));
+        self.late = (self.late * 3 + took.min(most)) / 4;
         self.first = None;
         true
     }
