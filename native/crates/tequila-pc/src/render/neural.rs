@@ -208,6 +208,14 @@ pub(super) fn recorded(list: u64, inputs: Inputs) {
     ANY.store(true, Release);
 }
 
+/// The depth and movements of the frame that is shown next, if the model is to work on it.
+pub(super) fn next() -> Option<Arc<Copies>> {
+    if !ASKED.load(Relaxed) || NO_USE.load(Relaxed) {
+        return None;
+    }
+    held(&WAY).ran.as_ref().map(|i| i.copies.clone())
+}
+
 /// The list of this number goes to the card.
 #[inline]
 pub(super) fn ran(list: u64) {
@@ -813,7 +821,8 @@ pub(super) fn not_run() {
 }
 
 /// A frame is shown, by `list`, which is open: the model works on `picture`. `white`: the picture is HDR10, and white is so many nits. What to show in
-/// its place, at home when the list has run, and the format to see it in; none: the picture itself. `keeps`: what has to live until then.
+/// its place, at home when the list has run, and the format to see it in; none: the picture itself. `copies`: where the frame's depth and movements lie
+/// for this list, if not where the engine's lists put them. `keeps`: what has to live until then.
 ///
 /// # Safety
 /// `picture` is at home and lives until the list has run.
@@ -822,6 +831,7 @@ pub(super) unsafe fn over(
     list: &ID3D12GraphicsCommandList7,
     picture: &ID3D12Resource,
     white: Option<f32>,
+    copies: Option<&Arc<Copies>>,
     keeps: &mut Vec<Box<dyn Any + Send>>,
 ) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
     let mut s = held(&SESSION);
@@ -870,7 +880,7 @@ pub(super) unsafe fn over(
             return None;
         }
     }
-    let Some(inputs) = inputs else {
+    let Some(mut inputs) = inputs else {
         // (A menu, a film, a load; or the engine's own upscaler, which names neither.)
         if s.last.is_some_and(|last| last.elapsed() > IDLE) {
             (s.made, s.last) = (None, None);
@@ -902,6 +912,9 @@ pub(super) unsafe fn over(
         (s.made, s.last) = (None, None);
         s.say("paused while DLSS makes more pictures than the driver offers for this card (LARP_NR_DIRECT_LEGACY=0)", true);
         return None;
+    }
+    if let Some(copies) = copies {
+        inputs.copies = copies.clone();
     }
     let done = made.and_then(|made| {
         keeps.push(Box::new(made.clone()));
