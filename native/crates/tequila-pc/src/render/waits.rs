@@ -43,6 +43,45 @@ const TOGETHER: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0
 /// More different waits than this at one place, and it is waited for everything.
 const MOST: usize = 6;
 
+/// The engine's bits, by the stages Direct3D takes them with. A union of stages permits the union of their accesses.
+fn valid(sync: u32, access: u32) -> bool {
+    if sync == 0 {
+        return access == NO_ACCESS;
+    }
+    if sync & ALL != 0 || access == COMMON || access == NO_ACCESS {
+        return true;
+    }
+    let mut left = access;
+    if sync & INDEX_INPUT != 0 {
+        left &= !0x4;
+    }
+    if sync & (VERTEX | SHADING) != 0 {
+        left &= !0x1;
+    }
+    if sync & (PIXEL | SHADING) != 0 {
+        left &= !0x1_0000;
+    }
+    if sync & (VERTEX | PIXEL | COMPUTE | SHADING) != 0 {
+        left &= !(0x2 | WRITTEN | READ);
+    }
+    if sync & 0x20 != 0 {
+        left &= !(0x20 | 0x40);
+    }
+    if sync & 0x40 != 0 {
+        left &= !0x8;
+    }
+    if sync & COPY != 0 {
+        left &= !COPIES;
+    }
+    if sync & 0x400 != 0 {
+        left &= !(0x1000 | 0x2000);
+    }
+    if sync & INDIRECT != 0 {
+        left &= !NUMBERS;
+    }
+    left == 0
+}
+
 impl Wait {
     /// Everything before, for everything after.
     pub(crate) const FULL: Wait = Wait { sync: [ALL; 2], access: [COMMON; 2] };
@@ -56,7 +95,7 @@ impl Wait {
     /// A barrier of the engine's. `None`: it waits for nothing, or nothing waits.
     pub(crate) fn of(sync: [u32; 2], access: [u32; 2]) -> Option<Wait> {
         let known = sync.iter().all(|s| s & !STAGES == 0) && access.iter().all(|&a| a == NO_ACCESS || a & !ACCESSES == 0);
-        if !known {
+        if !known || !valid(sync[0], access[0]) || !valid(sync[1], access[1]) {
             return Some(Wait::FULL);
         }
         if sync.contains(&0) {
@@ -64,18 +103,17 @@ impl Wait {
         }
         // (`ALL` stands alone.)
         let mut w = Wait { sync: sync.map(|s| if s & ALL != 0 { ALL } else { s }), access };
-        // Vertices and indices are read by shaders in some of our pipelines.
-        if w.sync[1] & INDEX_INPUT != 0 || w.sync[1] & VERTEX != 0 && w.access[1] & VERTICES != 0 && w.access[1] != NO_ACCESS {
-            w.sync[1] |= VERTEX;
-            if w.access[1] != COMMON && w.access[1] != NO_ACCESS {
-                w.access[1] |= READ;
+        // Some shaders read vertices or indices, and the dispatch that cuts parts reads their numbers.
+        // They wait for writes, and another write has to wait for them. ALL covers their stages but not their accesses.
+        for (s, a) in w.sync.iter_mut().zip(&mut w.access) {
+            if *s & INDEX_INPUT != 0 {
+                *s |= VERTEX;
             }
-        }
-        // What is cut into parts has its numbers read by a dispatch of ours.
-        if w.sync[1] & INDIRECT != 0 {
-            w.sync[1] |= COMPUTE;
-            if w.access[1] != COMMON && w.access[1] != NO_ACCESS {
-                w.access[1] |= READ;
+            if *s & INDIRECT != 0 {
+                *s |= COMPUTE;
+            }
+            if *a & (VERTICES | NUMBERS) != 0 {
+                *a |= READ;
             }
         }
         if !w.goes_together() {
@@ -196,6 +234,23 @@ mod tests {
     }
 
     #[test]
+    fn known_bits_can_still_name_an_access_outside_its_stages() {
+        assert_eq!(Wait::of([COPY, PIXEL], [WRITTEN, READ]), Some(Wait::FULL));
+        assert_eq!(Wait::of([COMPUTE, PIXEL], [WRITTEN, NUMBERS]), Some(Wait::FULL));
+        assert_eq!(Wait::of([COMPUTE, 0], [WRITTEN, READ]), Some(Wait::FULL));
+    }
+
+    #[test]
+    fn shader_reads_of_indices_and_arguments_count_on_both_sides() {
+        for (stage, access, shader) in [(INDEX_INPUT, 4, VERTEX), (VERTEX, 1, VERTEX), (INDIRECT, NUMBERS, COMPUTE)] {
+            let before = Wait::of([stage, COMPUTE], [access, WRITTEN]).unwrap();
+            assert_eq!((before.sync[0], before.access[0]), (stage | shader, access | READ));
+            let after = Wait::of([COMPUTE, ALL], [WRITTEN, access]).unwrap();
+            assert_eq!((after.sync[1], after.access[1]), (ALL, access | READ));
+        }
+    }
+
+    #[test]
     fn waits_of_one_place_become_few_and_none_is_lost() {
         let mut all = Waits::default();
         let one = Wait::of([COMPUTE, COMPUTE], [WRITTEN, READ]).unwrap();
@@ -217,7 +272,7 @@ mod tests {
         all.clear();
         assert!(all.none());
         for i in 0..=MOST as u32 {
-            all.add(Wait::of([1 << [2, 3, 4, 5, 6, 7, 9][i as usize], 0x400], [0, 0]).unwrap());
+            all.add(Wait { sync: [1 << [2, 3, 4, 5, 6, 7, 9][i as usize], 0x400], access: [0, 0] });
         }
         assert_eq!(all.0, [Wait::FULL]);
     }

@@ -1020,8 +1020,8 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { sync, access, layouts, object, sub } => {
-                    // What a copy or shaders wrote, without a change of our layout to wait for it.
-                    if matches!(layouts[0], WRITTEN | 8 | 10) {
+                    // A shader read and a copy both use Home. A copy over a read needs the engine's wait too.
+                    if matches!(layouts[0], WRITTEN | 8 | 10) || layouts[1] == 8 || access[1] & D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32 != 0 {
                         self.wait(Wait::of(sync, access).unwrap_or(Wait::FULL));
                     }
                     self.texture_barrier(layouts, object, sub);
@@ -1048,14 +1048,16 @@ impl Recorder {
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
-            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+            // Between halves of a split, enter keeps the pending changes instead of rebuilding them.
+            let now = self.open.is_some() || self.tracker.carried();
+            self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, now && !target);
         }
     }
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
         if let Some(tex) = self.r.texture(object, written) {
-            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
+            self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some() || self.tracker.carried());
         }
     }
 

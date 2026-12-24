@@ -227,6 +227,21 @@ fn a_word_in_a_large_heap_is_looked_at_in_no_time() {
 }
 
 #[test]
+fn a_list_cannot_resume_a_split_that_was_thrown_away() {
+    let Some(b) = Bench::new() else { return };
+    let Order::Run(mut first) = b.copy(false, 0, 1) else { unreachable!() };
+    let Order::Run(mut next) = b.copy(false, 1, 2) else { unreachable!() };
+    first.name = 17;
+    first.leads = true;
+    next.behind = first.name;
+    b.s.forgotten(vec![Order::Run(first)]);
+    b.s.go(0, vec![Order::Run(next)]);
+    assert_eq!(b.s.counts.ran[0].load(Relaxed), 0, "the expected layouts were never established");
+    assert_eq!(b.s.counts.torn.load(Relaxed), 1);
+    assert_eq!(lock(&b.s.free[0]).len(), 2);
+}
+
+#[test]
 fn lists_are_used_again_when_their_batch_is_through() {
     let Some(b) = Bench::new() else { return };
     let done: Arc<Word> = Arc::default();

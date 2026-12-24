@@ -405,6 +405,18 @@ fn a_dispatch_reads_everything_the_engine_bound() {
     }
 }
 
+#[test]
+fn a_program_without_the_group_word_cannot_be_told_to_pair() {
+    let Some(code) = compiled("cs_6_6", "[numthreads(8, 8, 1)] void main() {}") else { return };
+    let hash = 0x2dc3_64df_5d32_78b8;
+    let object = Object { programs: vec![(5, hash)], parts: vec![] };
+    let Some(d) = Desk::new("no-group-word", &[(hash, 3, 0, Data::of(COMPUTE).written(), code)], &[object]) else { return };
+    let program = d.r.programs.of(1).unwrap();
+    let made = d.r.programs.ready(&program, false).unwrap();
+    assert!(!parts::told(&made.plan));
+    assert!(!made.paired);
+}
+
 /// A list of rays or tiles with more groups than the card runs in a row: every group runs once, and numbers nobody meant run nothing.
 #[test]
 fn a_long_dispatch_runs_in_parts() {
@@ -419,8 +431,10 @@ fn a_long_dispatch_runs_in_parts() {
         }";
     let Some(code) = compiled("cs_6_6", COUNTS) else { return };
     let data = Data { stage: COMPUTE, words: vec![[0, 0, 6 + 0x104, 0]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
-    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
-    let Some(mut d) = Desk::new("parts", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    // Give the test program the hash of a list whose length goes by its contents (parts::BY_CONTENT).
+    let hash = 0x559d_9f01_84e1_5fe3;
+    let object = Object { programs: vec![(5, hash)], parts: vec![] };
+    let Some(mut d) = Desk::new("parts", &[(hash, 3, 0, data.written(), code)], &[object]) else { return };
     let program = d.m.take(0x130);
     put(program + 0x108, [0xffu8; 4]);
     put(program + 0x112, [ROOT_UAV, 1]);
@@ -440,6 +454,7 @@ fn a_long_dispatch_runs_in_parts() {
         d.write(RESULTS, &[0; 3]);
         unsafe { d.rec.dispatch([0; 3], Some(HIGH + 0x40)) };
         assert_eq!(d.results(3), [n, sum(n), n - 1], "{n} groups by the card's numbers");
+        assert_eq!(d.count(|c| &c.in_parts), before + in_parts + 1, "the indirect numbers must go through the cutter");
     }
     for never in [[u32::MAX; 3], [0, 1, 1], [70_000, 70_000, 1], [2_000_000, 1, 1]] {
         d.write(RESULTS, &[0; 3]);
@@ -1205,6 +1220,51 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     (0..=8).for_each(|_| d.r.frame());
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
+    d.quiet();
+}
+
+#[test]
+fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
+    let Some(mut d) = Desk::new("copy-after-read", &[], &[]) else { return };
+    let (texture, object, desc) = d.texture(28, TARGET, 1, false, 0);
+    d.r.textures.of(object, &desc).unwrap();
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
+    // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.tracker.emit_said(&d.rec.list());
+    let before = d.rec.tracker.counts.emitted;
+    d.rec.inbox.put([Said::Texture {
+        sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],
+    }]);
+    d.copy(to, from);
+    assert_eq!(d.rec.tracker.counts.emitted, before + 1, "the copy must wait even without a change of layout");
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
+fn texture_changes_between_split_lists_reach_the_next_command() {
+    let Some(mut d) = Desk::new("split", &[], &[]) else { return };
+    let (_, a, _) = d.texture(28, UNORDERED, 1, false, 0);
+    let (_, b, _) = d.texture(28, UNORDERED, 1, false, 0);
+    // SAFETY: the context's thread. As in hooks::before, drain the barriers after the split, before the next begin.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.first_use(a, [0xffff; 3], true);
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+        d.rec.split();
+        d.rec.inbox.put([
+            Said::Texture { sync: [0x80; 2], access: [0x10, 0x80], layouts: [3, 6], object: a, sub: [u32::MAX, 0, 0, 0, 0, 0] },
+            Said::First { object: b, range: [0xffff; 3], written: true },
+        ]);
+        d.rec.barriers();
+        assert!(d.rec.begin());
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+    }
+    assert_eq!(d.rec.tracker.counts.textures, if lean() { 2 } else { 1 }, "a goes home if carried, b to written");
+    d.rec.end();
     d.quiet();
 }
 
