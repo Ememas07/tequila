@@ -391,6 +391,6 @@ On an RTX 4080 at 3840x2160 with DLSS and Ray Reconstruction, 24 December. None 
 | VSync with 30 wanted on a screen of 120 Hz | Once the world is there every picture stays four refreshes, 33.3 ms, within 1 ms; but for the one the test's own screenshot held up |
 | Night with F9 open, captures, frame times and the card's times | The parts of F9's card memory add up to its total; pictures and files are written |
 | Day in HDR with 2x, neural rendering and sharpening in tiles | A clean picture, 24 frames made and 48 shown |
-| Constants read past their end | They are: 80 bytes given and 84 read, 13 to 19 times a frame |
+| Constants read past their end | They are: 80 bytes given and 84 read, 38 times a frame in the world |
 
 Not seen, for want of the machine: AMD's processors of two halves, Intel's low power cores, Wine, cards with less memory.
