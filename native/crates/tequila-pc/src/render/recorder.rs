@@ -81,7 +81,7 @@ pub(crate) struct Open {
     pub(crate) crumbs: Vec<String>,
     /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it.
     pub(crate) behind: u64,
-    pub(crate) leads: bool,
+    pub(crate) leads: Option<Box<super::layouts::Split>>,
 }
 
 /// Whether lists for graphics begin without a wait for everything, as the one before ended with one, and textures stay where they are over a split of
@@ -873,13 +873,14 @@ impl Recorder {
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
         let read = if split {
             self.tracker.carry();
-            Vec::new()
+            // Readbacks that share an address go in list order, even when the layouts stay.
+            self.tracker.written()
         } else {
             self.tracker.leave()
         };
         r.views.settle();
         if worked {
-            open.leads = split;
+            open.leads = split.then(|| self.tracker.split());
             self.led = if split { open.name } else { 0 };
             if !split {
                 if let Some(clock) = clock::running() {
@@ -889,7 +890,9 @@ impl Recorder {
             }
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
-                read.iter().for_each(|t| self.put_in_place(&open.list, t));
+                for t in &read {
+                    self.put_in_place(&open.list, t);
+                }
             } else {
                 r.textures.wrote(read);
             }
