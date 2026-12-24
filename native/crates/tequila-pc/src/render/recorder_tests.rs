@@ -1208,6 +1208,30 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.quiet();
 }
 
+#[test]
+fn texture_changes_between_split_lists_reach_the_next_command() {
+    let Some(mut d) = Desk::new("split", &[], &[]) else { return };
+    let (_, a, _) = d.texture(28, UNORDERED, 1, false, 0);
+    let (_, b, _) = d.texture(28, UNORDERED, 1, false, 0);
+    // SAFETY: the context's thread. As in hooks::before, drain the barriers after the split, before the next begin.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.first_use(a, [0xffff; 3], true);
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+        d.rec.split();
+        d.rec.inbox.put([
+            Said::Texture { sync: [0x80; 2], access: [0x10, 0x80], layouts: [3, 6], object: a, sub: [u32::MAX, 0, 0, 0, 0, 0] },
+            Said::First { object: b, range: [0xffff; 3], written: true },
+        ]);
+        d.rec.barriers();
+        assert!(d.rec.begin());
+        d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
+    }
+    assert_eq!(d.rec.tracker.counts.textures, if lean() { 2 } else { 1 }, "a goes home if carried, b to written");
+    d.rec.end();
+    d.quiet();
+}
+
 /// Frames of a loading screen go by while another thread fills a list: what that may read stays until the card is through with it.
 #[test]
 fn what_is_given_back_waits_for_lists_that_are_older() {
