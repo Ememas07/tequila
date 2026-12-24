@@ -387,6 +387,9 @@ impl Scene {
             return None;
         }
         self.ready = self.ready.saturating_add(1);
+        if self.ready == 1 && matches!(self.doing, Doing::World(0)) {
+            tracing::info!("scene: player present, checking for {READY_TICKS} ticks, {}", stamp(frame));
+        }
         if self.ready < READY_TICKS {
             return None;
         }
