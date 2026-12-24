@@ -917,8 +917,9 @@ impl Recorder {
 
     /// The same where the engine only goes on with another list of the same segment: that one runs right behind this one.
     pub(crate) fn split(&mut self) {
-        // (Lists that are written down are whole by themselves.)
-        self.close(lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
+        // (Lists that are written down are whole by themselves; so are those that may go in front of others.)
+        let alone = overlap::live() && self.is_all(false);
+        self.close(!alone && lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
     }
 
     fn close(&mut self, split: bool) {
@@ -1623,12 +1624,31 @@ impl Recorder {
         }
     }
 
-    /// The same of bytes it writes.
-    pub(super) fn writes_at(&mut self, address: u64, len: u64) {
+    /// The card writes there what was asked of it: what its clock says, answers to queries, how large structures are.
+    pub(super) fn answers_at(&mut self, address: u64, len: u64) {
         let va = self.r.space.va(address);
         if let Some(touch) = self.touch().filter(|_| address != 0) {
+            touch.asks = true;
             touch.bytes(va, len, true);
         }
+    }
+
+    /// The open list only has the card's clock and the like (`asks`), or only copies.
+    fn is_all(&self, asks: bool) -> bool {
+        self.open.as_ref().and_then(|o| o.touch.as_deref()).is_some_and(|t| t.is_all(asks))
+    }
+
+    /// While the end of a frame runs beside the next one copies and the card's clock (`asks`) do not come into one list, and one of copies goes on from
+    /// no other: [`overlap::Touch::is_all`].
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn begin_apart(&mut self, asks: bool) -> bool {
+        if overlap::live() && (self.is_all(!asks) || !asks && self.open.is_none() && self.tracker.carried()) {
+            self.end();
+        }
+        // SAFETY: the caller's.
+        unsafe { self.begin() }
     }
 
     /// Sees to it that memory stands behind bytes named by an address alone.

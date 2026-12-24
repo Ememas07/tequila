@@ -570,7 +570,7 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function for the address of its object.
         unsafe {
             let to = get::<u64>(item + 0x50);
-            if to == 0 || !self.begin() {
+            if to == 0 || !self.begin_apart(false) {
                 return;
             }
             self.barriers();
@@ -645,6 +645,9 @@ impl Recorder {
             let (b, b_len) = self.buffer_of(get(from + end::OBJECT))?;
             let (a_at, b_at, size) = (get::<u64>(to + end::FROM), get::<u64>(from + end::FROM), get::<u64>(from + end::SIZE));
             let size = if size == u64::MAX { a_len.saturating_sub(a_at).min(b_len.saturating_sub(b_at)) } else { size };
+            if !self.begin_apart(false) {
+                return Err("no list to be had".into());
+            }
             self.copy_bytes(a + a_at, b + b_at, size)
         }
     }
@@ -1036,13 +1039,13 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function that notes who was asked.
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
-            if self.begin() {
+            if self.begin_apart(true) {
                 let r = self.shared();
                 self.barriers();
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
-                self.writes_at(to, 8);
+                self.answers_at(to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1112,7 +1115,7 @@ impl Recorder {
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
-                self.writes_at(to, 8 * u64::from(count));
+                self.answers_at(to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

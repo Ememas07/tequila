@@ -92,7 +92,7 @@ pub(super) fn notes(ends: u64, nth: u64, end: bool, touch: Option<&Touch>) {
 }
 
 /// `LARP_PC_RENDER_OVERLAP=0`: the engine's queue does it all.
-fn allowed() -> bool {
+pub(super) fn allowed() -> bool {
     !matches!(asked(), "0" | "off" | "false" | "no")
 }
 
@@ -226,9 +226,9 @@ pub(crate) struct Touch {
     pub(super) copied: Vec<Arc<Twin>>,
     /// It writes the light's measure ([`Light`]).
     pub(super) later: Option<Later>,
-    /// A program was at some bytes; and it writes a word that tells how far the card is.
+    /// A program was at some bytes; and the card writes what its clock says or what was asked of it: the place in the frame counts.
     pub(super) programs: bool,
-    pub(super) words: bool,
+    pub(super) asks: bool,
     /// It wrote data of the frame's own ([`FRAMES`]), or copied from there.
     pub(super) wrote_own: bool,
     pub(super) copied_own: bool,
@@ -247,7 +247,6 @@ impl Touch {
     pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
         let own = va.wrapping_sub(FRAMES[0].load(Relaxed)) < FRAMES[1].load(Relaxed);
         self.programs |= self.program != 0;
-        self.words |= written && self.program == 0 && len <= 8;
         self.wrote_own |= own && written;
         self.copied_own |= own && !written && self.program == 0;
         if va != 0 && len != 0 && !own {
@@ -257,6 +256,17 @@ impl Touch {
                 all.push([va, va + len, self.program]);
             }
         }
+    }
+
+    /// No program and no work of our own was in it so far.
+    fn is_plain(&self) -> bool {
+        !self.programs && !self.ours && !self.looks_up && self.writes.is_empty() && self.instead.is_empty() && self.later.is_none() && self.reads.iter().all(|r| r.1 == By::Copy)
+    }
+
+    /// There are only copies in it, or only the card's clock (`asks`) and the like: the other of the two is to go into another list, for one that does
+    /// nothing but copy may run in front of the end of a frame ([`End::leaves_alone`]).
+    pub(super) fn is_all(&self, asks: bool) -> bool {
+        self.is_plain() && if asks { self.asks } else { !self.asks && !(self.reads.is_empty() && self.bytes_read.is_empty()) }
     }
 
     pub(super) fn reads(&mut self, texture: u32, by: By) {
@@ -376,15 +386,29 @@ impl End {
         self.bytes_written.extend(&t.bytes_written);
     }
 
-    /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end. (Not one that tells how far the card is.)
+    /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end.
     pub(super) fn leaves_alone(&self, touch: &Touch) -> bool {
+        self.keeps_behind(touch).is_none()
+    }
+
+    /// Why that list has to stay behind the end.
+    fn keeps_behind(&self, touch: &Touch) -> Option<&'static str> {
         let apart = |t: &u32| !self.writes.contains(t) && !self.reads.contains_key(t);
-        let copies = !touch.programs && !touch.words && !touch.ours && touch.writes.is_empty() && touch.instead.is_empty() && touch.later.is_none();
-        copies
-            && !(self.wrote_own && touch.copied_own)
-            && touch.reads.iter().all(|(t, by)| *by == By::Copy && apart(t))
-            && !(touch.reads.is_empty() && touch.bytes_read.is_empty())
-            && self.meets(Some(touch)).is_empty()
+        let whys = [
+            (!touch.is_plain(), "it does not only copy"),
+            (touch.asks, "the card's clock is in it"),
+            (touch.reads.is_empty() && touch.bytes_read.is_empty(), "it does not say what it is for"),
+            (self.wrote_own && touch.copied_own, "it copies the frame's own data"),
+            (!touch.reads.iter().all(|r| apart(&r.0)), "the end was at a texture it copies"),
+        ];
+        let why = whys.iter().find(|w| w.0).map(|w| w.1).or_else(|| (!self.meets(Some(touch)).is_empty()).then_some("the end was at bytes of it"));
+        if why.is_some() && says() && touch.bytes_read.iter().any(|b| b[2] == 0) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 60 {
+                tracing::info!("PC renderer: at the end of a frame: copies of {:x?} and {:x?} to {:x?} stay behind it: {why:?}", touch.reads, touch.bytes_read, touch.bytes_written);
+            }
+        }
+        why
     }
 
     /// The frame's end is over: what it was at is known to those who record the next ([`at_an_end`]).
@@ -903,7 +927,10 @@ mod tests {
         assert!(end.leaves_alone(&copy(0x8000, 0x9000, 0x800)));
         assert!(end.leaves_alone(&copy(0x1000, 0x9000, 0x100)), "both read it");
         assert!(!end.leaves_alone(&copy(0x2000, 0x9000, 0x100)) && !end.leaves_alone(&copy(0x8000, 0x1000, 0x100)));
-        assert!(!end.leaves_alone(&copy(0x8000, 0x9000, 8)), "a word for the processor");
+        let mut asks = copy(0x8000, 0x9000, 0x100);
+        assert!(asks.is_all(false) && !asks.is_all(true));
+        asks.asks = true;
+        assert!(!end.leaves_alone(&asks) && asks.is_all(true) && !asks.is_all(false), "the card's clock");
         assert!(end.leaves_alone(&touch(&[(7, By::Copy)], &[], &[], &[])));
         for (texture, by) in [(6, By::Copy), (414, By::Copy), (7, View(1))] {
             assert!(!end.leaves_alone(&touch(&[(texture, by)], &[], &[], &[])), "{texture}");

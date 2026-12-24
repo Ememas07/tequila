@@ -307,6 +307,7 @@ impl Submission {
         };
         let dispatch_type = dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
         tracing::info!("dispatch queues: async compute {}", if dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "on" } else { "off" });
+        // (None goes first: the end of a frame beside the next one is over no sooner for it.)
         let compute = || {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: dispatch_type, ..Default::default() };
             // SAFETY: a plain creation.
@@ -381,7 +382,7 @@ impl Submission {
                                     continue;
                                 }
                             }
-                            if which == 0 && g.end && open.behind == 0 && open.leads.is_none() && self.goes_ahead(&mut g, &open) {
+                            if which == 0 && g.end && self.goes_ahead(&mut g, &open) {
                                 self.runs_ahead(&mut g, open, list);
                                 continue;
                             }
@@ -574,7 +575,15 @@ impl Submission {
 
     /// The list only copies what the end of the frame has nothing to do with.
     fn goes_ahead(&self, g: &mut Going, open: &Open) -> bool {
-        g.led.is_none() && !open.traces && open.touch.as_deref().is_some_and(|t| lock(&self.end).of.leaves_alone(t))
+        // (One of several that go on from each other has their textures as the one before left them.)
+        let alone = g.led.is_none() && open.behind == 0 && open.leads.is_none();
+        if !alone && overlap::says() && open.touch.as_deref().is_some_and(|t| t.is_all(false)) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::info!("PC renderer: at the end of a frame: a list of copies goes on from list {}, or another from it ({}, {:?})", open.behind, open.leads.is_some(), g.led.as_ref().map(|l| l.0));
+            }
+        }
+        alone && !open.traces && open.touch.as_deref().is_some_and(|t| lock(&self.end).of.leaves_alone(t))
     }
 
     /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write that early on. The end's queue tells the processor
