@@ -49,13 +49,13 @@ pub(super) fn strength() -> f32 {
 
 /// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light. The last is RCAS for light once more ([`TILE`]).
 const PROGRAMS: [&[u8]; 7] = [
-    include_bytes!("../../shaders/rcas.dxil"),
-    include_bytes!("../../shaders/rcas_hdr.dxil"),
-    include_bytes!("../../shaders/cas.dxil"),
-    include_bytes!("../../shaders/cas_hdr.dxil"),
+    include_bytes!("../../shaders/rcas.dxbc"),
+    include_bytes!("../../shaders/rcas_hdr.dxbc"),
+    include_bytes!("../../shaders/cas.dxbc"),
+    include_bytes!("../../shaders/cas_hdr.dxbc"),
     include_bytes!("../../shaders/nis.dxil"),
     include_bytes!("../../shaders/nis_hdr.dxil"),
-    include_bytes!("../../shaders/rcas_hdr_tile.dxil"),
+    include_bytes!("../../shaders/rcas_hdr_tile.dxbc"),
 ];
 
 /// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).

@@ -1,10 +1,8 @@
 // From Tequila's crates/larp-gpu/src/sharpen.rs (GPL-3.0-or-later), as it is there:
 //
-//   dxc -T cs_6_0 -E main -D SHARPEN_HDR=0 -D SHARPEN_CAS=0 -Fo rcas.dxil sharpen.hlsl
-//   dxc -T cs_6_0 -E main -D SHARPEN_HDR=1 -D SHARPEN_CAS=0 -Fo rcas_hdr.dxil sharpen.hlsl
-//   dxc -T cs_6_0 -E main -D SHARPEN_HDR=1 -D SHARPEN_CAS=0 -D SHARPEN_RCAS_TILE=1 -Fo rcas_hdr_tile.dxil sharpen.hlsl
-//   dxc -T cs_6_0 -E main -D SHARPEN_HDR=0 -D SHARPEN_CAS=1 -Fo cas.dxil sharpen.hlsl
-//   dxc -T cs_6_0 -E main -D SHARPEN_HDR=1 -D SHARPEN_CAS=1 -Fo cas_hdr.dxil sharpen.hlsl
+// rcas, rcas_hdr, rcas_hdr_tile, cas, cas_hdr (.dxbc) are made from it by the compiler the classic version uses when it starts, Windows' own
+// (`D3DCompile` of d3dcompiler_47.dll, cs_5_1, "main", no flags), with SHARPEN_HDR, SHARPEN_CAS and SHARPEN_RCAS_TILE as 0 or 1 in front. dxc's programs
+// (cs_6_0) round a few numbers in a hundred thousand the other way (`the_picture_is_the_classic_versions`).
 //
 // AMD FidelityFX Robust Contrast Adaptive Sharpening (RCAS, ffx_fsr1.h) and
 // Contrast Adaptive Sharpening (CAS, ffx_cas.h):

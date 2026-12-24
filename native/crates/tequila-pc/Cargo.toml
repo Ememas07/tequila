@@ -80,7 +80,7 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [dev-dependencies]
-windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true
