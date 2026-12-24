@@ -88,7 +88,7 @@ pub enum Target {
     Darkening,
     /// Something of the light ([`Light`]).
     Light(Light),
-    /// What is added to the texture level of every sampler of surfaces: levels, or one of [`MIP_AUTO`] and [`MIP_AUTO_SOFT`].
+    /// What is added to the texture level of every sampler of surfaces: levels, or one of [`MIP_AUTO`], [`MIP_AUTO_SOFT`] and [`MIP_STABLE`].
     MipBias,
     /// Which weathers come: 0 as the title has it, 1 with rain that falls, 2 every type in turn.
     WeatherLook,
@@ -168,7 +168,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
-            Target::DlssPreset => Some("m, k at native"),
+            Target::DlssPreset => Some("m, k on RTX 20 and 30"),
             Target::RrPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -185,7 +185,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
             Target::Light(of) => Some(of.usual()),
-            Target::MipBias => Some("off"),
+            Target::MipBias => Some("stable"),
             Target::WeatherLook => Some("game"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -319,6 +319,8 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// As auto-soft, but only where the title has not asked for finer levels itself.
+pub const MIP_STABLE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -515,6 +517,7 @@ const PANEL_SCALES: &[Choice] = &[
 
 const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
+    c("stable", MIP_STABLE),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
     c("-3", -3.0),
@@ -702,7 +705,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS or FSR to change the render scale (XeSS is not in this program: it leaves the game's own).",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS or FSR to change the render scale (XeSS needs libxess.dll in the folder xess beside the program).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
@@ -1153,7 +1156,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "mip_bias",
         page: Page::Picture,
         label: "Texture LOD bias",
-        about: "Below 0 surfaces are sharper and may flicker. Auto follows the upscaler's render size; auto-soft is one level less.",
+        about: "Below 0 surfaces are sharper and may flicker. Stable follows the upscaler's render size where the title has not asked for sharper ones itself; auto goes one level further than the render size, auto-soft does not.",
         target: Target::MipBias,
         choices: MIP_BIASES,
         when: When::Start("the title makes its samplers when it starts"),

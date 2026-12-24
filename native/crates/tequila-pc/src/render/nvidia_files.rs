@@ -1,6 +1,7 @@
 //! Where NVIDIA's files for DLSS are looked for, which the player has: this program brings none.
 //!
-//! In this order: the folder `LARP_DLSS_PATH` names; `dlss` beside the program; beside the program; and the folder `darner get-dlss` fills, once every
+//! In this order: the folder `LARP_DLSS_PATH` names; `dlss` beside the program; beside the program; the folder of frame generation's model, which
+//! `LARP_STREAMLINE_DIR` names or is `streamline` beside the program; and the folder `darner get-dlss` fills, once every
 //! file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later). NGX gets the folders in the order they are to count.
 //!
 //! The library for neural rendering goes about in two kinds with one name: NVIDIA's own, and the one of Darner's releases, which nobody signed and
@@ -8,6 +9,8 @@
 use std::path::{Path, PathBuf};
 
 pub(super) const NEURAL: &str = "nvngx_dlssnr.dll";
+/// Frame generation's, which Tequila's launcher keeps in a folder of its own.
+const BETWEEN: &str = "nvngx_dlssg.dll";
 /// What `darner get-dlss` fetches: only with all of them did it come to its end.
 const FETCHED: [&str; 8] =
     ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"];
@@ -17,16 +20,17 @@ pub(super) fn folders() -> Vec<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
     let home = of("TEQUILA_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("tequila")));
-    in_order(there(of("LARP_DLSS_PATH"), program, home), signed)
+    in_order(there(of("LARP_DLSS_PATH"), of("LARP_STREAMLINE_DIR"), program, home), signed)
 }
 
-fn there(named: Option<PathBuf>, program: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
+fn there(named: Option<PathBuf>, streamline: Option<PathBuf>, program: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
     let has = |folder: &PathBuf, file: &str| folder.join(file).is_file();
     let dlss = program.as_ref().map(|p| p.join("dlss"));
+    let streamline = streamline.or_else(|| Some(program.as_ref()?.join("streamline"))).filter(|p| has(p, BETWEEN));
     let program = program.filter(|p| has(p, NEURAL) || has(p, "nvngx_dlss.dll"));
     let fetched = home.map(|h| h.join("nvidia-sdk").join("Streamline").join("bin").join("x64")).filter(|f| FETCHED.iter().all(|file| has(f, file)));
     let mut all: Vec<PathBuf> = Vec::new();
-    for folder in [named, dlss, program, fetched].into_iter().flatten().filter(|f| f.is_dir()) {
+    for folder in [named, dlss, program, streamline, fetched].into_iter().flatten().filter(|f| f.is_dir()) {
         if !all.contains(&folder) {
             all.push(folder);
         }
@@ -93,7 +97,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tequila-nvidia-{}", std::process::id()));
         let (program, home) = (root.join("program"), root.join("home"));
         let (dlss, fetched) = (program.join("dlss"), home.join(r"nvidia-sdk\Streamline\bin\x64"));
-        let all = || there(None, Some(program.clone()), Some(home.clone()));
+        let all = || there(None, None, Some(program.clone()), Some(home.clone()));
         put(&program, &[]);
         put(&dlss, &["nvngx_dlss.dll"]);
         // Half a fetch is none.
@@ -103,7 +107,15 @@ mod tests {
         assert_eq!(all(), [dlss.clone(), fetched.clone()]);
         put(&program, &[NEURAL]);
         assert_eq!(all(), [dlss.clone(), program.clone(), fetched.clone()]);
-        assert_eq!(there(Some(dlss.clone()), Some(program.clone()), None), [dlss.clone(), program.clone()]);
+        assert_eq!(there(Some(dlss.clone()), None, Some(program.clone()), None), [dlss.clone(), program.clone()]);
+        let (beside, elsewhere) = (program.join("streamline"), root.join("elsewhere"));
+        put(&beside, &["sl.interposer.dll"]);
+        put(&elsewhere, &[BETWEEN]);
+        assert!(!all().contains(&beside));
+        assert_eq!(there(None, Some(elsewhere.clone()), Some(program.clone()), None), [dlss.clone(), program.clone(), elsewhere]);
+        put(&beside, &[BETWEEN]);
+        assert_eq!(all(), [dlss.clone(), program.clone(), beside.clone(), fetched.clone()]);
+        std::fs::remove_dir_all(&beside).unwrap();
         // The one beside the program is not signed, the fetched one is.
         assert_eq!(in_order(all(), |f| f.starts_with(&home)), [dlss.clone(), fetched.clone(), program.clone()]);
         assert_eq!(in_order(all(), |_| false), all());
