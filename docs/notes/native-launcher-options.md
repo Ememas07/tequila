@@ -1,7 +1,7 @@
 # Launcher options and the native version
 
 Every option and variable the launcher gives `tequila.exe`, and whether the native version
-(`native/`) uses it. Read from the source of `native/crates` at c5245fb3; nothing here was tried in
+(`native/`) uses it. Read from the source of `native/crates` at b87ac603; nothing here was tried in
 the game. "Who" names the part of the work that would add it.
 
 `settings.ini` and `bindings.ini` are one file for both engines. Keys native does not know are left
@@ -36,7 +36,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Async Compute Queue | `LARP_ASYNC_COMPUTE` | no | engine. Row says so |
 | Lazy Pipeline Compilation | `LARP_LAZY_PIPELINES` | no | not needed: a developer's switch. Row says so |
 | Performance Overlay | `LARP_PERF_OVERLAY` | yes | |
-| Ultrawide | `LARP_ULTRAWIDE` | no | present. Row says so |
+| Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
 | Allow Tearing | `LARP_NO_TEARING` | yes | |
 | VSync | `LARP_VSYNC` | yes | |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
@@ -54,22 +54,20 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | `LARP_LOG_FILE` | yes | set for Native only, to `logs\tequila.log`. start: the native log goes beside it as `tequila-native.log`, that of the pipelines as `tequila-native-pipelines.log` |
 | `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_XESS_PATH` | yes | the launcher always names the folders beside `tequila.exe`, or those in the game's `bin` folder. A start without the launcher gets them from `apps/larp/src/native.rs` |
 | `LARP_STREAMLINE_DIR` | yes, for `nvngx_dlssg.dll` | set by the launcher where Streamline is installed. start: name `streamline` beside `tequila.exe` for a start without the launcher; native itself looks only in `native\streamline` |
-| `LARP_XESS_FG` | no | present: frame generation is by DLSS only |
+| neural rendering's library, `dlss-nr-compat` beside `tequila.exe` | yes | no variable: both look there |
+| `LARP_XESS_FG` | no | not needed: it hands the choice made in `settings.ini` to the classic engine; Native reads `frame_generator` itself |
 | `LARP_RT` | no | not needed: native always uses the card's ray tracing |
-| `LARP_OVERLAY_THEME` | no | menu |
+| `LARP_OVERLAY_THEME` | the waiting window of a first start only | the menu has a style of its own (`menu_style.ini`) |
 | `LARP_D3D12_DRED` | yes | after a lost device: `hw` for Classic, `faults` for Native |
 
 ## settings.ini
 
 | Key | Native | Who / note |
 | --- | --- | --- |
-| `beer_rr` | the renderer has it (`LARP_RR_RAW_TITLE=beer`); the setting has no row there yet | menu |
+| `beer_rr`, `perf_alerts`, `rain_fix` | yes | |
 | `rr_mode` | no | upscale. Row says so |
-| `hdr_black_level`, `hdr_brightness`, `hdr_peak_brightness` | no; native has `hdr_max_nits` | present/menu. Rows say so |
-| `hdr_paper_white`, `panel_opacity` | through native's menu | |
-| `rain_fix` | no | classicfix/engine. Row says so |
-| `perf_alerts` | no | menu. Row says so |
-| `frame_generator = fsr`, `xess` | DLSS only | present. Row says so |
+| `hdr_black_level`, `hdr_brightness`, `hdr_paper_white`, `hdr_peak_brightness`, `panel_opacity` | yes | |
+| `frame_generator` | `dlss`, `xess`; `fsr` generates nothing yet | present. Row says so |
 | all others the launcher shows | yes, or known under a new name (`draw_scale`) | |
 
 ## bindings.ini
@@ -81,12 +79,13 @@ A native start without the launcher looks in `native\` first. start: name the cl
 ## Presets
 
 Series S, Series X and PS5 Pro write `settings.ini`, the same for both engines. Of the keys they
-write, native lacks only `beer_rr`. On Intel cards PS5 Pro chooses XeSS, on AMD cards FSR with FSR
-frame generation: natively the upscalers are the same, without generated frames.
+write, native lacks none. On Intel cards PS5 Pro chooses XeSS, on AMD cards FSR with FSR frame
+generation: natively the upscalers are the same, FSR without generated frames.
 
 ## Keeping this true
 
 `options_noted_as_classic_only_are_not_read_by_native` (`cargo test` in `launcher/src-tauri`) fails
 when native learns one of the launch options noted in `nativeNotes` (`launcher/src/controls.ts`).
-Remove the row there and change this table. It does not cover the `settings.ini` keys, nor
-`LARP_MFG_UNLOCKER`, whose name native's menu has already.
+`settings_noted_as_classic_only_are_missing_in_natives_table` does the same for the `settings.ini`
+keys. Remove the row there and change this table. Neither covers `LARP_MFG_UNLOCKER`, whose name
+native's menu has already.
