@@ -1020,8 +1020,8 @@ impl Recorder {
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
                 Said::Texture { sync, access, layouts, object, sub } => {
-                    // What a copy or shaders wrote, without a change of our layout to wait for it.
-                    if matches!(layouts[0], WRITTEN | 8 | 10) {
+                    // A shader read and a copy both use Home. A copy over a read needs the engine's wait too.
+                    if matches!(layouts[0], WRITTEN | 8 | 10) || layouts[1] == 8 || access[1] & D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32 != 0 {
                         self.wait(Wait::of(sync, access).unwrap_or(Wait::FULL));
                     }
                     self.texture_barrier(layouts, object, sub);
