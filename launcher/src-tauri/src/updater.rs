@@ -588,7 +588,9 @@ fn update_shader_name(name: &str) -> bool {
 }
 
 /// Relative path allowed to be extracted from a TEQUILA release archive.
-/// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
+/// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files. Of
+/// `native/`, only the release's own files: what a start made there from the game (`render.pack` and
+/// its like) stays, and `tequila.exe` makes it again where a new version asks for that.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
@@ -622,6 +624,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             (iter.next().is_none() && update_shader_name(name)).then_some(clean)
         }
         ("scripts" | "licenses" | "docs", Some(_)) => Some(clean),
+        ("native", Some(_)) => crate::native::SHIPPED.contains(&trimmed).then_some(clean),
         _ => None,
     }
 }
@@ -906,7 +909,12 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
 
     // Replace tequila.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("tequila.exe") { 0 } else { 1 });
+    // The native version's files come next, for the same reason.
+    entries.sort_by_key(|(rel, _)| match rel {
+        rel if rel == Path::new("tequila.exe") => 0,
+        rel if rel.starts_with(crate::native::FOLDER) => 1,
+        _ => 2,
+    });
 
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
@@ -1376,6 +1384,13 @@ mod tests {
         let save_file = data_dir.join("settings.ini");
         fs::write(&save_file, b"heat_haze=off\n").unwrap();
 
+        let native = dir.path().join("native");
+        fs::create_dir_all(&native).unwrap();
+        for made in ["render.pack", "render.pipelines", "tequila.exe"] {
+            fs::write(native.join(made), b"MADE").unwrap();
+        }
+        fs::write(native.join("tequila_native.dll"), b"OLD").unwrap();
+
         let zip_path = dir.path().join("release.zip");
         {
             let f = File::create(&zip_path).unwrap();
@@ -1388,6 +1403,15 @@ mod tests {
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
             zw.write_all(b"SHADER").unwrap();
+            for name in crate::native::SHIPPED {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(b"NEW-NATIVE").unwrap();
+            }
+            // What a native start makes on the player's PC is never a release's to bring.
+            for name in ["native/render.pack", "native/tequila.exe", "native/D3D12/other.dll", "native/x/tequila_native.dll"] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(b"OVERWRITE").unwrap();
+            }
             // Disallowed entries (traversal and user data) must be ignored.
             zw.start_file("../escape.txt", opts).unwrap();
             zw.write_all(b"NOPE").unwrap();
@@ -1405,6 +1429,13 @@ mod tests {
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
         );
+        for name in crate::native::SHIPPED {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"NEW-NATIVE", "{name}");
+        }
+        for made in ["render.pack", "render.pipelines", "tequila.exe"] {
+            assert_eq!(fs::read(native.join(made)).unwrap(), b"MADE", "{made}");
+        }
+        assert!(!native.join("D3D12/other.dll").exists() && !native.join("x").exists());
         // User data untouched!
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
