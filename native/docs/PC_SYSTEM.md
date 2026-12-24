@@ -363,6 +363,7 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 `crates/tequila-sound`. The engine mixes on the processor and plays through Windows by itself. Three things it had left to hardware are ours, on three
 threads at the mixer's importance: its waves (XMA2), its streams (Opus), its reverb. The mixer never waits for a decoder; when a voice is about to fall
 silent it decodes a frame itself. Every ten seconds the log says how many voices began, and how often something was late.
+The mixer's own thread is put under Windows' "Pro Audio" (`scheduling.rs`; `LARP_AUDIO_MMCSS=0` leaves it out).
 
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds

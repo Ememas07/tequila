@@ -240,7 +240,10 @@ pub unsafe extern "system" fn queue(object: *mut Decoder, request: *const Reques
 /// The engine's object.
 pub unsafe extern "system" fn update(object: *mut Decoder) {
     // SAFETY: by contract.
-    guard((), || unsafe { (*object).update(sound(), crate::program::write_ring()) });
+    guard((), || unsafe {
+        crate::scheduling::mixer_is_here();
+        (*object).update(sound(), crate::program::write_ring());
+    });
 }
 
 pub extern "system" fn give_back(number: i32) {
