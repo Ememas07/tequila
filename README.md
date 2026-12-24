@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.6.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.6.1** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
 
@@ -16,6 +16,15 @@
 - **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
+
+## What's New in v0.6.1
+
+Hotfix, no shader rebuild: your shader cache is kept.
+
+- **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
+- **Mods load once the game is ready.**
+- **Ultrawide:** the pause map follows the wider interface.
+- **Shader progress** shows its speed and the time left, and the launcher's top bar no longer overlaps.
 
 ## What's New in v0.6.0
 
@@ -81,7 +90,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.6.0"
+$env:TEQUILA_BUILD_ID = "0.6.1"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```
