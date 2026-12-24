@@ -30,3 +30,9 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Devcloud**: tracking down the 0.4.3 ASI mod clash.
 - **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces**: testing the 0.5.0 builds (stutters, crashes, DLSS 5, Support Bundles).
 - **Community testers on Fluxer**: live testing, bug reports, and validation across 6–16 GB+ GPUs.
+
+## The native version (`native/`, `crates/larp-pack`, `crates/larp-archive`)
+
+- **Hustler** by CoinTosser (`git.gtahub.st/skodar/CoinTosser`, GPL-3.0-or-later): the game as a Windows program with its own Direct3D 12 renderer, input, sound and system parts, and the binding planner of its converter.
+- **Darner** by TrustNo1 (`git.gtahub.st/TrustNo1/Darner`, v2026.12.23.01, GPL-3.0-or-later): the tools that make the program, the shader pack and the pipeline list from the player's own files, the fallback to the classic version, and most of the settings, DLSS, Ray Reconstruction, neural rendering, frame generation, Reflex, HDR and Frame Warp parts of the native renderer. Imported from the state before `632723e2`; its multiplayer was left out.
+- Opus 1.5.2 (`native/third-party/opus-1.5.2`, BSD-3-Clause).

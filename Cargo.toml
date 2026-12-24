@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+# The native version, a workspace of its own (native/Cargo.toml).
+exclude = ["native"]
 
 [workspace.package]
 version = "0.6.0"
@@ -26,6 +28,8 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 larp-modman = { path = "crates/larp-modman" }
 larp-recomp = { path = "crates/larp-recomp" }
+larp-archive = { path = "crates/larp-archive" }
+larp-pack = { path = "crates/larp-pack" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.

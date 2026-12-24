@@ -242,6 +242,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-archive"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "larp-shader",
+ "memchr",
+ "zlib-rs",
+]
+
+[[package]]
 name = "larp-core"
 version = "0.6.0"
 dependencies = [
@@ -342,6 +352,15 @@ name = "larp-opus"
 version = "0.6.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "larp-pack"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "larp-archive",
+ "larp-shader",
 ]
 
 [[package]]
