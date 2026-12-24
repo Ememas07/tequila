@@ -60,10 +60,10 @@ impl Lists for AtOnce {
         }
     }
     fn send(&self, open: Open, token: usize) {
-        let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
         self.gpu.execute(&open.list);
-        drop(allocator);
+        // (Only now is the card through with it: whoever asks [`Self::through`] lets go of what the list works with.)
+        self.open.lock().unwrap().remove(&open.number);
         self.ran.lock().unwrap().tokens.push(token);
     }
     fn waste(&self, open: Open) {
@@ -222,12 +222,15 @@ impl Desk {
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
         let descriptions: Vec<Arc<[u8]>> = objects.iter().map(description).collect();
+        let pack = Arc::new(pack(name, programs));
+        let seconds: Vec<_> = pack.seconds().filter(|s| s.1 == super::super::desc::Stage::Compute).map(|(hash, _, form)| (hash, form)).collect();
         let programs = Programs::new(
-            Pipelines::new(&gpu.device, Arc::new(pack(name, programs)), 2).expect("pipelines"),
+            Pipelines::new(&gpu.device, pack, 2).expect("pipelines"),
             // (The objects are numbers from one.)
             Box::new(move |o| descriptions.get(o.checked_sub(1)?).cloned()),
             Duration::from_secs(20),
-        );
+        )
+        .with_seconds(&seconds);
         let ran = Arc::new(Mutex::new(Ran::default()));
         let lists = AtOnce { gpu: gpu.clone(), ran: ran.clone(), open: Mutex::default(), next: AtomicUsize::new(0) };
         let r = Arc::new(Renderer::new(&gpu.device, engine, space, textures, views, programs, Arc::new(lists)).expect("the renderer"));
@@ -1384,3 +1387,6 @@ mod structures;
 
 #[path = "estimate_tests.rs"]
 mod estimate;
+
+#[path = "prove_tests.rs"]
+mod prove;

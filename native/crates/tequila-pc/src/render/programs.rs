@@ -73,6 +73,11 @@ impl Program {
         [self.of.compute, self.of.vertex, self.of.pixel]
     }
 
+    /// Whether that is its pipeline as it is drawn as a rule.
+    pub(super) fn is_usual(&self, made: &Made) -> bool {
+        std::ptr::eq(&*self.whole, made)
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -119,6 +124,15 @@ impl Programs {
             None => drop(self.pipelines.get(of, false)),
         }
         None
+    }
+
+    /// The pipeline of a draw with the title's own programs where the usual ones are ours, if it is there now ([`super::recorder::prove`]).
+    pub(super) fn titles(&self, p: &Program) -> Option<Arc<Made>> {
+        let made = self.pipelines.get(&Pipeline { form: super::pack::TITLES, ..p.of.clone() }, false);
+        if let Some(why) = made.failed() {
+            self.say(why);
+        }
+        self.pipelines.want(&made).then_some(made)
     }
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)

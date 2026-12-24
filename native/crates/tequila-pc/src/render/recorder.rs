@@ -671,6 +671,8 @@ mod structures;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
+#[path = "prove.rs"]
+pub(crate) mod prove;
 
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
@@ -1113,6 +1115,7 @@ impl Recorder {
             self.tracker.emit_said(&list);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
+            let proof = if prove::on() && quad == 0xf { Some(self.prove(&list, Pipe::Graphics, made, prove::Call::Draw(work))) } else { None };
             let began = slow::begins();
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
@@ -1121,6 +1124,9 @@ impl Recorder {
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
+            if let Some(proof) = proof {
+                self.proved(&list, proof);
+            }
             if let Some(n) = counted {
                 listing::counted(&list, n);
             }
@@ -1264,6 +1270,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
             }
+            let proof = if prove::on() { Some(self.prove(&list, pipe, made, prove::Call::Groups(groups, indirect))) } else { None };
             let began = slow::begins();
             match indirect {
                 _ if parts > 1 || cut.is_some() => {
@@ -1289,6 +1296,9 @@ impl Recorder {
                 }
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if let Some(proof) = proof {
+                self.proved(&list, proof);
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);

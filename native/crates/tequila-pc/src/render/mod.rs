@@ -26,6 +26,7 @@ pub(crate) mod canvas;
 mod card;
 mod cardawake;
 pub(crate) mod clock;
+pub(crate) mod compared;
 pub(crate) mod compiled;
 mod crash;
 pub(crate) mod cvv;

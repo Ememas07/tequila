@@ -750,6 +750,23 @@ may make the same one at once; the first in stays), and each of the engine's sha
   Ten seconds after the last touch the scene goes back to its place, its time of day and the title's camera (`scene: back to`), and goes on from there;
   a wait begins again.
 
+### Proving our programs
+
+About 160 of the title's programs run in a form we wrote anew (`shaders/replace`). The pack holds the title's own beside them (form 82), and
+`LARP_PC_RENDER_PROVE=1` holds the two against each other while the game runs (`prove.rs`, `compared.rs`):
+
+* A call whose turn it is runs three times on the same inputs: the title's own program, that once more, and ours, which the game goes on with.
+  What the first two wrote is copied out and taken back, so nothing depends on two runs of the game being alike, and the picture stays ours.
+* `proofs.txt` in the folder gets a line for each thing a call wrote and one for the call (`IN ALL`): `Same` bit for bit; `Near`, no number further off
+  than its format's rounding; `Set`, a list with the same things in another order; `Restless`, no more apart than the title's own is from itself;
+  `Different`. The numbers that led to it stand beside: how many differ and by how many steps of the format, the means, where, an example.
+* The first call of a program that is `Different` is kept in `<hash>-<n>`: what each thing held before, by the title's twice and by ours; the
+  next call has all it read too (`case.txt` names the files).
+* A program has four turns at once, eight in the next seconds and then one now and then, each at another of its calls in the frame.
+* Compute programs, and the pixel programs of draws. Not: draws inside a query or with part of the pixels of a quad, targets with several samples,
+  the raw forms (they write another picture on purpose), and what has no form 82.
+* It costs up to 640 MB of the card's memory and frames; it is no run to measure.
+
 ## Switches
 
 | switch | |
@@ -790,6 +807,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_STARTUP_STALL_S=<s>` | before play: so long without one more finished pipeline (240), and the game begins without the rest; 0: it waits |
 | `LARP_COMMIT_GIVE_BACK=0` | card memory that was refused is not asked for once more |
 | `LARP_D16_BIAS=0` | the depth bias of lamp shadows is taken as the engine says it, not in steps of the card's depth |
+| `LARP_PC_RENDER_PROVE=1`, `=<hash>+<hash>` | all our programs, or these, are held against the title's own ("Proving our programs") |
+| `LARP_PC_RENDER_PROVE_TO=<folder>` | where what comes of it goes (`tequila-proofs` in the folder for temporary files), 8 GB at the most |
+| `LARP_PC_RENDER_PROVE_MOST=<n>` | so many calls of one program (48) |
+| `LARP_PC_RENDER_PROVE_WHOLE=<hash>+<hash>` | the first calls of these are kept with all they read, whatever comes of them |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

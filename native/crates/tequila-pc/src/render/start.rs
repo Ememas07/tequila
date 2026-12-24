@@ -117,7 +117,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
-    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted()].concat());
+    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());
     super::clock::start(&device);
     {
         let space = space.clone();
