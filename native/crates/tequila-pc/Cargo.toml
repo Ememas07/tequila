@@ -24,6 +24,7 @@ tracing.workspace = true
 zlib-rs.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_Graphics_Direct3D",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",

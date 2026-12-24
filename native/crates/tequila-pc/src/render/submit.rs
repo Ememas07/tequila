@@ -113,6 +113,7 @@ impl Word {
         }
         let since = Instant::now();
         let mut late = false;
+        let _held = slow::Held::now();
         loop {
             let now = self.now();
             if there(now) {
@@ -363,6 +364,7 @@ impl Submission {
         }
         let queue = &self.cards[which].queue;
         let began = Instant::now();
+        let _held = slow::Held::now();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.

@@ -25,7 +25,7 @@ use super::laid::Wanted;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, warp, xefg};
+use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, vblanks, warp, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -871,8 +871,13 @@ impl Chain {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         let interval = refresh::interval();
         let how = present_flags(interval, !even && self.past_refresh());
+        // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
+        let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
+        let held = vblanks::held(self.window, alone);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
+        unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
+        vblanks::drain_window(&self.swap, held);
+        Ok(())
     }
 }
 
@@ -1138,6 +1143,7 @@ pub(super) struct Asked;
 
 impl Shots for Asked {
     fn wants(&self, frame: u64) -> bool {
+        super::capture::look(frame);
         pictures::wanted(frame)
     }
 
