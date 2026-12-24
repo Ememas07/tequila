@@ -57,6 +57,9 @@ impl Opt {
 
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
+        if self.def.target == Target::MipBias && v == larp_game::settings::MIP_ZERO {
+            return "0".into();
+        }
         match (self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4), self.def.target) {
             (Some(c), _) => c.text.into(),
             (None, Target::OutputSize { .. }) => {
@@ -118,6 +121,16 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     let text = text.trim();
     let word = text.to_ascii_lowercase();
     match of.target {
+        // larp-gpu's mip_bias::configured: the launcher can send offsets between menu steps.
+        Target::MipBias => match word.as_str() {
+            "" => None,
+            "auto" | "auto-soft" | "stable" => of.choices.iter().find(|c| c.text == word).map(|c| c.value),
+            _ => Some(match text.parse::<f32>() {
+                Ok(0.0) => larp_game::settings::MIP_ZERO,
+                Ok(n) if n.is_finite() => f64::from(n.clamp(-16.0, 16.0)),
+                _ => 0.0,
+            }),
+        },
         // (Any rate, not only those of the menus.)
         Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
         // (A percentage may stand there without its sign.)
@@ -1037,6 +1050,16 @@ mod tests {
 
     fn setting(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn mip_offsets_are_not_limited_to_menu_steps() {
+        let bias = |text| meant(setting("mip_bias"), text);
+        assert_eq!(["-99", " -0.125 ", "1.75", "99"].map(bias), [-16.0, -0.125, 1.75, 16.0].map(Some));
+        assert_eq!(["off", "NaN", "inf", "junk"].map(bias), [Some(0.0); 4]);
+        assert_eq!(bias("0"), Some(larp_game::settings::MIP_ZERO));
+        assert_eq!(bias(" STABLE "), Some(larp_game::settings::MIP_STABLE));
+        assert_eq!(bias(" "), None);
     }
 
     #[test]

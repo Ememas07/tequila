@@ -347,6 +347,8 @@ pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
 /// As auto-soft, but only where the title has not asked for finer levels itself.
 pub const MIP_STABLE: f64 = 102.0;
+/// A numeric offset of zero still uses the secondary sampler bias. "off" leaves the sampler alone.
+pub const MIP_ZERO: f64 = 103.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
