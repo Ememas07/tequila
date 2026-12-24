@@ -239,6 +239,12 @@ pub fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
+/// Whether anybody sees how busy the card is: the F9 panel, the settings menu, or the advisor's bar that is always there. (Its alerts are of memory and
+/// of pipelines alone.)
+pub fn shows_busy() -> bool {
+    perf::panel_open() || menu_shown() || advisor::mode() == advisor::Mode::Always
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)

@@ -810,13 +810,20 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        super::work::window_begins(&f.list, Self::clock(i, beside), beside);
         Ok(i)
+    }
+
+    /// The number of a list for [`super::work`].
+    fn clock(i: usize, beside: bool) -> usize {
+        2 * i + usize::from(beside)
     }
 
     /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
         let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
         (f.until, f.by) = (self.n + 1, by);
+        super::work::window_ends(&f.list, Self::clock(i, by == By::Beside));
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
