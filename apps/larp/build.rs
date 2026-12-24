@@ -42,6 +42,41 @@ fn main() {
     built_in_raw(&[]);
     replacements();
     build_id();
+    bundle_native();
+}
+
+/// `TEQUILA_NATIVE_DIR=<folder>`: `tequila_native.dll` and `tequila-native.exe`, built from
+/// `native/`, go into the program deflated, with their BLAKE3; a native start writes them to
+/// `native\` beside itself (`src/native/parts.rs`). Without the variable none are carried; with
+/// it, one that is missing fails the build. `TEQUILA_NATIVE_LIST=<file>`: the same for a list of
+/// the engine's pipelines that `tequila pipeline-list --carry` made. From Darner's `build.rs`
+/// (GPL-3.0-or-later).
+fn bundle_native() {
+    println!("cargo:rerun-if-env-changed=TEQUILA_NATIVE_DIR");
+    println!("cargo:rerun-if-env-changed=TEQUILA_NATIVE_LIST");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let named = |variable: &str| std::env::var_os(variable).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let part = |file: &Path, name: &str| {
+        use std::io::Write;
+        println!("cargo:rerun-if-changed={}", file.display());
+        let bytes = std::fs::read(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        if name == "render.pipelines" {
+            assert!(bytes.starts_with(b"VICPSOS1"), "{} is no list of pipelines", file.display());
+        }
+        let mut packed = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        packed.write_all(&bytes).expect("deflate");
+        let to = out.join(format!("{name}.z"));
+        std::fs::write(&to, packed.finish().expect("deflate")).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+        format!("Part {{ name: {name:?}, hash: \"{}\", packed: include_bytes!({to:?}) }}", blake3::hash(&bytes))
+    };
+    let parts: Vec<String> = named("TEQUILA_NATIVE_DIR")
+        .iter()
+        .flat_map(|dir| ["tequila_native.dll", "tequila-native.exe"].map(|name| part(&dir.join(name), name)))
+        .collect();
+    let given = named("TEQUILA_NATIVE_LIST").map(|file| part(&file, "render.pipelines"));
+    let given = given.map_or("None".to_owned(), |part| format!("Some({part})"));
+    let text = format!("pub(super) static PARTS: &[Part] = &[{}];\npub(super) static GIVEN: Option<Part> = {given};\n", parts.join(", "));
+    std::fs::write(out.join("bundled_native.rs"), text).expect("writing bundled_native.rs");
 }
 
 /// Embeds `TEQUILA_BUILD_ID` (fallback `VODKA_BUILD_ID`, else `<CARGO_PKG_VERSION>-dev`)

@@ -148,7 +148,7 @@ fn set_up() -> Result<Option<usize>, String> {
     }
     system::after_the_one_before();
     system::process();
-    let own = system::program::own().ok_or("this is not the game's PC program (`tequila pc-program` makes it)")?;
+    let own = system::program::own().ok_or("this is not the game's PC program (`tequila-native pc-program` makes it)")?;
     let is = own.hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     if is != title::BUILD {
         return Err(format!("the program was made from another build of the game ({is})"));
@@ -217,6 +217,8 @@ fn set_up() -> Result<Option<usize>, String> {
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
     system::census::install(&programs)?;
+    system::ends_with_its_start();
+    // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");
     larp_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.

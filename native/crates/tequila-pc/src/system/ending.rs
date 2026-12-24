@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessId, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessId, INFINITE, SetEvent, TerminateProcess, WaitForSingleObject};
 
 use super::imports::Ours;
 use super::tasks::lock;
@@ -214,6 +214,46 @@ extern "system" fn said(line: *const c_char) {
 /// For the new process: a handle of the one before it, which has to be gone first.
 const AFTER: &str = "TEQUILA_AFTER";
 
+/// Handles of the `tequila.exe` that started this program and stays until the game is over, and of an event it looks at then (apps/larp/src/native/follow.rs).
+/// A game begun anew inherits them.
+const STARTER: &str = "TEQUILA_STARTER";
+/// For a `tequila.exe` started from here: the player wants the classic version.
+const CLASSIC: &str = "TEQUILA_CLASSIC";
+
+fn starter() -> Option<[usize; 2]> {
+    let handles = std::env::var(STARTER).ok()?;
+    let (process, event) = handles.split_once(',')?;
+    Some([process.parse().ok()?, event.parse().ok()?])
+}
+
+/// The launcher knows only the `tequila.exe` that started this program, and ends that one to stop the game: the game then ends too, and what was handed in
+/// to be saved is saved.
+pub(crate) fn ends_with_its_start() {
+    let Some([process, _]) = starter() else { return };
+    let waits = move || {
+        // SAFETY: a handle this process inherited to wait for; if it is none, the call says so.
+        if unsafe { WaitForSingleObject(process as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+            end("the tequila.exe that started it was ended");
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("pc-starter".into()).spawn(waits) {
+        tracing::warn!("the game would go on after its launcher stops it: {e}");
+    }
+}
+
+/// `new` is a `tequila.exe`, for the classic version. The one that started this program takes that over, if it is still there; `new` finds that
+/// out for itself. What was only meant for this program is not handed on.
+fn goes_classic(new: &mut std::process::Command) {
+    if let Some([_, event]) = starter() {
+        // SAFETY: an event this process inherited; if it is none, the call says so.
+        unsafe { SetEvent(event as HANDLE) };
+    }
+    for name in ["LARP_LOG_FILE", "LARP_PC_RENDER_PREPARE", AFTER] {
+        new.env_remove(name);
+    }
+    new.env(CLASSIC, "1").env("LARP_ENGINE", "classic");
+}
+
 /// The first name after this one's that no log has: `x.log`, `x-again2.log`, `x-again3.log`.
 fn next_log(log: &std::path::Path) -> Option<std::path::PathBuf> {
     let stem = log.file_stem()?.to_str()?;
@@ -233,10 +273,13 @@ pub(crate) fn waits_for_us(new: &mut std::process::Command) {
     if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| next_log(std::path::Path::new(&log))) {
         new.env("LARP_LOG_FILE", log);
     }
+    let own = std::env::current_exe().is_ok_and(|own| own == std::path::Path::new(new.get_program()));
+    if !own {
+        goes_classic(new);
+    }
     if handed {
-        // (Darner has another name for it, and would hand ours on to a process that has no such handle.)
-        let own = std::env::current_exe().is_ok_and(|own| own == std::path::Path::new(new.get_program()));
-        new.env_remove(AFTER).env(if own { AFTER } else { "LARP_RESTARTED_FROM" }, (this as usize).to_string());
+        // (The classic version has another name for it, and would hand ours on to a process that has no such handle.)
+        new.env_remove(AFTER).env(if own { AFTER } else { "LARP_RELAUNCHED_FROM" }, (this as usize).to_string());
     }
 }
 
@@ -318,6 +361,19 @@ mod tests {
         let mut other = 0;
         assert_eq!(never(1, 2, &mut other), 0);
         assert!(other > number);
+    }
+
+    #[test]
+    fn a_tequila_started_for_the_classic_version_is_told_so() {
+        let of = |new: &std::process::Command, name: &str| new.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        let mut classic = std::process::Command::new("tequila.exe");
+        waits_for_us(&mut classic);
+        assert_eq!((of(&classic, CLASSIC), of(&classic, "LARP_ENGINE")), (Some(Some("1".into())), Some(Some("classic".into()))));
+        assert!(of(&classic, "LARP_RELAUNCHED_FROM").flatten().is_some());
+        assert_eq!((of(&classic, AFTER), of(&classic, "LARP_LOG_FILE")), (Some(None), Some(None)));
+        let mut own = std::process::Command::new(std::env::current_exe().unwrap());
+        waits_for_us(&mut own);
+        assert!(of(&own, AFTER).flatten().is_some() && of(&own, CLASSIC).is_none() && of(&own, "LARP_RELAUNCHED_FROM").is_none());
     }
 
     #[test]
