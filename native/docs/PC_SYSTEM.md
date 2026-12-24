@@ -258,6 +258,9 @@ what was in it, for it is often asked for again.
 - A place a read is still going to rests until the read has landed (`reads::into`).
 - When nothing is left the engine asks again next frame. After 16 refusals in a row we wait up to a millisecond for something to come back.
 
+**Our own allocator** is mimalloc, as in the classic version. Where the account may lock memory ("Lock pages in memory" in Windows' security policy, which
+nobody has by himself) it begins with 128 MiB in pages of 2 MiB; the log says so then. `LARP_LARGE_PAGES=0` leaves it at the usual pages.
+
 How much the engine aims for (its *budget*) is the console's. A card with less than 10 GiB, or a figure of the player's, lowers it by the same ratio
 for every category.
 

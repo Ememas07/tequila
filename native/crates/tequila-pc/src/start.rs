@@ -18,9 +18,13 @@ use crate::{achievements, advice, engine, impulse, mods, panels, player, render,
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
-pub fn begin() -> usize {
+/// `large`: the bytes in large pages that our allocator has.
+pub fn begin(large: Option<usize>) -> usize {
     larp_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("TEQUILA_BUILD_ID").unwrap_or("dev"));
+    if let Some(bytes) = large {
+        tracing::info!("our own allocator has {} MiB in large pages ({})", bytes >> 20, larp_core::large_pages::ENV);
+    }
     report_start();
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => return entry,

@@ -9,6 +9,7 @@ static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 unsafe extern "C" {
     // (Of the library the crate brings along, which has no name for it. The numbers are those of its version 3: look at them with every new one.)
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    fn mi_manage_os_memory(at: *mut std::ffi::c_void, bytes: usize, there: bool, stays: bool, nought: bool, node: i32) -> bool;
 }
 
 /// The program's beginning: ours is set up on this thread, then it goes on at the game's own beginning, with the stack as Windows gave it.
@@ -30,5 +31,7 @@ extern "system" fn begin() -> usize {
         mi_option_set_default(GOES_BACK_AFTER, 200);
         mi_option_set_default(ONLY_WHEN_USED, 1);
     }
-    tequila_pc::start::begin()
+    // SAFETY: that library's function, before anything else is asked of it.
+    let large = unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
+    tequila_pc::start::begin(large)
 }

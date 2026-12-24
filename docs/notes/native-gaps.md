@@ -21,14 +21,13 @@ Why something is not needed: **M** no console memory is emulated; **D** the engi
 
 ## What is left
 
-Nothing in this list is on by default in the classic version, but for the three that say so.
+Nothing in this list is on by default in the classic version, but for the two that say so.
 
 | What | Classic | Note |
 | --- | --- | --- |
 | HDR with its own grading | `LARP_RENODX=1`, 24 names | neither the launcher nor F10 offers it |
 | Hot functions of the engine written anew | `LARP_RECOMP=1` | trials |
 | Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: natively they are built in the engine's order |
-| mimalloc as the program's own allocator, in large pages where the account may (few may) | **on**, `LARP_LARGE_PAGES` | speed: native has Windows' allocator. Nobody measured whether it matters there |
 | Ways around faults of Wine and Proton | `LARP_WINE_NO_SPARSE`, `LARP_RTAS_COPY_BARRIER`, `LARP_VIEW_AGE`, **on there** | native was never tried there |
 | The driver as the frame limiter | `LARP_REFLEX_FRAME_LIMIT`, `LARP_SL_REFLEX_LIMIT` | |
 | Trials of the clock, of spinning and ranks, of five small engine changes; data other than textures kept unpacked | see below | off, some with a warning |
@@ -135,7 +134,7 @@ of cores, small cards.
 | `LARP_LOCK_SHARD`, `LARP_OPT_FENCE_WAIT`, `LARP_HITCH_MS`, `LARP_SKIP_TITLE_CLWB` | locks, waits and a log of classic's own hooks | not needed | D, M; long frames are told of by `render/slow.rs` | `engine/tables.rs`, `render/submit.rs` |
 | `LARP_PHASE_AWARE_SPIN`, `LARP_SYSDEP_RENDER_PARK` | how long a worker of the engine looks for work before it sleeps: longer in the first half of a frame | own way | one length for the whole frame, `LARP_PC_JOB_LOOK` | `apps/larp/thread_policy.rs`, `engine/jobs.rs` |
 | `LARP_SMT_POLICY` | background threads on the efficiency cores | own way | `LARP_CORES`, `LARP_BG_ECORES` | `engine/placement.rs` |
-| `LARP_LARGE_PAGES` | large pages for the program's own allocator, where Windows allows | **missing** | speed only. Classic turns it on by itself where the account has the right to lock pages, which few have | `larp-core/large_pages.rs` |
+| `LARP_LARGE_PAGES` | large pages for the program's own allocator, where Windows allows | the same | the allocator is mimalloc in both. On by itself where the account has the right to lock pages, which few have: never tried on a PC that has it | `larp-core/large_pages.rs` |
 | `LARP_GUEST_LARGE_PAGES`, `LARP_XMEM_LAZY_COMMIT` | the console's memory | not needed | M | `larp-hle/modules/xmem.rs` |
 | `LARP_VIEW_LIMIT`, `LARP_TITLE_SETTINGS` | a tool each | not needed | T | `apps/larp/main.rs` |
 | `LARP_NO_MODS` | no mods are loaded | same | read by the shared `larp-modman` | `crates/larp-modman` |
