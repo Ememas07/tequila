@@ -163,9 +163,7 @@ fn renew(s: &mut State) {
         };
         o.ready = true;
         o.wanted = is.pick;
-        if !matches!(o.def.when, When::Start(_)) {
-            o.running = is.pick;
-        }
+        o.running = is.running;
         o.title = o.def.choices.iter().find(|c| c.text == is.usual).map(|c| c.value).or_else(|| is.usual.parse().ok());
         o.env = is.fixed.as_ref().map(|(value, _)| (value.clone(), parse(o.def, value).flatten().map_or(0.0, |i| o.def.choices[i].value)));
     }

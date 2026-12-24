@@ -766,7 +766,7 @@ const DARNERS: &[Setting] = &[
 pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
     use larp_game::settings as ours;
     let choices = |of: &ours::Setting| -> &'static [Choice] { of.choices.iter().map(|c| Choice { text: c.text, value: c.value }).collect::<Vec<_>>().leak() };
-    let when = |of: &ours::Setting| match of.when {
+    let when = |of: &ours::Setting| match crate::settings::when_of(of) {
         ours::When::Now => When::Now,
         ours::When::Reset => When::Reset,
         ours::When::Start(why) => When::Start(why),

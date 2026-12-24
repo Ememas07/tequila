@@ -33,6 +33,8 @@ struct Opt {
     def: &'static Setting,
     /// Which of its choices stands in the file; none: as the engine has it, or we.
     pick: Option<usize>,
+    /// The choice given to this run, as in larp-hle's settings. A later apply must not see a pending restart choice.
+    running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
     /// The engine's own value, as its first settings have it.
@@ -41,7 +43,16 @@ struct Opt {
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value))
+        self.env.or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    fn select(&mut self, pick: Option<usize>) -> bool {
+        self.pick = pick;
+        if matches!(when_of(self.def), When::Start(_)) {
+            return false;
+        }
+        self.running = pick;
+        true
     }
 
     /// A value as the file would have it.
@@ -55,6 +66,11 @@ impl Opt {
             _ => format!("{}", (v * 1000.0).round() / 1000.0),
         }
     }
+}
+
+/// Tequila's F10 special case: a frame reset does not rebuild all the lighting.
+pub(crate) fn when_of(def: &Setting) -> When {
+    if def.key == "global_illumination_quality" { When::Start("changing GI during play can cause moving lights") } else { def.when }
 }
 
 struct State {
@@ -175,7 +191,7 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, env: environment(def), own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -211,6 +227,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    for o in &mut opts {
+        o.running = o.pick;
     }
     opts
 }
@@ -354,6 +373,7 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     }
     let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
     o.pick = choice(o.def, "off")?;
+    o.running = o.pick;
     let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
     tracing::warn!("settings: {said}");
     // (Seen as soon as there is a picture: nobody looks into the log for a row that went off by itself.)
@@ -405,7 +425,7 @@ fn tell(o: &Opt) {
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),
-        Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
+        Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.running.and_then(|i| crate::scale::part(o.def.choices[i].text))),
         Target::Ours(what) => tell_ours(what, value),
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
@@ -514,6 +534,7 @@ pub(crate) struct Shown {
     /// What it is if nothing is chosen, if that is known.
     pub(crate) usual: String,
     pub(crate) pick: Option<usize>,
+    pub(crate) running: Option<usize>,
     /// An environment variable says it: the value, and which.
     pub(crate) fixed: Option<(String, &'static str)>,
 }
@@ -527,6 +548,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         def: o.def,
         usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         pick: o.pick,
+        running: o.running,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
     all.collect()
@@ -583,12 +605,14 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
     }
-    o.pick = pick;
     let def = o.def;
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
+    if !o.select(pick) {
+        return Ok((s.path.clone(), def));
+    }
     tell(o);
-    if (def.target.in_block() && !matches!(def.when, When::Start(_))) || def.target == Target::Upscaler {
+    if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
@@ -602,7 +626,7 @@ pub fn change_first_person() {
     crate::panels::brief(if on { "First person" } else { "Third person" });
     let path = state().as_mut().and_then(|s| {
         let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.pick = choice(o.def, if on { "on" } else { "off" }).flatten();
+        o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
         Some((s.path.clone(), o.def))
     });
     let Some((path, def)) = path else { return };
@@ -1018,6 +1042,37 @@ mod tests {
     }
 
     #[test]
+    fn pending_choices_survive_an_unrelated_apply_and_rollback_without_going_live() {
+        let mut all = opts("global_illumination_quality = medium\nreflection_quality = medium\n");
+        for o in &mut all {
+            if matches!(when_of(o.def), When::Start(_)) {
+                let was = o.value();
+                for pick in [Some(0), Some(1), Some(0), None] {
+                    assert!(!o.select(pick), "{}", o.def.key);
+                    assert_eq!((o.pick, o.value()), (pick, was), "{}", o.def.key);
+                }
+            }
+        }
+        for key in ["global_illumination_quality", "reflection_quality", "rt_local_shadows", "tree_tessellation_enabled"] {
+            assert!(!opt(&mut all, key).select(Some(0)));
+        }
+        for key in ["depth_of_field", "vignette", "dark_edges", "heat_haze", "frame_rate"] {
+            assert!(opt(&mut all, key).select(Some(0)));
+        }
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: Some((1920, 1080)), changed: vec!["frame_rate"] };
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        // SAFETY: the test owns the whole settings block.
+        unsafe {
+            applying(&mut s, block);
+            changing(&mut s, block);
+            applying(&mut s, block);
+            assert_eq!(block.has(setting("global_illumination_quality").target), Some(1.0));
+            assert_eq!(block.has(setting("frame_rate").target), Some(setting("frame_rate").choices[0].value));
+        }
+    }
+
+    #[test]
     fn the_last_good_value_counts_and_the_environment_before_it() {
         let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
         assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
@@ -1302,7 +1357,7 @@ mod tests {
         assert_eq!(turn(&mut s), "");
         let pick = |s: &mut State, key: &'static str, text: &str| {
             let o = s.opts.iter_mut().find(|o| o.def.key == key).unwrap();
-            o.pick = choice(o.def, text).unwrap();
+            assert!(o.select(choice(o.def, text).unwrap()));
             s.changed.push(key);
         };
         pick(&mut s, "frame_rate", "default");
