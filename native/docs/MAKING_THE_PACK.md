@@ -32,7 +32,8 @@ Compiled when `larp-pack` is built (DXC, as `apps/larp/build.rs` does it), those
 
 A program with any of them binds those in the place of what the translation has in its root signature. One that binds a register nothing here fills is
 not taken: the translation runs, and the maker says so. `577248728544d74b` is taken for NVIDIA alone, `0aa7934094794dbf` never (AMD under Wine), and one
-that wants waves wider than the card's not either. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
+that wants waves wider than the card's not either. `7e39ed4b99383eeb` is left out as faulty: it keeps colours
+and depths in whole numbers, and its tiles come out dark. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
 version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
 
 Ours stand in the translation *without* views in the root signature, as in the classic version (`replacement_abi`). The usual one leaves out the word of a
