@@ -28,7 +28,7 @@ Nothing in this list is on by default in the classic version, but for the three 
 | HDR with its own grading | `LARP_RENODX=1`, 24 names | neither the launcher nor F10 offers it |
 | Hot functions of the engine written anew | `LARP_RECOMP=1` | trials |
 | Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: natively they are built in the engine's order |
-| Large pages for the program's own allocator | `LARP_LARGE_PAGES`, **on where the account may** | speed; most accounts may not |
+| mimalloc as the program's own allocator, in large pages where the account may (few may) | **on**, `LARP_LARGE_PAGES` | speed: native has Windows' allocator. Nobody measured whether it matters there |
 | Ways around faults of Wine and Proton | `LARP_WINE_NO_SPARSE`, `LARP_RTAS_COPY_BARRIER`, `LARP_VIEW_AGE`, **on there** | native was never tried there |
 | The driver as the frame limiter | `LARP_REFLEX_FRAME_LIMIT`, `LARP_SL_REFLEX_LIMIT` | |
 | Trials of the clock, of spinning and ranks, of five small engine changes; data other than textures kept unpacked | see below | off, some with a warning |

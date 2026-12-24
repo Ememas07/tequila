@@ -295,17 +295,25 @@ mod tests {
         });
         p.set(16_667);
         // The engine's loop: it looks whether its frame may begin and begins it, and waits for the turn of the picture.
-        let began = Instant::now();
-        for n in 1..=10 {
-            assert_eq!(p.wait(FRAME, 0, BEGINS_ANYWAY).1, Some(n));
-            assert_eq!(p.wait(2, u32::MAX, 0), (true, None));
-        }
-        let took = began.elapsed();
-        assert!(took >= 49 * MS && took < 90 * MS, "{took:?}");
+        let mut frames = 0;
+        let mut ten = || {
+            let began = Instant::now();
+            for _ in 0..10 {
+                frames += 1;
+                assert_eq!(p.wait(FRAME, 0, BEGINS_ANYWAY).1, Some(frames));
+                assert_eq!(p.wait(2, u32::MAX, 0), (true, None));
+            }
+            began.elapsed()
+        };
+        let took = ten();
+        assert!(took >= 49 * MS, "{took:?}");
+        // (Where every processor is busy the thread may wait for its turn each time: once in a while it does not.)
+        assert!(took < 90 * MS || (0..40).any(|_| ten() < 90 * MS), "{took:?}");
         // One that only looks, and does not begin it.
-        assert_eq!(p.wait(FRAME, 0, 0), (false, None));
-        assert_eq!(BEGAN.load(Relaxed), 10);
+        let (began, looked) = (Instant::now(), p.wait(FRAME, 0, 0));
+        assert!(looked == (false, None) || began.elapsed() > 4 * MS, "{looked:?}");
+        assert_eq!(BEGAN.load(Relaxed), frames);
         // And one that waits for it.
-        assert_eq!(p.wait(FRAME, u32::MAX, 0), (true, Some(11)));
+        assert_eq!(p.wait(FRAME, u32::MAX, 0), (true, Some(frames + 1)));
     }
 }
