@@ -78,8 +78,10 @@ engine lets go of its object (`Hears::gone`), and no thread has to look for thos
 
 `pace.rs`. The engine tells its device how long a frame is to be and waits for events: the beginning of a frame, which it only looks at, and the
 turn of the picture, for which it does wait before each present. One clock stands for both. It ticks once in the length of a frame, counted from
-its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. The
-engine's settings end at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
+its start, so being late once does not add up; an event happens once a tick; and what has happened since the last wait is not waited for again. A
+picture that comes after its tick begins the count anew, so that no short frame follows the long one (`LARP_FLIP_REBASE=0`: it does not). The end of a
+wait is not slept, but only as much of it as Windows was late with the last ones (`LARP_ADAPTIVE_SPIN=0`: always 1.5 ms). The engine's settings end
+at 60 a second: what is as short as that is as short as the player's frame rate (`LARP_FRAME_RATE`) says.
 
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
 for the same number of them. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
@@ -700,6 +702,9 @@ sleeps until the card is so far. When the window shows a frame that took half as
 last frame is kept; with the rate, every five seconds, the log has the four longest: their number, how long they took, when they were over, and what there
 was of each kind. All threads count together, so it can be more than the frame took. What is usual is the middle one of the last ninety.
 
+When no frame has begun for 20 s the log says so once, with what is waited for and what ended meanwhile, and again when the game goes on (`LARP_STALL_S`;
+0: never).
+
 A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
@@ -781,6 +786,12 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
+| `LARP_D3D_BG_WORK=0`, `1`, `fixed` | whether the driver may compile programs anew beside the game: not on NVIDIA's cards, by default. Windows forbids it only on a PC in developer mode (`driver.rs`) |
+| `LARP_RR_FORCE=1` | Ray Reconstruction stays on a card with less than 9.5 GiB for us while pictures are generated or memory is short (`rr.rs`) |
+| `LARP_AMD_GLASS_PREPASS=1`, `0` | on AMD's cards: the program for the depth of panes of glass is made on all, or on none; by default on RDNA 3 alone (`guard.rs`) |
+| `LARP_FSR_AUTO_EXPOSURE=0`, `LARP_FSR_PRE_EXPOSURE=<number>` | FSR has the engine's exposure alone; and this for what the picture was multiplied with (`fsr.rs`) |
+| `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |
+| `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
@@ -791,11 +802,12 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
-| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
+| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
+| `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
 | `LARP_PAIRED_GROUPS=0` | a group of the card does one of the engine's everywhere |
@@ -868,14 +880,18 @@ engine begins with its upscaler (`LARP_UPSCALER_AHEAD=0`: by the first picture).
 
 ## Frame Warp
 
-`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on cards that have DLSS. Right before a picture is shown it is turned to where the camera looks by
-then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked for where DLSS's libraries are.
+`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on any card. Right before a picture is shown it is turned to where the camera looks by then. The
+player's own `nvngx_latewarp.dll`, version 310, does it on cards with DLSS; it is looked for where DLSS's libraries are, and in the folder
+`LARP_LATEWARP_PATH`. Where it is missing or fails, and always in the first person, programs of our own do it, those of Tequila 0.6.0 (`warp/own.rs`,
+`warp_own.hlsl`). `LARP_FRAME_WARP_BACKEND=native` asks for ours everywhere. (Tequila uses its own unless `LARP_FRAME_WARP_BACKEND=ngx` is set.)
 
 * What the mouse and the right stick said after the engine read its camera comes from `tequila-input`'s `aim.rs`; `warp/foretell.rs` makes an angle of it. By
   how much a count of the mouse turns the camera is checked against the camera itself, and until that is known nothing is turned.
 * `frame_warp_reach` (`LARP_FRAME_WARP_MAX_DEG`) is the most a picture is turned, 1.9 degrees if not set: from 2 on NVIDIA's library works another way, which can
   leave holes.
-* `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
+* In the first person the eye is carried on too, by at most 15 cm, unless a vehicle is driven. Ours then moves each thing by its depth: what is nearer than
+  0.75 m (hands, weapon) stays, and what comes into view behind something is what was seen there before.
+* For NVIDIA's library `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
 * The interface and the panels are laid over it afterwards and stay where they are. A picture with the interface in it is not turned.
 * With DLSS frame generation the engine's picture is turned before the others are made from it, only about the eye, and `warp_field.hlsl` writes for DLSS where
   everything went. If DLSS refuses that, pictures of that size are not turned any more.
@@ -894,9 +910,6 @@ shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of bo
 
 ## Not done yet
 
-* Frame generation by FSR or XeSS: cards without DLSS's have none, and the menu says so.
-* The level of textures follows the upscaler's size as it was when the engine made its samplers, at the start.
 * What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
 * HDR, Reflex, the hold of the tick, the interface's own picture at 4K and the window's own queue are there, but only their parts are tested: nobody has yet seen
   the game run with them.
-* Frame Warp by a program of our own, as Tequila has it, for cards without DLSS.

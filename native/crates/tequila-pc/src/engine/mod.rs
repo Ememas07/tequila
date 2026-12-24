@@ -29,7 +29,7 @@ pub(crate) mod order;
 pub mod placement;
 mod poolfull;
 #[cfg(test)]
-mod program_tests;
+pub(crate) mod program_tests;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -108,7 +108,7 @@ pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
     spins::install(base);
     hotspots::install(base, info);
     // (The thread this runs on is the one the program begins on.)
-    placement::in_front();
+    placement::first();
 }
 
 /// Puts all of them in place.

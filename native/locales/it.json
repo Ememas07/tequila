@@ -1146,7 +1146,7 @@
         "setting.frame_generator.label": "TIPO DI FRAME GEN",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
-        "setting.frame_warp.about": "Poco prima di mostrare ogni fotogramma, lo ruota leggermente verso dove mireranno il mouse o lo stick in quel momento, così una rotazione si vede un fotogramma prima. Richiede una scheda RTX, DLSS disponibile e il nvngx_latewarp.dll di NVIDIA (la tua copia, in dlss\\ accanto a tequila.exe o nella cartella dei modelli DLSS). Con la generazione di fotogrammi DLSS il fotogramma del gioco viene ruotato prima di creare quelli intermedi; non con la generazione di fotogrammi FSR, MVFG, DittoSR o Streamline. I bordi che una rotazione porta in vista mostrano un riflesso del bordo dell'immagine.",
+        "setting.frame_warp.about": "Poco prima di mostrare ogni fotogramma, lo ruota leggermente verso dove mireranno il mouse o lo stick in quel momento, così una rotazione si vede un fotogramma prima. Funziona con qualsiasi scheda; con una scheda RTX, DLSS e il nvngx_latewarp.dll di NVIDIA (la tua copia, in dlss\\ accanto a tequila.exe o nella cartella dei modelli DLSS) è la libreria di NVIDIA a ruotare i fotogrammi, tranne in prima persona. Con la generazione di fotogrammi DLSS il fotogramma del gioco viene ruotato prima di creare quelli intermedi; non con la generazione di fotogrammi FSR o XeSS. I bordi che una rotazione porta in vista mostrano un riflesso del bordo dell'immagine.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Apprendimento",
         "perf.frame_warp.ready": "Pronto",

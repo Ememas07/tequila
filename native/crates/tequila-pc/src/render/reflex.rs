@@ -13,6 +13,9 @@
 //! presents, where more than one picture is generated to a frame, and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
+//! Where the driver has them and generates nothing, `LARP_REFLEX_CPU_SLEEP` says whether it holds them while the processor is the limit
+//! ([`super::cpubound`]): `auto` (without it) not, `always`, `never` at any time.
+//!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -25,11 +28,13 @@ use larp_game::hooks::Hooks;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::Interface;
 
+use super::cpubound;
 use super::driver_profile::{Driver, NVIDIA};
 
 const SET_SLEEP_MODE: u32 = 0xac1c_a9e0;
 const SLEEP: u32 = 0x852c_d1d2;
 const SET_LATENCY_MARKER: u32 = 0xd998_4c05;
+const GET_LATENCY: u32 = 0x1a58_7f9c;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
 #[repr(C)]
@@ -77,6 +82,8 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    /// (Older drivers have none.)
+    reports: Option<cpubound::Ask>,
 }
 
 const OFF: u8 = 0;
@@ -85,6 +92,8 @@ const BOOST: u8 = 2;
 /// Beside the mode in [`GIVEN`]: we hold the ticks, and the clocks are kept up.
 const OWN: u8 = 4;
 const LIFTED: u8 = 8;
+/// The driver would hold them, but the processor is the limit.
+const PAUSED: u8 = 16;
 /// The driver has not been told anything yet.
 const NOTHING: u8 = u8::MAX;
 
@@ -135,15 +144,64 @@ fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bo
     wanted && !refresh && !given_up
 }
 
+/// `LARP_REFLEX_CPU_SLEEP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sleeps {
+    Auto,
+    Always,
+    Never,
+}
+
+fn sleeps() -> Sleeps {
+    static SLEEPS: OnceLock<Sleeps> = OnceLock::new();
+    *SLEEPS.get_or_init(|| {
+        let value = std::env::var("LARP_REFLEX_CPU_SLEEP").unwrap_or_default();
+        slept_by(&value).unwrap_or_else(|| {
+            tracing::warn!("Reflex: LARP_REFLEX_CPU_SLEEP={value} is none of auto, always and never; auto it is");
+            Sleeps::Auto
+        })
+    })
+}
+
+fn slept_by(value: &str) -> Option<Sleeps> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(Sleeps::Auto),
+        "always" => Some(Sleeps::Always),
+        "never" => Some(Sleeps::Never),
+        _ => None,
+    }
+}
+
+/// Whether the driver's sleep is left out although it has the ticks. (With pictures generated it paces them.)
+fn pauses(sleeps: Sleeps, limited: bool, each: u32) -> bool {
+    each == 0
+        && match sleeps {
+            Sleeps::Auto => limited,
+            Sleeps::Always => false,
+            Sleeps::Never => true,
+        }
+}
+
+/// The processor is the limit, says [`cpubound`].
+static LIMITED: AtomicBool = AtomicBool::new(false);
+
 /// What the driver should have been told.
 fn meant() -> u8 {
-    // (Intel's generated pictures come with a latency library of their own.)
-    let mode = if super::generate::by_intel() { OFF } else { WANTED.load(Relaxed) };
-    let own = || {
-        let each = super::generate::wanted().unwrap_or(0);
-        own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up())
+    // (Intel's generated pictures come with a latency library of their own. `LARP_REFLEX_WITH_XEFG=1`: both.)
+    static BOTH: OnceLock<bool> = OnceLock::new();
+    let intel = super::generate::by_intel() && !*BOTH.get_or_init(|| std::env::var("LARP_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
+    let mode = if intel { OFF } else { WANTED.load(Relaxed) };
+    let each = super::generate::wanted().unwrap_or(0);
+    let who = if mode == OFF {
+        0
+    } else if own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up()) {
+        OWN
+    } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
+        PAUSED
+    } else {
+        0
     };
-    mode | if mode != OFF && own() { OWN } else { 0 } | if LIFT.load(Relaxed) { LIFTED } else { 0 }
+    mode | who | if LIFT.load(Relaxed) { LIFTED } else { 0 }
 }
 
 /// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: on. Any thread, any time: the engine's next thread that comes by
@@ -182,7 +240,7 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted & (ON | BOOST) != OFF;
-    let (own, lifted) = (wanted & OWN != 0, wanted & LIFTED != 0);
+    let (own, lifted, paused) = (wanted & OWN != 0, wanted & LIFTED != 0, wanted & PAUSED != 0);
     let api = if on || lifted { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
@@ -196,7 +254,7 @@ fn give(wanted: u8) {
             let boost = wanted & BOOST != 0;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
-                low_latency: (on && !own).into(),
+                low_latency: (on && !own && !paused).into(),
                 // (The clocks do not ask for the low latency mode.)
                 boost: (boost || lifted).into(),
                 least_us: 0,
@@ -209,13 +267,24 @@ fn give(wanted: u8) {
             if answer != 0 {
                 tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}");
             } else {
-                let holds = if !on { "" } else if own { "; we hold the ticks" } else { "; the driver holds the ticks" };
+                let holds = match (on, own, paused) {
+                    (false, ..) => "",
+                    (_, true, _) => "; we hold the ticks",
+                    (.., true) => "; nobody holds the ticks, the processor is the limit (LARP_REFLEX_CPU_SLEEP)",
+                    _ => "; the driver holds the ticks",
+                };
                 let clocks = if lifted { "; the card's clocks are kept up while next to nothing is drawn" } else { "" };
                 tracing::info!("Reflex: low latency mode {}{holds}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
             }
             on && answer == 0
         }
     };
+    if GIVEN.load(Relaxed) & !PAUSED != wanted & !PAUSED {
+        // What was reported in another mode does not count in this one.
+        SINCE.store(LAST.load(Relaxed), Relaxed);
+        EPOCH.fetch_add(1, Release);
+        LIMITED.store(false, Relaxed);
+    }
     if !active {
         // (Numbers of before are not to come up when it is on again.)
         BUILT.store(0, Relaxed);
@@ -245,6 +314,7 @@ fn load() -> Result<Api, String> {
             set_sleep_mode: driver.get(SET_SLEEP_MODE).map_err(|why| why.0)?,
             sleep: driver.get(SLEEP).map_err(|why| why.0)?,
             marker: driver.get(SET_LATENCY_MARKER).map_err(|why| why.0)?,
+            reports: driver.get(GET_LATENCY).ok(),
         })
     }
 }
@@ -325,9 +395,10 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 
 fn tick_begins() {
     let Some(api) = api() else { return };
-    let own = GIVEN.load(Relaxed) & OWN != 0;
+    let given = GIVEN.load(Relaxed);
+    let own = given & OWN != 0;
     let mut slept = 0;
-    if !own && holder() != Holder::Nobody {
+    if !own && given & PAUSED == 0 && holder() != Holder::Nobody {
         let began = Instant::now();
         // SAFETY: the renderer's device.
         let answer = unsafe { (api.sleep)(api.device as *mut c_void) };
@@ -403,9 +474,44 @@ pub(super) fn present_start(frame: u64) {
     }
 }
 
-pub(super) fn present_end(frame: u64) {
+/// The present took so many microseconds.
+pub(super) fn present_end(frame: u64, took: u64) {
     if let Some(api) = api().filter(|_| frame != 0) {
         mark(api, frame, Kind::PresentEnd);
+        look(api, frame, took);
+    }
+}
+
+// ---- Whether the processor is the limit ---------------------------------------------------------------------------------------------------
+
+/// Counts the modes the driver was given, and the last number before the one it is in.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static SINCE: AtomicU64 = AtomicU64::new(0);
+static WATCH: Mutex<cpubound::Watch> = Mutex::new(cpubound::Watch::new());
+
+/// Whether anybody has to know: the driver has the ticks, generates nothing, and may leave out its sleep.
+fn looks(given: u8) -> bool {
+    given != NOTHING && given & (ON | BOOST) != 0 && given & OWN == 0 && holder() != Holder::Nobody && sleeps() == Sleeps::Auto && super::generate::wanted().unwrap_or(0) == 0
+}
+
+fn look(api: &Api, frame: u64, took: u64) {
+    /// What was slept for frames' turns up to the last one.
+    static PACED: AtomicU64 = AtomicU64::new(0);
+    let slept = super::pace::slept();
+    let paced = slept.saturating_sub(PACED.swap(slept, Relaxed));
+    let (Some(ask), true) = (api.reports, looks(GIVEN.load(Relaxed))) else { return };
+    let load = cpubound::Load { present: took, paced };
+    let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let epoch = EPOCH.load(Acquire);
+    let changed = watch.frame(load, [epoch, SINCE.load(Relaxed)], [frame, LAST.load(Relaxed)], |results| {
+        results.version = version::<cpubound::Results>();
+        // SAFETY: the renderer's device, and a structure of the version it names.
+        unsafe { ask(api.device as *mut c_void, results) }
+    });
+    // (Where the mode changed meanwhile, what was found out is of the one before.)
+    if let Some(limited) = changed.filter(|_| EPOCH.load(Acquire) == epoch) {
+        LIMITED.store(limited, Relaxed);
+        tracing::info!("Reflex: {}", watch.line());
     }
 }
 
@@ -489,6 +595,13 @@ mod tests {
         assert!(!auto(1, false, false, false) && !auto(3, true, false, false) && !auto(0, true, true, false) && !auto(0, true, false, true));
         assert_eq!(["", "1", "0", "hold", "what"].map(held_by), [Holder::Auto, Holder::Driver, Holder::Nobody, Holder::Hold, Holder::Auto]);
         assert!(own_hold(Holder::Hold, 3, false, false, false) && !own_hold(Holder::Driver, 0, true, false, false));
+    }
+
+    #[test]
+    fn the_driver_does_not_hold_what_the_processor_holds_already() {
+        assert_eq!(["", " Always", "never", "x"].map(slept_by), [Some(Sleeps::Auto), Some(Sleeps::Always), Some(Sleeps::Never), None]);
+        let of = |limited, each| [Sleeps::Auto, Sleeps::Always, Sleeps::Never].map(|s| pauses(s, limited, each));
+        assert_eq!([of(false, 0), of(true, 0), of(true, 1)], [[false, false, true], [true, false, true], [false; 3]]);
     }
 
     #[test]

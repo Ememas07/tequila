@@ -105,6 +105,12 @@ pub(crate) fn part() -> Option<f32> {
     (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
 }
 
+/// The same of what the engine was told last, which is what it draws ([`frame_begins`] has it told anew a moment after the player's wish).
+pub(super) fn drawn_part() -> Option<f32> {
+    let now = (*held(&TAKEN)).unwrap_or_else(asked);
+    (now.who != Who::Own).then(|| f32::from_bits(now.part))
+}
+
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))

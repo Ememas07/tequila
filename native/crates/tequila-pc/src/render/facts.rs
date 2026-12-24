@@ -1,7 +1,6 @@
 //! What the panels say of the renderer ([`crate::panels`]), in the words `tequila-overlay` has for it.
 use tequila_overlay::{Now, Warp};
 
-use super::generate::Generator;
 use super::{card, dlss, frames, generate, hdr, hooks, neural, reflex, rr, upscaler, warp};
 
 /// How things stand, for a picture of this size in a window with so many dots an inch, so high inside.
@@ -27,11 +26,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         neural_asked: neural::asked(),
         neural: neural::works(),
         generated_each: count,
-        generator: Some(match by {
-            Generator::Dlss => "DLSS",
-            Generator::Xess => "XeSS",
-            Generator::Later(name) => name,
-        }),
+        generator: Some(by.name()),
         hdr: hdr::on(),
         reflex: reflex::now() != 0,
         series_s: std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s")),

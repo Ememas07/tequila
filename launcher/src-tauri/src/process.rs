@@ -1613,7 +1613,7 @@ mod tests {
             ("quadPrewarm", "LARP_QUAD_PREWARM"),
             ("rainBarriers", "LARP_RAIN_BARRIERS"),
             ("dlssInt8", "LARP_DLSS_INT8"),
-            ("shaderReplace", "LARP_SHADER_REPLACE"),
+            // (Not `shaderReplace`: the launcher names a folder, which native has no use for; it knows the name for `0` alone.)
         ] {
             let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
             let read = sources.contains(&format!("\"{variable}\""));

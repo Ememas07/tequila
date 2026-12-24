@@ -1,7 +1,7 @@
 //! What the library gets for what the engine says: a library of our own keeps it.
 use std::sync::Mutex;
 
-use super::super::passes::{Is, texture, turn};
+use super::super::passes::texture;
 use super::super::testgpu::Gpu;
 use super::*;
 
@@ -36,6 +36,10 @@ unsafe extern "C" fn destroy(context: *mut *mut c_void, _: *const c_void) -> u32
     0
 }
 
+unsafe extern "C" fn configure(_: *mut *mut c_void, _: *const Header) -> u32 {
+    unreachable!("only frame generation is configured")
+}
+
 unsafe extern "C" fn query(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: a question under test.
     unsafe {
@@ -58,9 +62,19 @@ unsafe extern "C" fn dispatch(_: *mut *mut c_void, desc: *const Header) -> u32 {
 }
 
 #[test]
+fn an_exposure_that_is_none_does_not_reach_the_library() {
+    let plain = Exposure::of(None, None);
+    assert!(plain.found);
+    assert_eq!([0.5, 0.0, -1.0, f32::NAN, f32::INFINITY].map(|engines| plain.before(engines)), [0.5, 1.0, 1.0, 1.0, 1.0]);
+    let asked = Exposure::of(Some(" Off"), Some("2.5"));
+    assert_eq!((asked.found, asked.before(0.5)), (false, 2.5));
+    assert_eq!(Exposure::of(Some("1"), Some("-3")).before(0.5), 0.5);
+}
+
+#[test]
 fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     let Some(gpu) = Gpu::get() else { return };
-    assert!(FSR.set(Library { create, destroy, query, dispatch }).is_ok());
+    assert!(FSR.set(Library { create, destroy, configure, query, dispatch }).is_ok());
     // (The console's device is of a kind nobody here knows, and there is a version behind it.)
     let mut version = Version { header: alone(VERSION), version: 0x40_1000 };
     let mut console = Backend { header: Header { kind: 0x99, next: &mut version.header }, device: std::ptr::null_mut() };
@@ -80,15 +94,11 @@ fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     (picture.header.kind, picture.render, picture.output) = (0x1_0001, [64, 32], [128, 64]);
     picture.textures[3].resource = 0x5555 as *mut c_void;
     gpu.run(|list| {
-        turn(list, &color, Is::Home, Is::Read);
-        turn(list, &out, Is::Home, Is::Written);
         // SAFETY: a description as the engine's, an open list.
         unsafe { context.record(list, (&raw const picture).cast(), [Some(&color), None, None, None, None, None, Some(&out)], 0.5) }.unwrap();
-        turn(list, &color, Is::Read, Is::Home);
-        turn(list, &out, Is::Written, Is::Home);
     });
     let mut want = vec![(0, 0, 0); 7];
-    (want[0], want[OUT]) = ((color.as_raw() as usize, 4, READ), (out.as_raw() as usize, 4, WRITTEN));
+    (want[0], want[OUT]) = ((color.as_raw() as usize, 4, AT_HOME), (out.as_raw() as usize, 4, AT_HOME));
     assert_eq!(*PICTURE.lock().unwrap(), want);
     drop(context);
     assert_eq!(GONE.load(Relaxed), 0x77);
@@ -111,4 +121,31 @@ fn the_player_s_upscaler_takes_the_place_of_amd_s_in_a_copy() {
     }
     assert_eq!(std::fs::read_to_string(amd.join(UPSCALER)).unwrap(), "amd's");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Alone in its process, with `LARP_FSR_PATH` for the folder with AMD's files: the library is the process's.
+#[test]
+#[ignore = "needs a card and AMD's files"]
+fn the_library_draws_a_picture_larger() {
+    let gpu = Gpu::get().expect("a card");
+    install(&gpu.device);
+    let create = Create { header: alone(CREATE), flags: 1 << 3, most: [640, 360], output: [1280, 720], message: None };
+    // SAFETY: a description as the engine's.
+    let mut context = unsafe { Context::new(&gpu.device, (&raw const create).cast()) }.expect("a context");
+    let of = |size, format| texture(&gpu.device, size, format).unwrap();
+    let (color, depth, vectors) = (of([640, 360], DXGI_FORMAT_R16G16B16A16_FLOAT), of([640, 360], DXGI_FORMAT_R32_FLOAT), of([640, 360], DXGI_FORMAT_R16G16_FLOAT));
+    let out = of([1280, 720], DXGI_FORMAT_R16G16B16A16_FLOAT);
+    // SAFETY: a structure of plain numbers.
+    let mut picture: Picture = unsafe { std::mem::zeroed() };
+    (picture.header.kind, picture.render, picture.output, picture.vectors) = (0x1_0001, [640, 360], [1280, 720], [1.0; 2]);
+    (picture.milliseconds, picture.pre_exposure, picture.planes, picture.fov, picture.meters) = (16.6, 1.0, [900.0, 0.2], 1.0, 1.0);
+    for n in 0..4 {
+        picture.reset = u8::from(n == 0);
+        let mut done = Err(String::new());
+        // SAFETY: a description as the engine's, an open list; all live until it has run.
+        gpu.run(|list| done = unsafe { context.record(list, (&raw const picture).cast(), [Some(&color), Some(&depth), Some(&vectors), None, None, None, Some(&out)], 0.5) });
+        done.expect("a picture");
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }

@@ -7,7 +7,8 @@
 use std::sync::{Condvar, Weak};
 use std::time::Duration;
 
-use super::super::dlssg::{Feature, For, Work};
+use super::super::dlssg::{self, Feature, Work};
+use super::super::fsrfg::{self, Context};
 use super::super::generate::{self, Generator, Lie, One, View};
 use super::super::warp;
 use super::*;
@@ -41,12 +42,54 @@ struct Frame {
     marked: Option<u64>,
 }
 
+/// What a maker of pictures is made for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum For {
+    Dlss(dlssg::For),
+    Fsr(fsrfg::For),
+}
+
+/// Who makes them, as made for the pictures of now.
+#[derive(Clone)]
+enum Maker {
+    Dlss(Arc<Feature>),
+    Fsr(Arc<Mutex<Context>>),
+}
+
+impl Maker {
+    fn new(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: For) -> Result<Maker, String> {
+        match of {
+            For::Dlss(of) => Feature::new(list, of).map(|f| Maker::Dlss(Arc::new(f))),
+            For::Fsr(of) => Context::new(device, of).map(|c| Maker::Fsr(Arc::new(Mutex::new(c)))),
+        }
+    }
+
+    fn of(&self) -> For {
+        match self {
+            Maker::Dlss(feature) => For::Dlss(feature.of),
+            Maker::Fsr(context) => For::Fsr(lock(context).of),
+        }
+    }
+
+    /// # Safety
+    /// As [`Feature::record`] and [`Context::record`]; this is kept until the list has run.
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work, since: Duration) -> Result<(), String> {
+        // SAFETY: the caller's.
+        unsafe {
+            match self {
+                Maker::Dlss(feature) => feature.record(list, work),
+                Maker::Fsr(context) => lock(context).record(list, work, since.as_secs_f32() * 1000.0),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Generated {
     each: u32,
     told: Option<(u32, Generator, Result<u32, String>)>,
     pictures: Option<Arc<Pictures>>,
-    feature: Option<Arc<Feature>>,
+    maker: Option<Maker>,
     refused: Option<For>,
     failures: u32,
     /// The camera of the frame before, if pictures can be made between it and the next.
@@ -155,7 +198,7 @@ impl State {
             match &now.2 {
                 Ok(0) if g.told.is_some() => tracing::info!("frame generation: off"),
                 Ok(0) => {}
-                Ok(n) => tracing::info!("frame generation: on, {}x by {who:?} ({}x was asked for)", n + 1, count + 1),
+                Ok(n) => tracing::info!("frame generation: on, {}x by {} ({}x was asked for)", n + 1, who.name(), count + 1),
                 Err(why) => tracing::warn!("frame generation: off, {}x was asked for: {why}", count + 1),
             }
             g.told = Some(now);
@@ -165,7 +208,7 @@ impl State {
             g.earlier = None;
             if each == 0 {
                 // (Lists that still use them have them.)
-                (g.pictures, g.feature, g.frame, g.refused) = (None, None, None, None);
+                (g.pictures, g.maker, g.frame, g.refused) = (None, None, None, None);
                 generate::let_go();
             }
         }
@@ -184,7 +227,7 @@ impl State {
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             paces(screen, wake);
         }) {
-            generate::give_up(format!("no thread shows them: {e}"));
+            generate::give_up(generate::asked().1, format!("no thread shows them: {e}"));
         }
     }
 
@@ -200,23 +243,27 @@ impl State {
             return Ok(false);
         }
         let now = Instant::now();
-        self.generated.pace.frame(now);
+        let who = generate::asked().1;
+        let (since, stalled) = self.generated.pace.frame(now);
         // (Whatever ends this early leaves the next frame without one before it.)
         let earlier = self.generated.earlier.take();
         let Some((inputs, view)) = generate::take().filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
-        let made_for = For { size: of.size, format: of.format, render: inputs.said.render };
+        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
+        let made_for = match who {
+            Generator::Fsr => For::Fsr(fsrfg::For::of(of.size, of.format, &inputs.said, bright)),
+            _ => For::Dlss(dlssg::For { size: of.size, format: of.format, render: inputs.said.render }),
+        };
         if self.generated.refused == Some(made_for) {
             return Ok(false);
         }
         let pictures = match self.pictures(of, each) {
             Ok(pictures) => pictures,
             Err(why) => {
-                generate::give_up(why);
+                generate::give_up(who, why);
                 return Ok(false);
             }
         };
-        let reset = inputs.said.reset || earlier.is_none();
-        let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
+        let reset = inputs.said.reset || earlier.is_none() || stalled;
         let bright_white = of.bright.then(hdr::first_white);
         let n = self.air.open(&self.device)?;
         let list = self.air.all[n].list.clone();
@@ -234,29 +281,30 @@ impl State {
         let mut keeps = warp::Keeps::new();
         let turned = warp::Picture { texture: &pictures.real, size: of.size, format: of.format };
         let field = self.warp.before_generated(&self.device, &list, turned, &inputs, &view, reset, of.apart, &mut keeps);
-        let feature = match self.generated.feature.clone().filter(|f| f.of == made_for) {
-            Some(feature) => Ok(feature),
-            None => Feature::new(&list, made_for).map(Arc::new),
+        let maker = match self.generated.maker.clone().filter(|m| m.of() == made_for) {
+            Some(maker) => Ok(maker),
+            None => Maker::new(&self.device, &list, made_for),
         };
-        let done = feature.as_ref().map_err(String::clone).and_then(|feature| {
+        let done = maker.as_ref().map_err(String::clone).and_then(|maker| {
             let field = field.as_ref().map(|f| &f.texture);
             let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).collect();
             let writes: Vec<_> = pictures.generated.iter().collect();
             let earlier = earlier.as_ref().unwrap_or(&view);
-            let work = Work { feature, picture: &pictures.real, into: &pictures.generated, inputs: &inputs, view: &view, earlier, reset, bright, field };
-            // SAFETY: as above; the feature is kept with the list too.
-            unsafe {
-                generate::turn(&list, &reads, Lie::Home, Lie::Read);
-                generate::turn(&list, &writes, Lie::Home, Lie::Written);
-                let done = work.record(&list);
-                generate::turn(&list, &writes, Lie::Written, Lie::Home);
-                generate::turn(&list, &reads, Lie::Read, Lie::Home);
-                done
-            }
+            let work = Work { picture: &pictures.real, into: &pictures.generated, inputs: &inputs, view: &view, earlier, reset, bright, field };
+            // (AMD's library turns them itself.)
+            // SAFETY: an open list of ours; all of them are kept with it.
+            let ours = |textures, from, to| if matches!(maker, Maker::Dlss(_)) { unsafe { generate::turn(&list, textures, from, to) } };
+            ours(&reads, Lie::Home, Lie::Read);
+            ours(&writes, Lie::Home, Lie::Written);
+            // SAFETY: as above; the maker is kept with the list too.
+            let done = unsafe { maker.record(&list, &work, since) };
+            ours(&writes, Lie::Written, Lie::Home);
+            ours(&reads, Lie::Read, Lie::Home);
+            done
         });
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
-        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
+        flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), maker.clone().ok())));
         flight.keeps.append(&mut keeps);
         // (What the window still reads of the last frame's pictures comes first.)
         if self.presents.is_some() {
@@ -269,8 +317,8 @@ impl State {
         let number = tickhold::sent(&self.queue, now);
         let g = &mut self.generated;
         g.worked = worked;
-        match feature {
-            Ok(feature) => g.feature = Some(feature),
+        match maker {
+            Ok(maker) => g.maker = Some(maker),
             Err(_) => g.refused = Some(made_for),
         }
         g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number, marked: None });
@@ -279,9 +327,12 @@ impl State {
                 // (It may be what DLSS does not take: the next goes without.)
                 self.warp.refuses(of.size);
             }
-            g.failures += 1;
+            if !generate::fewer(who, each, &why) {
+                g.failures += 1;
+            }
             if g.failures == ENOUGH {
-                generate::give_up(format!("{ENOUGH} failures one after the other, the last: {why} (a newer nvngx_dlssg.dll in the folder dlss beside the program may help)"));
+                let helps = if who == Generator::Dlss { " (a newer nvngx_dlssg.dll in the folder dlss beside the program may help)" } else { "" };
+                generate::give_up(who, format!("{ENOUGH} failures one after the other, the last: {why}{helps}"));
             }
             note(&mut self.whys, format!("a generated frame: {why}"));
             return self.put(One::Real).map(|()| true);
@@ -372,8 +423,9 @@ impl State {
         tickhold::synced_to(None);
         let began = Instant::now();
         let done = chain.present(true);
-        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
-        reflex::present_end(marked);
+        let took = began.elapsed().as_micros() as u64;
+        tickhold::blocked(marked, took);
+        reflex::present_end(marked, took);
         done?;
         if let Some(frame) = &mut self.generated.frame {
             frame.begun = true;

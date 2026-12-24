@@ -8,7 +8,6 @@
 //! `xbox_led::other_active()` / `xbox_led::padlights_color()`, which default to
 //! `auto` (enabled when no PlayStation controller is detected).
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -187,12 +186,10 @@ impl Config {
     }
 
     fn load() -> Self {
-        let candidates: Vec<PathBuf> = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            .map(|dir| vec![dir.join("PadLights.ini"), dir.join("mods").join("PadLights.ini")])
-            .unwrap_or_default();
-        for path in candidates {
+        // (This program lies in a folder of its own beside `tequila.exe`, where the file is.)
+        let exe = std::env::current_exe().unwrap_or_default();
+        let folders = exe.ancestors().skip(1).take(2);
+        for path in folders.flat_map(|dir| [dir.join("PadLights.ini"), dir.join("mods").join("PadLights.ini")]) {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 tracing::info!(path = %path.display(), "PadLights: loaded configuration");
                 return Self::parse(&text);

@@ -2,6 +2,7 @@
 mod absent;
 mod alone;
 pub mod census;
+mod bars;
 pub(crate) mod comfort;
 pub(crate) mod ending;
 mod files;
@@ -10,14 +11,16 @@ mod heap_watch;
 mod icon;
 mod imports;
 mod layouts;
-pub(crate) mod loading;
 pub(crate) mod memory;
 mod movies;
+mod naps;
 mod network;
+mod opens;
 pub(crate) mod pieces;
 pub mod program;
 mod reads;
 mod saves;
+pub(crate) mod pool_size;
 mod services;
 mod skip;
 mod store;
@@ -139,6 +142,8 @@ fn ours(base: usize) -> Vec<Ours> {
         window::imports(),
         ending::imports(),
         threads::imports(),
+        naps::imports(),
+        opens::imports(),
         network::imports(),
         layouts::imports(),
         crate::render::libraries::imports(),
@@ -161,7 +166,8 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
-    let asked = streamed::Asked { target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()))), awaited: reads::into };
+    let card = crate::render::limit::of(crate::render::card_memory());
+    let asked = streamed::Asked { asked: game.stream_budget, target: game.stream_budget.or_else(|| small_card(card)), card, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
@@ -176,7 +182,6 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     places.extend(movies::places(&own.info, &game.folder, &game.copies, &[memory::imports(base), threads::imports()].concat())?);
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
-        loading::install(base, &own.info);
         window::watched(base);
         files::install(base, &game.folder, &game.temporary)?;
         streams::install(base)?;
@@ -184,6 +189,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         memory::install(base)?;
         heap_check::install(base)?;
         heap_watch::install(base)?;
+        pool_size::install(base);
         streamed::install(base, asked)?;
         crate::render::read_back::install(base)?;
         imports::fill(base, &places)?;
@@ -195,6 +201,11 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
 /// How many threads read the game's files: a quarter of what the processor has, for the game wants most of it.
 fn reading_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+}
+
+/// A frame is over: the pool of what is streamed gets as large as it is to be now.
+pub(crate) fn pool_frame() {
+    streamed::frame();
 }
 
 /// How much of the world the game should aim for with a card of so many bytes: for one with less than 10 GiB, a third of them.

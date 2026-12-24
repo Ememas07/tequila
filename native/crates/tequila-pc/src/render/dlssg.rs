@@ -94,7 +94,6 @@ impl Feature {
 
 /// What one frame's pictures are made of.
 pub(super) struct Work<'a> {
-    pub(super) feature: &'a Feature,
     /// The engine's picture without the interface, and where the generated ones go.
     pub(super) picture: &'a ID3D12Resource,
     pub(super) into: &'a [ID3D12Resource],
@@ -125,32 +124,32 @@ fn tells() -> [bool; 2] {
     *ON.get_or_init(|| ["LARP_FG_HUDLESS", "LARP_FG_UI_ALPHA"].map(super::dlss_inputs::says))
 }
 
-impl Work<'_> {
+impl Feature {
     /// Records all of them; the picture has no interface in it.
     ///
     /// # Safety
     /// `list` is open; all textures lie for it as the library wants them (what it reads for shaders to read, what it writes for them to write), and
     /// live, as does the feature, until the list has run.
-    pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+    pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
         // SAFETY: the caller's.
-        unsafe { self.record_with(list, None) }
+        unsafe { self.record_with(list, work, None) }
     }
 
     /// The same for a picture that may have the interface in it.
     ///
     /// # Safety
-    /// As [`Work::record`]; the interface's textures are read too.
-    pub(super) unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList7, interface: Option<DrawnOver>) -> Result<(), String> {
+    /// As [`Feature::record`]; the interface's textures are read too.
+    pub(super) unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList7, work: &Work, interface: Option<DrawnOver>) -> Result<(), String> {
         let [hudless, covers] = tells();
         let interface = interface.filter(|_| hudless);
         let ngx = NGX.get().ok_or("the driver's part is not there")?;
-        let map = Map(self.feature.params as *mut Params);
-        let (said, view) = (&self.inputs.said, self.view);
+        let map = Map(self.params as *mut Params);
+        let (said, view) = (&work.inputs.said, work.view);
         let (to_clip, from_clip) = (single(&view.to_clip), single(&view.from_clip));
-        let (to_earlier, from_earlier) = (single(&view.to(self.earlier)), single(&self.earlier.to(view)));
+        let (to_earlier, from_earlier) = (single(&view.to(work.earlier)), single(&work.earlier.to(view)));
         let same: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(u8::from(i == j))));
         let _one = held(&ONE);
-        for (name, texture) in [(c"DLSSG.Backbuffer", self.picture), (c"DLSSG.MVecs", &self.inputs.copies.vectors), (c"DLSSG.Depth", &self.inputs.copies.depth)] {
+        for (name, texture) in [(c"DLSSG.Backbuffer", work.picture), (c"DLSSG.MVecs", &work.inputs.copies.vectors), (c"DLSSG.Depth", &work.inputs.copies.depth)] {
             map.resource(name, texture.as_raw());
         }
         for name in [c"DLSSG.UI", c"DLSSG.OutputReal", c"DLSSG.OutputDisableInterpolation"] {
@@ -162,12 +161,12 @@ impl Work<'_> {
             (cover, [c"DLSSG.UIAlpha", c"DLSSG.UIAlphaSubrectBaseX", c"DLSSG.UIAlphaSubrectBaseY", c"DLSSG.UIAlphaSubrectWidth", c"DLSSG.UIAlphaSubrectHeight"]),
         ] {
             map.resource(name, texture.map_or(std::ptr::null_mut(), |t| t.as_raw()));
-            let [width, height] = if texture.is_some() { self.feature.of.size } else { [0; 2] };
+            let [width, height] = if texture.is_some() { self.of.size } else { [0; 2] };
             for (name, value) in [(x, 0), (y, 0), (w, width), (h, height)] {
                 map.u32(name, value);
             }
         }
-        map.resource(c"DLSSG.BidirectionalDistortionField", self.field.map_or(std::ptr::null_mut(), |f| f.as_raw()));
+        map.resource(c"DLSSG.BidirectionalDistortionField", work.field.map_or(std::ptr::null_mut(), |f| f.as_raw()));
         for (name, matrix) in [
             (c"DLSSG.CameraViewToClip", &to_clip),
             (c"DLSSG.ClipToCameraView", &from_clip),
@@ -207,8 +206,8 @@ impl Work<'_> {
             map.f32(name, value);
         }
         for (name, value) in [
-            (c"DLSSG.MultiFrameCount", self.into.len() as u32),
-            (c"DLSSG.ColorBuffersHDR", self.bright.into()),
+            (c"DLSSG.MultiFrameCount", work.into.len() as u32),
+            (c"DLSSG.ColorBuffersHDR", work.bright.into()),
             (c"DLSSG.DepthInverted", said.inverted.into()),
             (c"DLSSG.CameraMotionIncluded", 1),
             (c"DLSSG.NotRenderingGameFrames", 0),
@@ -219,8 +218,8 @@ impl Work<'_> {
             // (Not said, the library's log complains of it.)
             (c"DLSSG.BackbufferSubrectBaseX", 0),
             (c"DLSSG.BackbufferSubrectBaseY", 0),
-            (c"DLSSG.BackbufferSubrectWidth", self.feature.of.size[0]),
-            (c"DLSSG.BackbufferSubrectHeight", self.feature.of.size[1]),
+            (c"DLSSG.BackbufferSubrectWidth", self.of.size[0]),
+            (c"DLSSG.BackbufferSubrectHeight", self.of.size[1]),
             // (The engine's textures may be larger than what a frame uses.)
             (c"DLSSG.MVecsSubrectBaseX", 0),
             (c"DLSSG.MVecsSubrectBaseY", 0),
@@ -233,12 +232,12 @@ impl Work<'_> {
         ] {
             map.u32(name, value);
         }
-        for (i, into) in self.into.iter().enumerate() {
+        for (i, into) in work.into.iter().enumerate() {
             map.resource(c"DLSSG.OutputInterpolated", into.as_raw());
             map.u32(c"DLSSG.MultiFrameIndex", i as u32 + 1);
-            map.u32(c"DLSSG.Reset", u32::from(self.reset && i == 0));
+            map.u32(c"DLSSG.Reset", u32::from(work.reset && i == 0));
             // SAFETY: the caller's; the matrices live until the call returns.
-            let went = unsafe { (ngx.evaluate)(list.as_raw(), self.feature.handle as *const c_void, map.0, std::ptr::null()) };
+            let went = unsafe { (ngx.evaluate)(list.as_raw(), self.handle as *const c_void, map.0, std::ptr::null()) };
             if !well(went) {
                 return Err(format!("the library refuses a picture ({went:#x})"));
             }
@@ -276,14 +275,14 @@ mod tests {
         let feature = feature.expect("a feature");
         let into = [into];
         for (i, interface) in [None, Some((&without, None)), Some((&without, Some(&cover))), None].into_iter().enumerate() {
-            let work = Work { feature: &feature, picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: &view, reset: i == 0, bright: true, field: None };
+            let work = Work { picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: &view, reset: i == 0, bright: true, field: None };
             let reads = [&picture, &without, &cover, &inputs.copies.depth, &inputs.copies.vectors];
             let mut done = Err(String::new());
             // SAFETY: an open list; all live until it has run.
             gpu.run(|l| unsafe {
                 turn(l, &reads, Lie::Home, Lie::Read);
                 turn(l, &[&into[0]], Lie::Home, Lie::Written);
-                done = work.record_with(l, interface.map(|(without, cover)| DrawnOver { without, cover }));
+                done = feature.record_with(l, &work, interface.map(|(without, cover)| DrawnOver { without, cover }));
                 turn(l, &[&into[0]], Lie::Written, Lie::Home);
                 turn(l, &reads, Lie::Read, Lie::Home);
             });

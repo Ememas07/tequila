@@ -41,9 +41,63 @@ fn what_is_kept_is_there_the_next_time() {
     let store = Store::open(&folder.0, most).unwrap();
     assert!(there(&store, 1, 1000) && there(&store, 2, 70_000) && there(&store, 3, 0));
     assert_eq!(store.get(&key(1), "g:\\other", &mut [0; 1000], &mut Vec::new()), None);
-    // No more than it may have.
-    store.write(&[new(5, 900_000), new(6, 100_000)]).unwrap();
-    assert!(there(&store, 5, 900_000) && !there(&store, 6, 100_000));
+    // No more than it may have: what is too large never, and else the oldest go.
+    store.write(&[new(5, 900_000), new(7, 1 << 20)]).unwrap();
+    assert!(there(&store, 5, 900_000) && !there(&store, 7, 1 << 20));
+    store.write(&[new(6, 100_000)]).unwrap();
+    assert!(there(&store, 6, 100_000) && ![(1, 1000), (2, 70_000), (3, 0), (5, 900_000)].into_iter().any(|(i, n)| there(&store, i, n)));
+}
+
+/// A full one goes on at the beginning, over the oldest, in this run and the next ones.
+#[test]
+fn the_oldest_go_when_it_is_full() {
+    let folder = Folder::new("lap");
+    let (most, n) = (1 << 20, 10_000);
+    let of = |store: &Store| (0..2000).filter(|&i| there(store, i, n)).collect::<Vec<_>>();
+    let sizes = || ["data.bin", "index.bin"].map(|name| std::fs::metadata(folder.0.join(name)).unwrap().len());
+    let mut next = 0;
+    for run in 0..20 {
+        let store = Store::open(&folder.0, most).unwrap();
+        let had = of(&store);
+        for _ in 0..90 {
+            store.write(&[new(next, n)]).unwrap();
+            next += 1;
+        }
+        let has = of(&store);
+        assert!(has.len() as u32 >= next.min(95), "run {run}: {}", has.len());
+        // Always the latest ones, without a gap, and what the last run left is there at the start of this one.
+        assert_eq!(has, (next - has.len() as u32..next).collect::<Vec<_>>(), "run {run}");
+        assert!(had.last().is_none_or(|&last| last == next - 91), "run {run}");
+        assert!(sizes()[0] <= most);
+    }
+    // The entries of what is long gone are dropped now and then.
+    assert!(next == 1800 && sizes()[1] < (START + 1800 * ENTRY) as u64, "{:?}", sizes());
+    // With less room than it has, the rest goes at once.
+    let store = Store::open(&folder.0, most / 4).unwrap();
+    let left = of(&store);
+    assert!(sizes()[0] <= most / 4 && (20..27).contains(&left.len()), "{left:?}");
+    store.write(&[new(1999, n)]).unwrap();
+    assert!(there(&store, 1999, n) && sizes()[0] <= most / 4);
+}
+
+/// In a small one that is rather full, what is large has to come twice.
+#[test]
+fn what_comes_once_does_not_push_others_out() {
+    let folder = Folder::new("once");
+    let mut store = Store::open(&folder.0, 1 << 20).unwrap();
+    store.once = Once::new(true);
+    let waits = |store: &Store| lock(&store.queue).new.len();
+    store.keep(key(1), "g:\\1.x", &bytes(70_000, 1));
+    assert_eq!(waits(&store), 1, "there is room");
+    store.write(&[new(2, 700_000)]).unwrap();
+    store.keep(key(3), "g:\\3.x", &bytes(70_000, 3));
+    assert_eq!(waits(&store), 1);
+    store.keep(key(3), "g:\\3.x", &bytes(70_000, 3));
+    store.keep(key(4), "g:\\4.x", &bytes(60_000, 4));
+    assert_eq!(waits(&store), 3, "the second time, and what is small");
+    store.once = Once::new(false);
+    store.keep(key(5), "g:\\5.x", &bytes(70_000, 5));
+    assert_eq!(waits(&store), 4);
 }
 
 /// However the last run ended, what was whole is there, and what comes next is whole.

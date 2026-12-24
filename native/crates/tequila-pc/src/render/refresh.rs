@@ -195,6 +195,7 @@ impl Paced {
             }
         }
         self.shown = Some(Instant::now());
+        super::pace::kept_back(ready.elapsed());
         let before = self.count.refreshes;
         if self.wish < 0
             && let Some(now) = self.count.frame(ready > due + half)

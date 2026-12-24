@@ -58,6 +58,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     // SAFETY: by contract.
     unsafe {
         super::before(base, &r.slot_ensure, ensure as *const () as usize, &ENSURE, WHAT)?;
+        // (`LARP_RANGE_PATCH=0`, as in Tequila.)
+        if std::env::var("LARP_RANGE_PATCH").is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o))) {
+            tracing::info!("the engine: {WHAT} takes the mark for \"no next one\" for a free piece, as ever (LARP_RANGE_PATCH=0)");
+            return Ok(());
+        }
         super::change(base, r.is_free_node_head.rva, r.is_free_node_head.old, r.is_free_node_head.new, WHAT)
     }
 }

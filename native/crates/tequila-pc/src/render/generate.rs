@@ -4,7 +4,8 @@
 //! the screen and may write again before that is shown, so they are copied there ([`copied`]); its camera, read at the same place ([`camera`]); and
 //! the picture itself, at the present (`screen_generated.rs`). The engine records the next frame while this one is still to be shown: what was
 //! gathered waits until the list it belongs to goes to the card ([`ran`]), which the thread that shows frames does. From Darner's `dlssfg.rs`
-//! (GPL-3.0-or-later). The one generator that is here yet is NVIDIA's ([`super::dlssg`]).
+//! (GPL-3.0-or-later). NVIDIA's ([`super::dlssg`]) and AMD's ([`super::fsrfg`]) make them for our window; Intel's shows them by itself
+//! ([`super::xefg`]).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -31,18 +32,45 @@ fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Generator {
     Dlss,
+    /// AMD's, on any card ([`super::fsrfg`]).
+    Fsr,
     /// Intel's, in the window's own buffers ([`super::xefg`]).
     Xess,
-    /// Another one the settings know and that is not here yet.
-    Later(&'static str),
+}
+
+impl Generator {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Generator::Dlss => "DLSS",
+            Generator::Fsr => "FSR",
+            Generator::Xess => "XeSS",
+        }
+    }
 }
 
 static ASKED: AtomicU32 = AtomicU32::new(0);
-/// As the settings have it: 0 or 1 DLSS, 2 FSR, 3 XeSS.
+/// As the settings have it: 1 DLSS, 2 FSR, 3 XeSS; 0: DLSS where the card has it, else FSR.
 static WHO: AtomicU32 = AtomicU32::new(0);
-/// How many DLSS makes at the most on this card, or why none.
-static OFFERED: OnceLock<Result<u32, String>> = OnceLock::new();
-static GAVE_UP: OnceLock<String> = OnceLock::new();
+
+/// How it stands with one whose pictures the window shows by itself, DLSS or FSR.
+struct Stands {
+    /// How many it makes at the most on this card, or why none.
+    offered: OnceLock<Result<u32, String>>,
+    gave_up: OnceLock<String>,
+}
+
+static DLSS: Stands = Stands { offered: OnceLock::new(), gave_up: OnceLock::new() };
+static FSR: Stands = Stands { offered: OnceLock::new(), gave_up: OnceLock::new() };
+
+impl Stands {
+    fn offers(&self) -> Result<u32, String> {
+        match (self.gave_up.get(), self.offered.get()) {
+            (Some(why), _) => Err(why.clone()),
+            (None, Some(offered)) => offered.clone(),
+            (None, None) => Err("nobody but the engine makes its picture as large as the screen, and what is needed of a frame comes from there".into()),
+        }
+    }
+}
 
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {
@@ -53,27 +81,76 @@ pub fn ask_generator(who: Option<u32>) {
     WHO.store(who.unwrap_or(0), Relaxed);
 }
 
+/// The one that is chosen; if nobody chose: DLSS where it is to be had, else FSR where that is.
 fn generator() -> Generator {
     match WHO.load(Relaxed) {
-        2 => Generator::Later("FSR"),
+        1 => Generator::Dlss,
+        2 => Generator::Fsr,
+        // (Rather FSR's than none where Intel's cannot be had, as in Tequila's `xefg.rs`; the menu says so.)
+        3 if super::xefg::why_not().is_some() && FSR.offers().is_ok() => Generator::Fsr,
         3 => Generator::Xess,
+        _ if DLSS.offers().is_err() && FSR.offers().is_ok() => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
 
-/// What the driver says of DLSS's.
-pub(super) fn offered(most: Result<u32, String>) {
+/// So many the driver offers of DLSS's for the card by itself, and so many are asked for at the most since it refused more.
+static BY_ITSELF: AtomicU32 = AtomicU32::new(0);
+static REFUSED_ABOVE: AtomicU32 = AtomicU32::new(MOST);
+
+/// How many DLSS makes to a frame, and how many of them the driver offers for the card by itself ([`super::unlock`]).
+pub(super) fn offered(most: Result<(u32, u32), String>) {
     match &most {
-        Ok(most) => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here"),
+        Ok((most, itself)) if most > itself => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here; the driver offers {itself} for this card"),
+        Ok((most, _)) => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here"),
         Err(why) => tracing::info!("frame generation: none by DLSS here: {why}"),
     }
-    let _ = OFFERED.set(most);
+    BY_ITSELF.store(most.as_ref().map_or(0, |m| m.1), Relaxed);
+    let _ = DLSS.offered.set(most.map(|m| m.0));
+}
+
+/// `each` pictures to a frame are refused: whether fewer are left to ask for, which are no more than the driver offers.
+pub(super) fn fewer(who: Generator, each: u32, why: &str) -> bool {
+    let itself = BY_ITSELF.load(Relaxed);
+    let fewer = who == Generator::Dlss && itself > 0 && each > itself;
+    if fewer {
+        REFUSED_ABOVE.store(itself, Relaxed);
+        tracing::warn!("frame generation: DLSS does not make {each} pictures to a frame ({why}): {itself} from here on, as the driver offers");
+    }
+    fewer
+}
+
+#[cfg(test)]
+pub(super) fn offers() -> (Result<u32, String>, u32) {
+    (DLSS.offers(), BY_ITSELF.load(Relaxed))
+}
+
+/// DLSS's pictures are made past what the driver offers for the card.
+pub(super) fn unlocked() -> bool {
+    let (count, who) = asked();
+    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), BY_ITSELF.load(Relaxed))
+}
+
+/// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
+pub(super) fn offered_by_amd(versions: Result<String, String>) {
+    if FSR.offered.get().is_some() {
+        return;
+    }
+    match &versions {
+        Ok(versions) => tracing::info!("frame generation: FSR makes one picture to a frame here; versions: {versions}"),
+        Err(why) => tracing::info!("frame generation: none by FSR here: {why}"),
+    }
+    let _ = FSR.offered.set(versions.map(|_| 1));
 }
 
 /// It failed too often.
-pub(super) fn give_up(why: String) {
-    tracing::warn!("frame generation: given up until the next start: {why}");
-    let _ = GAVE_UP.set(why);
+pub(super) fn give_up(who: Generator, why: String) {
+    tracing::warn!("frame generation by {}: given up until the next start: {why}", who.name());
+    match who {
+        Generator::Dlss => _ = DLSS.gave_up.set(why),
+        Generator::Fsr => _ = FSR.gave_up.set(why),
+        Generator::Xess => super::xefg::fails(&why),
+    }
 }
 
 /// None are made while a cutscene plays, if the player wants that.
@@ -85,12 +162,21 @@ pub(crate) fn rest_in_cutscenes(on: bool) {
 
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
-    match (asked(), wanted()) {
-        ((0, _), _) => "Frame generation is off".into(),
-        (_, Ok(0)) => "Frame generation rests while a cutscene plays".into(),
-        ((asked, _), Ok(made)) if made < asked => format!("Frame generation: {}x, the most this card does here", made + 1),
-        (_, Ok(made)) => format!("Frame generation: {}x", made + 1),
-        (_, Err(why)) => format!("No frame generation: {why}"),
+    let ((asked, who), wanted) = (self::asked(), wanted());
+    let name = who.name();
+    // (What is needed of a frame is only there where one of ours makes it as large as the screen.)
+    let own = super::upscaler::who() == super::upscaler::Who::Own;
+    let instead = || match super::xefg::why_not() {
+        Some(why) if who == Generator::Fsr && WHO.load(Relaxed) == 3 => format!(" in the place of XeSS ({why})"),
+        _ => String::new(),
+    };
+    match wanted {
+        _ if asked == 0 => "Frame generation is off".into(),
+        Ok(0) => "Frame generation rests while a cutscene plays".into(),
+        Ok(_) if own => "No frame generation: it needs DLSS, FSR or XeSS as the upscaler".into(),
+        Ok(made) if made < asked => format!("Frame generation: {}x by {name}, the most it does on this card{}", made + 1, instead()),
+        Ok(made) => format!("Frame generation: {}x by {name}{}", made + 1, instead()),
+        Err(why) => format!("No frame generation: {name}: {why}"),
     }
 }
 
@@ -106,26 +192,19 @@ pub(super) fn by_intel() -> bool {
 
 /// How many are made to each frame, or why none.
 pub(super) fn wanted() -> Result<u32, String> {
-    if ASKED.load(Relaxed) > 0 && generator() == Generator::Xess {
-        let resting = NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays();
-        return if resting { Ok(0) } else { allowed(asked(), &super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err)) };
-    }
-    if let Some(why) = GAVE_UP.get() {
-        return Err(why.clone());
-    }
-    if ASKED.load(Relaxed) > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays() {
+    let (count, who) = asked();
+    if count > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays() {
         return Ok(0);
     }
-    let nobody = Err("DLSS does not make the engine's picture as large as the screen, and what is needed of a frame comes from there".to_owned());
-    allowed(asked(), OFFERED.get().unwrap_or(&nobody))
+    allowed(count, || match who {
+        Generator::Dlss => DLSS.offers().map(|most| most.min(REFUSED_ABOVE.load(Relaxed))),
+        Generator::Fsr => FSR.offers(),
+        Generator::Xess => super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err),
+    })
 }
 
-fn allowed((count, who): (u32, Generator), offered: &Result<u32, String>) -> Result<u32, String> {
-    match who {
-        _ if count == 0 => Ok(0),
-        Generator::Dlss | Generator::Xess => offered.clone().map(|most| count.min(most)),
-        Generator::Later(name) => Err(format!("{name}'s is not in this program yet")),
-    }
+fn allowed(count: u32, offered: impl FnOnce() -> Result<u32, String>) -> Result<u32, String> {
+    if count == 0 { Ok(0) } else { offered().map(|most| count.min(most)) }
 }
 
 // ---- The camera ---------------------------------------------------------------------------------------------------------------------------
@@ -399,12 +478,8 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
     }
     let copies = match copy(list, depth, vectors) {
         Ok(copies) => copies,
-        Err(why) if by_intel() => {
-            super::xefg::fails(&why);
-            return None;
-        }
         Err(why) => {
-            give_up(why);
+            give_up(generator(), why);
             return None;
         }
     };
@@ -498,6 +573,36 @@ pub(super) enum One {
     Real,
 }
 
+/// `LARP_FG_HITCH_RESET=1` (off unless asked for): a frame that takes three times as long as usual has nothing made before it either.
+fn hitch_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_HITCH_RESET").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false" | "no")))
+}
+
+/// How long the engine's frames usually take, to tell one that stands out: a picture between two moments far apart would show neither. From Tequila's
+/// `dlssfg.rs` (`stalled`; GPL-3.0-or-later).
+#[derive(Default)]
+struct Usual(Duration);
+
+impl Usual {
+    /// Always one that took longer than this.
+    const STALL: Duration = Duration::from_millis(100);
+    /// A frame that catches up after a hitch says nothing of what is usual.
+    const LEAST: Duration = Duration::from_millis(8);
+
+    /// Behind such a one it begins anew: a rate that stays lower is one stall, not many.
+    fn stalled(&mut self, took: Duration, hitches: bool) -> bool {
+        if took > Self::STALL || hitches && !self.0.is_zero() && took > self.0 * 3 {
+            self.0 = Duration::ZERO;
+            return true;
+        }
+        if took >= Self::LEAST {
+            self.0 = if self.0.is_zero() { took } else { (self.0 * 7 + took) / 8 };
+        }
+        false
+    }
+}
+
 /// The pictures of a frame that wait for their time. The first generated one is shown a step after the last picture before it, or at once if that is
 /// past; the others and the engine's own follow at even steps.
 ///
@@ -506,6 +611,7 @@ pub(super) enum One {
 /// comparison. After `later.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, which does not count how long the card takes.)
 #[derive(Default)]
 pub(super) struct Pace {
+    usual: Usual,
     waiting: VecDeque<(Instant, One)>,
     last: Option<Instant>,
     /// How long a frame takes lately.
@@ -519,13 +625,14 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    /// The engine shows a frame.
-    pub(super) fn frame(&mut self, now: Instant) {
-        if let Some(last) = self.last.replace(now) {
-            // (Neither a hitch nor two frames at once say how long the next takes.)
-            let took = now.saturating_duration_since(last).clamp(Duration::from_millis(4), Duration::from_millis(160));
-            self.every = if self.every.is_zero() { took } else { (self.every * 3 + took.min(self.every * 2)) / 4 };
-        }
+    /// The engine shows a frame: how long after its last one, and whether that was so long that nothing is made between the two ([`Usual`]).
+    pub(super) fn frame(&mut self, now: Instant) -> (Duration, bool) {
+        let Some(last) = self.last.replace(now) else { return (Duration::ZERO, false) };
+        let since = now.saturating_duration_since(last);
+        // (Neither a hitch nor two frames at once say how long the next takes.)
+        let took = since.clamp(Duration::from_millis(4), Duration::from_millis(160));
+        self.every = if self.every.is_zero() { took } else { (self.every * 3 + took.min(self.every * 2)) / 4 };
+        (since, self.usual.stalled(since, hitch_reset()))
     }
 
     /// How long the first of `each` pictures waits so that it comes a step after the last one. Never more than half a step, and a little less than

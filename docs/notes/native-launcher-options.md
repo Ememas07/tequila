@@ -1,8 +1,9 @@
 # Launcher options and the native version
 
 Every option and variable the launcher gives `tequila.exe`, and whether the native version
-(`native/`) uses it. Read from the source of `native/crates` at b87ac603; nothing here was tried in
-the game. "Who" names the part of the work that would add it.
+(`native/`) uses it. Read from the source of `native/crates` of the branch `native/features` (24
+December 2026); nothing here was tried in the game. All other switches: [native-gaps.md](native-gaps.md).
+"Who" names the part of the work that would add it.
 
 `settings.ini` and `bindings.ini` are one file for both engines. Keys native does not know are left
 in the file as they are.
@@ -21,7 +22,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Resolution | `LARP_RESOLUTION` | yes | |
 | Skip Intro Movies | `-skipToIIS` | yes, `LARP_SKIP_INTRO=on` | left unset where native's own menu says `all` |
 | Stream Budget | `--stream-budget` | yes, `LARP_STREAM_BUDGET_MB` | |
-| Card VRAM Budget | `--card-budget` | 4096, 6144, 8192, 10240, 12288 only (`LARP_CARD_BUDGET_MB`) | menu: take any number. Row says so |
+| Card VRAM Budget | `--card-budget` | yes, any number (`LARP_CARD_BUDGET_MB`) | |
 | Kept mips | `LARP_KEPT_MIPS_MB` | no | not needed: native keeps textures in its own way. Row says so |
 | Texture streaming policy | `LARP_TEXTURE_POLICY` | no | not needed. Row says so |
 | LOD fade variants | `LARP_QUAD_PREWARM` | no | not needed: pipelines are made before play. Row says so |
@@ -29,11 +30,11 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Shader Preparation | `prepare-shaders` | no | not needed: native prepares itself. Row says so |
 | Ultimate Edition, Vice City pack | `LARP_OWNED` | yes | |
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
-| DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | no | upscale. Row says so |
+| DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | yes | the package beside `tequila.exe` or the folder named; the library says itself whether the card can |
 | Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | |
-| CPU Profile | the two below | workers only | Row says so. The launcher sets no processor affinity for either |
+| CPU Profile | the two below | workers only | Row says so. `LARP_CORES` works natively too, but the launcher does not set it for either |
 | Subrender Workers | `LARP_SUBRENDER_WORKERS` | yes, 5 up to what the game allows, and `auto` | |
-| Async Compute Queue | `LARP_ASYNC_COMPUTE` | no | engine. Row says so |
+| Async Compute Queue | `LARP_ASYNC_COMPUTE` | own way | the game's own row in F10 (`async_compute_enabled`). Row says so |
 | Lazy Pipeline Compilation | `LARP_LAZY_PIPELINES` | no | not needed: a developer's switch. Row says so |
 | Performance Overlay | `LARP_PERF_OVERLAY` | yes | |
 | Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
@@ -43,8 +44,8 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
 | DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes; without it 20 GB, classic 256 | |
-| MFG-Unlocker, its file | `LARP_MFG_UNLOCKER` | no: a menu row, nothing uses it | upscale. Rows say so |
-| Shader replacements | `LARP_SHADER_REPLACE` | no | not needed: they replace translated shaders. Row says so |
+| MFG-Unlocker, its file | `LARP_MFG_UNLOCKER` | yes | |
+| Shader replacements | `LARP_SHADER_REPLACE` | the folder: no; `0`: yes | a folder of translated programs has nothing to replace here. `0` and `LARP_SHADER_REPLACE_SKIP` run the game's own programs instead of Tequila's. Row says so |
 
 ## Variables without an option
 
@@ -55,8 +56,8 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_XESS_PATH` | yes | the launcher always names the folders beside `tequila.exe`, or those in the game's `bin` folder. A start without the launcher gets them from `apps/larp/src/native.rs` |
 | `LARP_STREAMLINE_DIR` | yes, for `nvngx_dlssg.dll` | set by the launcher where Streamline is installed, and by `tequila.exe` for a start without the launcher (`streamline` beside it) |
 | neural rendering's library, `dlss-nr-compat` beside `tequila.exe` | yes | no variable: both look there |
-| `LARP_XESS_FG` | no | not needed: it hands the choice made in `settings.ini` to the classic engine; Native reads `frame_generator` itself |
-| `LARP_RT` | no | not needed: native always uses the card's ray tracing |
+| `LARP_XESS_FG` | not needed | it hands the choice made in `settings.ini` to the classic engine; Native reads `frame_generator` itself |
+| `LARP_RT` | not needed | the launcher always says `hardware`; off is `ray_tracing` in the menu |
 | `LARP_OVERLAY_THEME` | the waiting window of a first start only | the menu has a style of its own (`menu_style.ini`) |
 | `LARP_D3D12_DRED` | yes | after a lost device: `hw` for Classic, `faults` for Native |
 
@@ -65,9 +66,9 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Key | Native | Who / note |
 | --- | --- | --- |
 | `beer_rr`, `perf_alerts`, `rain_fix` | yes | |
-| `rr_mode` | no | upscale. Row says so |
+| `rr_mode` | no | not needed: no effect in the classic version either. Row says so |
 | `hdr_black_level`, `hdr_brightness`, `hdr_paper_white`, `hdr_peak_brightness`, `panel_opacity` | yes | |
-| `frame_generator` | `dlss`, `xess`; `fsr` generates nothing yet | present. Row says so |
+| `frame_generator` (`dlss`, `fsr`, `xess`) | yes | |
 | all others the launcher shows | yes, or known under a new name (`draw_scale`) | |
 
 ## bindings.ini
@@ -78,9 +79,8 @@ For a start without the launcher `tequila.exe` names `bindings.ini` beside it, i
 
 ## Presets
 
-Series S, Series X and PS5 Pro write `settings.ini`, the same for both engines. Of the keys they
-write, native lacks none. On Intel cards PS5 Pro chooses XeSS, on AMD cards FSR with FSR frame
-generation: natively the upscalers are the same, FSR without generated frames.
+Series S, Series X and PS5 Pro write `settings.ini`, the same for both engines. Native knows all the
+keys they write.
 
 ## Keeping this true
 
@@ -88,4 +88,4 @@ generation: natively the upscalers are the same, FSR without generated frames.
 when native learns one of the launch options noted in `nativeNotes` (`launcher/src/controls.ts`).
 `settings_noted_as_classic_only_are_missing_in_natives_table` does the same for the `settings.ini`
 keys. Remove the row there and change this table. Neither covers `LARP_MFG_UNLOCKER`, whose name
-native's menu has already.
+native's menu has already, nor `LARP_SHADER_REPLACE`: natively only `0` counts, not a folder.

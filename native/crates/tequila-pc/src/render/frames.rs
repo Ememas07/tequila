@@ -146,7 +146,6 @@ pub(super) fn ends(draws: u64) {
             let now = Instant::now();
             loading("first world frame");
             super::objects::report_loading();
-            crate::system::loading::report();
             now
         });
     }

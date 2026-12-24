@@ -11,7 +11,7 @@
 //! is said once, DLSS makes the picture alone. From Darner's `dlss/rr.rs` and Tequila's `rr.rs`, `rr/convert.rs`, `rrdecode.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -60,7 +60,51 @@ pub(super) fn offered(there: bool, why: &str) {
 /// Whether it is to make the pictures.
 #[inline]
 pub(super) fn on() -> bool {
-    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
+    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed) && !NO_ROOM.load(Relaxed)
+}
+
+/// The card has too little memory for it just now.
+static NO_ROOM: AtomicBool = AtomicBool::new(false);
+/// On a card with less than this what it needs does not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
+const NEEDS_CARD: u64 = 19 << 29;
+/// So long after that was so last it stays away: it is not to come and go.
+const STAYS_AWAY_MS: u64 = 15_000;
+
+/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
+fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
+    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
+}
+
+/// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
+/// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
+pub(super) fn has_room(room: u64, short: bool) {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !ASKED.load(Relaxed) || !THERE.load(Relaxed) || room == 0 {
+        return;
+    }
+    if *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))) {
+        return;
+    }
+    let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let was = NO_ROOM.load(Relaxed);
+    if room >= NEEDS_CARD && !was {
+        return;
+    }
+    let generates = super::generate::wanted().is_ok_and(|n| n > 0);
+    let (is, last) = no_room(room, generates, short, was, now, LAST.load(Relaxed));
+    LAST.store(last, Relaxed);
+    NO_ROOM.store(is, Relaxed);
+    match (was, is) {
+        (false, true) => tracing::info!(
+            "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
+            room >> 20,
+            if generates { "pictures are generated" } else { "memory is short" }
+        ),
+        (true, false) => tracing::info!("Ray Reconstruction: there has been room for it for {} s: it is back", STAYS_AWAY_MS / 1000),
+        _ => {}
+    }
 }
 
 /// Which of the engine's own filters `LARP_TITLE_DENOISERS` leaves out: none unless it is said. Without them the model has rawer light to see, but

@@ -1,4 +1,5 @@
-//! From Darner's `dlss/framewarp/predict.rs` (GPL-3.0-or-later).
+//! From Darner's `dlss/framewarp/predict.rs`, brought up to Tequila's `crates/larp-gpu/src/framewarp.rs` and `framewarp/pose.rs` of 0.6.0 (after
+//! larp-more-better v0.6.3 and tomk134/vodka-fw Build 21; all GPL-3.0-or-later).
 //!
 //! How far Frame Warp turns a picture: the camera motion that comes after the input the
 //! picture's frame took, foretold from the mouse's counts and the pad's stick.
@@ -18,7 +19,6 @@
 //! - A cut, a look lock, a menu, a view switch or a missed present forgets all of it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -27,9 +27,8 @@ use super::super::generate::View;
 /// Fixed-point scale of the integrated stick (`deflection * seconds`, 1e-6 steps).
 pub(super) const STICK_SCALE: f64 = 1_000_000.0;
 
-/// Running integral of the shaped right stick (`sx * dt`, `sy * dt`, times [`STICK_SCALE`]).
-static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
+/// The longest interval over which one poll can stand for the held stick.
+const STICK_FRESH_NS: u64 = 50_000_000;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -65,6 +64,8 @@ impl CameraTuning {
 pub(crate) struct ConsumedInput {
     pub(super) mouse_ts: u64,
     pub(super) stick_ts: u64,
+    /// Another one when a poll begins a new run of the stick's reports.
+    pub(super) stick_epoch: u64,
     /// Radians a count (right, up) as the look hook last said.
     pub(super) scale: [f64; 2],
     pub(super) generation: u64,
@@ -240,7 +241,7 @@ pub(super) struct PoseTracker {
     pub(super) latest: Option<(View, ConsumedInput)>,
     budget: f64,
     mouse_history: VecDeque<MouseSample>,
-    pub(super) stick_last_ts_ns: u64,
+    pub(super) stick_generation: u64,
     pub(super) stick_rx: f32,
     pub(super) stick_ry: f32,
     /// The mouse's scales (right from x, up from y).
@@ -259,6 +260,8 @@ pub(super) struct PoseTracker {
     suppressed_cam_sign: [f64; 2],
     /// The smoothed time from a frame's input to its warp (seconds, 0 before the first).
     pub(super) span: f64,
+    /// NVIDIA's library turns the picture: the soft knee keeps its reach; ours has none to fear, and a smoother one.
+    pub(super) knee: bool,
     pub(super) prev_view: Option<View>,
     pub(super) prev_consumed: Option<ConsumedInput>,
 }
@@ -274,7 +277,7 @@ impl PoseTracker {
             latest: None,
             budget: 0.7,
             mouse_history: VecDeque::with_capacity(512),
-            stick_last_ts_ns: 0,
+            stick_generation: 0,
             stick_rx: 0.0,
             stick_ry: 0.0,
             mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
@@ -285,6 +288,7 @@ impl PoseTracker {
             stick_mean: [0.0; 2],
             suppressed_cam_sign: [0.0; 2],
             span: 0.0,
+            knee: false,
             prev_view: None,
             prev_consumed: None,
         }
@@ -311,21 +315,25 @@ impl PoseTracker {
             .map_or((base.mouse_x, base.mouse_y), |s| (s.x, s.y))
     }
 
-    pub(super) fn integrate_stick(&mut self, ts_ns: u64, rx: f32, ry: f32) -> (i64, i64) {
-        let prev_ts = self.stick_last_ts_ns;
-        self.stick_last_ts_ns = ts_ns;
-        let (prev_rx, prev_ry) = (self.stick_rx, self.stick_ry);
-        self.stick_rx = rx;
-        self.stick_ry = ry;
-        if prev_ts == 0 || ts_ns <= prev_ts {
-            return (LIVE_STICK_X.load(Ordering::Acquire), LIVE_STICK_Y.load(Ordering::Acquire));
+    /// The report before holds until this poll. The timestamp, the direction and both totals change together, so a snapshot sees them together.
+    pub(super) fn integrate_stick(&mut self, ts_ns: u64, generation: u64, rx: f32, ry: f32) {
+        let prev_ts = self.consumed.stick_ts;
+        if ts_ns == 0 || ts_ns < prev_ts {
+            return;
         }
-        let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
-        let (sx, sy) = stick_curve(prev_rx, prev_ry);
-        let dx = (sx * dt * STICK_SCALE).round() as i64;
-        let dy = (sy * dt * STICK_SCALE).round() as i64;
-        let add = |total: &AtomicI64, d: i64| if d != 0 { total.fetch_add(d, Ordering::AcqRel) + d } else { total.load(Ordering::Acquire) };
-        (add(&LIVE_STICK_X, dx), add(&LIVE_STICK_Y, dy))
+        let elapsed = ts_ns - prev_ts;
+        if prev_ts == 0 || generation != self.stick_generation || elapsed > STICK_FRESH_NS {
+            // The old direction never counts across a pause or a look lock.
+            self.consumed.stick_epoch = self.consumed.stick_epoch.wrapping_add(1);
+        } else if elapsed != 0 {
+            let dt = elapsed as f64 * 1e-9;
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            self.consumed.stick_x += (sx * dt * STICK_SCALE).round() as i64;
+            self.consumed.stick_y += (sy * dt * STICK_SCALE).round() as i64;
+        }
+        self.consumed.stick_ts = ts_ns;
+        self.stick_generation = generation;
+        (self.stick_rx, self.stick_ry) = (rx, ry);
     }
 
     /// Forgets all that was learned of the camera's recent motion: the stick's rate, the
@@ -391,8 +399,8 @@ impl PoseTracker {
     /// go, reversed or barely held foretells nothing; one pushed further at most a quarter
     /// more. A stick report older than 50 ms or a camera rate older than 150 ms: nothing.
     pub(super) fn stick_rate(&self, now: u64) -> [f64; 2] {
-        if self.stick_last_ts_ns == 0
-            || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000
+        if self.consumed.stick_ts == 0
+            || now.saturating_sub(self.consumed.stick_ts) >= STICK_FRESH_NS
             || self.cam_rate_ns == 0
             || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
         {
@@ -457,13 +465,28 @@ impl PoseTracker {
         let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
         let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
         let prev_stick_mean = self.stick_mean;
-        let new_stick_mean = [stick[0] / seconds, stick[1] / seconds];
+        // A frame can span two polls one time and three the next: only the mean goes by the reports' own times.
+        let continuous = c.stick_epoch == p.stick_epoch && p.stick_ts != 0;
+        let sampled = continuous && c.stick_ts > p.stick_ts;
+        let unchanged = continuous && c.stick_ts == p.stick_ts && stick == [0.0; 2] && now.saturating_sub(c.stick_ts) < STICK_FRESH_NS;
+        let new_stick_mean = if sampled {
+            let stick_s = (c.stick_ts - p.stick_ts) as f64 * 1e-9;
+            stick.map(|axis| axis / stick_s)
+        } else if unchanged {
+            // Nothing new was read, which is not letting go: the last direction stays, and foretells nothing again below.
+            prev_stick_mean
+        } else if p.stick_ts == 0 && c.stick_ts == 0 {
+            stick.map(|axis| axis / seconds)
+        } else {
+            // The first poll, a clock that went back, an old report or a broken run.
+            [0.0; 2]
+        };
         for i in 0..2 {
             let stick_reversed = prev_stick_mean[i] * new_stick_mean[i] < 0.0;
             if self.suppressed_cam_sign[i] != 0.0 {
                 if new_stick_mean[i].abs() < 0.02 || stick_reversed {
                     self.suppressed_cam_sign[i] = 0.0;
-                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 {
+                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 || unchanged && seen[i] == 0.0 {
                     // The camera still carries the old way: no rate across frames.
                     self.cam_rate[i] = 0.0;
                     continue;
@@ -520,8 +543,8 @@ impl PoseTracker {
         // Polls not yet taken and the held stick carried on: whether the stick still drives
         // the camera, not how far it turns it.
         let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE, (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
-        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
-        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+        let elapsed = now.saturating_sub(self.consumed.stick_ts);
+        if self.consumed.stick_ts != 0 && elapsed < STICK_FRESH_NS {
             let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
             let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
             pad[0] += sx * seconds;
@@ -539,7 +562,14 @@ impl PoseTracker {
             even = (self.span / span).clamp(0.6, 1.6);
         }
         let mut raw = [lx, ly];
-        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+        let valid = if use_mouse {
+            // A camera that stood still while the mouse did needs only the newest anchor for the first flick after.
+            let start = if p.mouse_ts == b.mouse_ts && observed == [0.0; 2] { b } else { p };
+            anchors_valid(start, b, self.consumed.mouse_ts.max(b.mouse_ts), now)
+        } else {
+            ts > 0 && now.saturating_sub(ts) < 100_000_000
+        };
+        if valid {
             // The even time from the input foretold from (this frame's or a newer one's).
             let whole = if self.span > 0.0 { self.span } else { span.min(0.1) };
             let reach = if span > 0.0 { whole * (now.saturating_sub(ts) as f64 * 1e-9 / span).clamp(0.0, 1.0) } else { 0.0 };
@@ -547,13 +577,17 @@ impl PoseTracker {
                 // Many counts are the turn itself. A few are a count more or less from frame
                 // to frame, a large part of a slow pan's step: there the turn is the mouse's
                 // rate over the even time.
-                let rate = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
-                let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
+                let cutoff = now.saturating_sub(delay);
+                let rate = self.mouse_rate(cutoff).unwrap_or([0.0; 2]);
+                let phase = phase(&self.mouse_history, cutoff);
                 let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
-                let turn: [f64; 2] = std::array::from_fn(|i| exact * scale[i] * remaining[i] * even + (1.0 - exact) * rate[i] * reach);
+                let turn: [f64; 2] = std::array::from_fn(|i| {
+                    let late = mouse_lead(remaining[i], scale[i], even, rate[i] * reach, phase[i]);
+                    residual(late, observed[i], b.mouse_ts == p.mouse_ts && mouse == [0.0; 2])
+                });
                 let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
                 turn.map(|t| t * part)
-            } else if pad != [0.0; 2] {
+            } else if pad != [0.0; 2] && sampled && self.consumed.stick_epoch == c.stick_epoch {
                 self.stick_rate(now).map(|r| r * reach)
             } else {
                 [0.0; 2]
@@ -582,7 +616,7 @@ impl PoseTracker {
         };
         let zoom = (f64::from(view.fov) / 0.95).clamp(0.45, 1.0);
         let limit = reach_deg.to_radians() * profile * self.budget * zoom;
-        let goal = radial_clamp(raw, limit);
+        let goal = radial_clamp(raw, limit, self.knee);
         for i in 0..2 {
             let old = self.correction[i];
             let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
@@ -594,7 +628,11 @@ impl PoseTracker {
         }
         // The stick needs no learning. The mouse does, until its scale is known and held.
         let trusted = newer.is_some() || !use_mouse || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
+        // In the first person the eye is carried on too, instead of an orbit.
+        let translation = if c.first && !c.vehicle { translation(&v, view, now.saturating_sub(c.frame_ns), dt) } else { [0.0; 3] };
         Prediction {
+            translation,
+            before: p.frame_ns,
             turn: self.correction,
             radius: self.orbit.effective() * self.tuning.orbit,
             trusted,
@@ -611,6 +649,10 @@ impl PoseTracker {
 
 #[derive(Default, Debug)]
 pub(super) struct Prediction {
+    /// How far the eye goes, in metres.
+    pub(super) translation: [f64; 3],
+    /// When the frame it was foretold from read its camera.
+    pub(super) before: u64,
     /// Radians right and up.
     pub(super) turn: [f64; 2],
     pub(super) radius: f64,
@@ -632,12 +674,100 @@ pub(super) fn slow_fade(speed: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub(super) fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
+pub(super) fn radial_clamp(turn: [f64; 2], limit: f64, knee: bool) -> [f64; 2] {
     let mag = turn[0].hypot(turn[1]);
     if !mag.is_finite() || mag < 1e-10 {
         return [0.0; 2];
     }
-    turn.map(|x| x * soft_clamp(mag, limit) / mag)
+    let angle = if knee { soft_clamp(mag, limit) } else { smooth_angle(mag, limit) };
+    turn.map(|x| x * angle / mag)
+}
+
+pub(super) fn smooth_angle(angle: f64, limit: f64) -> f64 {
+    if limit > 0.0 { limit * (angle / limit).tanh() } else { 0.0 }
+}
+
+fn fresh(anchor: u64, stamp: u64) -> bool {
+    anchor != 0 && anchor <= stamp && stamp - anchor <= 100_000_000
+}
+
+/// The earlier anchor can well be over 100 ms old at the present: it only had to be good when its camera was read.
+fn anchors_valid(a: ConsumedInput, b: ConsumedInput, live: u64, now: u64) -> bool {
+    a.compatible(b)
+        && fresh(a.mouse_ts, a.frame_ns)
+        && fresh(b.mouse_ts, b.frame_ns)
+        && b.frame_ns <= now
+        && now - b.frame_ns <= 100_000_000
+        && a.mouse_ts <= b.mouse_ts
+        && fresh(live, now)
+}
+
+/// Where between two of the mouse's reports `cutoff` is, in counts, from the last eight intervals; never across a pause.
+fn phase(history: &VecDeque<MouseSample>, cutoff: u64) -> [f64; 2] {
+    let mut samples = history.iter().rev().skip_while(|s| s.ts_ns > cutoff);
+    let Some(last) = samples.next() else { return [0.0; 2] };
+    let lag = cutoff - last.ts_ns;
+    if lag >= 6_000_000 {
+        return [0.0; 2];
+    }
+    let Some(first) = samples.nth(7) else { return [0.0; 2] };
+    let span = last.ts_ns.saturating_sub(first.ts_ns);
+    if !(1..=100_000_000).contains(&span) {
+        return [0.0; 2];
+    }
+    [last.x - first.x, last.y - first.y].map(|counts| (counts as f64 * lag as f64 / span as f64).clamp(-0.5, 0.5))
+}
+
+/// The turn of so many counts: with few of them the rate over the even time counts between two, and what is left of it tapers off from two to four.
+fn mouse_lead(counts: f64, gain: f64, even: f64, rate_lead: f64, phase: f64) -> f64 {
+    let exact = counts * gain * even;
+    let taper = ((4.0 - counts.abs()) * 0.5).clamp(0.0, 1.0);
+    if counts * phase > 0.0 {
+        return (counts + phase * taper) * gain * even;
+    }
+    if exact * rate_lead < 0.0 {
+        return exact;
+    }
+    exact * (1.0 - taper) + rate_lead * taper
+}
+
+/// Two frames that took the same counts: the drawn turn is part of them already, and does not count a second time.
+fn residual(late: f64, observed: f64, stale: bool) -> f64 {
+    if !stale || late == 0.0 {
+        return late;
+    }
+    if late * observed > 0.0 && late.abs() < observed.abs() { 0.0 } else { late - observed }
+}
+
+/// How far an eye that moves on would have come, for two frames and 15 cm at the most. (A turn about the eye must never see this.)
+fn translation(previous: &View, current: &View, elapsed: u64, interval: u64) -> [f64; 3] {
+    if interval == 0 || elapsed > 100_000_000 {
+        return [0.0; 3];
+    }
+    let delta: [f64; 3] = std::array::from_fn(|i| current.to_world[3][i] - previous.to_world[3][i]);
+    let distance = dot3(delta, delta).sqrt();
+    if distance > 2.5 {
+        return [0.0; 3];
+    }
+    let k = (elapsed as f64 / interval as f64).min(2.0).min(0.15 / distance.max(1e-12));
+    delta.map(|v| v * k)
+}
+
+pub(super) fn translate(view: &mut View, delta: [f64; 3]) {
+    for (i, d) in delta.into_iter().enumerate() {
+        view.to_world[3][i] += d;
+    }
+    for i in 0..3 {
+        view.from_world[3][i] = -dot3(axis(view, 3), axis(view, i));
+    }
+}
+
+/// Whether anybody would see it: what is nearest but for the player's own hands (0.75 m) moves by half a pixel. (The third axis points back.)
+pub(super) fn visible_translation(delta: [f64; 3], view: &View, size: [u32; 2]) -> bool {
+    let [x, y, back] = [0, 1, 2].map(|i| dot3(axis(view, i), delta));
+    let dx = (view.to_clip[0][0] * x).abs() + back.abs();
+    let dy = (view.to_clip[1][1] * y).abs() + back.abs();
+    (dx * f64::from(size[0])).hypot(dy * f64::from(size[1])) >= 0.75 + back
 }
 
 pub(super) fn axis(v: &View, row: usize) -> [f64; 3] {

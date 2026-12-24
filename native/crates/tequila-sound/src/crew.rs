@@ -6,12 +6,18 @@
 //!
 //! An order only says where to look. What there is to do is found there, under that place's own lock: an order too many does no harm, and no
 //! voice ever waits for another one's decoding. The threads run as long as the program does.
+//!
+//! Tequila's options for them: `LARP_AUDIO_PRIORITY=0` leaves them at the usual priority, `LARP_XMA_PRIORITY=highest`, `above_normal` or `normal` puts them
+//! at that one. (There these are for its decoder of waves alone, whose own is `highest`.)
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+    THREAD_PRIORITY_TIME_CRITICAL,
+};
 
 use crate::{Sound, lock};
 
@@ -59,14 +65,16 @@ pub struct Crew {
     orders: Mutex<Orders>,
     more: Condvar,
     begun: AtomicBool,
+    /// What a thread does first.
+    begins: Option<fn()>,
 }
 
 impl Crew {
-    pub fn new() -> Crew {
+    pub fn new(begins: Option<fn()>) -> Crew {
         // Every place has one order in the list at most, so the lists never grow.
         let room = || VecDeque::with_capacity(crate::xma::VOICES);
         let orders = Orders { blocks: room(), voices: room(), packets: room(), awake: 0, resting: 0 };
-        Crew { orders: Mutex::new(orders), more: Condvar::new(), begun: AtomicBool::new(false) }
+        Crew { orders: Mutex::new(orders), more: Condvar::new(), begun: AtomicBool::new(false), begins }
     }
 
     /// Leaves an order.
@@ -114,6 +122,19 @@ impl Crew {
     }
 }
 
+/// The threads' priority, as the two options say it, and whether one of them did.
+fn priority(raised: Option<&str>, which: Option<&str>) -> (THREAD_PRIORITY, bool) {
+    if raised.is_some_and(|word| matches!(word.trim(), "0" | "off")) {
+        return (THREAD_PRIORITY_NORMAL, true);
+    }
+    match which.map(str::trim) {
+        Some("highest") => (THREAD_PRIORITY_HIGHEST, true),
+        Some("above_normal") => (THREAD_PRIORITY_ABOVE_NORMAL, true),
+        Some("normal") => (THREAD_PRIORITY_NORMAL, true),
+        _ => (THREAD_PRIORITY_TIME_CRITICAL, false),
+    }
+}
+
 impl Sound {
     /// Begins the threads, the first time it is called.
     pub fn begin(&'static self) {
@@ -122,18 +143,24 @@ impl Sound {
         }
         let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = if processors >= 8 { 3 } else { 2 };
+        let said = |name| std::env::var(name).ok();
+        let (priority, asked) = priority(said("LARP_AUDIO_PRIORITY").as_deref(), said("LARP_XMA_PRIORITY").as_deref());
         for n in 1..=count {
-            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run()) {
+            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run(priority)) {
                 tracing::error!("sound: thread {n} of {count} did not begin: {e}");
             }
         }
-        tracing::info!("sound: {count} threads decode, at the mixer's priority");
+        let at = if asked { format!("at the priority {}, as asked", priority.0) } else { "at the mixer's priority".into() };
+        tracing::info!("sound: {count} threads decode, {at}");
     }
 
-    fn run(&self) {
+    fn run(&self, priority: THREAD_PRIORITY) {
         // SAFETY: the thread's own handle and a priority there is.
-        if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } {
+        if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
+        }
+        if let Some(begins) = self.crew.begins {
+            begins();
         }
         lock(&self.crew.orders).awake += 1;
         loop {
@@ -178,8 +205,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_threads_have_the_mixers_priority_unless_another_is_asked_for() {
+        assert_eq!(priority(None, None), (THREAD_PRIORITY_TIME_CRITICAL, false));
+        assert_eq!(priority(Some("1"), Some("nonsense")), (THREAD_PRIORITY_TIME_CRITICAL, false));
+        assert_eq!(priority(None, Some(" highest ")), (THREAD_PRIORITY_HIGHEST, true));
+        assert_eq!(priority(Some("off"), Some("highest")), (THREAD_PRIORITY_NORMAL, true));
+    }
+
+    #[test]
     fn the_most_urgent_kind_comes_first_and_each_kind_in_its_order() {
-        let crew = Crew::new();
+        let crew = Crew::new(None);
         for job in [Job::Packet(1), Job::Voice(7), Job::Block(3), Job::Voice(2), Job::Block(1), Job::Packet(0)] {
             crew.send(job, Haste::Soon);
         }

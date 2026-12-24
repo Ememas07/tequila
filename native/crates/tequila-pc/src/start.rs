@@ -30,6 +30,7 @@ pub fn begin() -> usize {
         // (What it was stands in the panic's own message.)
         Err(_) => "something of ours failed while starting".into(),
     };
+    let why = mods::blamed(why);
     tracing::error!("the game cannot start: {why}");
     // (Without what was to be compiled before play it starts all the same, and is waiting.)
     if render::only_compiles().is_none() {
@@ -233,7 +234,7 @@ fn set_up() -> Result<Option<usize>, String> {
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;
         tracing::info!(ms = began.elapsed().as_millis() as u64, "loading: scale and upscaler on startup thread");
         render::reflex::install(base, hooks);
-        tequila_sound::install(base, tequila_sound::Host::from_env())?;
+        tequila_sound::install(base, tequila_sound::Host { begins: Some(engine::placement::sounds), ..tequila_sound::Host::from_env() })?;
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;

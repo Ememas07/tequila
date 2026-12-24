@@ -30,6 +30,13 @@ fn only_the_known_library_is_used() {
 }
 
 #[test]
+fn another_word_than_ngx_asks_for_our_own() {
+    for (said, nvidia) in [(None, true), (Some(""), true), (Some(" NGX "), true), (Some("native"), false), (Some("own"), false)] {
+        assert_eq!(nvidia_said(said), nvidia, "{said:?}");
+    }
+}
+
+#[test]
 fn the_mirrored_edge_is_96_unless_said_otherwise() {
     for (said, is) in [(None, 96), (Some("bad"), 96), (Some("-8"), 96), (Some(" 0 "), 0), (Some("7"), 0), (Some("99"), 96), (Some("1024"), 256)] {
         assert_eq!(edge(said), is, "{said:?}");
@@ -121,7 +128,7 @@ fn the_library_turns_a_picture() {
     }
     let Some(gpu) = Gpu::get() else { return };
     dlss::install(&gpu.device);
-    assert!(offered(), "no DLSS here");
+    assert!(dlss::there(), "no DLSS here");
     library().unwrap();
     const SIZE: [u32; 2] = [1280, 720];
     const PITCH: u32 = 1280 * 4;

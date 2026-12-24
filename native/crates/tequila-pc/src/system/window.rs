@@ -15,6 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::bars;
 use super::imports::Ours;
 use super::tasks::lock;
 
@@ -29,6 +30,9 @@ static BEGINS_WHOLE: AtomicBool = AtomicBool::new(true);
 /// It covers its screen; which that is, and where that lay when the window was put over it.
 static WHOLE: AtomicBool = AtomicBool::new(false);
 static SCREEN: Mutex<(isize, [i32; 4])> = Mutex::new((0, [0; 4]));
+/// It has black beside it, and it stands above the taskbar while the game is in front ([`bars`]).
+static BARS: AtomicBool = AtomicBool::new(false);
+static ABOVE_ALL: AtomicBool = AtomicBool::new(false);
 /// The size of the pictures it shows: width, height.
 static PICTURE: AtomicU64 = AtomicU64::new(0);
 /// Where it was as an ordinary window.
@@ -81,6 +85,8 @@ pub(crate) fn covers(whole: bool) {
 
 /// A message of ours: it is to be as [`covers`] says.
 const COVERS: u32 = WM_APP + 0x850;
+/// Another: its pictures have another size now.
+const FITS: u32 = WM_APP + 0x851;
 
 /// Presses a key and lets it go, the way Windows tells the window of it. (For scenes.)
 pub(crate) fn press(vk: u8) {
@@ -158,13 +164,27 @@ fn its_screen(window: HWND) -> (isize, [i32; 4]) {
     (monitor as isize, [r.left, r.top, r.right, r.bottom])
 }
 
-/// Lets it cover the screen it is on.
+/// Lets it cover the screen it is on, or as much of that as its pictures' shape has room for.
 fn cover(window: HWND, more: SET_WINDOW_POS_FLAGS) {
     let on = its_screen(window);
+    let lies = bars::lies(on.1, picture());
     // (Before it moves: that brings messages which ask for it.)
     *lock(&SCREEN) = on;
-    let [left, top, right, bottom] = on.1;
+    BARS.store(lies.bars, Release);
+    let was_above = ABOVE_ALL.swap(lies.above_all, Release);
+    let [left, top, right, bottom] = lies.at;
     move_to(window, &RECT { left, top, right, bottom }, more);
+    // SAFETY: a plain question.
+    let in_front = unsafe { GetForegroundWindow() } == window;
+    if in_front && (lies.above_all || was_above) {
+        bars::above_all(window, lies.above_all);
+    }
+    if lies.bars {
+        bars::show(window, on.1);
+        tracing::info!("window: {}x{} in the middle of a screen of another shape, with black beside it", right - left, bottom - top);
+    } else {
+        bars::hide();
+    }
 }
 
 /// (Nothing can be done about where it stands then: Windows brings it back as it was.)
@@ -196,6 +216,11 @@ fn change(window: HWND, whole: bool) {
     } else {
         // (The screen it was on may have gone since.)
         let before = lock(&BEFORE).take().filter(on_a_screen);
+        BARS.store(false, Release);
+        bars::hide();
+        if ABOVE_ALL.swap(false, Release) {
+            bars::above_all(window, false);
+        }
         style(ORDINARY);
         move_to(window, &before.unwrap_or_else(|| ordinary_place(window)), SWP_FRAMECHANGED);
     }
@@ -233,6 +258,9 @@ extern "system" fn create(
         WINDOW.store(window as isize, Release);
         super::comfort::dress(window);
         super::iconed(window);
+        if whole && bars::lies(lock(&SCREEN).1, picture()).above_all {
+            cover(window, SWP_NOACTIVATE);
+        }
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
@@ -316,6 +344,12 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         }
         return Some(0);
     }
+    if message == FITS {
+        if WHOLE.load(Acquire) && !is_small(window) {
+            cover(window, SWP_NOACTIVATE);
+        }
+        return Some(0);
+    }
     crate::panels::pointer(window, message, wparam, lparam);
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
@@ -332,6 +366,18 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         WM_ERASEBKGND => return Some(1),
         // (Windows' own colours may be others now.)
         WM_SETTINGCHANGE => super::comfort::dress(window),
+        WM_ACTIVATE if ABOVE_ALL.load(Acquire) => {
+            let (active, small) = (wparam as u32 & 0xFFFF != WA_INACTIVE, wparam as u32 >> 16 != 0 || is_small(window));
+            bars::above_all(window, active);
+            if small {
+                bars::hide();
+            } else if active && BARS.load(Acquire) {
+                bars::back(window);
+            }
+        }
+        // (No black screen stays behind when it is made small.)
+        WM_SIZE if wparam as u32 == SIZE_MINIMIZED => bars::hide(),
+        WM_SIZE if whole && BARS.load(Acquire) => bars::back(window),
         WM_DISPLAYCHANGE | WM_DPICHANGED if whole && !is_small(window) => cover(window, SWP_NOACTIVATE),
         // SAFETY: Windows sends the place it proposes along.
         WM_DPICHANGED if !whole && lparam != 0 => move_to(window, unsafe { &*(lparam as *const RECT) }, SWP_NOACTIVATE),
@@ -378,7 +424,13 @@ pub(crate) fn inside() -> Option<[u32; 2]> {
 
 /// It shows pictures of this size from here on.
 pub(crate) fn shows([width, height]: [u32; 2]) {
-    PICTURE.store(u64::from(width) << 32 | u64::from(height), Release);
+    let now = u64::from(width) << 32 | u64::from(height);
+    if PICTURE.swap(now, Release) != now
+        && let Some(window) = ours()
+    {
+        // SAFETY: a message for the game's window, whose own thread moves it.
+        unsafe { PostMessageA(window, FITS, 0, 0) };
+    }
 }
 
 /// Whether pictures of this size are larger than its screen. (Windows then has to make them smaller itself.)

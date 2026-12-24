@@ -195,7 +195,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     let there = map.get(slot::GET_I32, c"SuperSampling.Available");
     let why = map.get(slot::GET_I32, c"SuperSampling.FeatureInitResult");
     let rays = [c"SuperSamplingDenoising.Available", c"SuperSamplingDenoising.NeedsUpdatedDriver", c"SuperSamplingDenoising.FeatureInitResult"].map(|n| map.get(slot::GET_I32, n));
-    let generates = super::dlssg::able(map);
+    let generates = super::dlssg::able(map).map(|most| (super::unlock::most(most), most));
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
     if there != Some(1) {
@@ -506,6 +506,7 @@ fn is_older(name: &str) -> bool {
 
 /// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
 /// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
+/// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
 fn models(asked: u32, older: bool) -> Vec<u32> {
     match asked {
         OURS if older => vec![PRESET_K],
@@ -574,7 +575,7 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
         return feature_with(ngx, list, request, true, asked, model(performance), [true, false, false, true, false, false].map(model));
     }
     let asked = MODEL.load(Relaxed);
-    let older = super::figures::card_name().is_some_and(|name| is_older(&name));
+    let older = super::figures::card_name().is_some_and(|name| is_older(&name)) && !super::unlock::int8_wanted();
     let mut said = Err("no model".to_owned());
     for model in models(asked, older) {
         said = feature_with(ngx, list, request, false, asked, model, [model; 6]);
@@ -893,15 +894,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let area = if vectors_at_output { output } else { render };
     let record = |list: &ID3D12GraphicsCommandList7| {
-        turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.other {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             let clean = if dlss_inputs::cleans_for_others() { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) } else { [None, None] };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
-            clean.iter().flatten().for_each(|t| turn(list, t, Is::Home, Is::Read));
+            // (AMD's library turns them itself.)
+            let ours = matches!(context, Other::Xess(_));
+            if ours {
+                read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
+                turn(list, &out.resource, Is::Home, Is::Written);
+            }
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
             let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
@@ -926,9 +930,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     }
                 }
             };
-            read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
-            clean.iter().flatten().for_each(|t| turn(list, t, Is::Read, Is::Home));
-            turn(list, &out.resource, Is::Written, Is::Home);
+            if ours {
+                read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
+                turn(list, &out.resource, Is::Written, Is::Home);
+            }
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
             }
@@ -937,9 +942,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         let Some(ngx) = NGX.get() else {
             done = Err("neither FSR nor DLSS is there".into());
-            turn(list, &out.resource, Is::Written, Is::Home);
             return;
         };
+        turn(list, &out.resource, Is::Home, Is::Written);
         let _one = held(&ONE);
         sweep(ngx);
         // (To be sharpened, the picture goes into a texture of ours first.)

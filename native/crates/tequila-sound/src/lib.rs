@@ -43,12 +43,22 @@ pub use reverb::set_echo;
 pub struct Host {
     /// Where recordings of the first voices go, for listening to what the decoder gives; `None` for none.
     pub record: Option<PathBuf>,
+    /// So many milliseconds of every wave are decoded ahead, or a little more; 0 for as many as are needed as a rule.
+    pub ahead: u32,
+    /// Called on each of our threads when it begins: the program says where they run.
+    pub begins: Option<fn()>,
 }
 
 impl Host {
-    /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`.
+    /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`, and Tequila's `LARP_AUDIO_BUFFER_MS=<up to 500>` for a processor that is so busy that
+    /// waves come too late.
     pub fn from_env() -> Host {
-        Host { record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from) }
+        let milliseconds = std::env::var("LARP_AUDIO_BUFFER_MS").ok().and_then(|ms| ms.trim().parse().ok());
+        Host {
+            record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from),
+            ahead: milliseconds.unwrap_or(0),
+            begins: None,
+        }
     }
 }
 
@@ -63,10 +73,15 @@ struct Sound {
 }
 
 impl Sound {
+    #[cfg(test)]
     fn new(record: Option<PathBuf>) -> Sound {
+        Sound::of(Host { record, ..Default::default() })
+    }
+
+    fn of(Host { record, ahead, begins }: Host) -> Sound {
         Sound {
-            crew: crew::Crew::new(),
-            voices: xma::Voices::new(),
+            crew: crew::Crew::new(begins),
+            voices: xma::Voices::new(xma::room_for(ahead)),
             streams: opus::Streams::new(),
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
@@ -78,7 +93,7 @@ impl Sound {
 static SOUND: OnceLock<Sound> = OnceLock::new();
 
 fn sound() -> &'static Sound {
-    SOUND.get_or_init(|| Sound::new(None))
+    SOUND.get_or_init(|| Sound::of(Host::default()))
 }
 
 /// Puts ours in the place of the engine's functions. The program is compared with the table first, all of it, and not touched if anything in it is
@@ -93,7 +108,10 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     if let Some(folder) = &host.record {
         tracing::info!("sound: the first voices are recorded in {}", folder.display());
     }
-    SOUND.set(Sound::new(host.record)).map_err(|_| "the sound is installed already")?;
+    if host.ahead > 0 {
+        tracing::info!("sound: {} samples of every wave are decoded ahead (LARP_AUDIO_BUFFER_MS={})", xma::room_for(host.ahead), host.ahead);
+    }
+    SOUND.set(Sound::of(host)).map_err(|_| "the sound is installed already")?;
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
@@ -199,11 +217,11 @@ mod tests {
         let mut dice = Dice(5);
         let response = spectra(&(0..233 * BLOCK).map(|_| dice.below(1000) as f32 * 1e-6).collect::<Vec<_>>());
         let mut block = [0.25; BLOCK];
-        let mut convolver = Convolver::new();
-        convolver.begin(response.len());
+        let mut convolver = Convolver::default();
+        println!("a response of five seconds made ready: {:.0} us", each(|| convolver.begin(&response)).as_secs_f64() * 1e6);
         let one = each(|| {
             // SAFETY: a processor as the game needs it.
-            let echo = unsafe { convolver.block(&response, &block, [1.0; 2]) };
+            let echo = unsafe { convolver.block(&block, [1.0; 2]) };
             block[0] = echo[5].clamp(-1.0, 1.0);
         });
         say("a block of a reverb of five seconds", one, 467.0);

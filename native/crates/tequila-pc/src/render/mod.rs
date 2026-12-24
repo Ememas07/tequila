@@ -28,6 +28,7 @@ mod cardawake;
 pub(crate) mod clock;
 pub(crate) mod compared;
 pub(crate) mod compiled;
+mod cpubound;
 mod crash;
 pub(crate) mod cvv;
 mod driver;
@@ -39,6 +40,7 @@ mod dlss_inputs;
 pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;
+mod guard;
 mod nvidia_files;
 mod device;
 pub mod formats;
@@ -66,6 +68,7 @@ mod files_card;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
+mod fsrfg;
 pub(crate) mod handles;
 pub(crate) mod hdr;
 mod hooks;
@@ -115,6 +118,7 @@ mod stock;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod theirs;
 mod mip_bias;
 pub mod upscaler;
 mod tickhold;
@@ -123,6 +127,7 @@ mod xess;
 mod tokens;
 mod trial;
 mod turns;
+mod unlock;
 pub(crate) mod views;
 mod waits;
 pub(crate) mod warp;
@@ -195,6 +200,10 @@ pub(crate) fn pictures_given_up() -> u64 {
 /// How many bytes of memory the card has (0: there is no card yet).
 pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
+}
+
+pub(crate) fn is_nvidia() -> bool {
+    card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
 }
 
 /// The graphics cards of this PC by name, the fastest first.

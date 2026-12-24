@@ -1143,7 +1143,7 @@
         "setting.frame_generator.label": "TYP GENEROVÁNÍ SNÍMKŮ",
         "setting.frame_rate.about": "Cílový počet snímků za sekundu určuje interval mezi snímky a nejmenší krok herního času.",
         "setting.frame_rate.label": "Limit snímkové frekvence",
-        "setting.frame_warp.about": "Těsně před zobrazením se každý snímek trochu natočí tam, kam myš nebo páčka budou v tu chvíli mířit, takže otočení je vidět o snímek dřív. Vyžaduje kartu RTX, dostupné DLSS a soubor nvngx_latewarp.dll od NVIDIE (vlastní kopii, v dlss\\ vedle tequila.exe nebo ve složce modelů DLSS). S generováním snímků DLSS se snímek hry natočí dřív, než vzniknou mezisnímky; ne s generováním snímků FSR, MVFG, DittoSR ani Streamline. Okraje, které otočení odkryje, ukazují zrcadlo okraje obrazu.",
+        "setting.frame_warp.about": "Těsně před zobrazením se každý snímek trochu natočí tam, kam myš nebo páčka budou v tu chvíli mířit, takže otočení je vidět o snímek dřív. Funguje na každé kartě; na kartě RTX s DLSS a souborem nvngx_latewarp.dll od NVIDIE (vlastní kopie, v dlss\\ vedle tequila.exe nebo ve složce modelů DLSS) snímky natáčí knihovna NVIDIE, kromě pohledu první osoby. S generováním snímků DLSS se snímek hry natočí dřív, než vzniknou mezisnímky; ne s generováním snímků FSR ani XeSS. Okraje, které otočení odkryje, ukazují zrcadlo okraje obrazu.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Učí se",
         "perf.frame_warp.ready": "Připraveno",

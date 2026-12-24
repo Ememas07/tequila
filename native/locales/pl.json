@@ -1145,7 +1145,7 @@
         "setting.frame_generator.label": "TYP FRAME GEN",
         "setting.frame_rate.about": "Docelowa liczba klatek na sekundę gry: ustala żądany interwał klatki i najmniejszy krok zegara gry.",
         "setting.frame_rate.label": "Limit klatek",
-        "setting.frame_warp.about": "Tuż przed wyświetleniem każda klatka jest lekko obracana tam, gdzie mysz lub gałka będą wtedy celować, więc obrót widać o klatkę wcześniej. Wymaga karty RTX, dostępnego DLSS i pliku nvngx_latewarp.dll od NVIDII (własnej kopii, w dlss\\ obok tequila.exe lub w folderze modeli DLSS). Z generowaniem klatek DLSS klatka gry jest obracana przed utworzeniem klatek pośrednich; nie z generowaniem klatek FSR, MVFG, DittoSR ani Streamline. Krawędzie odsłonięte przez obrót pokazują odbicie krawędzi obrazu.",
+        "setting.frame_warp.about": "Tuż przed wyświetleniem każda klatka jest lekko obracana tam, gdzie mysz lub gałka będą wtedy celować, więc obrót widać o klatkę wcześniej. Działa na każdej karcie; na karcie RTX z DLSS i plikiem nvngx_latewarp.dll od NVIDII (własną kopią, w dlss\\ obok tequila.exe lub w folderze modeli DLSS) klatki obraca biblioteka NVIDII, poza widokiem z pierwszej osoby. Z generowaniem klatek DLSS klatka gry jest obracana przed utworzeniem klatek pośrednich; nie z generowaniem klatek FSR ani XeSS. Krawędzie odsłonięte przez obrót pokazują odbicie krawędzi obrazu.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Nauka",
         "perf.frame_warp.ready": "Gotowy",

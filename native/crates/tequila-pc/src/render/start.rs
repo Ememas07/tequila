@@ -106,6 +106,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let opened = Instant::now();
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let mapped = Instant::now();
+    super::theirs::says(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
@@ -186,6 +187,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
             let (mut driver_last, mut driver_threads) = (None, Default::default());
+            let mut stall = super::slow::Stall::asked(Instant::now());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
@@ -195,6 +197,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
                     tell = None;
+                }
+                let more = || {
+                    let [used, room] = card::memory_used().unwrap_or_default().map(|bytes| bytes >> 20);
+                    format!("{} pipelines are waited for, the card has {used} of {room} MiB", r.programs.waiting())
+                };
+                if let Some(line) = stall.look(super::frames::now(), Instant::now(), more) {
+                    tracing::warn!("PC renderer: {line}");
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };

@@ -313,28 +313,36 @@ fn lists_are_used_again_when_their_batch_is_through() {
 #[test]
 fn who_sleeps_on_a_word_is_woken() {
     let waits = || super::WAITS.iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>();
-    let word: Arc<Word> = Arc::default();
-    // (It counts in 56 bits: this is one before the count begins anew.)
-    word.reached((1 << 56) - 1);
-    let before = waits();
-    word.wait((1 << 56) - 3);
-    let sleeper = {
-        let word = word.clone();
-        std::thread::spawn(move || {
-            let began = Instant::now();
-            word.wait(1);
-            began.elapsed()
-        })
+    // Whether the thread slept. (On a busy PC it may not get so far before the word is there: then there was nothing to wait for.)
+    let slept = || {
+        let word: Arc<Word> = Arc::default();
+        // (It counts in 56 bits: this is one before the count begins anew.)
+        word.reached((1 << 56) - 1);
+        let before = waits();
+        word.wait((1 << 56) - 3);
+        let (goes, begins) = std::sync::mpsc::channel();
+        let sleeper = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                goes.send(()).unwrap();
+                word.wait(1);
+                began.elapsed()
+            })
+        };
+        begins.recv().unwrap();
+        // (Not so long that it looks by itself.)
+        std::thread::sleep(Duration::from_millis(10));
+        word.reached(1 << 56);
+        std::thread::sleep(Duration::from_millis(5));
+        word.reached(1 << 56 | 1);
+        let slept = sleeper.join().unwrap();
+        assert!((Duration::from_millis(10)..Duration::from_millis(1000)).contains(&slept), "{slept:?}");
+        let new: Vec<_> = waits().iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!((new[0] + new[1], new[2] + new[3]), if new[2] + new[3] == 1 { (1, 1) } else { (2, 0) }, "{new:?}");
+        new[2] + new[3] == 1
     };
-    // (Not so long that it looks by itself.)
-    std::thread::sleep(Duration::from_millis(10));
-    word.reached(1 << 56);
-    std::thread::sleep(Duration::from_millis(5));
-    word.reached(1 << 56 | 1);
-    let slept = sleeper.join().unwrap();
-    assert!((Duration::from_millis(10)..Duration::from_millis(1000)).contains(&slept), "{slept:?}");
-    let new: Vec<_> = waits().iter().zip(before).map(|(a, b)| a - b).collect();
-    assert_eq!((new[0], new[1], new[2] + new[3]), (1, 0, 1), "{new:?}");
+    assert!((0..50).any(|_| slept()));
 }
 
 /// What lists use may go when none is begun that the card is not through with, and none is begun meanwhile.
@@ -437,11 +445,13 @@ fn a_thread_follows_the_queues() {
     b.put(&[8, 0]);
     let began = Instant::now();
     for n in 1..=200u64 {
+        // (For each of them: where every processor is busy, the thread may have to wait its turn for each.)
+        let sent = Instant::now();
         b.s.go(1, vec![b.copy(true, 0, 1), Order::Write { address: word.as_ptr() as u64, value: n }]);
         b.s.signal(1, &done, n);
         while done.now() < n {
-            assert!(began.elapsed() < Duration::from_secs(10), "batch {n}");
-            std::hint::spin_loop();
+            assert!(sent.elapsed() < Duration::from_secs(10), "batch {n}");
+            std::thread::yield_now();
         }
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }

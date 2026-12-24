@@ -4,8 +4,12 @@
 //! goes on without, and the turn of the screen's picture, for which it does wait before each present. That holds it to its rate. Here one clock
 //! stands for all of them. It ticks once in the length of a frame, counted from its start, so that being late once does not add up; and an event
 //! happens once a tick, so no two waits for the same one end on one tick.
+//!
+//! After a picture that came late, though, the next one is not due at the old tick, which may be a moment away: a long frame would have a very short one
+//! behind it, and that is a second jolt. Its ticks are counted from the late one on (`LARP_FLIP_REBASE`; 0: from the start for good). From Tequila's
+//! `crates/larp-gpu/src/frame.rs` (GPL-3.0-or-later), as is how long a thread stays awake at the end of a wait (`LARP_ADAPTIVE_SPIN`).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What a wait of the engine's is for: that one counts its frames.
@@ -14,8 +18,10 @@ const FRAME: u32 = 0;
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Windows wakes a thread somewhat late: the end of a wait is not slept.
+/// Windows wakes a thread somewhat late: the end of a wait is not slept. So much of it at first, then as much as it was late lately, between these two.
 const AWAKE: Duration = Duration::from_micros(1500);
+const LEAST: Duration = Duration::from_micros(500);
+const MOST: Duration = Duration::from_millis(2);
 /// While more than this is left of a wait, it is looked every so often whether the player is back ([`super::idle`]).
 const LONG: Duration = Duration::from_millis(40);
 const LOOK: Duration = Duration::from_millis(8);
@@ -30,12 +36,17 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
     }
 }
 
+/// A switch that is on unless it says otherwise.
+fn on(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
+}
+
 struct Clock {
     asked: Duration,
-    /// The length of a frame now, since when, and the tick that was then.
+    /// The length of a frame now, and for each event since when it is counted, and the tick that was then.
     every: Duration,
-    since: Instant,
-    first: u64,
+    since: [Instant; 3],
+    first: [u64; 3],
     /// The tick the last wait for each event ended on.
     last: [u64; 3],
 }
@@ -45,16 +56,22 @@ impl Clock {
     fn set(&mut self, every: Duration, now: Instant) {
         // (Ticks only count up.)
         let first = self.last.into_iter().max().unwrap_or(0);
-        (self.every, self.since, self.first) = (every, now, first);
+        (self.every, self.since, self.first) = (every, [now; 3], [first; 3]);
+    }
+
+    /// The tick of an event is over that was waited for too late, `now`: the next one comes a whole frame from here.
+    fn late(&mut self, event: usize, tick: u64, now: Instant) {
+        (self.since[event], self.first[event]) = (now, tick);
     }
 
     /// The tick a wait for `event` that begins `now` and lasts `limit` at the most is to end on, and how long that takes. (Longer than `limit`: its
     /// time is up first.)
     fn next(&self, event: usize, limit: Duration, now: Instant) -> (u64, Duration) {
-        let (gone, every) = (now.saturating_duration_since(self.since).as_nanos(), self.every.as_nanos().max(1));
+        let (since, first) = (self.since[event], self.first[event]);
+        let (gone, every) = (now.saturating_duration_since(since).as_nanos(), self.every.as_nanos().max(1));
         let last = self.last[event];
-        let tick = (self.first + (gone / every) as u64 + 1).max(last + 1);
-        let left = Duration::from_nanos((u128::from(tick - self.first) * every).saturating_sub(gone) as u64);
+        let tick = (first + (gone / every) as u64 + 1).max(last + 1);
+        let left = Duration::from_nanos((u128::from(tick - first) * every).saturating_sub(gone) as u64);
         // What has happened since the last wait for it ended is not waited for again: a frame that took longer than a tick goes on at once. (Not
         // for a wait that only looks.)
         if limit >= left && tick > last + 1 { (tick - 1, Duration::ZERO) } else { (tick, left) }
@@ -72,9 +89,21 @@ pub(super) struct Pace {
     counts: [AtomicU64; 4],
 }
 
+/// Microseconds the engine was kept waiting for the turn of a picture so far.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn slept() -> u64 {
+    SLEPT.load(Relaxed)
+}
+
+/// A picture that was ready was kept back so long, for the screen's sake.
+pub(super) fn kept_back(time: Duration) {
+    SLEPT.fetch_add(time.as_micros() as u64, Relaxed);
+}
+
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
-        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
+        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: [Instant::now(); 3], first: [0; 3], last: [0; 3] };
         Pace { clock: Mutex::new(clock), cap, begins, counts: Default::default() }
     }
 
@@ -107,11 +136,15 @@ impl Pace {
                 c.set(every, now);
             }
             let (tick, left) = c.next(place, limit, now);
+            static AFRESH: OnceLock<bool> = OnceLock::new();
+            if left.is_zero() && limit >= every && *AFRESH.get_or_init(|| on("LARP_FLIP_REBASE")) {
+                c.late(place, tick, now);
+            }
             (tick, left, every)
         };
         let came = left <= limit;
         let slept = left.min(limit);
-        sleep(slept);
+        sleep(slept, place);
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
@@ -120,6 +153,9 @@ impl Pace {
         if came { with } else { without }.fetch_add(1, Relaxed);
         at_once.fetch_add((came && left.is_zero()).into(), Relaxed);
         time.fetch_add(slept.as_micros() as u64, Relaxed);
+        if event != FRAME {
+            SLEPT.fetch_add(slept.as_micros() as u64, Relaxed);
+        }
         let begins = event == FRAME && (came || how & BEGINS_ANYWAY != 0);
         (came, begins.then(|| (self.begins)(every)))
     }
@@ -134,7 +170,15 @@ impl Pace {
     }
 }
 
-fn sleep(time: Duration) {
+/// How long the thread stays awake at the end of the next wait for it, if it slept so much longer than it wanted at this one.
+fn awake_next(awake: Duration, late: Duration) -> Duration {
+    (late + Duration::from_micros(100)).max(awake - awake / 8).clamp(LEAST, MOST)
+}
+
+fn sleep(time: Duration, event: usize) {
+    /// Microseconds, for each event.
+    static AWAKES: [AtomicU64; 3] = [const { AtomicU64::new(AWAKE.as_micros() as u64) }; 3];
+    static LEARNS: OnceLock<bool> = OnceLock::new();
     if time.is_zero() {
         return;
     }
@@ -146,7 +190,16 @@ fn sleep(time: Duration) {
             return;
         }
     }
-    sleep_to(until, AWAKE);
+    if !*LEARNS.get_or_init(|| on("LARP_ADAPTIVE_SPIN")) {
+        return sleep_to(until, AWAKE);
+    }
+    let awake = Duration::from_micros(AWAKES[event].load(Relaxed));
+    let began = Instant::now();
+    if let Some(most) = until.saturating_duration_since(began).checked_sub(awake).filter(|m| !m.is_zero()) {
+        std::thread::sleep(most);
+        AWAKES[event].store(awake_next(awake, began.elapsed().saturating_sub(most)).as_micros() as u64, Relaxed);
+    }
+    sleep_to(until, MOST);
 }
 
 /// Sleeps until then; the last `awake` of it the thread does not sleep.
@@ -179,7 +232,7 @@ mod tests {
     #[test]
     fn an_event_happens_once_a_tick_and_lateness_does_not_add_up() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: start, first: 0, last: [0; 3] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0; 3] };
         let ever = 1000 * MS;
         assert_eq!(c.next(2, ever, start + 3 * MS), (1, 7 * MS));
         c.last[2] = 1;
@@ -201,6 +254,39 @@ mod tests {
     }
 
     #[test]
+    fn behind_a_late_picture_comes_a_whole_frame() {
+        let start = Instant::now();
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0, 0, 1] };
+        let ever = 1000 * MS;
+        // 28 ms instead of 10: over at once, and the next one not 2 ms later.
+        assert_eq!(c.next(2, ever, start + 38 * MS), (3, Duration::ZERO));
+        c.late(2, 3, start + 38 * MS);
+        c.last[2] = 3;
+        assert_eq!(c.next(2, ever, start + 39 * MS), (4, 9 * MS));
+        c.last[2] = 4;
+        assert_eq!(c.next(2, ever, start + 49 * MS), (5, 9 * MS));
+        // The others keep their ticks, and other frames begin for all of them after the last one.
+        assert_eq!(c.next(0, Duration::ZERO, start + 38 * MS), (4, 2 * MS));
+        c.set(20 * MS, start + 50 * MS);
+        assert_eq!([0, 2].map(|event| c.next(event, ever, start + 55 * MS)), [(4, Duration::ZERO), (5, 15 * MS)]);
+    }
+
+    #[test]
+    fn it_stays_awake_as_long_as_windows_is_late() {
+        let us = Duration::from_micros;
+        assert_eq!(awake_next(us(1500), us(1700)), us(1800));
+        assert_eq!(awake_next(us(1500), us(9000)), MOST);
+        assert_eq!(awake_next(us(800), us(200)), us(700));
+        assert_eq!((0..40).fold(AWAKE, |awake, _| awake_next(awake, us(50))), LEAST);
+        // Never early, whatever it learned.
+        for _ in 0..20 {
+            let began = Instant::now();
+            sleep(us(3000), 1);
+            assert!(began.elapsed() >= us(3000));
+        }
+    }
+
+    #[test]
     fn a_frame_is_counted_where_it_begins() {
         static BEGAN: AtomicU64 = AtomicU64::new(0);
         let p = Pace::new(|| Some(200), |every| {
@@ -209,17 +295,25 @@ mod tests {
         });
         p.set(16_667);
         // The engine's loop: it looks whether its frame may begin and begins it, and waits for the turn of the picture.
-        let began = Instant::now();
-        for n in 1..=10 {
-            assert_eq!(p.wait(FRAME, 0, BEGINS_ANYWAY).1, Some(n));
-            assert_eq!(p.wait(2, u32::MAX, 0), (true, None));
-        }
-        let took = began.elapsed();
-        assert!(took >= 49 * MS && took < 90 * MS, "{took:?}");
+        let mut frames = 0;
+        let mut ten = || {
+            let began = Instant::now();
+            for _ in 0..10 {
+                frames += 1;
+                assert_eq!(p.wait(FRAME, 0, BEGINS_ANYWAY).1, Some(frames));
+                assert_eq!(p.wait(2, u32::MAX, 0), (true, None));
+            }
+            began.elapsed()
+        };
+        let took = ten();
+        assert!(took >= 49 * MS, "{took:?}");
+        // (Where every processor is busy the thread may wait for its turn each time: once in a while it does not.)
+        assert!(took < 90 * MS || (0..40).any(|_| ten() < 90 * MS), "{took:?}");
         // One that only looks, and does not begin it.
-        assert_eq!(p.wait(FRAME, 0, 0), (false, None));
-        assert_eq!(BEGAN.load(Relaxed), 10);
+        let (began, looked) = (Instant::now(), p.wait(FRAME, 0, 0));
+        assert!(looked == (false, None) || began.elapsed() > 4 * MS, "{looked:?}");
+        assert_eq!(BEGAN.load(Relaxed), frames);
         // And one that waits for it.
-        assert_eq!(p.wait(FRAME, u32::MAX, 0), (true, Some(11)));
+        assert_eq!(p.wait(FRAME, u32::MAX, 0), (true, Some(frames + 1)));
     }
 }

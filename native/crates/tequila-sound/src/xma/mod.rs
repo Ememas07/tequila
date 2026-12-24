@@ -11,7 +11,7 @@ pub mod wave;
 
 use std::mem::offset_of;
 
-pub use voice::{VOICES, Voices};
+pub use voice::{VOICES, Voices, room_for};
 use wave::Wave;
 
 use crate::{Sound, guard, sound};

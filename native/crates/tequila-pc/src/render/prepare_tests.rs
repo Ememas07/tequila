@@ -10,6 +10,13 @@ use crate::render::testgpu::Gpu;
 const OTHER: &str = "TEQUILA_TEST_COMPILES";
 
 #[test]
+fn as_many_compile_as_there_is_memory_for() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!([None, Some(40 * GIB), Some(6 * GIB), Some(GIB)].map(|left| as_many_as(24, left)), [22, 22, 16, 4]);
+    assert_eq!([4, 2, 1].map(|processors| as_many_as(processors, Some(GIB))), [2, 1, 1]);
+}
+
+#[test]
 fn nothing_is_missing_only_for_what_was_looked_at() {
     let folder = test_folder("ready");
     std::fs::create_dir_all(&folder).unwrap();
@@ -121,7 +128,7 @@ fn nobody_begins_without_the_compute_programs() {
     assert!(!far.enough() && Far { first: 0, ..far }.enough());
     assert_eq!((far.early().work, far.early().done, Far { done: 700, ..far }.early().done), (400, 100, 400));
     let draws = |pixel| Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(pixel), graphics: None, form: 0 };
-    let computes = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
+    let computes = |hash| Pipeline::compute(hash, 0);
     let wanted = [(0, (draws(900), false)), (0, (computes(5), false)), (3, (computes(70), false)), (3, (computes(80), false))];
     let missing: Vec<_> = (0..4).map(|i| (i, Missing::Whole)).collect();
     let work = |p: &Pipeline| p.compute.or(p.pixel).unwrap() as u32;

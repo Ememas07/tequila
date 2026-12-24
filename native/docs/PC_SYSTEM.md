@@ -243,6 +243,12 @@ pieces cannot be opened as one. So no block of the shared heap may cross from on
 pages of the card's elsewhere.
 Memory that came from somewhere else is still opened by its address, no more of it than somebody asks for; the log counts those, and there are none.
 
+**The pool of what is streamed** is 6.09 GiB by the engine's will, as on the console. On a card with 14 GiB or more it begins with 8 GiB, from 19.5 GiB on
+with 12, so that a way back does not read the same textures again; while a new scene is refused memory it grows by 32 MiB a frame as long as the card and the
+PC have room, and it shrinks again when it is quiet or the card is full (`pool_size.rs`, from Tequila's `pager.rs`, with its switches
+`LARP_STREAM_POOL_12G=0`, `LARP_STREAM_POOL_16G_CAP=0` and `LARP_STREAM_BUDGET_MB`). The engine counts the free pages in 16 bits with a sign, so its job for
+textures is told of 2 GiB at the most. The log says "streamed memory: a pool of ... MiB in the place of the engine's".
+
 **Streamed resources.** The engine asks for a resource's chunks all at once and gives them back when it likes, in pieces if it likes: a chunk
 of 64 KiB may come back as 13 parts of 4 KiB and later 3 more. So the pool counts parts, not chunks. What is under 61,442 bytes shares a page with others
 of its side (processor or card), everything else gets pages of its own in blocks of a power of two. 256 MiB of what came back stays filled with
@@ -262,7 +268,7 @@ files with programs leaves the game's working set, 4 MiB at a time. `LARP_RAM_TR
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
 
-`LARP_AUDIO_HEAP_LOCK=1` holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
+`LARP_AUDIO_HEAP_LOCK=1` (or Tequila's `LARP_AUDIO_LOCK=1`) holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
 
 ## Files
 
@@ -278,6 +284,8 @@ never asked for.
 - **Streams**: the engine puts reads into one, hands them in, and asks now and then whether they are done. Handing in is one list appended to another.
 - **Threads**: a quarter of the processor's, 2 to 6. A read has one of three degrees of urgency; the more urgent pays less of what it costs
   (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten.
+- **Other files** the engine opens itself. Those it only reads go through Windows' cache here, although it asks for the contrary, so that a second start
+  does not read them from the drive again (`opens.rs`; `LARP_FILES_BUFFERED=0`).
 - **What fails** because the file cannot be read just then (a drive wakes up, a cable was touched, Windows has no memory for the read) is tried again
   for two seconds, and for ten if the drive has gone. A handle to a drive that went stays dead though the drive is back, so the file is opened anew
   meanwhile, if it is still the same one. Bytes that make no sense are read once more. Then it is said with file and place, and its bytes are
@@ -289,7 +297,8 @@ never asked for.
 Unpacking a texture takes longer than reading it. `<cache>/dstorage/data.bin` and `index.bin` keep them as they are once unpacked, by file (name, size,
 time), place and format; both files begin with a sum over the unpacking code, and another sum empties them. The layout is that of the versions
 before, so their folders are still good. Data goes first and the entry behind it, each with a sum: a run that ends in the middle costs at most what it
-was writing. At most 20 GB (`LARP_DSTORAGE_CACHE_GB`; 0 = none).
+was writing. At most 20 GB (`LARP_DSTORAGE_CACHE_GB`; 0 = none), and 4 GiB of the disk stay free. When it is full the new ones go over the oldest; with
+32 GB or less, or on a PC with 24 GiB of memory or less, a large texture is then only kept if a run unpacks it twice (`LARP_DSTORAGE_TWO_HIT`).
 
 ## The window
 
@@ -300,6 +309,9 @@ changed while it was minimised. A wish to close it ends the game. Keys and the m
 Another thread of the engine's ends the game when the first one has not come by for half a minute. Windows holds that thread for as long as a menu of the
 window is open or somebody holds its title or an edge. So none of the ways to such a menu opens one, and while the window is moved a timer says for the
 thread that it goes on.
+
+Pictures of another shape than the screen's keep it: the window lies in the middle of the screen, a black one of ours behind it covers the rest, and both
+stand above the taskbar while the game is in front (`system/bars.rs`; `LARP_BORDERLESS_STRETCH=1` fills the screen instead).
 
 Its title bar is as dark as Windows' own, or as `dark_title` says; the screen stays on while the game runs unless `keep_awake` is off (`system/comfort.rs`).
 Its icon is made from the pictures in the game's folder (`system/icon.rs`).
@@ -337,6 +349,11 @@ nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where ever
 passed on, a little lower where there are few processors. What the engine's arithmetic counts on is kept on every thread: numbers next to nothing are
 nothing. The process asks for waits as short as a millisecond, for its own pixels, and for full speed behind other windows. With `record_side` the
 engine's threads that record and send the drawing are as important as those of its jobs.
+
+`system/naps.rs`. The engine's sleeps and waits of one or two milliseconds go by a timer of each thread's own (`LARP_SHORT_SLEEP_HIRES=0`: by Windows'),
+so do the mixer's of up to ten (`LARP_AUDIO_PACER_HIRES=0`). While a save loads, the main thread's sleeps between two looks are set to 800 microseconds
+(`LARP_LOAD_POLL_US`), and at the hand-over of each tick of the loading screen the main thread and the render thread wake each other
+(`LARP_LOAD_HAND_OVER=0`: they do not). The places in the engine's code are the ones of Tequila's `waits.rs`.
 
 ## The network
 
@@ -392,6 +409,9 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 threads at the mixer's importance: its waves (XMA2), its streams (Opus), its reverb. The mixer never waits for a decoder; when a voice is about to fall
 silent it decodes a frame itself. Every ten seconds the log says how many voices began, and how often something was late.
 The mixer's own thread is put under Windows' "Pro Audio" (`scheduling.rs`; `LARP_AUDIO_MMCSS=0` leaves it out).
+Waves are decoded some 40 to 85 ms ahead, and the engine has 80 ms more behind that; `LARP_AUDIO_BUFFER_MS=<up to 500>` makes the first part longer. The three
+threads' priority: `LARP_AUDIO_PRIORITY=0` leaves it at the usual one, `LARP_XMA_PRIORITY=highest`, `above_normal` or `normal` sets it.
+`LARP_AUDIO_CORES`: they run where the renderer's threads do (`fast`), on one processor of each core there (`primary`), or anywhere (`all`).
 
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds

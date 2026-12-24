@@ -171,7 +171,8 @@ pub(crate) fn begins(base: usize, bytes: usize) {
     let _ = TITLE.set((base, bytes));
     for row in ROWS {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
-        let asked = std::env::var(var).ok();
+        // (Tequila's own name for this one is another than the menu's.)
+        let asked = std::env::var(var).ok().or_else(|| (row.key == "audio_heap_lock").then(|| std::env::var("LARP_AUDIO_LOCK").ok()).flatten());
         if let Some(asked) = asked.as_deref().filter(|text| !set(row.key, text)) {
             tracing::warn!("{var}={asked}: it has to be one of {}", values.join(", "));
         } else if asked.is_some() {

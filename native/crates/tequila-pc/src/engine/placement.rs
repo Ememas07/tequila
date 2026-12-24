@@ -4,7 +4,16 @@
 //! waits for. So where the faster kind has fourteen processors or more, all of the game's threads stay on it, and Windows spreads them there. Of an
 //! AMD with two halves it is the half with the larger cache, or the first. Pipelines made ahead while one plays go to the others.
 //!
-//! - `LARP_CORES`: `free` binds nothing. All else (`auto`, `ccd`, `fast`) is the above; `split`, `no-lpe`, `primary` and `title` are Tequila's alone.
+//! - `LARP_CORES`, on what Tequila's names stand for here:
+//!   - `auto` or `ccd`: the above. `fast`: the same without the second half of an AMD, which stays idle.
+//!   - `split` (AMD with two halves): the engine's threads on one half, even one of twelve processors, and the renderer's own, with the work that can wait,
+//!     on the other. By itself it is no choice here: Tequila has a dozen threads of its own for that half, this version two.
+//!   - `no-lpe` (Intel): where nothing is bound, the threads had better stay off the slow cores that are away from the large cache.
+//!   - `primary`: one processor of each core.
+//!   - `title`: each of the console's fourteen processors is a core here, and threads go where the engine puts them. (Not with fewer than fourteen cores.)
+//!   - `free`: nothing is bound.
+//! - `LARP_AUDIO_CORES`: the threads that decode the sound are where the renderer's are (`fast`), there but on one processor of each core (`primary`), or
+//!   anywhere (`all`).
 //! - `LARP_BG_ECORES`: `0` leaves the work nobody waits for anywhere, `1` moves it even with `LARP_CORES=free`.
 //! - `LARP_JOB_CORES=all`: the engine's workers may use the slower ones too.
 //! - `LARP_DISABLE_ECOQOS=0`: the threads do not each ask for full speed (the program as a whole does, `system::threads`).
@@ -28,6 +37,48 @@ use windows_sys::Win32::System::Threading::*;
 /// Processors the console gives the game.
 const CONSOLE_PROCESSORS: u32 = 14;
 
+/// What `LARP_CORES` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Auto,
+    Split,
+    Fast,
+    NoLpe,
+    Primary,
+    Title,
+    Free,
+}
+
+/// `maker`: of the processor. (Others than AMD have no halves, others than Intel none of the slowest kind.)
+fn mode(asked: Option<&str>, maker: &[u8]) -> Option<Mode> {
+    let mode = match asked.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "ccd" => Mode::Auto,
+        "split" => Mode::Split,
+        "fast" => Mode::Fast,
+        "no-lpe" | "nolpe" | "no_lpe" => Mode::NoLpe,
+        "primary" => Mode::Primary,
+        "title" => Mode::Title,
+        "free" => Mode::Free,
+        _ => return None,
+    };
+    let there = match mode {
+        Mode::Split => maker == b"AuthenticAMD",
+        Mode::NoLpe => maker == b"GenuineIntel",
+        _ => true,
+    };
+    Some(if there { mode } else { Mode::Fast })
+}
+
+/// Who made the processor, as it says itself.
+fn maker() -> [u8; 12] {
+    let said = std::arch::x86_64::__cpuid(0);
+    let mut name = [0; 12];
+    for (to, word) in name.as_chunks_mut::<4>().0.iter_mut().zip([said.ebx, said.edx, said.ecx]) {
+        *to = word.to_le_bytes();
+    }
+    name
+}
+
 /// The engine's threads by where they begin: those that draw, those that record, its workers (and the sound's mixer, which asks for the highest).
 const DRAWS: usize = 0x23C_EFB0;
 const RECORDS: usize = 0x43C_4140;
@@ -43,10 +94,14 @@ struct Placement {
     behind: Option<usize>,
     /// The latter are slower ones beside the same cache.
     slower: bool,
+    /// The renderer's own threads, where they have others than the engine's.
+    ours: Option<usize>,
+    /// Where nothing is bound: what all of them had better use.
+    better: Option<usize>,
 }
 
 /// `cores`: of each its class (the higher the faster) and its processors; `caches`: of each of the third level its size and its processors.
-fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Placement {
+fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) -> Placement {
     let Some(fastest) = cores.iter().map(|c| c.0).max() else { return Placement::default() };
     let known = cores.iter().fold(0, |all, c| all | c.1);
     let fast = cores.iter().filter(|c| c.0 == fastest).fold(0, |all, c| all | c.1);
@@ -58,20 +113,70 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Placement
     // One large enough by itself, of several alike; else all of them.
     let enough = |mask: u64| mask.count_ones() >= CONSOLE_PROCESSORS;
     let one = over.iter().map(|c| c.1 & fast).find(|&mask| enough(mask & allowed));
-    let better = one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast));
-    let better = if better & allowed != 0 { better & allowed } else { fast & allowed };
-    let bound = (better != allowed && enough(better)).then_some(better as usize);
+    let whole = match over.first() {
+        // (Two of twelve, of which the engine gets one.)
+        Some(first) if mode == Mode::Split && one.is_none() => first.1 & fast,
+        _ => one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast)),
+    };
+    let better = if whole & allowed != 0 { whole & allowed } else { fast & allowed };
+    let rest = fast & allowed & !better;
+    if mode == Mode::Split && rest.count_ones() >= 8 && known & !fast == 0 && (better == whole || enough(better)) {
+        return Placement { bound: Some(better as usize), ours: Some(rest as usize), behind: Some(rest as usize), ..Default::default() };
+    }
+    let bound = match mode {
+        Mode::Title | Mode::Free => None,
+        // One processor of each core.
+        Mode::Primary => {
+            let ones = cores.iter().map(|c| c.1 & better).fold(0, |all, c| all | c & c.wrapping_neg());
+            [ones, better].into_iter().find(|&m| m != 0 && m != allowed).map(|m| m as usize)
+        }
+        _ => (better != allowed && enough(better)).then_some(better as usize),
+    };
     // The other half of such an AMD, or the slower ones beside the same cache.
-    let half = fast & allowed & !better;
-    let halves = bound.is_some() && half.count_ones() >= 8 && known & !fast == 0;
+    let halves = mode == Mode::Auto && bound.is_some() && rest.count_ones() >= 8 && known & !fast == 0;
     let slow = allowed & shared & !fast;
     let slower = slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4;
-    let behind = if halves { Some(half as usize) } else { slower.then_some(slow as usize) };
+    let behind = if halves { Some(rest as usize) } else { slower.then_some(slow as usize) };
     // (The desktops with twenty processors, whose faster ones are too few for all of the game's threads.)
     let whole = cores.iter().filter(|c| c.0 == fastest && c.1 & allowed != 0).count();
     let many = fast & allowed == fast && fast.count_ones() >= 8 && whole >= 6 && slow.count_ones() >= 8 && (fast | slow).count_ones() >= 20;
-    let recording = (bound.is_none() && slower && many).then_some(fast as usize);
-    Placement { bound, recording, behind, slower }
+    let ahead = matches!(mode, Mode::Auto | Mode::Split | Mode::Fast);
+    let recording = (ahead && bound.is_none() && slower && many).then_some(fast as usize);
+    // Slow ones beside the large cache, and slower ones away from it.
+    let near = shared & allowed;
+    let away = mode == Mode::NoLpe && bound.is_none() && slow != 0 && near != allowed && enough(near);
+    Placement { bound, recording, behind, slower, ours: None, better: away.then_some(near as usize) }
+}
+
+/// For each of the console's processors a core of the PC's faster kind, in the PC's order. `None`: it has fewer.
+fn cores_for_each(cores: &[(u8, u64)]) -> Option<[u64; CONSOLE_PROCESSORS as usize]> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let mut fast: Vec<u64> = cores.iter().filter(|c| c.0 == fastest && c.1 != 0).map(|c| c.1).collect();
+    fast.sort_unstable_by_key(|c| c.trailing_zeros());
+    fast.first_chunk().copied()
+}
+
+/// Where a thread goes that the engine puts on these of the console's processors (`LARP_CORES=title`). `None`: nowhere in particular.
+pub(crate) fn of_the_console(wish: usize) -> Option<usize> {
+    static CORES: OnceLock<Option<[u64; CONSOLE_PROCESSORS as usize]>> = OnceLock::new();
+    let cores = CORES.get_or_init(|| {
+        if asked() != Mode::Title {
+            return None;
+        }
+        let cores = cores_for_each(&topology().0);
+        match &cores {
+            Some(c) => tracing::info!("threads: the console's processors are these: {}", c.iter().map(|&c| listed(Some(c as usize))).collect::<Vec<_>>().join(", ")),
+            None => tracing::warn!("threads: LARP_CORES=title needs {CONSOLE_PROCESSORS} cores of the faster kind; the threads run anywhere"),
+        }
+        cores
+    });
+    translated(wish, cores.as_ref()?)
+}
+
+/// (The engine's "all of them" comes from the PC's own number, and is none of the console's.)
+fn translated(wish: usize, cores: &[u64; CONSOLE_PROCESSORS as usize]) -> Option<usize> {
+    let places = (wish != 0 && wish >> CONSOLE_PROCESSORS == 0).then(|| cores.iter().enumerate().filter(move |(n, _)| wish >> n & 1 != 0))?;
+    Some(places.fold(0, |all, (_, c)| all | *c as usize))
 }
 
 /// What Windows says of the PC by `relation`: each entry's bytes.
@@ -118,16 +223,23 @@ fn off(asked: Option<&str>) -> bool {
     asked.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
 }
 
-/// What `LARP_CORES` and `LARP_BG_ECORES` leave of it.
-fn wanted(mut found: Placement, cores: Option<&str>, behind: Option<&str>) -> Placement {
-    let free = cores.is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
-    if free {
-        (found.bound, found.recording) = (None, None);
-    }
-    if off(behind) || free && behind.map(str::trim) != Some("1") {
+/// What `LARP_BG_ECORES` leaves of it.
+fn wanted(mut found: Placement, mode: Mode, behind: Option<&str>) -> Placement {
+    if off(behind) || mode == Mode::Free && behind.map(str::trim) != Some("1") {
         found.behind = None;
     }
     found
+}
+
+fn asked() -> Mode {
+    static ASKED: OnceLock<Mode> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = std::env::var("LARP_CORES").ok();
+        mode(asked.as_deref(), &maker()).unwrap_or_else(|| {
+            tracing::warn!("threads: LARP_CORES={} is none of auto, ccd, split, fast, no-lpe, primary, title and free; fast it is", asked.unwrap_or_default());
+            Mode::Fast
+        })
+    })
 }
 
 fn listed(mask: Option<usize>) -> String {
@@ -138,19 +250,18 @@ fn listed(mask: Option<usize>) -> String {
 fn placement() -> Placement {
     static CHOSEN: OnceLock<Placement> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
-        let asked = std::env::var("LARP_CORES").ok();
-        if let Some(what) = asked.as_deref().map(str::trim).filter(|w| !["", "auto", "ccd", "fast", "free"].iter().any(|k| w.eq_ignore_ascii_case(k))) {
-            tracing::warn!("threads: LARP_CORES={what} is not there in this version; the game's threads are placed as with auto");
-        }
+        let mode = asked();
         let (mut allowed, mut system) = (0usize, 0usize);
         // SAFETY: this process, and room for both answers.
         if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 {
             return Placement::default();
         }
         let (cores, caches) = topology();
-        let chosen = wanted(select(&cores, &caches, allowed as u64), asked.as_deref(), std::env::var("LARP_BG_ECORES").ok().as_deref());
+        let chosen = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
         tracing::info!(
-            game = listed(chosen.bound),
+            ?mode,
+            game = listed(chosen.bound.or(chosen.better)),
+            renderer = listed(chosen.ours.or(chosen.bound).or(chosen.better)),
             "threads that draw" = listed(chosen.recording),
             "work ahead" = listed(chosen.behind),
             of = allowed.count_ones(),
@@ -209,14 +320,53 @@ pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
     let at = placement();
     if let Some(mask) = at.bound {
         hold(thread, mask);
-    } else if let Some(mask) = at.recording.filter(|_| draws(what)) {
+    } else if let Some(mask) = at.recording.filter(|_| draws(what)).or(at.better) {
         prefer(thread, mask);
     }
     full_speed(thread);
 }
 
-/// The calling thread is one a frame waits for: the program's first one, or one of the renderer's.
+/// The calling thread is one of the renderer's that a frame waits for.
 pub(crate) fn in_front() {
+    // SAFETY: the calling thread.
+    let me = unsafe { GetCurrentThread() };
+    match placement().ours {
+        Some(mask) => {
+            hold(me, mask);
+            full_speed(me);
+        }
+        None => begins(me, None),
+    }
+}
+
+/// The processors for the threads that decode the sound, of those the renderer's have; `None`: any. (Every one of them where the renderer's are not bound,
+/// as they do less than a tenth of one.)
+fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> Option<usize> {
+    match asked.map(str::trim) {
+        Some("all") => None,
+        Some("primary") => {
+            let all = held.map_or(u64::MAX, |mask| mask as u64);
+            let ones = cores.iter().map(|c| c.1 & all).fold(0, |ones, c| ones | c & c.wrapping_neg());
+            (ones != 0).then_some(ones as usize).or(held)
+        }
+        _ => held,
+    }
+}
+
+/// The calling thread is one of those that decode the sound.
+pub(crate) fn sounds() {
+    let at = placement();
+    let mask = for_sound(std::env::var("LARP_AUDIO_CORES").ok().as_deref(), at.ours.or(at.bound), &topology().0);
+    // SAFETY: the calling thread.
+    let me = unsafe { GetCurrentThread() };
+    if let Some(mask) = mask {
+        hold(me, mask);
+    }
+    full_speed(me);
+}
+
+/// The calling thread is the program's first one.
+pub(crate) fn first() {
     // SAFETY: the calling thread.
     begins(unsafe { GetCurrentThread() }, None);
 }
@@ -312,25 +462,25 @@ mod tests {
     fn placed(parts: &[Vec<(u8, u64)>], caches: &[(u64, u64)]) -> Placement {
         let cores = parts.concat();
         let all = cores.iter().fold(0, |all, c| all | c.1);
-        select(&cores, caches, all)
+        select(&cores, caches, all, Mode::Auto)
     }
 
     #[test]
     fn a_12900k_keeps_the_game_on_its_fast_cores() {
         let at = placed(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)], &[(30, 0xFF_FFFF)]);
-        assert_eq!(at, Placement { bound: Some(0xFFFF), recording: None, behind: Some(0xFF_0000), slower: true });
+        assert_eq!(at, Placement { bound: Some(0xFFFF), recording: None, behind: Some(0xFF_0000), slower: true, ..Default::default() });
         assert_eq!((wider(at, None), wider(at, Some(" ALL "))), (None, Some(0xFF_FFFF)));
         // (With its slower ones turned off there is nothing to choose.)
         assert_eq!(placed(&[cores(0, 0, 8, 2)], &[(30, 0xFFFF)]), Placement::default());
         // Restricted from outside to four slow ones and all fast ones.
-        assert_eq!(select(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)].concat(), &[(30, 0xFF_FFFF)], 0xF_FFFF).behind, Some(0xF_0000));
+        assert_eq!(select(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)].concat(), &[(30, 0xFF_FFFF)], 0xF_FFFF, Mode::Auto).behind, Some(0xF_0000));
     }
 
     #[test]
     fn too_few_fast_ones_hold_nothing_but_draw_better() {
         // 13600K: six with two each, eight slower.
         let at = placed(&[cores(1, 0, 6, 2), cores(0, 12, 8, 1)], &[(24, 0xF_FFFF)]);
-        assert_eq!(at, Placement { bound: None, recording: Some(0xFFF), behind: Some(0xF_F000), slower: true });
+        assert_eq!(at, Placement { bound: None, recording: Some(0xFFF), behind: Some(0xF_F000), slower: true, ..Default::default() });
         assert_eq!(wider(at, Some("all")), None);
         // Four slower ones only.
         assert_eq!(placed(&[cores(1, 0, 6, 2), cores(0, 12, 4, 1)], &[(20, 0xFFFF)]).recording, None);
@@ -348,7 +498,7 @@ mod tests {
         let (low, high) = (0xFFFF_u64, 0xFFFF_0000_u64);
         let both = [cores(0, 0, 16, 2)];
         let of = |a, b| placed(&both, &[(a, low), (b, high)]);
-        assert_eq!(of(96, 32), Placement { bound: Some(low as usize), recording: None, behind: Some(high as usize), slower: false });
+        assert_eq!(of(96, 32), Placement { bound: Some(low as usize), recording: None, behind: Some(high as usize), ..Default::default() });
         assert_eq!(of(32, 96).bound, Some(high as usize));
         assert_eq!(of(32, 32).bound, Some(low as usize));
         assert_eq!(wider(of(96, 32), Some("all")), None, "the other half has a cache of its own");
@@ -359,17 +509,79 @@ mod tests {
 
     #[test]
     fn nothing_known_binds_nothing() {
-        assert_eq!(select(&[], &[], 0xFF), Placement::default());
+        assert_eq!(select(&[], &[], 0xFF, Mode::Auto), Placement::default());
         assert_eq!(placed(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)], &[]), Placement { bound: Some(0xFFFF), ..Default::default() });
     }
 
     #[test]
     fn it_can_be_left_out() {
-        let found = Placement { bound: Some(0xFFFF), recording: Some(1), behind: Some(0xFF_0000), slower: true };
-        assert_eq!(wanted(found, None, None), found);
-        assert_eq!(wanted(found, Some("fast"), Some("0")), Placement { behind: None, ..found });
-        assert_eq!(wanted(found, Some(" Free "), None), Placement { slower: true, ..Default::default() });
-        assert_eq!(wanted(found, Some("free"), Some("1")).behind, found.behind);
+        let (cores, caches) = ([cores(1, 0, 8, 2), cores(0, 16, 8, 1)].concat(), [(30, 0xFF_FFFF)]);
+        let of = |mode, behind| wanted(select(&cores, &caches, 0xFF_FFFF, mode), mode, behind);
+        let found = of(Mode::Auto, None);
+        assert_eq!(of(Mode::Fast, Some("0")), Placement { behind: None, ..found });
+        assert_eq!(of(Mode::Free, None), Placement { slower: true, ..Default::default() });
+        assert_eq!(of(Mode::Free, Some("1")), Placement { bound: None, ..found });
+        assert_eq!(of(Mode::Primary, None), Placement { bound: Some(0x5555), ..found });
+        assert_eq!(of(Mode::Title, None), Placement { bound: None, ..found });
+    }
+
+    #[test]
+    fn it_can_be_said_otherwise() {
+        let (amd, intel) = (b"AuthenticAMD", b"GenuineIntel");
+        assert_eq!([None, Some(" CCD "), Some("split"), Some("no_lpe"), Some("x")].map(|a| mode(a, amd)), [
+            Some(Mode::Auto),
+            Some(Mode::Auto),
+            Some(Mode::Split),
+            Some(Mode::Fast),
+            None
+        ]);
+        assert_eq!([Some("split"), Some("no-lpe"), Some("Free")].map(|a| mode(a, intel)), [Some(Mode::Fast), Some(Mode::NoLpe), Some(Mode::Free)]);
+        assert!([amd, intel].contains(&&maker()) || cfg!(not(windows)), "{:?}", maker());
+    }
+
+    #[test]
+    fn an_amd_of_two_halves_can_be_split() {
+        let both = [cores(0, 0, 16, 2)].concat();
+        let caches = [(32, 0xFFFF), (32, 0xFFFF_0000)];
+        let split = select(&both, &caches, 0xFFFF_FFFF, Mode::Split);
+        assert_eq!(split, Placement { bound: Some(0xFFFF), ours: Some(0xFFFF_0000), behind: Some(0xFFFF_0000), ..Default::default() });
+        assert_eq!(select(&both, &caches, 0xFFFF_FFFF, Mode::Fast), Placement { bound: Some(0xFFFF), ..Default::default() });
+        // Halves of six, of which one may have the larger cache.
+        let both = [cores(0, 0, 12, 2)].concat();
+        for (caches, first) in [([(32, 0xFFF), (32, 0xFF_F000)], 0xFFF), ([(32, 0xFFF), (96, 0xFF_F000)], 0xFF_F000)] {
+            let split = select(&both, &caches, 0xFF_FFFF, Mode::Split);
+            assert_eq!((split.bound, split.ours), (Some(first), Some(0xFF_FFFF & !first)));
+        }
+        // One half has nothing to split.
+        assert_eq!(select(&cores(0, 0, 8, 2), &[(96, 0xFFFF)], 0xFFFF, Mode::Split), Placement::default());
+    }
+
+    #[test]
+    fn the_slowest_can_be_left_out() {
+        // Six fast, eight slower beside them, two far off.
+        let all = [cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)].concat();
+        let of = |mode| select(&all, &[(24, 0xF_FFFF)], 0x3F_FFFF, mode);
+        assert_eq!((of(Mode::NoLpe).bound, of(Mode::NoLpe).better, of(Mode::Fast).better), (None, Some(0xF_FFFF), None));
+    }
+
+    #[test]
+    fn a_processor_of_the_consoles_is_a_core_here() {
+        assert_eq!(cores_for_each(&cores(0, 0, 12, 2)), None);
+        let each = cores_for_each(&cores(0, 0, 16, 2)).unwrap();
+        assert_eq!([0, 0b1, 0b1_0010_0000_0000, 1 << 14, 0xFFFF_FFFF].map(|wish| translated(wish, &each)), [None, Some(3), Some(3 << 18 | 3 << 24), None, None]);
+    }
+
+    #[test]
+    fn the_sound_goes_where_the_renderer_does_unless_it_is_said_otherwise() {
+        // Eight cores of two processors each, of which the renderer has the first four.
+        let all = cores(0, 0, 8, 2);
+        assert_eq!(for_sound(None, None, &all), None);
+        assert_eq!(for_sound(None, Some(0xFF), &all), Some(0xFF));
+        assert_eq!(for_sound(Some("fast"), Some(0xFF), &all), Some(0xFF));
+        assert_eq!(for_sound(Some("primary"), Some(0xFF), &all), Some(0x55));
+        assert_eq!(for_sound(Some(" primary "), None, &all), Some(0x5555));
+        assert_eq!(for_sound(Some("primary"), None, &[]), None);
+        assert_eq!(for_sound(Some("all"), Some(0xFF), &all), None);
     }
 
     #[test]

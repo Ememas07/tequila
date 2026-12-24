@@ -82,6 +82,8 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    /// Who made it (PCI's number).
+    pub(super) vendor: u32,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -108,7 +110,10 @@ static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
-    IS_SHORT.store(refused || memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let memory = memory_used();
+    let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
+    IS_SHORT.store(short, Relaxed);
+    super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
 /// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses, all others give back theirs in the
@@ -344,6 +349,8 @@ pub(super) fn make() -> Result<(), String> {
     for (card, said) in in_turn()? {
         let name = name_of(&said);
         if said.VendorId == driver_profile::NVIDIA {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(super::unlock::before_the_device);
             driver_profile::ask_for_room();
         }
         let device = match device_of(&card) {
@@ -353,6 +360,8 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        super::guard::for_card(said.VendorId, said.DeviceId);
+        super::driver::leaves_programs(&device, said.VendorId);
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();
         if !lacks.is_empty() {
@@ -372,9 +381,10 @@ pub(super) fn make() -> Result<(), String> {
                 .map_err(err("the queue for graphics"))?;
             (graphics, card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64)
         };
+        super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

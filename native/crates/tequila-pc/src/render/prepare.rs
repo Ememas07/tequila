@@ -39,7 +39,7 @@ use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
-use super::{card, created, driver, raw, raw_shadows, trial};
+use super::{card, created, driver, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, roomy};
 
@@ -323,7 +323,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     let Ok(head) = compiled::card(device) else { return false };
     let Ok(program) = std::env::current_exe() else { return false };
     let seconds = seconds();
-    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes()].concat(), &depends(places));
+    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));
     if ready.is() {
         return true;
     }
@@ -524,9 +524,17 @@ pub fn only_compiles() -> Option<usize> {
     }
     match threads.trim().parse().ok()? {
         0 => None,
-        1 => Some(std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1)),
+        1 => Some(as_many_as(std::thread::available_parallelism().map_or(4, |n| n.get()), super::limit::ordinary_left())),
         n => Some(n),
     }
+}
+
+/// All of the processor's threads but two, as long as there is memory for them: 14 took 3.2 GB of it at the most.
+fn as_many_as(processors: usize, left: Option<u64>) -> usize {
+    const FOR_OTHERS: u64 = 2 << 30;
+    const EACH: u64 = 256 << 20;
+    let room = left.map_or(usize::MAX, |left| (left.saturating_sub(FOR_OTHERS) / EACH) as usize);
+    processors.saturating_sub(2).min(room.max(4)).max(1)
 }
 
 /// The game that started this process.

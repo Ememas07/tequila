@@ -1,7 +1,8 @@
 //! The engine's samplers (`docs/PC_RENDER.md`, "The device").
 //!
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
-//! does not fit. So what is written there is a number: which one of those made so far it is.
+//! does not fit. So what is written there is a number: which one of those made so far it is. What the player has added to the level it reads
+//! ([`super::mip_bias`]) goes by how much is drawn for the screen, so it is added when the card is told of the sampler, and again when that changes.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -19,9 +20,11 @@ const ROOM: usize = 4096;
 pub(super) type Record = [u32; 4];
 /// `D3D12_SAMPLER_DESC` as words.
 pub(super) type Desc = [u32; 13];
+/// That without anything added, and the engine's second number for the level.
+type Said = [u32; 14];
 
 pub(super) struct Samplers {
-    numbers: Numbers<Desc>,
+    numbers: Numbers<Said>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
     /// What is added to the level they read.
@@ -36,24 +39,30 @@ impl Samplers {
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
         let d = sharpened(plain(described), self.finer);
-        let d = moved(d, (self.bias)(d.MipLODBias, f32::from_bits(described[12])));
         // SAFETY: 52 bytes of numbers.
         let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
+        let mut said = [described[12]; 14];
+        said[..13].copy_from_slice(&words);
+        Some([TAG, self.numbers.number(&said)?.into(), 0, 0])
     }
 
-    /// What a record says.
-    pub(super) fn read(&self, r: &Record) -> Option<&Desc> {
-        (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()
+    /// What a record says, with what is to be added now.
+    pub(super) fn read(&self, r: &Record) -> Option<D3D12_SAMPLER_DESC> {
+        let said = (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()?;
+        // SAFETY: the 52 bytes of a description, as they were put there.
+        let d = unsafe { (&raw const *said).cast::<D3D12_SAMPLER_DESC>().read() };
+        Some(moved(d, (self.bias)(d.MipLODBias, f32::from_bits(said[13]))))
     }
 }
 
-/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LARP_ANISO_ALL=1`: the others, too.
+/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one; so does Tequila's `LARP_ANISO_16=0`). `LARP_ANISO_ALL=1`:
+/// the others, too.
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
+        let own = var("LARP_ANISO_16").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if own { 0 } else { 16 }, |n| n.min(16));
         (texels, var("LARP_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
     })
 }
@@ -61,17 +70,24 @@ fn finer() -> (u32, bool) {
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`larp_game::settings::Target::MipBias`]).
 static BIAS: AtomicU32 = AtomicU32::new((MIP_STABLE as f32).to_bits());
 
-/// Counts for the samplers the engine makes from then on, which it does as it starts.
+/// Counts from the next frame on ([`goes_by`]).
 pub(crate) fn set_bias(bias: Option<f64>) {
     BIAS.store((bias.unwrap_or(MIP_STABLE) as f32).to_bits(), Relaxed);
 }
 
+/// What it goes by now: where this changes, what the card was told is out of date.
+pub(super) fn goes_by() -> (u32, u32) {
+    (BIAS.load(Relaxed), super::upscaler::drawn_part().map_or(0, f32::to_bits))
+}
+
 /// For a sampler with these two numbers of the engine's.
 fn bias(own: f32, second: f32) -> f32 {
-    let wanted = f32::from_bits(BIAS.load(Relaxed));
-    let part = super::upscaler::part();
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!("PC renderer: {:+.3} is added to the level of most textures (part of the output that is drawn: {part:?})", added(wanted, part, 0.0, 0.0)));
+    let (wanted, part) = (f32::from_bits(BIAS.load(Relaxed)), super::upscaler::drawn_part());
+    static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+    let most = added(wanted, part, 0.0, 0.0);
+    if SAID.swap(most.to_bits(), Relaxed) != most.to_bits() {
+        tracing::info!("PC renderer: {most:+.3} is added to the level of most textures (part of the output that is drawn: {part:?})");
+    }
     added(wanted, part, own, second)
 }
 
@@ -133,7 +149,6 @@ fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::textures::as_desc;
 
     fn described(filters: [u32; 3], makes: u32, compares: u32) -> [u32; 27] {
         let mut w = [0; 27];
@@ -194,9 +209,13 @@ mod tests {
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
         assert_eq!(all.record(&a), Some(first));
-        let d: D3D12_SAMPLER_DESC = as_desc(all.read(&second).unwrap());
+        let d = all.read(&second).unwrap();
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
+        // The same record says something else when more is to be added.
+        let finer = Samplers { bias: |own, second| own + second - 1.0, ..all };
+        assert_eq!(finer.read(&first).unwrap().MipLODBias, -2.0);
+        let all = finer;
         assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
     }
 }

@@ -302,6 +302,7 @@ pub fn load(path: PathBuf) {
         Err(e) => {
             tracing::warn!("settings: {} is not read, everything is as if nothing were set: {e}", path.display());
             unread = Some(format!("settings.ini was not read, and nothing in it counts until the next start: {e}"));
+            crate::panels::notice("settings.ini was not read", "Nothing in it counts until the next start. The log says why.");
             String::new()
         }
     };
@@ -355,6 +356,8 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     o.pick = choice(o.def, "off")?;
     let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
     tracing::warn!("settings: {said}");
+    // (Seen as soon as there is a picture: nobody looks into the log for a row that went off by itself.)
+    crate::panels::notice(format!("{} is off now", o.def.label), "The graphics card stopped with it on last time. F10 has the switch.");
     if let Err(e) = keep(path, o.def, "off") {
         tracing::warn!("settings: {} = off is not kept: {e}", o.def.key);
     }
@@ -536,8 +539,6 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
-        // (On a card that has none of it.)
-        Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
     }
 }

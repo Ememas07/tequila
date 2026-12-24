@@ -54,9 +54,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
-    /// NVIDIA Reflex 2 Frame Warp (`crate::panels::f1::base::gpu::dlss::framewarp`): 0 off, 1 on.
+    /// NVIDIA Reflex 2 Frame Warp (`crate::render::warp`): 0 off, 1 on.
     FrameWarp,
-    /// The most Frame Warp turns a picture, degrees (`crate::panels::f1::base::gpu::dlss::framewarp::set_reach`).
+    /// The most Frame Warp turns a picture, degrees (`crate::render::warp::ask_reach`).
     FrameWarpReach,
     /// The title's first-person view (`darner_hle::firstperson`): 0 off,
     /// 1 on.
@@ -505,7 +505,7 @@ const DARNERS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "NVIDIA Frame Warp",
-        about: "Just before each frame is shown, it is turned a little to where the mouse or the stick will aim by then, so a turn shows a frame sooner. Needs an RTX card, DLSS available and NVIDIA's nvngx_latewarp.dll (your own copy, in dlss\\ beside tequila.exe or the DLSS model folder). With DLSS frame generation (Tequila's own or Streamline's) the title's frame is turned and the frames between are made to match; not with FSR, MVFG or DittoSR frame generation. The edges a turn brings in show a mirror of the picture's edge.",
+        about: "Just before each frame is shown, it is turned a little to where the mouse or the stick will aim by then, so a turn shows a frame sooner. Works on any card; on an RTX card with DLSS and NVIDIA's nvngx_latewarp.dll (your own copy, in dlss\\ beside tequila.exe or the DLSS model folder) NVIDIA's library turns the pictures, except in the first person. With DLSS frame generation the title's frame is turned and the frames between are made to match; not with FSR or XeSS frame generation. The edges a turn brings in show a mirror of the picture's edge.",
         target: Target::FrameWarp,
         choices: SWITCH,
         when: When::Now,

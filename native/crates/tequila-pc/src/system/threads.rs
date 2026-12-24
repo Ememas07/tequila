@@ -47,7 +47,12 @@ pub(super) fn process() {
 }
 
 /// On this thread numbers too small to be written in the usual way count as zero, as in every thread of the game's on the console.
+/// (`LARP_DENORMALS=keep`: they stay what they are.)
 fn near_nothing_is_nothing() {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEPT.get_or_init(|| std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"))) {
+        return;
+    }
     const RESULTS: u32 = 0x8000;
     const OPERANDS: u32 = 0x0040;
     let mut control = 0u32;
@@ -130,13 +135,25 @@ extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
     }
 }
 
-/// (Windows lifts a thread that was just woken a little. The console's games do without.)
-extern "system" fn boost(_process: HANDLE, _off: i32) -> i32 {
-    1
+/// (Windows lifts a thread that was just woken a little. The console's games do without. `LARP_PRIORITY_BOOST=0` or `allow`: as the engine wishes.)
+extern "system" fn boost(process: HANDLE, off: i32) -> i32 {
+    static WISHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allowed = |v: String| v.trim() == "0" || v.trim().eq_ignore_ascii_case("allow");
+    if !*WISHED.get_or_init(|| std::env::var("LARP_PRIORITY_BOOST").is_ok_and(allowed)) {
+        return 1;
+    }
+    // SAFETY: the engine's own process.
+    unsafe { SetProcessPriorityBoost(process, off) }
 }
 
-/// The thread stays where Windows puts it.
-extern "system" fn place(thread: HANDLE, _wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+/// The thread stays where Windows puts it, unless the player wants the console's places ([`placement::of_the_console`]).
+extern "system" fn place(thread: HANDLE, wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+    // SAFETY: what the engine wishes for.
+    let wish = (!wish.is_null()).then(|| unsafe { wish.read_unaligned() });
+    if let Some(mask) = wish.and_then(|w| placement::of_the_console(w.Mask)) {
+        // SAFETY: the engine's thread, its room for the answer, and processors there are.
+        return unsafe { SetThreadGroupAffinity(thread, &GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] }, before) };
+    }
     // SAFETY: the engine's thread, and its room for the answer.
     if before.is_null() { 1 } else { unsafe { GetThreadGroupAffinity(thread, before) } }
 }

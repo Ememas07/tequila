@@ -43,6 +43,31 @@ pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
     }
 }
 
+/// Asks that the driver compile no program anew beside the game: on NVIDIA's cards its threads for that take a part of three to six processors where the
+/// processor is the limit. `LARP_D3D_BG_WORK=0`: with every card; `1`: with none; `fixed`: it does not even measure them. Windows does that only where the
+/// PC is set up for developers, and all goes on as before where it is not. From Tequila's `host.rs` (GPL-3.0-or-later), there after larp-more-better v0.6.3.
+pub(super) fn leaves_programs(device: &ID3D12Device, vendor: u32) {
+    let asked = std::env::var("LARP_D3D_BG_WORK").ok();
+    let Some(how) = left_alone(vendor == super::driver_profile::NVIDIA, asked.as_deref()) else { return };
+    // SAFETY: a plain call; there is nothing to signal.
+    let done = device.cast::<ID3D12Device6>().and_then(|d| unsafe { d.SetBackgroundProcessingMode(how, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) });
+    match done {
+        Ok(()) => tracing::info!("PC renderer: the driver compiles no programs anew beside the game (LARP_D3D_BG_WORK=1 lets it)"),
+        Err(why) => tracing::info!("PC renderer: the driver may compile programs anew beside the game: Windows forbids it only in developer mode ({why})"),
+    }
+}
+
+fn left_alone(nvidia: bool, asked: Option<&str>) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
+    let asked = asked.map(|v| v.trim().to_ascii_lowercase());
+    let off = match asked.as_deref() {
+        Some("1" | "on" | "true" | "yes") => false,
+        Some("0" | "off" | "false" | "no") => true,
+        _ => nvidia,
+    };
+    let fixed = asked.as_deref() == Some("fixed");
+    off.then_some(if fixed { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM } else { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK })
+}
+
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
 /// threads of its own beside the game, and puts them into Windows' file: `LARP_PC_RENDER_LEARN=0` says it every second, to see what the learning is
 /// worth and what it costs. (Not to do such a thing at all it can only be told where the PC is set up for developers.)
@@ -381,6 +406,17 @@ mod tests {
         go.send(()).unwrap();
         // (Windows says what it was before.)
         assert_eq!(thread.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn nvidias_driver_is_asked_to_leave_the_programs() {
+        let (none, fixed) = (Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+        assert_eq!([None, Some("1"), Some("0"), Some("fixed")].map(|said| left_alone(true, said)), [none, None, none, fixed]);
+        assert_eq!([None, Some("1"), Some(" Off "), Some("fixed")].map(|said| left_alone(false, said)), [None, None, none, None]);
+        // Whatever Windows says to it, the device goes on.
+        let Some(gpu) = Gpu::get() else { return };
+        leaves_programs(&gpu.device, crate::render::driver_profile::NVIDIA);
+        assert_eq!(learnt_nothing(&gpu.device), Ok(()));
     }
 
     #[test]

@@ -20,12 +20,18 @@ use crate::{Sound, lock};
 
 /// More than the engine ever has: it made room for 350 waves.
 pub const VOICES: usize = 384;
-/// The samples decoded ahead: four frames, for the engine has some eighty milliseconds of its own behind them.
+/// The samples decoded ahead: four frames, for the engine has some eighty milliseconds of its own behind them. More if the player asks for it
+/// ([`room_for`]).
 const ROOM: usize = 4 * FRAME;
+
+/// The room for so many milliseconds of the fastest sounds, in whole frames.
+pub fn room_for(milliseconds: u32) -> usize {
+    (milliseconds.min(500) as usize * 48).next_multiple_of(FRAME).max(ROOM)
+}
 
 /// The samples from the thread that decodes to the one that mixes.
 struct Ahead {
-    samples: UnsafeCell<[i16; ROOM]>,
+    samples: Box<[UnsafeCell<i16>]>,
     /// All that were ever written and taken; what is between them is there.
     written: AtomicUsize,
     taken: AtomicUsize,
@@ -36,6 +42,19 @@ struct Ahead {
 unsafe impl Sync for Ahead {}
 
 impl Ahead {
+    fn new(room: usize) -> Ahead {
+        Ahead { samples: (0..room).map(|_| UnsafeCell::new(0)).collect(), written: AtomicUsize::new(0), taken: AtomicUsize::new(0) }
+    }
+
+    fn room(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Where the samples are.
+    fn all(&self) -> *mut i16 {
+        UnsafeCell::raw_get(self.samples.as_ptr())
+    }
+
     fn len(&self) -> usize {
         // (In this order, or a third thread could find more taken than written.)
         let taken = self.taken.load(Acquire);
@@ -45,12 +64,12 @@ impl Ahead {
     /// For who holds `decoding`; there is room for them.
     fn write(&self, samples: &[i16]) {
         let written = self.written.load(Relaxed);
-        debug_assert!(self.len() + samples.len() <= ROOM);
-        let at = written % ROOM;
-        let first = samples.len().min(ROOM - at);
+        debug_assert!(self.len() + samples.len() <= self.room());
+        let at = written % self.room();
+        let first = samples.len().min(self.room() - at);
         // SAFETY: both parts are inside the array, and nobody reads them before the count says that they are there.
         unsafe {
-            let all = self.samples.get().cast::<i16>();
+            let all = self.all();
             all.add(at).copy_from_nonoverlapping(samples.as_ptr(), first);
             all.copy_from_nonoverlapping(samples.as_ptr().add(first), samples.len() - first);
         }
@@ -60,12 +79,12 @@ impl Ahead {
     /// For the engine's thread: `count` samples, no more than there are, in one or two parts.
     fn take(&self, count: usize, mut give: impl FnMut(&[i16])) {
         let taken = self.taken.load(Relaxed);
-        let at = taken % ROOM;
-        let first = count.min(ROOM - at);
+        let at = taken % self.room();
+        let first = count.min(self.room() - at);
         for (at, count) in [(at, first), (0, count - first)] {
             if count > 0 {
                 // SAFETY: inside the array, and nobody writes there before the count says that they were taken.
-                give(unsafe { std::slice::from_raw_parts(self.samples.get().cast::<i16>().add(at), count) });
+                give(unsafe { std::slice::from_raw_parts(self.all().add(at), count) });
             }
         }
         self.taken.store(taken + count, Release);
@@ -111,9 +130,9 @@ pub struct Voice {
 }
 
 impl Voice {
-    fn new() -> Voice {
+    fn new(room: usize) -> Voice {
         Voice {
-            ahead: Ahead { samples: UnsafeCell::new([0; ROOM]), written: AtomicUsize::new(0), taken: AtomicUsize::new(0) },
+            ahead: Ahead::new(room),
             decoding: Mutex::default(),
             left: AtomicBool::new(false),
             ordered: AtomicBool::new(false),
@@ -124,7 +143,7 @@ impl Voice {
 
     /// There is something to decode and room for it.
     fn wants(&self) -> bool {
-        self.left.load(Acquire) && self.ahead.len() + FRAME <= ROOM
+        self.left.load(Acquire) && self.ahead.len() + FRAME <= self.ahead.room()
     }
 }
 
@@ -134,8 +153,9 @@ pub struct Voices {
 }
 
 impl Voices {
-    pub fn new() -> Voices {
-        Voices { all: (0..VOICES).map(|_| Voice::new()).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
+    /// Each with `room` samples decoded ahead.
+    pub fn new(room: usize) -> Voices {
+        Voices { all: (0..VOICES).map(|_| Voice::new(room)).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
     }
 
     /// The voice of a wave's number, and the bit of its place there.
@@ -188,7 +208,7 @@ impl Sound {
     fn order_voice(&self, at: usize) {
         let voice = &self.voices.all[at];
         if voice.wants() {
-            let low = voice.ahead.len() < ROOM / 2;
+            let low = voice.ahead.len() < voice.ahead.room() / 2;
             if !voice.ordered.swap(true, AcqRel) {
                 self.crew.send(Job::Voice(at), if low { Haste::Soon } else { Haste::Later });
             } else if low {
@@ -346,6 +366,31 @@ mod tests {
         while let Some(job) = sound.crew.take() {
             sound.work(job);
         }
+    }
+
+    #[test]
+    fn as_much_is_decoded_ahead_as_is_asked_for() {
+        assert_eq!([0, 40, 60, 500, 9000].map(room_for), [2048, 2048, 3072, 24_064, 24_064]);
+        let sound = Sound::of(crate::Host { ahead: 100, ..Default::default() });
+        let data = stream(40, 3);
+        let number = queue(&sound, None, 0, &data, Wave::new(0, samples(&data).unwrap(), None));
+        work(&sound);
+        let ahead = &sound.voices.all[number as usize / 2].ahead;
+        assert_eq!(ahead.room(), 5120);
+        assert!(ahead.len() + FRAME > ahead.room());
+        // Around the end of the room, too, nothing is lost and nothing twice.
+        let plain = Sound::new(None);
+        let other = queue(&plain, None, 0, &data, Wave::new(0, samples(&data).unwrap(), None));
+        let all = |sound: &Sound, number| {
+            std::iter::repeat_with(|| {
+                work(sound);
+                take(sound, number, 700)
+            })
+            .take_while(|some| !some.is_empty())
+            .flatten()
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(all(&sound, number), all(&plain, other));
     }
 
     #[test]
