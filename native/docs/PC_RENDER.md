@@ -236,10 +236,26 @@ twin whole blocks of 128 pixels stayed dark.)
 
 ### What the processor reads
 
-The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles). It lays exactly those out in plain rows
-(word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
-are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`): 9 MB and 0.38 ms a frame. Items
-of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
+The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles, the water's heights). Those it lays out in
+plain rows (word 11 of the description is `0x100`), one level and one slice; 68 at the beach. At the end of a frame in which the card wrote one, its rows
+are copied to where the title expects them, over the bus into its own memory (`Tex::in_place`, `Recorder::rows_in_place`).
+
+But plain rows do not say that the processor reads them. Of 29 copies and 9.2 MiB a frame (0.40 ms) eight with 6.25 MiB were the working textures of the
+water's simulation, 512x512 and 256x256 in the formats 16 and 41, which only the card uses. So a copy is made only if the title can have the address
+(`asked.rs`, `resources::Way`): it gave the memory itself, or it asked the texture's object where that lies (`0x58`), or it locked the texture (`0x40`).
+Where the engine takes the memory while it makes the object, the address is written down nowhere, and every way to it leads through our object. This is
+told behind the two calls of the engine's function for it (`0x193de10`), which are compared with the bytes expected; if they are others, every texture
+counts as known, and all are copied.
+
+* The mark lies in the object: it is there before the texture of ours is, and gone with the object, whoever has its place next.
+* The first 64 copies of a texture are made though nobody asked. Who has it made and looks some frames later finds what he always did.
+* What was left out is remembered. If somebody asks later, it is copied at the next frame's end (one more, if it was written on the compute queue).
+* What we ask ourselves to make a view (`resources::lies_at`) does not count.
+
+The log says of each such texture once how the title came by its address, or that it is left out from now on (`rows for the title's processor`),
+and the line `textures:` how many copies there were in a frame, and how many were left out.
+
+Items of the engine's that read a level of any other texture are copied into a block of the title's when the engine asks (`copy_item`). The title reads
 either a frame or more later, without a fence.
 
 ## The files' textures
@@ -795,6 +811,8 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
+| `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
+| `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
 | `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
