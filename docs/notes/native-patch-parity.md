@@ -68,7 +68,7 @@ menu, pack, present, start, upscale. A dash: nothing to do.
 | `hooks::range_allocator` | the shared range allocator takes and frees in constant time | yes | `engine/ranges.rs` | - |
 | `hooks::global_tables` | the race of the global tables | yes | `engine/tables.rs` | - |
 | `hooks::sysdep_futex`, `thread_policy.rs` | a user-space lock for the job system's dependencies | own way | `engine/jobs.rs`: workers look on before they sleep. The futex itself is not there | - |
-| `hooks::spin_fixes` | the engine's spin loops give way | **no** | no use of the table's field found; `engine/jobs.rs` covers the workers only. Measure before porting | engine |
+| `hooks::spin_fixes` | three spots where the engine's threads spin on one another: a lock, the frame heaps, a queue | **no** | no use of the table's field found; `engine/jobs.rs` covers the workers only. Measure before porting | engine |
 | `hooks/node_lock.rs`, `node_wait.rs` | a node of the motion tasks whose lock is never given back is freed, and the log says which | **no** | the game stands still for good | engine |
 | `hooks/watchdog_table.rs` | a lookup without a match and without an empty byte ends (#4766) | **no** | | engine |
 | `hooks::camera_source`, `first_person_fov.rs` | the first-person angle at the camera's last hand-over | yes | `engine/view_angle.rs` | - |
@@ -294,3 +294,22 @@ one made before.
 | HDR peak, paper white, black level as settings | **no**, `LARP_HDR_PAPER_WHITE` only | menu, present |
 | Ultrawide (`larp-ultrawide`) | yes, `engine/shapes.rs` | - |
 | Achievements, save profiles, screenshots | yes | - |
+
+## Our own commits and v0.6.0
+
+`git cherry v0.6.0 a58ec4a0e7` marks 21 commits as missing. None is: v0.6.0 has each of them in a rewritten commit. Their added lines were looked for one
+by one, and where a line is gone, the code that stands there now was read. Nothing had to be brought over.
+
+| Commits | In v0.6.0 |
+| --- | --- |
+| `78eb18e2`, `4fd40e73`, `a7742f9b`, `04482f23`, `e5db8718`, `1f98cd6a`, `5233e5d1`, `008c956f`, `a2653f67`, `5807fb14`, `2b37b851`, `d24a8ace` | as they were, but for wording and small changes around them |
+| `8a121881` | the same, lost ranges counted by length instead of end (`bd7cd17a`) |
+| `d625e4bc`, `c4cf9b3a` | `0240ed32`, which does it under HDR10 on the start screens too; copies of an earlier time go with `hudless::let_go` |
+| `65d49769`, `1448489b` | `ui_plane_at_4k` in `larp-hle/settings.rs`, `auto` included |
+| `195654ce` | `framewarp::direct_inputs` and `WarpPath::for_generation`. The switch `LARP_FRAME_WARP_KEEP_UI` and the line in the log are gone |
+| `1679e23b` | `ba9b1267`, on newer forms of three of the four programs |
+| `97a50243` | `descriptor/lent.rs`, `descriptor/room.rs` |
+| `fdab381d` | there, but nothing is let go unless `LARP_COLD_PSO_EVICT` asks for it. That is on purpose: lights far away came in late |
+
+The changes in `scratch/tequila-v050` that were never committed are in v0.6.0 too. What is not: `memprobe.rs`, a tool for measuring, and an own way of saving
+HDR10 frames as pictures, for which v0.6.0 has a better one (`capture.rs`).
