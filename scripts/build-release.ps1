@@ -153,6 +153,11 @@ function Join-RustFlags([string]$Repo, [string[]]$Flags) {
     (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
 }
 
+# The same for the C sources (libopus names its file in every check): MSVC takes the checkout off
+# the front of __FILE__. Quoted, and read so by the cc crate with CC_SHELL_ESCAPED_FLAGS, for a
+# path with spaces.
+$plainPaths = @{ CC_SHELL_ESCAPED_FLAGS = '1'; CFLAGS = "'/d1trimfile:$((Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName)\'" }
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
@@ -270,7 +275,7 @@ if ($SkipBuild) {
         CARGO_TARGET_DIR = $nativeTargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
-    }
+    } + $plainPaths
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple }
     foreach ($name in $nativeBuilt) {
@@ -281,7 +286,7 @@ if ($SkipBuild) {
 
     # tequila.exe: fat LTO and one codegen unit, as the published builds are (-Lto thin: a test's). native-pack: it can make
     # the native version's render.pack from the player's game.
-    Invoke-Build $repo @{
+    Invoke-Build $repo ($plainPaths + @{
         TEQUILA_NATIVE_DIR = $nativeOutput
         DXC = $dxc
         RUSTFLAGS = $null
@@ -290,7 +295,7 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = $Lto
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
         TEQUILA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
+    }) { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
 
     # Embed the web UI built above.
     $launcherEnv = @{
@@ -499,6 +504,30 @@ if (Test-Path -LiteralPath $release) {
     }
 }
 
+# The launcher restores lost declarations only in the pack it knows by its fingerprint
+# (launcher/src-tauri/src/pcsetup.rs): the same sum here, over the names in the order of their bytes,
+# each with a NUL and the SHA-256 of its file. Another compiler (dxc) makes another one.
+function Get-PackFingerprint([string[]]$Names) {
+    $sorted = [string[]]$Names.Clone()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $rows = New-Object IO.MemoryStream
+        foreach ($name in $sorted) {
+            $row = [Text.Encoding]::ASCII.GetBytes("$name`0") + $sha.ComputeHash([IO.File]::ReadAllBytes($shaderFiles[$name].FullName))
+            $rows.Write($row, 0, $row.Length)
+        }
+        [BitConverter]::ToString($sha.ComputeHash($rows.ToArray())).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+$pinSource = Get-Content -Raw (Join-Path $launcherDir 'src-tauri\src\pcsetup.rs')
+$stalePins = @(foreach ($pin in @(
+        @{ Name = 'PACK_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' }) }
+        @{ Name = 'PACK_OD_SHA256'; Files = @($shaderFiles.Keys | Where-Object { $_ -notlike '*/*' -or $_ -eq $shadowVariant }) })) {
+    $made = Get-PackFingerprint $pin.Files
+    if ($pinSource -cnotmatch "const $($pin.Name): &str = `"$made`";") { "$($pin.Name) = $made" }
+})
+
 try {
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
     foreach ($folder in $subfolders.Keys) {
@@ -657,6 +686,10 @@ try {
     }
 }
 
+if ($stalePins) {
+    Write-Warning ("launcher/src-tauri/src/pcsetup.rs does not know this shader pack: its launcher cannot restore lost " +
+        "declarations. For a release, set these there and build again: $($stalePins -join ', ').")
+}
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
 Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote"
