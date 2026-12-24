@@ -1,7 +1,62 @@
 # Making `render.pack` on the player's PC
 
 `render.pack` holds the finished PC programs, which are content of the game, so nobody is given it: each PC makes its own from the game files its owner
-has. `render.pipelines` holds the engine's pipelines: the programs' hashes and the states they draw with. `darner.exe` carries one. This is about the pack; what was measured is marked so, on the ready pair of 2026-12-23.
+has. `render.pipelines` holds the engine's pipelines: the programs' hashes and the states they draw with. This is about the pack.
+
+The format, the contract and the first maker are Darner's (`darner-pack`, GPL-3.0-or-later), and "the ready pack" and "measured" of 2026-12-23 below are
+his numbers. **Tequila's maker** (`crates/larp-pack`) differs in what stands under "Tequila's pack", which comes first where the two do not agree.
+
+## Tequila's pack
+
+`make-pack <the game's folder> <render.pack> [--check] [--threads n] [--amd | --other]` builds it with the translator (`crates/larp-shader`) and the
+programs written by hand (`shaders/replace`) of the classic version, so both draw the same picture.
+
+* **The translator is not changed for it.** The digest of its sources keys the classic version's shader cache, so any edit there would throw every
+  player's cache away. The pack needs nothing new from it: constants, raw buffers, views and samplers in the root signature are its own
+  (`emit/abi.rs`), and what it writes is what the reader reads. A program whose constants could be read past their end has all its views in the heap, as in
+  the classic version (`unbounded_promoted_cbv`).
+* **Joined pairs** are made by `emit::link_mesh` and `emit::link_pixel`; `larp-pack/src/handed.rs` only finds which belong together.
+* **`larp_pack::identity(card)`** is a digest of the translator, its `LARP_*` switches in the environment, our programs and the maker: a pack made under
+  another one is out of date.
+
+### Programs written by hand
+
+Compiled when `larp-pack` is built (DXC, as `apps/larp/build.rs` does it), those of `retired_shaders.rs` left out. The files beside them:
+
+| file | what the maker does |
+|---|---|
+| `.views` | structures for rays, rows `t248..`; `positions` also their triangles (`u248..`, `u254`). `heap`: nothing, all structures are in the heap |
+| `.interface` | what a program binds that does not translate |
+| `.cbvs`, `.srvs` | constants and raw buffers by address (`b128..`, `t128..`, space 1) |
+| `.tsrvs`, `.tuavs` | views in tables (space 2). `shift`: the word that has the raw views' shifts |
+
+A program with any of them binds those in the place of what the translation has in its root signature. One that binds a register nothing here fills is
+not taken: the translation runs, and the maker says so. `577248728544d74b` is taken for NVIDIA alone, `0aa7934094794dbf` never (AMD under Wine), and one
+that wants waves wider than the card's not either. `34fb51b8a0312e82` and `2dc364df5d3278b8` do several of the game's groups in one; the classic
+version then dispatches fewer. Dispatched as the game does they draw the same, only slower.
+
+### Second forms (80 to 95)
+
+A setting can want a program otherwise than the pack's usual form. Such a one stands in the pack whole, with bindings of its own, under the hash and
+stage of the usual form: `Pack::second(hash, stage, form)`.
+
+| form | programs (all compute) | the switch |
+|---|---|---|
+| 80 `REFLECTIONS` | `fd8393c7f4e0e3da` opaque, `049459e0c78e0d50` water, `11276d0c8bbe180a` water with screen reflections, `03e3e26783a5799b` cull, `f0c91b4d2578f5bf` material | Max Ray Tracing (`beer_rr`, `LARP_RR_RAW_TITLE=beer`), while Ray Reconstruction upscales |
+| 81 `RAW_SHADOWS`, the sun's | `ffd9788ba9fec033`, `693d1d787d4a22eb`, `7ec122fc9eedf367`, `c256ba4a5ae07ebe`, `58eaf4a171102e0a` | `LARP_RAW_SHADOWS=sun` or `1`, while Ray Reconstruction upscales |
+| 81 `RAW_SHADOWS`, the lamps' | `96ccb14ef981fd85`, `0e64f14fae060d04`, `002e93a6cc2aa355`, `dbdbf36298727135`, `b1eb5db361c10621`, `c07823591d4c66c0` | `LARP_RAW_SHADOWS=1`, while Ray Reconstruction upscales |
+| 82 `TITLES` | the translation of every compute, pixel, vertex and mesh program that has one of ours as its usual form, where it translates | see below |
+
+* **80** is made with the keep mask `0x444`, the classic version's; another one (`LARP_RR_RAW_KEEP`, diagnostics alone) needs another pack. The five go
+  together, and only with the passes the classic version adds around them (`larp-gpu/src/rrraw*`): alone they are a noisier picture. The stock form of
+  the material program must be form 82 while they run (the classic version leaves ours out then, `skip_for_beer`).
+* **81**: a chain goes raw as a whole or not at all, the sun's and the lamps' each for itself, and some passes behind them are skipped (`raw_shadows.rs`).
+  Off by default.
+* **82** is for `LARP_SHADER_REPLACE_SKIP`, for `LARP_STEADY_SHADOW_EDGES=0` (`191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127`), and for
+  `ab5455fc6abb804f` on NVIDIA's Blackwell cards with drivers 616 to 620, whose compiler makes ours wrong (`needs_shadow_od`).
+
+Not carried: the screen effects taken out of programs (`with_postfx_strips`: depth of field, vignette, dark edges, heat haze), so the pack has the
+title's effects; and the classic version's trimming of mesh programs for each pixel program at run time (`meshtrim`).
 
 ## `render.pack`
 
@@ -22,7 +77,7 @@ Little endian. `HUSTLER2`, number of programs (u32), nought (u32). For each prog
 * **Hash**: the first 8 bytes, read big endian, of the BLAKE3 of the whole console container as the engine passes it (`created::hash`). Darner's
   `created-shaders.bin` and the names in `shaders/replace` use the same one. So a container out of `shaders.rpf` must be the same bytes, header
   and all, as the one the engine hands over.
-* **Form**: 0 the program as it is, 2 one half of a joined pair (below): its code alone, without binding data; what it binds stands with form 0. 1, 16, 32, 48, 64 and 128 are in the ready file too (144 programs); the
+* **Form**: 0 the program as it is, 2 one half of a joined pair (below): its code alone, without binding data; what it binds stands with form 0. 80 to 95 are Tequila's second forms (above). 1, 16, 32, 48, 64 and 128 are in the ready file too (144 programs); the
   reader skips them, so they need not be made.
 * **Code**: a DXIL container, shader model 6.6, with its digest set.
 

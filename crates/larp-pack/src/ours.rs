@@ -1,16 +1,18 @@
-//! The programs we wrote ourselves (`shaders/replace` of Darner), compiled when this was built. One binds what the translation of the game's
-//! program binds, and the structures for rays its `.views` file names. For a program that does not translate, what it binds is made
-//! from the game's own layout and an `.interface` file. (Darner's `shader_replace.rs` has the same rules, its README the files.)
+//! The programs we wrote ourselves (`shaders/replace`), compiled when this was built. One binds what the translation of the game's program
+//! binds, and what the files beside it name: structures for rays (`.views`), constants (`.cbvs`), raw buffers (`.srvs`), views in tables
+//! (`.tsrvs`, `.tuavs`). For a program that does not translate, what it binds is made from the game's own layout and an `.interface` file.
+//! The rules are those of the classic version (`larp-gpu`, `shader_replace.rs`; `shaders/replace/README.md` has the files): the same program
+//! runs in both.
 use std::collections::BTreeSet;
 
-use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
+use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_POOL, SLOT_RTAS, USER_RTAS};
 use larp_shader::emit::{
-    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_RAW_SHIFTS, UserData,
+    self, EVERY_ENTRY, HostShader, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE,
+    USER_PROMOTED_SRV_SHIFTS, UserData,
 };
-use larp_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType};
+use larp_shader::{HwStage, NativeProgram, ResourceType, RootType};
 
-use crate::bindings::Structure;
-
+use crate::bindings;
 
 include!(concat!(env!("OUT_DIR"), "/ours.rs"));
 
@@ -20,41 +22,16 @@ pub(crate) struct Ours {
     code: &'static [u8],
     views: Option<&'static str>,
     interface: Option<&'static str>,
-    /// The form that takes its views from registers the root signature serves, and the list of those (`.tabled`).
-    tabled: Option<&'static [u8]>,
-    registers: Option<&'static str>,
+    cbvs: Option<&'static str>,
+    srvs: Option<&'static str>,
+    tsrvs: Option<&'static str>,
+    tuavs: Option<&'static str>,
 }
 
-/// Programs of which the ready pack has the plain translation, its views in the root signature, where our replacement opens each view through
-/// the heap: on NVIDIA's cards the pack takes the translation as well. (Those that trace rays: the translator puts
-/// the queries in the place of the walks itself.) Not here: what the ready pack has by hand
-/// too; the two programs of the shadow atlas, whose layout five more of ours share; and the water's two with guards against broken values.
-const TRANSLATED: [u64; 24] = [
-    0x07fb_4c72_3c42_41ed,
-    0x0873_f80d_d84a_3c5c, // rays
-    0x0908_c3a8_5098_c08c,
-    0x1369_8681_2880_cead,
-    0x1f1f_bd86_759b_3da2,
-    0x2dc3_64df_5d32_78b8,
-    0x32ed_072b_9f84_5048, // rays
-    0x34fb_51b8_a031_2e82,
-    0x3592_426e_3e91_42d8, // rays
-    0x36f0_4a4e_d0ad_1d9b, // rays
-    0x7c14_19b5_888b_6d38,
-    0x7c64_9c42_2f62_08e4,
-    0x926c_46ba_b3b8_6bd6,
-    0x940c_2635_dc13_12f4,
-    0xa101_79ab_7eda_0dc3,
-    0xb58e_b3ca_6ee4_6427, // rays
-    0xb968_8048_2a17_f632,
-    0xc3f6_5a5e_b6b8_cbb3,
-    0xc418_3d3c_bee2_8e8e,
-    0xd3c3_3084_7c59_7f3c,
-    0xd723_97c7_9be4_bd1a,
-    0xecbd_c68c_0c21_db6f,
-    0xf22a_76fc_b967_ee59, // rays
-    0xf607_780a_a8e5_02d0, // rays
-];
+/// Runs on AMD's cards under Wine alone, with 64 lanes (`shader_replace.rs`, `FACE_RIG`): never here.
+const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
+/// Written and measured for NVIDIA's cards; elsewhere the translation runs (`WAVE7_NVIDIA` there).
+const NVIDIA_ALONE: u64 = 0x5772_4872_8544_d74b;
 
 fn name(stage: HwStage) -> &'static str {
     match stage {
@@ -68,49 +45,100 @@ fn name(stage: HwStage) -> &'static str {
 
 /// Ours for program `hash`, if there is one that this card's pack takes.
 pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
-    OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && has(hash))
+    OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && o.allowed())
 }
 
-/// Whether one of ours stands for program `hash` in this card's pack.
-pub(crate) fn has(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash) && !(emit::lean() && TRANSLATED.contains(&hash))
+/// The version of program `hash` that hands Ray Reconstruction its shadows raw (`shaders/replace/raw`).
+/// Beside it stands what stands beside ours for that program, if there is one; if not, it binds what the translation does.
+pub(crate) fn raw(hash: u64) -> Option<Ours> {
+    let code = RAW.iter().find(|r| r.0 == hash)?.1;
+    let none = Ours { hash, stage: "compute", code, views: None, interface: None, cbvs: None, srvs: None, tsrvs: None, tuavs: None };
+    let own = OURS.iter().find(|o| o.hash == hash && o.stage == "compute").map_or(none, |o| Ours { code, ..*o });
+    own.allowed().then_some(own)
+}
+
+/// A digest of all of ours, with what they bind.
+pub(crate) fn digest() -> [u8; 32] {
+    let mut all = blake3::Hasher::new();
+    let mut part = |b: &[u8]| {
+        all.update(&(b.len() as u64).to_le_bytes()).update(b);
+    };
+    for o in OURS {
+        part(&o.hash.to_le_bytes());
+        part(o.stage.as_bytes());
+        part(o.code);
+        [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(t.unwrap_or_default().as_bytes()));
+    }
+    for (hash, code) in RAW {
+        part(&hash.to_le_bytes());
+        part(code);
+    }
+    *all.finalize().as_bytes()
+}
+
+/// Whether the card has waves as wide as `code` asks for (`PSV0`: the fewest lanes it expects).
+fn waves(code: &[u8]) -> bool {
+    let fewest = || {
+        let c = larp_shader::Container::parse(code).ok()?;
+        let psv = c.part(larp_shader::FourCC::PSV0)?.data;
+        Some(u32::from_le_bytes(psv.get(20..24)?.try_into().ok()?))
+    };
+    fewest().is_none_or(|n| n <= emit::host_max_wave())
 }
 
 /// The lines of a file without what is said in them.
-fn lines(text: &str) -> impl Iterator<Item = Vec<&str>> {
-    text.lines().map(|l| l.split('#').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>()).filter(|w| !w.is_empty())
+fn lines(text: Option<&str>) -> impl Iterator<Item = Vec<&str>> {
+    text.unwrap_or_default().lines().map(|l| l.split('#').next().unwrap_or_default().split_whitespace().collect::<Vec<_>>()).filter(|w| !w.is_empty())
 }
 
 fn number<T: std::str::FromStr>(word: &str) -> Result<T, String> {
     word.parse().map_err(|_| format!("`{word}` is no number"))
 }
 
-/// The buffers a compiled program declares in the space of root views (`PSV0`): kind (2 constants, 4 read, 7 written) and register.
-fn declared(code: &[u8]) -> Result<Vec<(u32, u8)>, String> {
-    let c = Container::parse(code).map_err(|e| e.to_string())?;
-    let psv = c.part(FourCC::PSV0).ok_or("our code does not say what it binds")?.data;
-    let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four"))).ok_or("our code's list of what it binds is cut short");
-    let at = 4 + word(0)? as usize;
-    let (count, size) = (word(at)?, if word(at)? == 0 { 0 } else { word(at + 4)? as usize });
-    let mut out = Vec::new();
-    for n in 0..count as usize {
-        let [kind, space, low, high] = [0, 4, 8, 12].map(|b| word(at + 8 + n * size + b));
-        if space? == ROOT_CBV_SPACE {
-            let (low, high) = (low?, high?);
-            let kind = kind?;
-            for r in low..=high.min(low + 255) {
-                out.push((kind, u8::try_from(r).map_err(|_| format!("our code binds register {r}"))?));
-            }
-        }
-    }
-    Ok(out)
+/// A view's shape by its name in `.tsrvs` and `.tuavs`: DXIL's kind of resource, with bit 7 for whole numbers.
+fn shape(word: &str) -> Result<u8, String> {
+    let kind = |w: &str| {
+        Some(match w {
+            "raw" => 11,
+            "buf" => 10,
+            "tex1d" => 1,
+            "tex2d" => 2,
+            "tex3d" => 4,
+            "texcube" => 5,
+            "tex1darray" => 6,
+            "tex2darray" => 7,
+            _ => return None,
+        })
+    };
+    kind(word).or_else(|| Some(kind(word.strip_suffix('u')?)? | 0x80)).ok_or_else(|| format!("`{word}` is no shape of a view"))
+}
+
+/// What the files beside a program say it binds beyond, or in the place of, what the translation does.
+#[derive(Default)]
+struct Named {
+    /// (k, root parameter, word in the table, whether it looks up triangles)
+    structures: Vec<(u8, u8, u32, bool)>,
+    cbvs: Vec<(u8, u8, u32)>,
+    srvs: Vec<(u8, u8, u32, u32)>,
+    tsrvs: Vec<(u8, u8, u32, u8)>,
+    tuavs: Vec<(u8, u8, u32, u8)>,
+    /// The word with the raw views' shifts.
+    shifts: Option<u32>,
 }
 
 impl Ours {
-    fn structures(&self) -> Result<Vec<Structure>, String> {
-        let mut out = Vec::new();
-        for line in lines(self.views.unwrap_or_default()) {
+    fn allowed(&self) -> bool {
+        self.hash != FACE_RIG && (self.hash != NVIDIA_ALONE || emit::host_nvidia()) && waves(self.code) && {
+            let promoted = [self.cbvs, self.srvs, self.tsrvs, self.tuavs].iter().any(Option::is_some);
+            !promoted || emit::promote_bindings_enabled()
+        }
+    }
+
+    fn named(&self) -> Result<Named, String> {
+        let mut out = Named::default();
+        for line in lines(self.views) {
             let (words, places) = match &line[..] {
+                // (Structures it picks from the heap itself: the renderer has them all there.)
                 ["heap"] => continue,
                 [k, slot, dword] => ([k, slot, dword], false),
                 [k, slot, dword, "positions"] => ([k, slot, dword], true),
@@ -120,87 +148,117 @@ impl Ours {
             if k >= RTAS_VIEWS || dword % 8 != 0 {
                 return Err(format!("a structure at {line:?}"));
             }
-            out.push(Structure { k, slot, entry: dword / 8, places });
+            out.structures.push((k, slot, dword, places));
+        }
+        for line in lines(self.cbvs) {
+            let [b, slot, entry] = line[..] else { return Err(format!("a line of constants: {line:?}")) };
+            out.cbvs.push((number(b)?, number(slot)?, number(entry)?));
+        }
+        let mut shift = |word: &str| -> Result<(), String> {
+            let at = number(word)?;
+            if out.shifts.replace(at).is_some_and(|before| before != at) { Err("two words for the shifts".to_owned()) } else { Ok(()) }
+        };
+        for line in lines(self.srvs) {
+            match line[..] {
+                ["shift", at] => shift(at)?,
+                [t, slot, entry, end] => out.srvs.push((number(t)?, number(slot)?, number(entry)?, number(end)?)),
+                _ => return Err(format!("a line of raw buffers: {line:?}")),
+            }
+        }
+        for (text, rows) in [(self.tsrvs, &mut out.tsrvs), (self.tuavs, &mut out.tuavs)] {
+            for line in lines(text) {
+                match line[..] {
+                    ["shift", at] => shift(at)?,
+                    [register, slot, entry, kind] => rows.push((number(register)?, number(slot)?, number(entry)?, shape(kind)?)),
+                    _ => return Err(format!("a line of views: {line:?}")),
+                }
+            }
+        }
+        // (The reader wants the views by rising register; which has which says the row.)
+        out.tsrvs.sort_unstable();
+        out.tuavs.sort_unstable();
+        if out.cbvs.iter().any(|c| c.0 < PROMOTED_CBV_BASE) || out.srvs.iter().any(|t| !(PROMOTED_SRV_BASE..SLOT_RTAS).contains(&t.0)) {
+            return Err("a register of the game's own".to_owned());
         }
         Ok(out)
     }
 
-    /// `host`, the translation, with our code in the place of its own; and the structures the code traces.
-    pub(crate) fn put_into(&self, mut host: HostShader) -> Result<(HostShader, Vec<Structure>), String> {
-        let structures = self.structures()?;
-        for s in &structures {
-            if !host.root_srvs.contains(&(SLOT_RTAS + s.k)) {
-                host.root_srvs.push(SLOT_RTAS + s.k);
+    /// `host`, the translation, with our code in the place of its own. (`shader_replace.rs`, `apply`, step by step.)
+    pub(crate) fn put_into(&self, mut host: HostShader) -> Result<HostShader, String> {
+        let named = self.named()?;
+        for &(k, slot, dword, places) in &named.structures {
+            let root = RootType::Other(USER_RTAS + u32::from(k));
+            match host.user_data.iter().find(|u| u.root == root) {
+                Some(u) if (u.slot, u.dword) != (slot, dword) => return Err(format!("structure {k} is another one in the translation")),
+                Some(_) => {}
+                None => {
+                    let index = host.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+                    host.user_data.push(UserData { index, slot, root, dword });
+                }
+            }
+            let mut add = |list: fn(&mut HostShader) -> &mut Vec<u8>, slot: u8| {
+                if !list(&mut host).contains(&slot) {
+                    list(&mut host).push(slot);
+                }
+            };
+            add(|h| &mut h.root_srvs, SLOT_RTAS + k);
+            if places {
+                add(|h| &mut h.root_uavs, SLOT_RTAS + k);
+                add(|h| &mut h.root_uavs, SLOT_POOL);
             }
         }
+        // Ours read their views through the tables' lists and the list of shifts, but for those the files name.
+        host.root_cbvs.retain(|&r| r < PROMOTED_CBV_BASE);
+        host.root_srvs.retain(|&r| !(PROMOTED_SRV_BASE..SLOT_RTAS).contains(&r));
+        host.user_data.retain(|u| u.root != RootType::Other(USER_PROMOTED_SRV_SHIFTS));
+        host.promoted_samplers.clear();
+        host.packed_shifts = false;
+        host.root_cbvs.extend(named.cbvs.iter().map(|c| c.0));
+        host.root_srvs.extend(named.srvs.iter().map(|t| t.0));
+        for slot in [SLOT_TABLES, SLOT_SHIFTS] {
+            if !host.root_srvs.contains(&slot) {
+                host.root_srvs.push(slot);
+            }
+        }
+        let raw = |rows: &[(u8, u8, u32, u8)]| rows.iter().any(|v| v.3 & 0x7f == 11);
+        if !named.srvs.is_empty() || raw(&named.tsrvs) || raw(&named.tuavs) {
+            let index = named.shifts.ok_or("raw views, and no word for their shifts")?;
+            if host.user_data.iter().any(|u| u.index == index) {
+                return Err(format!("word {index} has the shifts and something of the translation"));
+            }
+            host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_PROMOTED_SRV_SHIFTS), dword: 0 });
+        }
+        host.raw_uav_shift_base = named.tsrvs.iter().filter(|t| t.3 == 11).map(|t| t.0 + 1).max().filter(|_| raw(&named.tuavs)).unwrap_or(0);
+        host.promoted_cbvs = named.cbvs;
+        host.promoted_srvs = named.srvs;
+        host.promoted_table_srvs = named.tsrvs;
+        host.promoted_bundle = 0;
+        host.promoted_table_uavs = named.tuavs;
+        self.code_of(host)
+    }
+
+    /// `host` with our code, which binds no more than it has.
+    fn code_of(&self, mut host: HostShader) -> Result<HostShader, String> {
         host.dxil = self.code.to_vec();
-        // It binds what it declares: the lists its translation wants for walks through the game's memory are not among that.
-        let declared = declared(self.code)?;
-        for (kind, list) in [(2, &mut host.root_cbvs), (4, &mut host.root_srvs), (7, &mut host.root_uavs)] {
-            let mut own: Vec<u8> = declared.iter().filter(|d| d.0 == kind).map(|d| d.1).collect();
-            own.sort_unstable();
-            // (What a structure's row stands for is added with it.)
-            if let Some(more) = own.iter().find(|&&r| !list.contains(&r) && (kind != 7 || r < SLOT_RTAS)) {
-                return Err(format!("our code binds register {more} of kind {kind}, which nothing here fills"));
-            }
-            *list = own;
+        if let Some(what) = bindings::undeclared(&host)? {
+            return Err(format!("our code binds {what}, which nothing here fills"));
         }
+        // (The translation's lists for walks through the game's memory are not among what it binds.)
+        bindings::only_declared(&mut host)?;
         // Our code takes every entry of its tables for the number of a view, and shows none another way.
         host.half_views.clear();
         host.half_accesses = 0;
         host.lds_meetings = [0; 2];
+        host.root_indexed_views.clear();
+        host.constant_reads.clear();
         let tables: BTreeSet<u8> = host.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot).collect();
         host.slot_views = tables.into_iter().map(|slot| (slot, EVERY_ENTRY)).collect();
-        Ok((host, structures))
-    }
-
-    /// The form with its views at registers, for a pack that binds so.
-    pub(crate) fn has_registers(&self) -> bool {
-        emit::lean() && self.tabled.is_some()
-    }
-
-    /// `host`, the translation with its views at registers, with our code of that form in the place of its own. An error where a register our
-    /// code was written for shows something else.
-    pub(crate) fn put_into_registers(&self, mut host: HostShader) -> Result<HostShader, String> {
-        let (code, registers) = self.tabled.zip(self.registers).ok_or("ours has no form with registers")?;
-        for line in lines(registers) {
-            let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
-            let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
-            let there = match line[0] {
-                "user" => {
-                    let at = n(1)?;
-                    host.user_data.iter().any(|u| {
-                        u.index == at
-                            && match line.get(2) {
-                                Some(&"constant") => u.root == RootType::Constants,
-                                Some(&"group") => u.root == RootType::Other(USER_GROUP_BASE),
-                                Some(&"shifts") => u.root == RootType::Other(USER_RAW_SHIFTS),
-                                _ => false,
-                            }
-                    })
-                }
-                "constants" => host.rooted.get(usize::from(b(1)?).wrapping_sub(usize::from(ROOTED_CBV))) == Some(&(b(2)?, n(3)?)),
-                "raw" => {
-                    let (row, end) = ((b(1)?, b(2)?, n(3)?), n(4)?);
-                    let found = host.tables.raw.iter_mut().find(|r| (r.0, r.1, r.2) == row);
-                    // (Ours reads whole rows, and says how far.)
-                    found.map(|r| r.3 = r.3.max(end)).is_some()
-                }
-                "view" => host.tables.views.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
-                "unordered" => host.tables.unordered.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
-                other => return Err(format!("a register's kind: {other}")),
-            };
-            if !there {
-                return Err(format!("our code was written for `{}`, which the translation does not have so", line.join(" ")));
-            }
-        }
-        host.dxil = code.to_vec();
         Ok(host)
     }
 
-    /// What our code binds, for a program that does not translate.
+    /// What our code binds, for a program that does not translate. (`shader_replace.rs`, `without_translation`.)
     pub(crate) fn interface(&self, native: &NativeProgram) -> Result<HostShader, String> {
-        let text = self.interface.ok_or("nothing says what our own code binds")?;
+        self.interface.ok_or("nothing says what our own code binds")?;
         if larp_shader::spill::is_spilled(native) {
             return Err("its words lie in memory".to_owned());
         }
@@ -219,8 +277,14 @@ impl Ours {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
-            rooted: Vec::new(),
-            tables: Default::default(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         };
         for p in &native.layout {
             match p.root {
@@ -247,11 +311,9 @@ impl Ours {
                 RootType::Other(n) => return Err(format!("a root parameter of kind {n}")),
             }
         }
-        let tables = native.used.iter().any(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler);
-        let mut strides = false;
-        for line in lines(text) {
+        for line in lines(self.interface) {
             match &line[..] {
-                ["strides"] => strides = true,
+                ["strides"] => host.root_srvs.push(SLOT_STRIDES),
                 ["user", index, "group-base"] => {
                     let index = number(index)?;
                     if host.user_data.iter().any(|u| u.index == index) {
@@ -259,7 +321,10 @@ impl Ours {
                     }
                     host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
                 }
-                ["sampler", _, a, b, c, d, compare @ ..] => {
+                ["sampler", at, a, b, c, d, compare @ ..] => {
+                    if number::<usize>(at)? != host.samplers.len() {
+                        return Err(format!("sampler {at} out of turn"));
+                    }
                     let word = |w: &str| u32::from_str_radix(w.trim_start_matches("0x"), 16).map_err(|_| format!("`{w}` is no word of a sampler"));
                     let words = [word(a)?, word(b)?, word(c)?, word(d)?];
                     let mut s = StaticSampler::from_words(words);
@@ -272,18 +337,44 @@ impl Ours {
                 _ => return Err(format!("a line of what it binds: {line:?}")),
             }
         }
-        for (there, slot) in [(tables, SLOT_TABLES), (strides, SLOT_STRIDES), (tables || strides, SLOT_SHIFTS)] {
-            if there {
-                host.root_srvs.push(slot);
-            }
-        }
         host.user_data.sort_by_key(|u| u.index);
         Ok(host)
     }
 }
 
-/// Whether every one of ours can be read: its structures and what it binds.
+/// What of ours cannot be read: what it names, and what it binds but does not name.
 #[cfg(test)]
-pub(crate) fn all() -> bool {
-    !OURS.is_empty() && OURS.iter().all(|o| o.structures().is_ok() && declared(o.code).is_ok())
+pub(crate) fn faults() -> Vec<String> {
+    use larp_shader::emit::{PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE};
+
+    use crate::bindings::declared;
+    let mut out = Vec::new();
+    for o in OURS {
+        let mut say = |why: String| out.push(format!("{:016x}.{}: {why}", o.hash, o.stage));
+        let (named, declared) = match (o.named(), declared(o.code)) {
+            (Ok(named), Ok(declared)) => (named, declared),
+            (named, declared) => {
+                say(named.err().or(declared.err()).unwrap_or_default());
+                continue;
+            }
+        };
+        for d in &declared {
+            for r in d.registers() {
+                let named = match (d.space, d.kind) {
+                    (ROOT_CBV_SPACE, 2) if r >= u32::from(PROMOTED_CBV_BASE) => named.cbvs.iter().any(|v| u32::from(v.0) == r),
+                    (ROOT_CBV_SPACE, 4) if (u32::from(PROMOTED_SRV_BASE)..u32::from(SLOT_RTAS)).contains(&r) => named.srvs.iter().any(|v| u32::from(v.0) == r),
+                    (PROMOTED_TABLE_SRV_SPACE, 3 | 4) => named.tsrvs.iter().any(|v| u32::from(v.0) == r),
+                    (PROMOTED_TABLE_SRV_SPACE, 6 | 7) => named.tuavs.iter().any(|v| u32::from(v.0) == r),
+                    _ => true,
+                };
+                if !named {
+                    say(format!("no file says what register {r} of space {} is (kind {})", d.space, d.kind));
+                }
+            }
+        }
+    }
+    if OURS.is_empty() || RAW.is_empty() {
+        out.push("none are there".to_owned());
+    }
+    out
 }
