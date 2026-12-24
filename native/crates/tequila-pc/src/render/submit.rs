@@ -268,9 +268,17 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
-                            if std::mem::replace(&mut g.led, if open.leads { open.name } else { 0 }) != open.behind && self.counts.torn.fetch_add(1, Relaxed) < 8 {
-                                tracing::warn!("PC renderer: list {} does not run right behind list {}, which it goes on from", open.name, open.behind);
+                            if g.led != open.behind {
+                                if self.counts.torn.fetch_add(1, Relaxed) < 8 {
+                                    tracing::warn!("PC renderer: list {} expects list {} before it, found {}", open.name, open.behind, g.led);
+                                }
+                                // A discarded predecessor never established the layouts this list starts in.
+                                if open.behind != 0 {
+                                    self.give_back(open.number);
+                                    continue;
+                                }
                             }
+                            g.led = if open.leads { open.name } else { 0 };
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
