@@ -5,10 +5,15 @@
 //! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked if the player says so (`nvapi_cvv = on`), and only where Windows has none: without either there
 //! is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
+//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker) the classic version draws. With
+//! `LARP_PC_RENDER_SHARED=1` this one does all the same, out of ordinary memory that the card reads over the bus: slower the more of it a frame reads. A
+//! heap that NVIDIA's driver refuses comes from there as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what
+//! every such card gets.)
+//!
 //! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, Interface};
@@ -44,6 +49,12 @@ pub(crate) fn ask(on: bool) {
     ASKED.store(on, Relaxed);
 }
 
+/// Whether ordinary memory will do where there is none of the card's (`LARP_PC_RENDER_SHARED=1`).
+fn shared() -> bool {
+    static SHARED: OnceLock<bool> = OnceLock::new();
+    *SHARED.get_or_init(|| std::env::var("LARP_PC_RENDER_SHARED").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
 /// What Windows says of such heaps on this card.
 pub(super) fn by_windows(device: &ID3D12Device) -> bool {
     static TAKEN: OnceLock<bool> = OnceLock::new();
@@ -64,6 +75,16 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         }
         return true;
     }
+    if by_driver(device, vendor) {
+        return true;
+    }
+    if shared() {
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place: ordinary memory stands in for it, which the card reads slowly (LARP_PC_RENDER_SHARED=1)");
+    }
+    shared()
+}
+
+fn by_driver(device: &ID3D12Device, vendor: u32) -> bool {
     if vendor != NVIDIA || !ASKED.load(Relaxed) {
         return false;
     }
@@ -85,7 +106,7 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
 
 /// Whether heaps can be had, by whichever way the card was chosen with.
 pub(super) fn has(device: &ID3D12Device) -> bool {
-    MAKES.get().is_some() || by_windows(device)
+    MAKES.get().is_some() || by_windows(device) || shared()
 }
 
 /// For tests: with `LARP_PC_RENDER_GPU_UPLOAD=0` all of them try the driver's.
@@ -123,27 +144,48 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
     }
 }
 
+/// Ordinary memory that the processor writes in place and the card reads.
+const BESIDE: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+    Type: D3D12_HEAP_TYPE_CUSTOM,
+    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+    CreationNodeMask: 0,
+    VisibleNodeMask: 0,
+};
+
+fn windows_own(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
+    let mut heap = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateHeap(desc, &mut heap) }.map_err(crate::d3d::err("a heap"))?;
+    heap.ok_or_else(|| "no heap".into())
+}
+
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind.
 pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
     if by_windows(device) {
-        let mut heap = None;
-        // SAFETY: a plain creation.
-        unsafe { device.CreateHeap(desc, &mut heap) }.map_err(crate::d3d::err("a heap"))?;
-        return heap.ok_or_else(|| "no heap".into());
+        return windows_own(device, desc);
     }
-    let makes = MAKES.get().ok_or("the processor cannot write this card's memory in place (resizable BAR is off)")?;
-    let properties = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_CUSTOM,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-        ..Default::default()
+    let desc = D3D12_HEAP_DESC { Properties: BESIDE, ..*desc };
+    let Some(makes) = MAKES.get() else {
+        return if shared() { windows_own(device, &desc) } else { Err("the processor cannot write this card's memory in place (resizable BAR is off)".into()) };
     };
-    let desc = D3D12_HEAP_DESC { Properties: properties, ..*desc };
+    by_nvidia(*makes, device, &desc).or_else(|why| {
+        // (What the processor sees of the card may be used up. The game goes on, slower.)
+        static SAID: AtomicUsize = AtomicUsize::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            tracing::warn!("PC renderer: {why}: {} MiB of ordinary memory instead", desc.SizeInBytes >> 20);
+        }
+        windows_own(device, &desc)
+    })
+}
+
+/// `desc` is of [`BESIDE`]: the flag is what makes it the card's.
+fn by_nvidia(makes: CreateHeap, device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
     let params = Params { version: VERSION, flags: SEEN };
     let mut made = std::ptr::null_mut();
     // SAFETY: a live device and descriptions that live for the call; what comes back is a heap that is ours.
     unsafe {
-        match makes(device.as_raw(), &desc, &params, &ID3D12Heap::IID, &mut made) {
+        match makes(device.as_raw(), desc, &params, &ID3D12Heap::IID, &mut made) {
             0 if !made.is_null() => Ok(ID3D12Heap::from_raw(made)),
             said => Err(format!("a heap by NvAPI_D3D12_CreateHeap2: {said}")),
         }
@@ -158,6 +200,55 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    /// Ordinary memory in a heap of the kind that stands in for the card's: written by the processor at its mapping, copied by the card.
+    #[test]
+    fn ordinary_memory_can_stand_in_for_the_cards() {
+        let Some(gpu) = Gpu::get() else { return };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 1 << 20,
+            Properties: BESIDE,
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        extern "C" fn refuses(_: *mut c_void, _: *const D3D12_HEAP_DESC, _: *const Params, _: *const GUID, _: *mut *mut c_void) -> i32 {
+            -5
+        }
+        let refuses: CreateHeap = refuses;
+        assert!(by_nvidia(refuses, &gpu.device, &desc).unwrap_err().contains("-5"));
+        let heap = windows_own(&gpu.device, &desc).unwrap();
+        // SAFETY: plain creations over a live heap; the mapping is as long as the buffer.
+        unsafe {
+            let plain = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1 << 20,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let (mut from, mut to): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+            gpu.device.CreatePlacedResource(&heap, 0, &plain, D3D12_RESOURCE_STATE_COMMON, None, &mut from).unwrap();
+            let back = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let into = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..plain };
+            gpu.device.CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &into, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut to).unwrap();
+            let (from, to) = (from.unwrap(), to.unwrap());
+            let mapped = |r: &ID3D12Resource| {
+                let mut at = std::ptr::null_mut();
+                r.Map(0, None, Some(&mut at)).unwrap();
+                at.cast::<u32>()
+            };
+            let at = mapped(&from);
+            (0..1 << 18).for_each(|i| at.add(i).write_volatile(i as u32 * 7));
+            gpu.run(|list| list.CopyBufferRegion(&to, 0, &from, 0, 1 << 20));
+            let at = mapped(&to);
+            assert!((0..1 << 18).all(|i| at.add(i).read_volatile() == i as u32 * 7));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// (Passes by on a card without it.)
