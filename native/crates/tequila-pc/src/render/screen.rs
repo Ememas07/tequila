@@ -178,7 +178,7 @@ impl Screen {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
             let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
-            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
+            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" })
         });
         format!(
             "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{}",
@@ -820,7 +820,7 @@ impl Chain {
             size[0],
             size[1],
             format.0,
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
