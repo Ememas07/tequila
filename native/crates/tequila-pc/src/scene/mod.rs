@@ -387,8 +387,14 @@ impl Scene {
             return None;
         }
         self.ready = self.ready.saturating_add(1);
+        if self.ready == 1 && matches!(self.doing, Doing::World(0)) {
+            tracing::info!("scene: player present, checking for {READY_TICKS} ticks, {}", stamp(frame));
+        }
         if self.ready < READY_TICKS {
             return None;
+        }
+        if self.ready == READY_TICKS && matches!(self.doing, Doing::World(0)) {
+            tracing::info!("scene: player present for {READY_TICKS} ticks, {} ticks of settling begin, {}", AFTER_TICKS, stamp(frame));
         }
         self.come_back(frame, world);
         self.hold.set_theirs(theirs || self.returns);

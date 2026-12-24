@@ -1,4 +1,4 @@
-//! `ultrawide\uw-options.ini` beside `vodka.exe` (`tequila.exe`), or beside this program: the classic version's file (`crates/larp-ultrawide/src/options.rs`, after VI-Ultrawide by outcome), made
+//! `ultrawide\uw-options.ini` beside `tequila.exe`, or beside this program: the classic version's file (`crates/larp-ultrawide/src/options.rs`, after VI-Ultrawide by outcome), made
 //! once and never written over. What is empty or missing changes nothing. The window (`display_mode`, `aspect_ratio`) and the upscaler have settings of
 //! their own here, so those lines are not looked at.
 use std::path::Path;

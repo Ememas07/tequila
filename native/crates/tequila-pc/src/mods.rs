@@ -1,10 +1,10 @@
-//! Native mods: every `.dll` and `.asi` in Tequila's `mods` folder (beside `vodka.exe`, or beside this program), and before it in `LARP_MODS_DIR`,
+//! Native mods: every `.dll` and `.asi` in Tequila's `mods` folder (beside `tequila.exe`, or beside this program), and before it in `LARP_MODS_DIR`,
 //! is loaded before the title starts. Ported from Tequila's `apps/larp/src/mods.rs` and Darner's. `LARP_NO_MODS=1` turns it off.
 //!
 //! The folder is managed with `larp-modman` (`tequila-mods`, the launcher): `load-order.txt` in a mods folder sets the order, the mods in `disabled\`
 //! are reported and never loaded, and `all-off.txt` turns mods off.
 //!
-//! A `winmm.dll` proxy beside `vodka.exe`, one folder up from this program,
+//! A `winmm.dll` proxy beside `tequila.exe`, one folder up from this program,
 //! is loaded by its full path before them ([`load_winmm`]).
 //! `LARP_HOST_NAME=<file name>` ([`host_name`]): the main module goes by that
 //! name while all of this loads.
@@ -179,15 +179,15 @@ fn error_meaning(code: u32) -> Option<&'static str> {
     }
 }
 
-/// The folder of this program's parts beside `vodka.exe`.
+/// The folder of this program's parts beside `tequila.exe`.
 const NATIVE: &str = "native";
 
-/// The folder `vodka.exe` is in: the one above `program`, this program's, if that is called [`NATIVE`]; else this program stands where it would.
+/// The folder `tequila.exe` is in: the one above `program`, this program's, if that is called [`NATIVE`]; else this program stands where it would.
 fn tequilas(program: &Path) -> Option<&Path> {
     if program.file_name().is_some_and(|name| name.eq_ignore_ascii_case(NATIVE)) { program.parent() } else { Some(program) }
 }
 
-/// The folder `name` that lies beside `vodka.exe`, or else beside this program; where neither has it, the first.
+/// The folder `name` that lies beside `tequila.exe`, or else beside this program; where neither has it, the first.
 pub(crate) fn beside(name: &str) -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?.parent()?.to_owned();
     Some(beside_of(&program, name, Path::is_dir))
@@ -198,7 +198,7 @@ fn beside_of(program: &Path, name: &str, there: impl Fn(&Path) -> bool) -> PathB
     if !there(&tequilas) && there(&own) { own } else { tequilas }
 }
 
-/// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` beside `vodka.exe`; and `mods` beside this program, whose
+/// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` beside `tequila.exe`; and `mods` beside this program, whose
 /// folder is `program`.
 fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
     let beside = [program.and_then(tequilas), program].into_iter().flatten().map(|dir| dir.join("mods"));
@@ -211,15 +211,15 @@ fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Loads a `winmm.dll` that lies beside `vodka.exe`, if this program runs from the folder below it. (One beside this program is Windows' to load.)
+/// Loads a `winmm.dll` that lies beside `tequila.exe`, if this program runs from the folder below it. (One beside this program is Windows' to load.)
 fn load_winmm(program: &Path) {
     let Some(proxy) = tequilas(program).filter(|&dir| dir != program).map(|dir| dir.join("winmm.dll")) else { return };
     if !proxy.is_file() || program.join("winmm.dll").is_file() {
         return;
     }
     match load_library(&proxy) {
-        Ok(()) => tracing::info!(path = %proxy.display(), "mods: the winmm.dll beside vodka.exe is loaded"),
-        Err(code) => tracing::warn!(path = %proxy.display(), error = code, "mods: the winmm.dll beside vodka.exe did not load"),
+        Ok(()) => tracing::info!(path = %proxy.display(), "mods: the winmm.dll beside tequila.exe is loaded"),
+        Err(code) => tracing::warn!(path = %proxy.display(), error = code, "mods: the winmm.dll beside tequila.exe did not load"),
     }
 }
 
@@ -363,7 +363,7 @@ mod tests {
     fn the_folders_are_tequilas_wherever_this_program_lies() {
         let below = dirs_of(None, Some(Path::new("root/bin/native")));
         assert_eq!(below, ["root/bin/mods", "root/bin/native/mods"].map(PathBuf::from));
-        // Where `vodka.exe` would be: beside it is its own, once.
+        // Where `tequila.exe` would be: beside it is its own, once.
         let beside = dirs_of(Some("mine".into()), Some(Path::new("root/bin")));
         assert_eq!(beside, ["mine", "root/bin/mods"].map(PathBuf::from));
         assert!(dirs_of(None, None).is_empty());

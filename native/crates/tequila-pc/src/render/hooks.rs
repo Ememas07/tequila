@@ -315,6 +315,8 @@ extern "system" fn async_flush(b: usize) {
 enum Goes {
     /// It is in the engine's list from here on, or the engine goes on with another: what is drawn later is in the next of ours.
     Behind,
+    /// The engine goes on with another list for the same segment, and nothing else comes between the two.
+    Splits,
     /// The segment ends.
     Ends,
 }
@@ -338,7 +340,7 @@ static PASSED: [Passed; 11] = {
     [
         p("a segment's end", G, false, Ends),
         p("a frame's last segment's end", 0, false, Ends),
-        p("a list's split", 0, false, Behind),
+        p("a list's split", 0, false, Splits),
         p("a write behind the work", G, false, Behind),
         p("a word's write behind the work", G, false, Behind),
         p("a wait", G, false, Behind),
@@ -357,7 +359,8 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         noted(p, first, second, third);
     }
     with(first.wrapping_sub(p.back), p.compute, p.name, |r| {
-        r.end();
+        r.says_end(p.name);
+        if p.goes == Goes::Splits { r.split() } else { r.end() }
         // SAFETY: a call of the engine's with a context this thread has.
         unsafe { r.barriers() };
         if p.goes == Goes::Ends {

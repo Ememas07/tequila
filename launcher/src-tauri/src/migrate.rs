@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{bindings, config::Config};
+use crate::{bindings, config::Config, pcsetup::{GameFolder, game_folder}};
 
 const DEFAULT_TITLE: &str = "7952987A";
 
@@ -491,8 +491,11 @@ pub fn import_from_vodka(
     if options.launcher_options
         && let Some(vcfg) = vodka_cfg
     {
-        if !vcfg.paths.game_dir.as_os_str().is_empty() && vcfg.paths.game_dir.is_dir() {
-            current_config.paths.game_dir = vcfg.paths.game_dir;
+        // (VODKA's may be one with a copy of the program alone: a folder here that holds all of the game stays then.)
+        let whole = |dir: &Path| matches!(game_folder(dir), GameFolder::Whole);
+        let theirs = vcfg.paths.game_dir;
+        if !theirs.as_os_str().is_empty() && theirs.is_dir() && (whole(&theirs) || !whole(&current_config.paths.game_dir)) {
+            current_config.paths.game_dir = theirs;
         }
         // The shader cache stays Tequila's own: adopting VODKA's cache folder
         // made Tequila write into VODKA's profile, and clearing one cleared both.
@@ -707,6 +710,37 @@ mod tests {
             fs::read(vodka_data.join(DEFAULT_TITLE).join("settings.ini")).unwrap(),
             b"[picture]\nhdr = on\n"
         );
+    }
+
+    #[test]
+    fn a_whole_game_folder_is_not_given_up_for_one_with_the_program_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [ours, theirs] = ["ours", "theirs"].map(|name| tmp.path().join(name));
+        let game = |dir: &Path, files: &[&str]| {
+            for name in files {
+                let file = dir.join(name.replace('\\', "/"));
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"x").unwrap();
+            }
+        };
+        let all = ["game_scarlett_master.exe", "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
+        game(&ours, &all);
+        game(&theirs, &all[..1]);
+        let vodka = tmp.path().join("app.skuza.vodka");
+        let base = tmp.path().join("app.tequila.launcher");
+        let mut cfg = Config::initial(&vodka);
+        cfg.paths.game_dir = theirs.clone();
+        cfg.save(&vodka).unwrap();
+        let import = || {
+            let mut cfg = Config::initial(&base);
+            cfg.paths.data_dir = base.join("data");
+            cfg.paths.game_dir = ours.clone();
+            let options = VodkaImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
+            import_from_vodka(&base, cfg, &vodka, &options).unwrap().config.paths.game_dir
+        };
+        assert_eq!(import(), ours);
+        game(&theirs, &all);
+        assert_eq!(import(), theirs);
     }
 
     #[test]

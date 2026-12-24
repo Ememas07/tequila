@@ -99,26 +99,32 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
+    let began = Instant::now();
     let prepared = prepare::before_play(&device, places);
+    let checked = Instant::now();
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
+    let opened = Instant::now();
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    let mapped = Instant::now();
     super::theirs::says(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
     let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
+    let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
+    let viewed = Instant::now();
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
-    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted()].concat());
+    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -141,6 +147,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }));
     super::libraries::device_is(made.address());
     let r = Arc::new(Renderer::new(&device, engine, space, textures, views.clone(), programs, lists.clone())?);
+    let ms = |t: Duration| t.as_millis() as u64;
+    tracing::info!(prepared, check_ms = ms(checked - began), cache_ms = ms(opened - checked), pack_ms = ms(mapped - opened),
+        pipelines_ms = ms(workers - mapped), memory_views_ms = ms(viewed - workers), device_renderer_ms = ms(viewed.elapsed()),
+        "loading: renderer setup on startup thread");
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
@@ -156,9 +166,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if !handles::answer(files, Writer::new(views, r.engine.views)) {
         return Err("PC renderer: it is there already".into());
     }
+    let descriptions = Arc::new(known(places).into_iter().map(created::List::new).collect::<Vec<_>>());
     if let Some(folder) = folder {
-        let known = known(places);
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        let known = descriptions.clone();
+        thread("pc-met".into(), Box::new(move || met.work(&folder, known)))?;
     }
     {
         let l = lists.clone();
@@ -216,10 +227,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-alive".into(), Box::new(turns))?;
     }
     {
-        let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
+        let (r, own) = (r.clone(), prepare::own_list(places));
         let ahead = move || {
             let began = Instant::now();
             let compute = if prepared { 0 } else { r.programs.at_once(&prepare::alone(&pack)) };
+            tracing::info!(prepared, compute, ms = ms(began.elapsed()), "pc-ahead: compute check and wait");
             if compute > 0 {
                 tracing::info!("PC renderer: {compute} compute programs were not compiled before play: they are now, after {:.1} s", began.elapsed().as_secs_f64());
             }
@@ -229,12 +241,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
             // What is often drawn with and this PC has not yet: from disk now, not in the middle of a drive.
-            let all: Vec<_> = lists.iter().filter_map(|list| created::pipelines(list).ok()).flatten().collect();
-            let others = often(OFTEN, &all, &before);
-            drop(all);
+            let lookup = Instant::now();
+            let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
+            let others = often(OFTEN, all, &before);
+            tracing::info!(ms = lookup.elapsed().as_millis() as u64, "pc-ahead: looked up frequent pipelines");
             let now = r.programs.ahead(&others, there);
             tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with", now - there, others.len());
-            let new = r.programs.keep(&own);
+            let new = descriptions.iter().find(|l| l.path == own).and_then(|l| l.get().ok()).map_or(0, |all| r.programs.keep(all));
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }

@@ -238,21 +238,6 @@ fn redact_bearer(line: &str) -> String {
     }
 }
 
-/// Keeps the last `count` lines of `text`.
-pub fn tail(text: &str, count: usize) -> &str {
-    let mut seen = 0;
-    for (at, _) in text.rmatch_indices('\n') {
-        if at + 1 == text.len() {
-            continue;
-        }
-        seen += 1;
-        if seen == count {
-            return &text[at + 1..];
-        }
-    }
-    text
-}
-
 fn read_end(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     // Only the end matters; logs can grow large over many sessions.
@@ -715,13 +700,6 @@ mod tests {
         ] {
             assert_eq!(a.clean(line), line);
         }
-    }
-
-    #[test]
-    fn tail_keeps_the_last_lines() {
-        assert_eq!(tail("a\nb\nc\nd\n", 2), "c\nd\n");
-        assert_eq!(tail("a\nb", 5), "a\nb");
-        assert_eq!(tail("a\nb\nc", 1), "c");
     }
 
     #[test]

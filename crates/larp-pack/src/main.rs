@@ -1,6 +1,7 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --other]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--before <pack>] [--threads n] [--card <kind> | --amd | --other]`: makes the pack from
 //! the game's files or collected containers. `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
-//! ready pack has and ours has not (it is only looked at for its list).
+//! ready pack has and ours has not (it is only looked at for its list). `--before` takes over what did not change from a pack this made before; what
+//! it was made with stands beside each (`<render.pack>.recipe`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use larp_shader::emit::validator::Validator;
-use larp_pack::{Card, hash, make, of_game};
+use larp_pack::{Before, Card, hash, make, of_game, recipe};
 
 /// The containers of Darner's file: `VICPSHD1`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -44,20 +45,22 @@ fn validator() -> Option<PathBuf> {
 }
 
 fn run() -> Result<(), String> {
-    let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let mut card = Card { nvidia: true, amd: false, lanes: 32 };
+    let (mut files, mut check, mut against, mut before, mut threads) = (Vec::new(), false, None, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let mut card = Card { nvidia: true, lanes: 32, half: true, ..Card::default() };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
             "--check" => check = true,
             "--against" => against = arguments.next(),
+            "--before" => before = arguments.next(),
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
-            "--amd" => card = Card { nvidia: false, amd: true, lanes: 64 },
-            "--other" => card = Card { nvidia: false, amd: false, lanes: 32 },
+            "--card" => card = arguments.next().and_then(|n| n.parse().ok()).ok_or("--card wants a word like nvidia-32+half (tequila native-card says this PC's)")?,
+            "--amd" => card = Card { amd: true, lanes: 64, half: true, ..Card::default() },
+            "--other" => card = Card { lanes: 32, half: true, ..Card::default() },
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --other]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--before <pack>] [--threads n] [--card <kind> | --amd | --other]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         of_game(from.as_ref(), threads).map_err(of)?
@@ -73,12 +76,15 @@ fn run() -> Result<(), String> {
     let (out, work) = (std::path::Path::new(to), std::path::PathBuf::from(format!("{to}.work")));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let said = std::cell::Cell::new(0);
+    let beside = |pack: &str| format!("{pack}.recipe");
+    let told = before.as_deref().map(|pack| std::fs::read_to_string(beside(pack)).map_err(|e| format!("{}: {e}", beside(pack)))).transpose()?;
     let went = make(
         &containers,
         card,
         &work,
         out,
         threads,
+        before.as_deref().zip(told.as_deref()).map(|(pack, recipe)| Before { pack: pack.as_ref(), recipe }),
         &|m| {
             if check {
                 let v = &validators[turn.fetch_add(1, Relaxed) % validators.len()];
@@ -95,6 +101,7 @@ fn run() -> Result<(), String> {
             }
         },
     )?;
+    std::fs::write(beside(to), recipe(card)).map_err(|e| format!("{}: {e}", beside(to)))?;
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} raw reflections, {} raw shadows, {} of the game's beside ours, {} kept from before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.reflections, went.raw, went.titles, went.kept);
     went.notes.iter().for_each(|(hash, note)| println!("  {hash:016x}: {note}"));

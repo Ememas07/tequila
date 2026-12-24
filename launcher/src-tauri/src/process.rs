@@ -514,8 +514,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     child
         .env("LARP_RT", "hardware")
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" })
         .env("LARP_MIP_BIAS", launch.mip_bias_value());
+    // Off is not "0": the native engine leaves out what a Resolution the game does not list (3440x1440) needs then, which
+    // the classic one has whatever this says.
+    if launch.ultrawide {
+        child.env("LARP_ULTRAWIDE", "1");
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -1609,12 +1613,24 @@ mod tests {
             ("quadPrewarm", "LARP_QUAD_PREWARM"),
             ("rainBarriers", "LARP_RAIN_BARRIERS"),
             ("dlssInt8", "LARP_DLSS_INT8"),
-            ("ultrawide", "LARP_ULTRAWIDE"),
             ("shaderReplace", "LARP_SHADER_REPLACE"),
         ] {
             let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
             let read = sources.contains(&format!("\"{variable}\""));
             assert_eq!(noted, !read, "{option} ({variable}): noted in controls.ts {noted}, read by native {read}");
+        }
+    }
+
+    /// The same for the rows of settings.ini, which both engines have in a table of the same shape.
+    #[test]
+    fn settings_noted_as_classic_only_are_missing_in_natives_table() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
+        let Ok(native) = fs::read_to_string(repo.join("native/crates/larp-game/src/settings.rs")) else { return };
+        for def in SETTINGS {
+            let noted = controls.contains(&format!("  {}: noNativeEffect,", def.key));
+            let there = native.contains(&format!("\"{}\"", def.key));
+            assert_eq!(noted, !there, "{}: noted in controls.ts {noted}, in native's table {there}", def.key);
         }
     }
 

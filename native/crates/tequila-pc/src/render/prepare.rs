@@ -316,11 +316,11 @@ impl Drop for Shared {
 /// begin behind this; what is not kept is compiled when it is first drawn with. Whether nothing is missing.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     let Some(folder) = folder(places) else { return false };
-    // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return false };
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
         return false;
     }
+    // (Why there is no card to name is said where what is kept is opened.)
+    let Ok(head) = compiled::card(device) else { return false };
     let Ok(program) = std::env::current_exe() else { return false };
     let seconds = seconds();
     let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));

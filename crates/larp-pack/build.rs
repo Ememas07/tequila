@@ -81,6 +81,8 @@ fn main() {
                     // (As `apps/larp/build.rs` compiles them.)
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", profile(name), "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+                        // (The sun's shadow blocks written whole: `sun_block.hlsli`. The classic version is built without.)
+                        .args(["-D", "LARP_SUN_BLOCK=1"])
                         .arg("-I")
                         .arg(from.parent().expect("a folder"))
                         .arg(&source)

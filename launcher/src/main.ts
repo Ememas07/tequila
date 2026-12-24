@@ -401,12 +401,32 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   renderNotice()
 }
 
+/** The game's folder is for the player to choose, and links (AMD notice, driver page) are no fixes: those have buttons of their own. */
+function isOwnFix(check: SetupCheck): boolean {
+  return !!check.fix && !['gpu', 'driver', 'gamefiles'].includes(check.id)
+}
+
+/** The folder the notice shown offers. */
+let gameFolderNear = ''
+
+function gameFolderActions(check: SetupCheck): NoticeAction[] {
+  gameFolderNear = check.folder ?? ''
+  const near: NoticeAction[] = check.folder ? [{ label: 'Use the folder found', action: 'game-folder-near', primary: true }] : []
+  return [...near, { label: 'Choose game folder', action: 'game-folder-pick', primary: !near.length }]
+}
+
 function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
   const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
   const isGpuReset = /0x887a000[567]|gpu driver reset|device removed|dxgi_error_device_/i.test(raw)
   const isVramOrOom = !isPagefileOom && /out of vram/i.test(raw)
-  const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
-  const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
+  const missingFixes = setupChecks.filter(isOwnFix)
+  const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && (!c.fix || c.id === 'gamefiles'))
+
+  // The game stops on a file it lacks: which folder it looked in helps more than the assertion.
+  const game = setupChecks.find(c => c.id === 'gamefiles')
+  if (game?.status === 'bad' && /ttdb_graphics\.ttpf|appdata0\.rpf|\.rpf archive/i.test(raw)) {
+    return { text: game.detail, actions: [...gameFolderActions(game), { label: 'Open PC Setup', action: 'notice-open-setup' }] }
+  }
 
   const actions: NoticeAction[] = []
   if (missingFixes.length > 0) {
@@ -667,15 +687,31 @@ function observeRuntime(text: string): void {
 function resetLiveMetrics(kind: ProcessKind): void {
   Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
+  nativePreparation = null
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
     shaderPipelineSum = 0
   }
 }
 
+/** How far a native start is with what it makes before play (apps/larp/src/native/window.rs). */
+let nativePreparation: { step: string; steps: string; percent: number } | null = null
+
+/** That, while there is no game yet; nothing once all of it is made. */
+function preparationNow(): typeof nativePreparation {
+  const now = process?.active && process.message === NATIVE_STARTING ? nativePreparation : null
+  return now && (now.percent < 100 || now.step !== now.steps) ? now : null
+}
+
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
+    const step = text.match(/^PROGRESS \d+\/\d+ .*\(step (\d+) of (\d+)\), (\d+) %/)
+    if (step) {
+      nativePreparation = { step: step[1], steps: step[2], percent: Number(step[3]) }
+      updateTopbarLiveChip()
+      return
+    }
     observeRuntime(text)
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
@@ -781,8 +817,11 @@ function updateTopbarLiveChip(): void {
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
-        // (The first native start makes its files for several minutes before there is a game.)
-        label.textContent = process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
+        // (The first native start makes its files for some time before there is a game.)
+        const making = preparationNow()
+        label.textContent = making
+          ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
+          : process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -853,7 +892,8 @@ function updateChrome(): void {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
         const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-        statusText.textContent = `Running · ${elapsed}`
+        const making = preparationNow()
+        statusText.textContent = making ? `Preparing · ${making.percent}%` : `Running · ${elapsed}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -1529,8 +1569,8 @@ function nativeNote(key: string): string {
   if (config.launch.engine !== 'native') return ''
   let note: string | undefined = nativeNotes[key]
   // (Only some of these rows' values are unknown to it.)
-  if (key === 'frame_generator' && ['fsr', 'xess'].includes(settingValue(key))) {
-    note = 'The native engine generates frames with DLSS only.'
+  if (key === 'frame_generator' && settingValue(key) === 'fsr') {
+    note = 'The native engine generates frames with DLSS or XeSS, not with FSR.'
   } else if (key === 'cardBudget' && config.launch.cardBudget != null && ![4096, 6144, 8192, 10240, 12288].includes(config.launch.cardBudget)) {
     note = 'The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.'
   }
@@ -3469,12 +3509,32 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
+    if (key === 'gameDir') await checkGameFolder(value)
   } catch (error) {
     if (input && (key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]) === previous) {
       input.value = previous
     }
     setNotice(error, true)
+    if (key !== 'gameDir' || !value) return
+    // (The folder above the game's, or one inside it: the right one is offered.)
+    const check = await invoke<SetupCheck>('check_game_folder', { gameDir: value }).catch(() => undefined)
+    if (check?.folder && config.paths.gameDir === previous) {
+      const [near] = gameFolderActions(check)
+      setNotice(`The game's files are in ${check.folder}`, true, [near])
+    }
   }
+}
+
+/** A new game folder is looked at at once: one with a copy of the program alone cannot be played from. */
+async function checkGameFolder(gameDir: string): Promise<void> {
+  const check = await invoke<SetupCheck>('check_game_folder', { gameDir })
+  if (config.paths.gameDir !== gameDir) return
+  setupChecks = setupChecks.map(c => (c.id === check.id ? check : c))
+  if (tab === 'Setup') renderPane()
+  updateSetupBadge()
+  if (check.status !== 'bad') return
+  if (!setupChecks.includes(check)) setupChecks.push(check)
+  setNotice(check.detail, true, gameFolderActions(check))
 }
 
 async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
@@ -4030,8 +4090,7 @@ async function applySetupFix(id: string): Promise<boolean> {
 }
 
 async function applyAllSetupFixes(): Promise<void> {
-  // Links (AMD notice, driver page) are not fixes: leave them to their buttons.
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  const fixable = setupChecks.filter(isOwnFix)
   for (const check of fixable) await applySetupFix(check.id)
   await refreshSetup()
   const reboot = fixable.some(c => c.reboot)
@@ -4053,11 +4112,15 @@ function renderSetupRow(check: SetupCheck): string {
           <span class="runtime-tag setup-tag-${esc(check.status)}">${label}</span>
         </div>
         <p class="runtime-detail">${esc(check.detail)}</p>
+        ${check.folder ? `<p class="runtime-detail">${esc(`The game's files are in ${check.folder}`)}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(result)}</p>` : ''}
       </div>
       <div class="runtime-actions">
         ${
-          check.fix
+          check.id === 'gamefiles' && check.fix
+            ? `${check.folder ? `<button type="button" class="btn sm primary" data-action="game-folder-near" data-folder="${esc(check.folder)}"><span>Use this folder</span></button>` : ''}
+              <button type="button" class="btn sm ${check.folder ? '' : 'primary'}" data-pick="gameDir">${icons.folder}<span>${esc(check.fix)}</span></button>`
+            : check.fix
             ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
                 ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : check.fix)}</span>
               </button>`
@@ -4274,7 +4337,7 @@ function renderVodkaMigration(): string {
 
 function renderSetup(): string {
   const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  const fixable = setupChecks.filter(isOwnFix)
   const needsAdmin = fixable.some(c => c.admin)
   const list = setupChecks.length
     ? setupChecks.map(renderSetupRow).join('')
@@ -4358,6 +4421,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'notice-open-setup':
       selectTab('Setup')
       break
+    case 'game-folder-pick':
+      await pickPath('gameDir')
+      break
+    case 'game-folder-near': {
+      const near = triggerBtn?.dataset.folder || gameFolderNear
+      if (near) await changePath('gameDir', near)
+      break
+    }
     case 'notice-open-graphics':
       settingsTab = 'graphics'
       selectTab('Settings')

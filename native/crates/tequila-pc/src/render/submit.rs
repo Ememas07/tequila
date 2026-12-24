@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::clock;
 use super::files::word;
 use super::labels;
+use super::layouts::Split;
 use super::mapper::Mapper;
 use super::objects;
 use super::recorder::{Lists, Open};
@@ -153,6 +154,8 @@ struct Pair {
     begun: bool,
     sent: bool,
     since: Instant,
+    /// Resources of a replacement end, until the card is through with it.
+    ending: Option<Box<Split>>,
 }
 
 /// What goes out with the next call, and what is told of with the next signal.
@@ -162,6 +165,8 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// The last list left textures where its next one takes them up ([`Open::leads`]).
+    led: Option<(u64, Box<Split>)>,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -193,6 +198,8 @@ pub(crate) struct Counts {
     stale: AtomicU64,
     nowhere: AtomicU64,
     wrong: AtomicU64,
+    /// Lists that did not run right behind the one they go on from, or had another behind them that does not go on from them.
+    torn: AtomicU64,
     /// Time in the queues' `ExecuteCommandLists`.
     microseconds: AtomicU64,
     /// The longest time from a list's beginning until the card was through with it, in microseconds, since the last line. (What lists use is given
@@ -264,6 +271,24 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
+                            let led = g.led.as_ref().map_or(0, |(name, _)| *name);
+                            if led != open.behind {
+                                if self.counts.torn.fetch_add(1, Relaxed) < 8 {
+                                    tracing::warn!("PC renderer: list {} expects list {} before it, found {}", open.name, open.behind, led);
+                                }
+                                // A discarded predecessor never established the layouts this list starts in.
+                                if open.behind != 0 {
+                                    self.give_back(open.number);
+                                    continue;
+                                }
+                                // The predecessor ran but its end was discarded. End it before an independent list.
+                                if let Err(why) = self.end_split(&mut g) {
+                                    tracing::error!("PC renderer: could not end a split: {why}");
+                                    self.give_back(open.number);
+                                    continue;
+                                }
+                            }
+                            g.led = open.leads.map(|s| (open.name, s));
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
@@ -288,6 +313,30 @@ impl Submission {
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
         }
+    }
+
+    fn end_split(&self, g: &mut Going) -> Result<(), String> {
+        let Some((_, split)) = &g.led else { return Ok(()) };
+        let end = self.open(false)?;
+        super::work::begins(&end);
+        split.finish(&end.list);
+        super::work::ends(&end);
+        // SAFETY: a fresh graphics list. Its pair keeps the textures until the batch lands.
+        let closed = unsafe { end.list.Close() }.and_then(|()| end.list.cast::<ID3D12CommandList>());
+        let list = match closed {
+            Ok(list) => list,
+            Err(e) => {
+                self.waste(end);
+                return Err(e.to_string());
+            }
+        };
+        let pair = &mut lock(&self.pairs)[end.number];
+        pair.sent = true;
+        pair.ending = g.led.take().map(|(_, split)| split);
+        g.group.push(Some(list));
+        g.ran.push((end.number, end.marks));
+        self.counts.ran[0].fetch_add(1, Relaxed);
+        Ok(())
     }
 
     /// That was all of a call of the engine's: it goes out.
@@ -417,6 +466,7 @@ impl Submission {
         let kind = {
             let pair = &mut lock(&self.pairs)[pair];
             (pair.begun, pair.sent) = (false, false);
+            pair.ending = None;
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
             pair.kind
         };
@@ -491,7 +541,7 @@ impl Submission {
             "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
-             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
+             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
             all(&c.ran),
             all(&c.calls),
@@ -505,6 +555,7 @@ impl Submission {
             n(&c.stale),
             n(&c.nowhere),
             n(&c.wrong),
+            n(&c.torn),
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
@@ -536,7 +587,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -546,8 +597,8 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None });
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
     }
 
     fn send(&self, open: Open, token: usize) {

@@ -11,6 +11,7 @@ mod heap_watch;
 mod icon;
 mod imports;
 mod layouts;
+pub(crate) mod loading;
 pub(crate) mod memory;
 mod movies;
 mod naps;
@@ -182,6 +183,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     places.extend(movies::places(&own.info, &game.folder, &game.copies, &[memory::imports(base), threads::imports()].concat())?);
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
+        loading::install(base, &own.info);
         window::watched(base);
         files::install(base, &game.folder, &game.temporary)?;
         streams::install(base)?;

@@ -26,6 +26,7 @@ pub(crate) mod canvas;
 mod card;
 mod cardawake;
 pub(crate) mod clock;
+pub(crate) mod compared;
 pub(crate) mod compiled;
 mod cpubound;
 mod crash;
@@ -128,6 +129,7 @@ mod trial;
 mod turns;
 mod unlock;
 pub(crate) mod views;
+mod waits;
 pub(crate) mod warp;
 mod work;
 #[cfg(test)]

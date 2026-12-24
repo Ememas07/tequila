@@ -62,10 +62,12 @@ impl Met {
     }
 
     /// Writes down what is new, into `folder`, until the process ends. `lists`: those there are, with this PC's own.
-    pub(super) fn work(&self, folder: &Path, lists: &[PathBuf]) {
+    pub(super) fn work(&self, folder: &Path, lists: Arc<Vec<created::List>>) {
         // SAFETY: a plain call on the thread itself.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-        match Book::open(folder, lists) {
+        let book = Book::open(folder, &lists);
+        drop(lists);
+        match book {
             Ok(mut book) => loop {
                 self.look(&mut book);
                 std::thread::sleep(OFTEN);
@@ -103,13 +105,13 @@ struct Book {
 }
 
 impl Book {
-    fn open(folder: &Path, lists: &[PathBuf]) -> Result<Book, String> {
+    fn open(folder: &Path, lists: &[created::List]) -> Result<Book, String> {
         let path = folder.join(PIPELINES);
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
         let mut known = HashSet::new();
-        for list in lists.iter().filter(|l| **l != path && l.exists()) {
-            known.extend(created::pipelines(list)?.iter().map(|p| name_of(p, false)));
+        for list in lists.iter().filter(|l| l.path != path && l.path.exists()) {
+            known.extend(list.get()?.iter().map(|p| name_of(p, false)));
         }
         let mut pipelines = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
         let have = std::fs::read(&path).map_err(of)?;
@@ -196,7 +198,7 @@ mod tests {
         list.extend(&*compute(1));
         std::fs::write(&came, &list).unwrap();
         let own = folder.join(PIPELINES);
-        let lists = [came, own.clone(), folder.join("there is none")];
+        let lists = [came, own.clone(), folder.join("there is none")].map(created::List::new);
         let hashes = || created::pipelines(&own).unwrap().iter().map(|p| p.compute.unwrap()).collect::<Vec<_>>();
         let there = Arc::new(pack("met", &[(7, 3, 0, Vec::new(), Vec::new())]));
         let run = |of: &[u64], code: &[(u8, u64, &[u8])]| {
@@ -213,6 +215,10 @@ mod tests {
         let line = run(&[1, 2, 3, 2], &[]);
         assert!(line.starts_with("4 pipelines created, 2 of them in no list so far, 0 programs"), "{line}");
         assert_eq!(hashes(), [2, 3]);
+        // Both readers see the same snapshot, even if the shipped list is replaced during startup.
+        std::fs::write(&lists[0].path, created::TAG).unwrap();
+        assert_eq!(lists[0].get().unwrap()[0].compute, Some(1));
+        assert!(created::pipelines(&lists[0].path).unwrap().is_empty());
         // The next run ended in the middle of a record.
         let have = std::fs::read(&own).unwrap();
         std::fs::write(&own, &have[..have.len() - 1]).unwrap();

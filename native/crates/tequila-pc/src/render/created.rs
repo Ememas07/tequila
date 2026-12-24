@@ -7,7 +7,8 @@
 //! type (u32, the numbers of a pipeline state stream of D3D12), a length (u32) and its bytes as the engine passed them, without the
 //! type in front and with the padding behind. Only the vertex layout is written out, because the engine's has pointers: the number of
 //! elements (u32), for each the name behind its length and six words.
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -197,6 +198,22 @@ pub(crate) fn plain() -> Graphics {
 pub(crate) fn pipelines(path: &Path) -> Result<Vec<Pipeline>, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     list(&data).map(|l| l.0)
+}
+
+/// One startup snapshot for pc-met and pc-ahead. The writer still checks and repairs its own growing file separately.
+pub(super) struct List {
+    pub path: PathBuf,
+    read: OnceLock<Result<Vec<Pipeline>, String>>,
+}
+
+impl List {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self { path, read: OnceLock::new() }
+    }
+
+    pub(super) fn get(&self) -> Result<&[Pipeline], String> {
+        self.read.get_or_init(|| pipelines(&self.path)).as_deref().map_err(Clone::clone)
+    }
 }
 
 /// The pipelines of a list, and how many of its bytes are whole.

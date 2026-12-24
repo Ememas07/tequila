@@ -237,7 +237,7 @@ static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
 // reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
-fn rx_9000_device(vendor: u32, device: u32) -> bool {
+pub fn rx_9000_device(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
 }
 

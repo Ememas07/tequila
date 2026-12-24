@@ -447,13 +447,6 @@ fn ensure_outside_repo(path: &Path) -> Result<(), String> {
             Err(err) => return Err(format!("cannot resolve DXCache directory {}: {err}", path.display())),
         }
     };
-    let compiled_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    if let Ok(root) = std::fs::canonicalize(compiled_root)
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(format!("refusing to place NVIDIA DXCache inside the repository ({})", root.display()));
-    }
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
             return Err(format!("refusing to place NVIDIA DXCache inside the repository ({})", ancestor.display()));

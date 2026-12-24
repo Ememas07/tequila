@@ -186,7 +186,7 @@ impl Config {
     }
 
     fn load() -> Self {
-        // (This program lies in a folder of its own beside `vodka.exe`, where the file is.)
+        // (This program lies in a folder of its own beside `tequila.exe`, where the file is.)
         let exe = std::env::current_exe().unwrap_or_default();
         let folders = exe.ancestors().skip(1).take(2);
         for path in folders.flat_map(|dir| [dir.join("PadLights.ini"), dir.join("mods").join("PadLights.ini")]) {

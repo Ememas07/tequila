@@ -237,7 +237,6 @@ impl Pack {
     }
 
     /// Its second forms.
-    #[cfg(test)]
     pub(crate) fn seconds(&self) -> impl Iterator<Item = (u64, Stage, u8)> + '_ {
         self.programs.iter().filter(|e| SECOND.contains(&e.form)).map(|e| (e.hash, e.stage, e.form))
     }

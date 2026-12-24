@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
+use std::time::Instant;
 
 use super::tasks::lock;
 
@@ -51,7 +52,7 @@ pub(super) fn instead(name: &str, at: usize) -> usize {
 }
 
 /// The open films that were looked at, and whether each is left out.
-static OPEN: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+static OPEN: Mutex<Option<HashMap<usize, (bool, Option<Instant>)>>> = Mutex::new(None);
 
 fn left_out(which: u8, again: bool, pictures: u32, in_the_world: bool) -> bool {
     pictures > 0 && !in_the_world && (which == 2 || which == 1 && !again)
@@ -62,7 +63,7 @@ fn is_left_out(film: *mut Film) -> bool {
         return false;
     }
     let mut open = lock(&OPEN);
-    let out = *open.get_or_insert_default().entry(film as usize).or_insert_with(|| {
+    let (out, _) = *open.get_or_insert_default().entry(film as usize).or_insert_with(|| {
         // SAFETY: the film the library opened for the engine.
         let Film { width, height, pictures, flags, .. } = unsafe { film.read_unaligned() };
         let again = flags & AGAIN != 0;
@@ -71,7 +72,11 @@ fn is_left_out(film: *mut Film) -> bool {
         let out = left_out(WHICH.load(Relaxed), again, pictures, in_the_world);
         let what = if out { "left out" } else { "played" };
         tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
-        out
+        let began = (!again && !in_the_world).then(|| {
+            crate::render::frames::loading("intro opened");
+            Instant::now()
+        });
+        (out, began)
     });
     if out {
         // SAFETY: as above; the engine reads these, and the library does nothing with this film any more but close it.
@@ -92,10 +97,13 @@ extern "system" fn of<const I: usize, const DONE: usize>(film: *mut Film, a: usi
 
 extern "system" fn close(film: *mut Film, a: usize, b: usize, c: usize) -> usize {
     // (Another film may lie in its place.)
-    if let Some(open) = lock(&OPEN).as_mut() {
-        open.remove(&(film as usize));
+    let was = lock(&OPEN).as_mut().and_then(|open| open.remove(&(film as usize)));
+    let result = theirs(0)(film, a, b, c);
+    if let Some((skipped, Some(began))) = was {
+        tracing::info!(skipped, ms = began.elapsed().as_millis() as u64, "loading: intro lifetime");
+        crate::render::frames::loading("intro closed");
     }
-    theirs(0)(film, a, b, c)
+    result
 }
 
 #[cfg(test)]

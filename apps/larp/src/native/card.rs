@@ -51,17 +51,27 @@ pub(super) fn kind(card: &str) -> &str {
     card.rsplit_once(KIND).map_or("", |c| c.1)
 }
 
-/// The kind of a card, by its maker's number and the most lanes of a wave it runs, as `larp_pack::Card` reads and writes it.
-fn kind_of(maker: u32, device: &ID3D12Device) -> String {
+/// The kind of a card, as `larp_pack::Card` reads and writes it: its maker, the most lanes of a wave it runs, and what else the translator asks of a
+/// card (`larp-gpu`'s `host.rs` tells it the same for the classic renderer).
+fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device) -> String {
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
-    let maker = match maker {
-        NVIDIA => "nvidia",
-        0x1002 => "amd",
-        _ => "other",
-    };
-    format!("{maker}-{}", if known { waves.WaveLaneCountMax } else { 32 })
+    let mut small = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: as above.
+    let _ = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut small).cast(), size_of_val(&small) as u32) };
+    let (nvidia, amd) = (said.VendorId == NVIDIA, said.VendorId == 0x1002);
+    let maker = if nvidia { "nvidia" } else if amd { "amd" } else { "other" };
+    let mut kind = format!("{maker}-{}", if known { waves.WaveLaneCountMax } else { 32 });
+    let also = [
+        (small.Native16BitShaderOpsSupported.as_bool(), "+half"),
+        (larp_gpu::is_blackwell_adapter(nvidia, name), "+blackwell"),
+        (amd && larp_shader::emit::rdna2_device(said.DeviceId), "+rdna2"),
+        (larp_shader::emit::rx_9000_device(said.VendorId, said.DeviceId), "+rx9000"),
+        (larp_gpu::on_wine(), "+wine"),
+    ];
+    also.iter().filter(|(is, _)| *is).for_each(|(_, word)| kind += word);
+    kind
 }
 
 fn read(said: &str) -> Option<Result<String>> {
@@ -165,7 +175,7 @@ fn find() -> Result<String, String> {
             if lacks.is_empty() {
                 let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
                 let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
-                return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(said.VendorId, &device)));
+                return Ok(format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device)));
             }
             refused.push(format!("{name} lacks {}{}", lacks.join(", "), advice(&lacks, said.VendorId)));
         }
@@ -201,7 +211,7 @@ mod tests {
         // (Whatever this PC has: an answer, not a crash.)
         assert!(read(&look()).is_some());
         #[cfg(feature = "native-pack")]
-        for kind in ["nvidia-32", "amd-64", "other-16"] {
+        for kind in ["nvidia-32+half", "amd-64+half+rdna2", "other-16"] {
             assert_eq!(kind.parse::<larp_pack::Card>().unwrap().to_string(), kind);
         }
     }

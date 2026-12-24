@@ -29,7 +29,7 @@ Three things that are easy to get wrong:
 - Libraries whose names Windows knows but that mean something else on the console (`ws2_32`, `winhttp`, `gameinput`) are never asked of Windows:
   the game stays off the network.
 
-Windows starts it; our library sets everything up on the program's first thread and jumps to the game's own beginning. The process *is* the
+Windows starts it. Our library sets everything up and the program's first thread jumps to the game's own beginning. The process *is* the
 game's program, so its thread-local storage, its exception tables and its handle are the real ones: 53,246 rewritten reads of the thread's
 storage, which mapping the exe like a library needed, are gone.
 
@@ -64,7 +64,7 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
 
 ## The start
 
-`src/start.rs`, from Windows' first call to the engine's own beginning, about two seconds, all of it on the program's first thread:
+`src/start.rs` takes the program from Windows' first call to the engine's own beginning. See [Loading and menu timings](LOADING.md) for measurements.
 
 1. A game that begins anew waits for the one before it to be gone.
 2. The program says which original it was made from. Another build ends here.
@@ -75,8 +75,8 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
 5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `tequila.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `tequila.exe` comes first. `LARP_NO_MODS=1`: no folder is read.
 6. The settings, for the next steps ask for them.
-7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
-8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.
+7. While the first thread makes the device, `pc-recording` aims the engine's instructions at larger arrays. The first thread joins it before anything copies instructions. If the worker cannot start, the first thread does both jobs in order.
+8. The size the game draws in, the sound, the changes in the engine, the settings' hook and the renderer.
 9. The system: its services, memory, files, and the last free places of what the program asks others for. One that nobody fills ends the start by name.
 10. Input; it leaves the game alone while our menu is open, and never else: whoever watches a test can take over at any time.
 
