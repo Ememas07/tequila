@@ -179,13 +179,13 @@ extern "system" fn given_up() -> ! {
     gone(ABORTED)
 }
 
-/// The card stopped answering: what is known of that is written down, and the game ends.
-pub(crate) fn lost(what: &str) -> ! {
-    const REMOVED: u32 = 0x887A_0005;
+/// The card stopped answering: what is known of that is written down, and the game ends with Direct3D's `code` for it, by which the launcher tells the
+/// player (and has the next start note what the card is at).
+pub(crate) fn lost(what: &str, code: u32) -> ! {
     tracing::error!("{}: {what}", crate::session::LOST);
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     last_things();
-    gone(REMOVED)
+    gone(code)
 }
 
 /// Who called whoever calls this, in the log's words.

@@ -49,8 +49,8 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::log_behind::Behind;
-pub use crate::log_behind::{go as write_behind, stop as write_at_once, written};
+use crate::log_behind::{Behind, is_the_file};
+pub use crate::log_behind::{Raw, go as write_behind, raw, stop as write_at_once, written};
 
 /// The most verbose level this build can log.
 const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
@@ -74,7 +74,10 @@ pub fn init() {
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
     let path = std::env::var_os("LARP_LOG_FILE");
-    let _ = subscriber(filter, path.as_deref().map(Path::new)).try_init();
+    let (subscriber, file) = subscriber(filter, path.as_deref().map(Path::new));
+    if subscriber.try_init().is_ok() && let Some(file) = file {
+        is_the_file(file);
+    }
 }
 
 fn open_log(path: &Path) -> anyhow::Result<File> {
@@ -83,22 +86,19 @@ fn open_log(path: &Path) -> anyhow::Result<File> {
     Ok(File::create(path)?)
 }
 
-fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
+fn subscriber(filter: EnvFilter, path: Option<&Path>) -> (impl tracing::Subscriber + Send + Sync + use<>, Option<&'static Behind>) {
     // Proton can lose stderr. Keep both outputs under the same level and target filters.
-    let file_layer =
+    let file =
         path.filter(|path| !path.as_os_str().is_empty())
             .and_then(|path| match open_log(path) {
-                Ok(file) => Some(
-                    tracing_subscriber::fmt::layer()
-                        .with_ansi(false)
-                        .with_writer(Behind::new(file)),
-                ),
+                Ok(file) => Some(Behind::new(file)),
                 Err(error) => {
                     eprintln!("logging: cannot open {path:?}: {error}, continuing with stderr");
                     None
                 }
             });
-    tracing_subscriber::registry()
+    let file_layer = file.map(|file| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file));
+    let subscriber = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
@@ -106,7 +106,8 @@ fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscribe
                 .with_target(true)
                 .with_writer(Behind::new(std::io::stderr())),
         )
-        .with(file_layer)
+        .with(file_layer);
+    (subscriber, file)
 }
 
 #[cfg(test)]
@@ -120,7 +121,7 @@ mod tests {
         let dir = Scratch::new("log");
         let path = dir.0.join("last run.log");
         fs::write(&path, "previous run").unwrap();
-        let sub = subscriber(EnvFilter::new("warn"), Some(&path));
+        let (sub, _) = subscriber(EnvFilter::new("warn"), Some(&path));
         tracing::subscriber::with_default(sub, || {
             tracing::info!("filtered out");
             tracing::warn!("current run");
@@ -138,7 +139,7 @@ mod tests {
         let path = dir.0.join("last-run.log");
         fs::write(&path, "keep").unwrap();
         for dest in [None, Some(Path::new("")), Some(dir.0.as_path())] {
-            let sub = subscriber(EnvFilter::new("info"), dest);
+            let (sub, _) = subscriber(EnvFilter::new("info"), dest);
             tracing::subscriber::with_default(sub, || {
                 assert!(tracing::enabled!(tracing::Level::INFO))
             });

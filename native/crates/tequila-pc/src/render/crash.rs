@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::AcqRel};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
 
 use super::recorder::Open;
@@ -80,7 +81,10 @@ pub(crate) fn ended(device: &ID3D12Device, what: &str) -> ! {
         }
     }
     super::neural::lost();
-    crate::system::lost(&format!("{what}{}", told(device)))
+    // SAFETY: a plain query.
+    let code = unsafe { device.GetDeviceRemovedReason() }.err().map_or(DXGI_ERROR_DEVICE_REMOVED.0, |why| why.code().0) as u32;
+    // (Last, as the launcher looks for it: what it shows of the end goes by this number, whatever language Windows' text is in.)
+    crate::system::lost(&format!("{what}{}; dxgi_removal_reason={code:#010x}", told(device)), code)
 }
 
 /// All that is known of a device that is gone, for the end of a message.

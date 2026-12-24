@@ -5,7 +5,7 @@
 //! A warning or an error is written at once always, with all that waits before it: something may end the program next.
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use tracing::{Level, Metadata};
@@ -26,6 +26,8 @@ pub(crate) struct Behind {
 }
 
 static ALL: Mutex<Vec<&'static Behind>> = Mutex::new(Vec::new());
+/// The one that is the log's file.
+static FILE: OnceLock<&'static Behind> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -57,6 +59,13 @@ impl Behind {
         let Some(mut to) = patient(&self.to) else { return };
         let Some(lines) = patient(&self.waits).map(|mut waits| std::mem::take(&mut *waits)) else { return };
         let _ = to.write_all(&lines).and_then(|()| to.flush());
+    }
+
+    /// The same for the end of the program, by whoever holds `to`: the heap, which may be what broke, is left alone.
+    fn write_last(&self, to: &mut dyn Write) {
+        let Some(mut waits) = patient(&self.waits) else { return };
+        let _ = to.write_all(&waits).and_then(|()| to.flush());
+        waits.clear();
     }
 
     fn work(&self) {
@@ -122,8 +131,39 @@ pub fn stop() {
 /// Everything said so far is written when this comes back. For whoever ends the program, or reports why it ends.
 pub fn written() {
     if let Some(all) = patient(&ALL) {
-        all.iter().for_each(|of| of.write_out());
+        for of in all.iter() {
+            if let Some(mut to) = patient(&of.to) {
+                of.write_last(&mut **to);
+            }
+        }
     }
+}
+
+/// This one is the log's file. (The first one counts.)
+pub(crate) fn is_the_file(of: &'static Behind) {
+    let _ = FILE.set(of);
+}
+
+/// The log's file itself, for a report of why the program ends: the launcher looks for that among the log's lines. Nobody else writes as long as this
+/// is held.
+pub struct Raw(MutexGuard<'static, Box<dyn Write + Send>>);
+
+impl Write for Raw {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// It, with everything said so far written; if there is one, and whoever is at it lets go of it in time.
+pub fn raw() -> Option<Raw> {
+    let of = *FILE.get()?;
+    let mut to = patient(&of.to)?;
+    of.write_last(&mut **to);
+    Some(Raw(to))
 }
 
 #[cfg(test)]
@@ -176,5 +216,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(read(), "abcdefg");
+    }
+
+    #[test]
+    fn a_report_of_the_end_comes_behind_what_was_said_and_in_one_piece() {
+        let there = Arc::new(Mutex::new(Vec::new()));
+        let to = Behind::new(Slow(there.clone(), Duration::ZERO));
+        is_the_file(to);
+        // (As if a thread wrote them, which has not come to it yet.)
+        to.goes.store(true, Relaxed);
+        Line { to, at_once: false }.write_all(b"said before\n").unwrap();
+        let mut report = raw().expect("nobody is at it");
+        report.write_all(b"the end").unwrap();
+        let other = std::thread::spawn(move || Line { to, at_once: true }.write_all(b"said meanwhile\n").unwrap());
+        std::thread::sleep(Duration::from_millis(30));
+        report.write_all(b", in short\n").unwrap();
+        drop(report);
+        other.join().unwrap();
+        assert_eq!(String::from_utf8(lock(&there).clone()).unwrap(), "said before\nthe end, in short\nsaid meanwhile\n");
     }
 }
