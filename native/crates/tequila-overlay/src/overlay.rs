@@ -175,7 +175,8 @@ fn legacy_menu_forced() -> bool {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
+pub(crate) fn show_in_corner(mut panel: Panel) {
+    crate::readings::grid(&mut panel);
     put(Place::Corner, panel);
 }
 
@@ -807,15 +808,26 @@ fn dots(height: u32) -> (u32, u32) {
 }
 
 fn prepare_corner(panel: &Panel, output: CornerOutput) -> Option<Prepared> {
-    let look = corner_look(panel, output)?;
-    Some(Image::plain(&raster(panel, look), look.px(CORNER_INSET)))
+    let mut panel = panel.clone();
+    crate::readings::grid(&mut panel);
+    let look = corner_look(&panel, output)?;
+    Some(Image::plain(&raster(&panel, look), look.px(CORNER_INSET)))
 }
 
 fn prepare_corner_tequila(snapshot: &tequila_perf::PerfSnapshot, output: CornerOutput) -> Option<Prepared> {
     let (dpi, inside) = dots(output.height);
     let theme = theme::glass_theme();
     let CornerOutput { width, height, panel_percent } = output;
-    let (canvas, inset) = tequila_perf::render_perf_hud_for_output(snapshot, width, height, dpi, inside, panel_percent.unwrap_or(100), theme)?;
+    let mut snapshot = snapshot.clone();
+    if let Some(vram) = &mut snapshot.vram {
+        vram.pools.clear();
+        vram.bar_segments.clear();
+        vram.bar_segments.push((crate::readings::usage(vram.used_bytes, vram.budget_bytes), theme.metric));
+    }
+    if let Some(warp) = snapshot.framewarp.as_mut().filter(|w| w.active) {
+        warp.detail = crate::readings::detail(crate::framewarp::overlay_stats());
+    }
+    let (canvas, inset) = tequila_perf::render_perf_hud_for_output(&snapshot, width, height, dpi, inside, panel_percent.unwrap_or(100), theme)?;
     Some(Image::of(canvas.width, canvas.height, &canvas.pixels, inset))
 }
 
