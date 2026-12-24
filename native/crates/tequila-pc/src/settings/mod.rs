@@ -166,11 +166,14 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::HudScale => part(text, 0.5, 1.5),
         // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
         Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
-        // (As a number: how many pictures there are then for each the engine makes.)
-        Target::FrameGeneration if text.parse::<u32>().is_ok() => match text.parse().unwrap_or(0) {
-            0u32 => Some(0.0),
-            n @ 1..=4 => Some(f64::from(n.max(2) - 1)),
-            _ => None,
+        // Tequila's larp-hle::settings::env_value: these names are not boolean switches.
+        Target::FrameGenerator | Target::Upscaler | Target::FrameGeneration | Target::Reflex => match (of.target, text) {
+            (Target::FrameGeneration, "0") | (Target::Upscaler, "0") => Some(0.0),
+            (Target::FrameGeneration, "1" | "2") => Some(1.0),
+            (Target::FrameGeneration, "3") => Some(2.0),
+            (Target::FrameGeneration, "4") => Some(3.0),
+            (Target::FrameGenerator | Target::Upscaler, "1" | "2" | "3") => text.parse().ok(),
+            _ => of.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.value),
         },
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
@@ -1166,6 +1169,15 @@ mod tests {
             ("frame_generation", "4", Some(3.0)),
             ("frame_generation", "4x", Some(3.0)),
             ("frame_generation", "7", None),
+            ("frame_generation", "true", None),
+            ("frame_generation", "02", None),
+            ("frame_generator", "3", Some(3.0)),
+            ("frame_generator", "XeSS", Some(3.0)),
+            ("frame_generator", "off", None),
+            ("upscaler", "yes", None),
+            ("reflex", "BOOST", Some(2.0)),
+            ("reflex", "2", None),
+            ("reflex", "yes", None),
             ("frame_warp_reach", " -2 ", Some(0.5)),
             ("frame_warp_reach", "17", Some(15.0)),
             ("frame_warp_reach", "1.9", Some(f64::from(1.9f32))),
