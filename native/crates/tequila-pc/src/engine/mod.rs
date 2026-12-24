@@ -8,23 +8,39 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 pub mod budget;
+mod crashguard;
 pub mod crowds;
 pub mod cutscene_bars;
 pub mod effects;
 pub mod first_person;
+mod guards;
+mod image;
+mod jobpool;
+mod lock_retry;
+mod node_lock;
+mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod order;
+mod poolfull;
+#[cfg(test)]
+mod program_tests;
 pub mod rain;
 mod rain_range;
 mod ranges;
+mod record32;
 mod record_guard;
 mod record_room;
+mod repairguard;
 pub mod shapes;
 mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod vehfree;
+mod vehlock;
 pub mod view_angle;
+mod view_guard;
+mod watchdog_table;
 mod weather;
 mod weathers;
 
@@ -95,6 +111,24 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Two ends of the game Darner's players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
+    // (And those Tequila's met: pools that run empty, lists that run in a circle, an object that is gone, a repair asked for without end.)
+    guards::install(base);
+    // SAFETY: by contract.
+    unsafe {
+        record32::install(base)?;
+        crashguard::install(crate::title::BUILD, base);
+        repairguard::install(crate::title::BUILD, base);
+    }
+    jobpool::install(crate::title::BUILD, base);
+    poolfull::install(crate::title::BUILD, base);
+    vehfree::install(crate::title::BUILD, base, image::BYTES);
+    vehlock::install();
+    node_lock::install(crate::title::BUILD, base);
+    node_wait::install(crate::title::BUILD, base);
+    lock_retry::install(crate::title::BUILD, base);
+    watchdog_table::install(crate::title::BUILD, base);
+    // SAFETY: by contract.
+    unsafe { view_guard::install(crate::title::BUILD, base) };
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());

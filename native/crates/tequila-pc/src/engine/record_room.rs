@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_game::hooks::RecordRoom;
 
-/// Records to make room for after layout: twice the title's 20,000.
+/// Records to make room for after layout (unless `LARP_RECORD_POOL` says
+/// another number): twice the title's 20,000.
+#[cfg(test)]
 const TARGET_RECORDS: usize = 40_000;
 /// Space for one refused record per thread, with 64-byte alignment.
 const SCRATCH_BYTES: usize = 64;
@@ -37,6 +39,7 @@ const MAX_STUB: usize = 48;
 
 struct PoolRoom {
     base: usize,
+    target: usize,
     room: RecordRoom,
 }
 
@@ -154,7 +157,7 @@ fn after_layout(_: usize, _: usize) {
         let old_bytes = size_at.read_volatile() as usize;
         let pool = (read_u64(room.records), old_bytes);
         let region = (read_u64(room.region), read_u64(room.region_size));
-        match expanded_bytes(room, TARGET_RECORDS, pool, region)
+        match expanded_bytes(room, state.target, pool, region)
             .and_then(|bytes| u32::try_from(bytes).ok())
         {
             Some(new_bytes) => {
@@ -176,10 +179,15 @@ fn after_layout(_: usize, _: usize) {
 /// Install the pool enlargement and allocator fallback for the mapped image.
 /// Call before any title thread runs.
 pub(super) fn install(hash: &str, base: usize) {
+    // (Tequila's variable: how many records, or none of this.)
+    let Some(target) = super::record32::wanted(std::env::var("LARP_RECORD_POOL").ok().as_deref()) else {
+        tracing::info!("record pool: as the title has it (LARP_RECORD_POOL)");
+        return;
+    };
     let Some(room) = larp_game::hooks::hooks(hash).and_then(|hooks| hooks.record_room) else {
         return;
     };
-    if ROOM.set(PoolRoom { base, room }).is_err() {
+    if ROOM.set(PoolRoom { base, target: target as usize, room }).is_err() {
         return;
     }
     // SAFETY: the table's call site belongs to this exact image (matched by
