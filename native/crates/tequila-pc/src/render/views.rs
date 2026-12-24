@@ -389,6 +389,8 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
+    /// The record of each sampler the card was told of, and what was added to them.
+    sampled: Mutex<((u32, u32), HashMap<u32, samplers::Record>)>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
@@ -449,6 +451,7 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
+            sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
@@ -482,7 +485,7 @@ impl Views {
             v.null(slot, 4);
         }
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]);
+            v.sampler(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -818,11 +821,27 @@ impl Views {
     }
 
     /// Writes the title's sampler into its slot.
-    fn sampler(&self, slot: u32, words: &[u32; 13]) {
+    fn sampler(&self, slot: u32, desc: &D3D12_SAMPLER_DESC) {
         if slot < SAMPLER_SLOTS {
             // SAFETY: a sampler in our own heap.
-            unsafe { self.device.CreateSampler(&as_desc::<D3D12_SAMPLER_DESC, 13>(words), self.samplers.at(slot)) };
+            unsafe { self.device.CreateSampler(desc, self.samplers.at(slot)) };
         }
+    }
+
+    /// Tells the card of all of them again where what is added to their level has changed: another upscaler, another part of the output that is drawn.
+    /// (A frame on its way may see either. From Tequila's `sampler.rs`, GPL-3.0-or-later.)
+    fn samplers_anew(&self) {
+        let now = samplers::goes_by();
+        let mut sampled = self.sampled.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut sampled.0, now) == now {
+            return;
+        }
+        for (&slot, record) in &sampled.1 {
+            if let Some(desc) = self.described.read(record) {
+                self.sampler(slot, &desc);
+            }
+        }
+        tracing::info!("PC renderer: {} samplers go by what is drawn now", sampled.1.len());
     }
 
     /// The slot shows something else from now on: what it showed goes when no list reads it. Its turn.
@@ -1449,8 +1468,13 @@ impl Views {
     pub(crate) unsafe fn sampler_record(&self, slot: u32, record: u64) {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
-        match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+        let record = unsafe { get::<samplers::Record>(record as usize) };
+        let mut sampled = self.sampled.lock().unwrap_or_else(|e| e.into_inner());
+        match self.described.read(&record) {
+            Some(desc) if slot < SAMPLERS => {
+                self.sampler(slot, &desc);
+                sampled.1.insert(slot, record);
+            }
             _ => self.why("a sampler record that is none"),
         }
     }
@@ -1464,6 +1488,7 @@ impl Views {
 
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        self.samplers_anew();
         self.places.frame();
         self.blocks.frame();
         {
@@ -1772,7 +1797,7 @@ mod tests {
             assert_eq!(words, (3..9).map(|n| v.word(n, packed)).collect::<Vec<_>>());
         }
         v.copy(Views::ring_slot(2, 7), 3, 5);
-        v.sampler(127, &[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]);
+        v.sampler(127, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]));
         gpu.run(|l| {
             // SAFETY: heaps of ours on a list of ours.
             unsafe { l.SetDescriptorHeaps(&v.heaps()) };
