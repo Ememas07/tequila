@@ -82,6 +82,8 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    /// Who made it (PCI's number).
+    pub(super) vendor: u32,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -378,7 +380,7 @@ pub(super) fn make() -> Result<(), String> {
         super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

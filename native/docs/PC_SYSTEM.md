@@ -307,6 +307,9 @@ Another thread of the engine's ends the game when the first one has not come by 
 window is open or somebody holds its title or an edge. So none of the ways to such a menu opens one, and while the window is moved a timer says for the
 thread that it goes on.
 
+Pictures of another shape than the screen's keep it: the window lies in the middle of the screen, a black one of ours behind it covers the rest, and both
+stand above the taskbar while the game is in front (`system/bars.rs`; `LARP_BORDERLESS_STRETCH=1` fills the screen instead).
+
 Its title bar is as dark as Windows' own, or as `dark_title` says; the screen stays on while the game runs unless `keep_awake` is off (`system/comfort.rs`).
 Its icon is made from the pictures in the game's folder (`system/icon.rs`).
 

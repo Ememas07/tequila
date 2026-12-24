@@ -200,6 +200,10 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+pub(crate) fn is_nvidia() -> bool {
+    card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
+}
+
 /// The graphics cards of this PC by name, the fastest first.
 pub(crate) fn card_names() -> Vec<String> {
     card::names()

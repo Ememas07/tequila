@@ -92,7 +92,9 @@ pub(super) fn begins(own: u64, asked: Option<u64>, addresses: u64, card: u64) ->
     if !CAN_GROW.load(Relaxed) {
         return own;
     }
-    let size = on("LARP_STREAM_POOL_12G").then(|| begins_with(asked, own, addresses, card, on("LARP_STREAM_POOL_16G_CAP"))).flatten().unwrap_or(own);
+    // (NVIDIA's card under Wine counts its memory otherwise: as in Tequila it keeps the engine's size.)
+    let wine = crate::panels::f1::base::rig::on_wine() && crate::render::is_nvidia();
+    let size = (on("LARP_STREAM_POOL_12G") && !wine).then(|| begins_with(asked, own, addresses, card, on("LARP_STREAM_POOL_16G_CAP"))).flatten().unwrap_or(own);
     OWN.store(own, Relaxed);
     MOST.store(addresses.max(own), Relaxed);
     BEGAN.store(size, Release);

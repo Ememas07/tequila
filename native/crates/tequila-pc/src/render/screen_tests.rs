@@ -367,6 +367,11 @@ fn a_canvas_has_black_around_the_picture() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn a_window_has_two_to_four_buffers() {
+    assert_eq!([None, Some("2"), Some(" 4 "), Some("9"), Some("0"), Some("many")].map(buffers_asked), [3, 2, 4, 4, 2, 3]);
+}
+
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
 #[test]
 fn a_larger_picture_is_brought_to_the_window_as_light() {

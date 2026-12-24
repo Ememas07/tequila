@@ -35,8 +35,16 @@ use crate::title::get;
 mod generated;
 use generated::{Engines, Generated};
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into.
-const BUFFERS: u32 = 3;
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into. (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
+fn buffers() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| buffers_asked(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
+}
+
+fn buffers_asked(said: Option<&str>) -> u32 {
+    said.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(3).clamp(2, 4) as u32
+}
+
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
@@ -771,7 +779,7 @@ impl Chain {
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
@@ -789,14 +797,14 @@ impl Chain {
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS + 1, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers() + 1, ..Default::default() };
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let intel = match proxy {
                 None => None,
                 Some(proxy) => {
                     let texture = generate::texture(device, &generate::plain(size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))?;
                     let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-                    let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * BUFFERS as usize };
+                    let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * buffers() as usize };
                     device.CreateRenderTargetView(&texture, None, view);
                     Some(Intel { proxy, bare: (texture, view) })
                 }
@@ -820,7 +828,7 @@ impl Chain {
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-            for i in 0..BUFFERS {
+            for i in 0..buffers() {
                 let buffer: ID3D12Resource = self.swap.GetBuffer(i).map_err(err("a window's buffer"))?;
                 let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * i as usize };
                 let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
@@ -836,7 +844,7 @@ impl Chain {
     fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
         self.targets.clear();
         // SAFETY: nobody has a buffer any more.
-        unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
+        unsafe { self.swap.ResizeBuffers(buffers(), size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
         (self.size, self.format) = (size, format);
         self.take(device)?;
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
@@ -849,9 +857,10 @@ impl Chain {
     }
 
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
-    /// smaller.
+    /// smaller. And Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so they wait for it, the
+    /// newest first (as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not).
     fn past_refresh(&self) -> bool {
-        self.tears && !window::larger_than_screen(self.size)
+        self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) && !window::larger_than_screen(self.size)
     }
 
     /// `paced`: a thread of ours sees to the time, and nobody waits here.
