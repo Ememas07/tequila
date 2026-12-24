@@ -64,18 +64,17 @@ impl Wait {
         }
         // (`ALL` stands alone.)
         let mut w = Wait { sync: sync.map(|s| if s & ALL != 0 { ALL } else { s }), access };
-        // Vertices and indices are read by shaders in some of our pipelines.
-        if w.sync[1] & INDEX_INPUT != 0 || w.sync[1] & VERTEX != 0 && w.access[1] & VERTICES != 0 && w.access[1] != NO_ACCESS {
-            w.sync[1] |= VERTEX;
-            if w.access[1] != COMMON && w.access[1] != NO_ACCESS {
-                w.access[1] |= READ;
+        // Some shaders read vertices or indices, and the dispatch that cuts parts reads their numbers.
+        // They wait for writes, and another write has to wait for them. ALL covers their stages but not their accesses.
+        for (s, a) in w.sync.iter_mut().zip(&mut w.access) {
+            if *s & INDEX_INPUT != 0 {
+                *s |= VERTEX;
             }
-        }
-        // What is cut into parts has its numbers read by a dispatch of ours.
-        if w.sync[1] & INDIRECT != 0 {
-            w.sync[1] |= COMPUTE;
-            if w.access[1] != COMMON && w.access[1] != NO_ACCESS {
-                w.access[1] |= READ;
+            if *s & INDIRECT != 0 {
+                *s |= COMPUTE;
+            }
+            if *a & (VERTICES | NUMBERS) != 0 {
+                *a |= READ;
             }
         }
         if !w.goes_together() {
