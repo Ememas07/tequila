@@ -34,6 +34,8 @@ struct Frame {
     /// One of its pictures was shown.
     begun: bool,
     panes: Vec<Arc<Pane>>,
+    /// What made them, for [`tickhold`].
+    number: u64,
 }
 
 #[derive(Default)]
@@ -84,8 +86,7 @@ pub(super) struct Engines<'a> {
 fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
     while let Some(screen) = screen.upgrade() {
         let mut s = lock(&screen);
-        // SAFETY: a plain query.
-        let done = unsafe { s.air.fence.GetCompletedValue() };
+        let done = s.air.done(s.presents.is_some());
         let now = Instant::now();
         let sleeps = match s.generated.pace.next() {
             None => Duration::from_millis(500),
@@ -246,15 +247,22 @@ impl State {
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
         flight.keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone().ok())));
         flight.keeps.append(&mut keeps);
-        self.air.fly(n, &self.queue)?;
-        tickhold::sent(&self.queue, now);
+        // (What the window still reads of the last frame's pictures comes first.)
+        if self.presents.is_some() {
+            self.air.after_window(&self.queue)?;
+        }
+        self.air.fly(n, &self.queue, false)?;
+        if let Some(presents) = &self.presents {
+            self.air.after_engine(&self.queue, presents)?;
+        }
+        let number = tickhold::sent(&self.queue, now);
         let g = &mut self.generated;
         g.worked = worked;
         match feature {
             Ok(feature) => g.feature = Some(feature),
             Err(_) => g.refused = Some(made_for),
         }
-        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec() });
+        g.frame = Some(Frame { pictures, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number });
         if let Err(why) = done {
             if field.is_some() {
                 // (It may be what DLSS does not take: the next goes without.)
@@ -320,7 +328,7 @@ impl State {
             barrier(&list, buffer, Use::Shown, Use::Target);
             self.pass.draw(&self.device, &list, n as u32, *view, frame.canvas, pictures.of.0, chain.format, &laid)?;
             for pane in &frame.panes {
-                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
+                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.done(self.presents.is_some()));
                 if let Err(why) = sheet.and_then(|at| self.pass.lay(&self.device, &list, chain.format, pane, at, chain.white())) {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
@@ -328,15 +336,13 @@ impl State {
             barrier(&list, buffer, Use::Target, Use::Shown);
         }
         self.air.all[n].keeps.push(Box::new(pictures.clone()));
-        let sent = Instant::now();
-        self.air.fly(n, &self.queue)?;
+        self.air.fly(n, self.presents.as_ref().unwrap_or(&self.queue), self.presents.is_some())?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
         let first = one == One::Generated(0) || one == One::Real && !frame.begun;
         // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)
-        let number = if first { tickhold::sent(&self.queue, sent) } else { 0 };
         let marked = if first { reflex::present_begin() } else { 0 };
-        tickhold::presented(marked, number);
+        tickhold::presented(marked, frame.number);
         tickhold::synced_to(None);
         let began = Instant::now();
         let done = chain.present(true);
