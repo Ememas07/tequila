@@ -866,17 +866,18 @@ impl Chain {
         self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) && !window::larger_than_screen(self.size)
     }
 
-    /// `paced`: a thread of ours sees to the time, and nobody waits here.
+    /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced { 0 } else { refresh::interval() };
-        let (interval, how) = match (interval, !even && self.past_refresh()) {
-            (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
-            (n, _) => (n, DXGI_PRESENT(0)),
-        };
+        let interval = refresh::interval();
+        let how = present_flags(interval, !even && self.past_refresh());
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
     }
+}
+
+fn present_flags(interval: u32, tears: bool) -> DXGI_PRESENT {
+    if interval == 0 && tears { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
 pub(super) fn on(name: &str) -> bool {

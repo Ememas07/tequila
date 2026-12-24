@@ -1,12 +1,11 @@
-//! How a present goes with the screen's refreshes (`docs/PC_RENDER.md`, "Pace"), as the player wants it: at once, on every so many of them
-//! (`sync_interval`, or `LARP_VSYNC=1` for each), or evenly (`pace`).
+//! How a present goes with the screen's refreshes: at once, at each refresh (`LARP_VSYNC=1`), or evenly (`pace`).
 //!
 //! Frames come out of the card at uneven times, and a screen without a variable rate shows each for as many refreshes as that happens to take. With a
 //! pace each frame of the world stays for the same number of them: the present waits for the refresh its frame is due after. One that is late goes at
 //! once, and it is counted from there. `auto` begins with as many as come closest to 30 frames a second. When more than a quarter of 192 frames were
 //! late, each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From Darner's `refreshpace.rs`
 //! (GPL-3.0-or-later).
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,24 +14,15 @@ use windows::core::Interface;
 
 /// Nought: not at all; less: as few as go.
 static PACE: AtomicI32 = AtomicI32::new(0);
-static INTERVAL: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn set_pace(refreshes: i32) {
     PACE.store(refreshes.clamp(-1, 64), Relaxed);
 }
 
-/// Every present waits for so many refreshes; nothing: as `LARP_VSYNC` has it.
-pub(crate) fn set_interval(refreshes: Option<u32>) {
-    INTERVAL.store(refreshes.unwrap_or(0).min(4), Relaxed);
-}
-
-/// How many refreshes a present waits for (0: none).
+/// As in larp-gpu's host::present_params. The title's sync_interval belongs to its frame cap.
 pub(super) fn interval() -> u32 {
     static ALWAYS: OnceLock<bool> = OnceLock::new();
-    match INTERVAL.load(Relaxed) {
-        0 => u32::from(*ALWAYS.get_or_init(|| super::screen::on("LARP_VSYNC"))),
-        n => n,
-    }
+    u32::from(*ALWAYS.get_or_init(|| super::screen::on("LARP_VSYNC")))
 }
 
 /// Presents are held to the screen's refreshes now, so that how long one takes says nothing of the card.
@@ -253,10 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_present_waits_only_if_it_is_asked_to() {
-        set_interval(Some(3));
-        assert_eq!(interval(), 3);
-        set_interval(None);
-        assert!(interval() <= 1);
+    fn a_present_waits_only_for_the_launchers_vsync() {
+        assert_eq!(interval(), u32::from(super::super::screen::on("LARP_VSYNC")));
     }
 }

@@ -1128,7 +1128,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "sync_interval",
         page: Page::Picture,
         label: "Sync interval",
-        about: "Every picture stays for so many refreshes of the screen; default shows each as soon as it is there.",
+        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
@@ -1846,7 +1846,7 @@ mod tests {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
         // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["sync_interval", "frame_generator", "frame_warp", "frame_warp_reach"];
+        let said_otherwise = ["frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
