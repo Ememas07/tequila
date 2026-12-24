@@ -8,7 +8,7 @@
 pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
-mod f1;
+pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
 mod figures;
 mod limits;

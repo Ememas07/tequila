@@ -355,6 +355,7 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        super::guard::for_card(said.VendorId);
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();
         if !lacks.is_empty() {

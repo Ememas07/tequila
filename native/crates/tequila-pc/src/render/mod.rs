@@ -39,6 +39,7 @@ mod dlss_inputs;
 pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;
+mod guard;
 mod nvidia_files;
 mod device;
 pub mod formats;

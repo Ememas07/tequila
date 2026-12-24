@@ -240,6 +240,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     build_pictures::write();
     forwarder();
+    // (What stands between AMD's compiler and the program: `src/render/guard.rs`.)
+    println!("cargo:rerun-if-changed=guard");
+    cc::Build::new().file("guard/seh_guard.c").compile("tequila_guard");
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir)

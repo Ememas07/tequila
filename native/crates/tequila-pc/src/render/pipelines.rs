@@ -1030,7 +1030,7 @@ impl Recipe {
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
+        self.described(first, pixel, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
     }
 
     /// Has `make` make it by its description.
