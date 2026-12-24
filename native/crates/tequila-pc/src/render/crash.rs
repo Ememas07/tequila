@@ -1,5 +1,6 @@
 //! What is known of a card that stopped answering: why, and with `LARP_D3D12_DRED=1` the address it could not read, what lies there, and what
-//! it was at. (`LARP_D3D12_DRED=faults`: the address alone, which costs next to nothing.)
+//! it was at. (`LARP_D3D12_DRED=faults`: the address alone, which costs next to nothing;
+//! `hw`: the commands too, but nobody notes whose they are.)
 //!
 //! The runtime then keeps the kinds of the commands of each list and how many of them the card has finished, but not whose they are. So each
 //! piece of our work has a marker in front of it, and what the markers stand for is kept here: the n-th marker in what the runtime kept of a
@@ -25,8 +26,13 @@ fn lists() -> MutexGuard<'static, BTreeMap<usize, Vec<String>>> {
 }
 
 /// Whether the runtime keeps the commands. (`super::card` switches it on, before there is a device.)
-pub(crate) fn on() -> bool {
+pub(crate) fn crumbs() -> bool {
     kept()[1]
+}
+
+/// Whether we note whose they are.
+pub(crate) fn on() -> bool {
+    kept()[2]
 }
 
 /// Whether it keeps what it can say of an address the card could not read.
@@ -34,9 +40,9 @@ pub(crate) fn watched() -> bool {
     kept()[0]
 }
 
-fn kept() -> [bool; 2] {
-    static KEPT: OnceLock<[bool; 2]> = OnceLock::new();
-    *KEPT.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").map_or([false; 2], |what| [true, what != "faults"]))
+fn kept() -> [bool; 3] {
+    static KEPT: OnceLock<[bool; 3]> = OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").map_or([false; 3], |what| [true, what != "faults", what != "faults" && what != "hw"]))
 }
 
 /// What follows in the list is this.
@@ -87,7 +93,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     if watched() {
         text += &fault(device);
     }
-    if on() {
+    if crumbs() {
         text += &lists_of(device);
     }
     text
@@ -134,12 +140,17 @@ fn lists_of(device: &ID3D12Device) -> String {
         while let Some(n) = node.as_ref() {
             node = n.pNext;
             let done = n.pLastBreadcrumbValue.as_ref().map_or(0, |&d| d as usize);
-            let Some(names) = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize))) else { continue };
+            let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize)));
+            // (With names a list without any is none of ours.)
+            if names.is_none() && on() {
+                continue;
+            }
+            let names = names.map_or(&[][..], |names| names);
             if done == 0 || done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
                 continue;
             }
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
-            let _ = write!(text, "; a list of the PC renderer stopped at command {done} of {}: {}", history.len(), at(history, names, done));
+            let _ = write!(text, "; a list stopped at command {done} of {}: {}", history.len(), at(history, names, done));
         }
     }
     text

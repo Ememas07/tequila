@@ -268,7 +268,7 @@ fn watched() {
             let mut record: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             match D3D12GetDebugInterface(&mut record) {
                 Ok(()) => record.iter().for_each(|r| {
-                    if crash::on() {
+                    if crash::crumbs() {
                         r.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     }
                     r.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
