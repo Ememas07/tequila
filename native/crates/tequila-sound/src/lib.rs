@@ -199,11 +199,11 @@ mod tests {
         let mut dice = Dice(5);
         let response = spectra(&(0..233 * BLOCK).map(|_| dice.below(1000) as f32 * 1e-6).collect::<Vec<_>>());
         let mut block = [0.25; BLOCK];
-        let mut convolver = Convolver::new();
-        convolver.begin(response.len());
+        let mut convolver = Convolver::default();
+        println!("a response of five seconds made ready: {:.0} us", each(|| convolver.begin(&response)).as_secs_f64() * 1e6);
         let one = each(|| {
             // SAFETY: a processor as the game needs it.
-            let echo = unsafe { convolver.block(&response, &block, [1.0; 2]) };
+            let echo = unsafe { convolver.block(&block, [1.0; 2]) };
             block[0] = echo[5].clamp(-1.0, 1.0);
         });
         say("a block of a reverb of five seconds", one, 467.0);

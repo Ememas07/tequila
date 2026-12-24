@@ -94,7 +94,7 @@ pub struct Rooms {
 
 impl Rooms {
     pub fn new() -> Rooms {
-        let work = || Work { response: Vec::new(), floats: 0, block: None, anew: true, convolver: Convolver::new() };
+        let work = || Work { response: Vec::new(), floats: 0, block: None, anew: true, convolver: Convolver::default() };
         let all = (0..ROOMS).map(|_| Room { status: Status::default(), work: Mutex::new(work()) }).collect();
         Rooms { all, free: Mutex::new((0..ROOMS).rev().collect()), begun: AtomicI32::new(0) }
     }
@@ -180,7 +180,7 @@ impl Sound {
         };
         if std::mem::take(anew) {
             // (Here and not when the room begins, for that is on the engine's thread, and with a long response it takes a quarter of a millisecond.)
-            convolver.begin(response.len());
+            convolver.begin(response);
         }
         // (The strength runs from the one to the other over the block: both are louder.)
         let louder = f32::from_bits(LOUDER.load(Relaxed));
@@ -190,7 +190,7 @@ impl Sound {
             if response.is_empty() {
                 echo.write_bytes(0, *floats);
             } else {
-                echo.cast::<[f32; BLOCK]>().write(*convolver.block(response, &sound.cast::<[f32; BLOCK]>().read(), gains));
+                echo.cast::<[f32; BLOCK]>().write(*convolver.block(&sound.cast::<[f32; BLOCK]>().read(), gains));
             }
         }
         *block = None;
