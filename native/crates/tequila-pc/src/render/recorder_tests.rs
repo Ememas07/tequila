@@ -56,7 +56,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: false })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -543,6 +543,26 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         assert_eq!(d.results(want.len()), want);
         let tokens = d.ran.lock().unwrap().tokens.clone();
         assert!(tokens.len() > 2 && tokens.iter().all(|t| *t == tokens[0]), "{tokens:x?}");
+        // A split of its list too: the next one goes on from it, and what a split leaves behind has a list to end in.
+        let count = tokens.len();
+        let went = |d: &Desk| d.ran.lock().unwrap().tokens.len();
+        d.rec.split();
+        assert_eq!(went(&d), count, "nothing was open");
+        d.set(constants + 8, 80u32);
+        d.rec.dispatch([1, 1, 1], None);
+        d.rec.split();
+        assert_eq!(went(&d), count + 1);
+        d.rec.split();
+        d.rec.end();
+        assert_eq!(went(&d), count + 2, "everything goes home");
+        d.rec.end();
+        assert_eq!(went(&d), count + 2);
+        want[0] = 80;
+        assert_eq!(d.results(want.len()), want);
+        d.set(constants + 8, 78u32);
+        d.rec.dispatch([1, 1, 1], None);
+        want[0] = 78;
+        assert_eq!(d.results(want.len()), want);
     }
 
     // The number of groups by an address of the card's: none is a dispatch of nothing.

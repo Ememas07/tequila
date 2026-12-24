@@ -45,35 +45,23 @@ const BY_64: &[u64] = &[
 const BY_128: &[u64] = &[
     0xa41f_0b55_3a07_e79d, 0xffd9_788b_a9fe_c033,
 ];
-/// Programs whose lists never come near that: what writes their numbers has a bound of its own.
-const NEVER: &[u64] = &[
-    0x0184_869d_6e47_e5fa, 0x037b_a4fa_5aec_bf89, 0x0679_6b9a_23b4_a7b1, 0x0a4e_ca09_cad1_51c0, 0x0d6e_8ac9_3cce_a91b, 0x13f1_8b27_1bfd_aca6,
-    0x1ac5_f634_86c4_698b, 0x20ab_5ea4_4cad_8dca, 0x26cf_79a8_14c4_a7c8, 0x2854_b7f2_e221_68ed, 0x2862_e80a_e0bf_bd1f, 0x2d1a_812e_23c2_b70f,
-    0x2dc1_a067_9103_6e46, 0x374e_035a_642e_7955, 0x38c7_35df_f962_d023, 0x3b47_1c12_2be7_9b3e, 0x481d_8caa_494c_661c, 0x4a88_a973_2b2f_30c4,
-    0x4c97_c2ac_777e_bc3c, 0x4c9c_d93d_98b9_347f, 0x4fed_4bf6_248d_bea2, 0x5429_17a7_b1af_4dcd, 0x5b91_9f37_8a79_b1a1, 0x5d31_643f_fcd8_4085,
-    0x5d6c_cbb8_9694_3e8f, 0x5e19_7ce9_5da2_d6ad, 0x6338_1c32_50b2_87fa, 0x6697_dff1_5287_e544, 0x6f47_c213_6459_1991, 0x7398_df71_d31f_c190,
-    0x756f_a3f4_e4b4_e935, 0x764c_a63d_aec9_c616, 0x776d_835d_a5ff_a646, 0x782e_8e19_cfa2_1ce1, 0x7a07_1f90_6f98_311b, 0x7c14_19b5_888b_6d38,
-    0x7cd1_4844_8c6f_5f5e, 0x84ea_fa50_504b_c9ef, 0x85f8_e9ab_a7fd_e2a6, 0x87df_9971_1607_dd60, 0x8a7b_6807_6089_f7a8, 0x8bbc_bda6_008e_aa37,
-    0x8d08_99ce_5fcf_72a7, 0x90f6_6a7c_e8cd_6085, 0x9146_291b_38ea_9ce1, 0x915e_d81e_a580_a276, 0x919b_afe0_17d5_9512, 0x9523_3550_c259_a69e,
-    0x962a_7cfc_5520_cf4f, 0x982f_3ccc_d5c0_4294, 0x9c15_f00b_c280_65f6, 0x9c66_37ef_8c1f_1d96, 0xa764_02b7_1586_13cf, 0xa998_3f75_e1e9_74a1,
-    0xaa1b_3f9d_32f1_6240, 0xab8b_d5a9_904b_af76, 0xb307_7d23_eaff_71b8, 0xb461_7349_31c9_23ed, 0xb493_9788_e50c_1ed7, 0xb90a_d53e_a8b0_86b0,
-    0xbba9_0b2f_0ff2_eada, 0xbc6c_a78d_5425_c179, 0xc331_4946_6b53_52ed, 0xc5c4_a7e3_1b5a_a399, 0xc7fe_ccae_4e01_e454, 0xce30_cb33_0ef3_4306,
-    0xd193_4235_b4c1_a802, 0xd632_8cc0_1ebc_6026, 0xd650_5208_11a5_4b13, 0xd997_8c76_c746_d809, 0xdafa_edf3_b3cf_3c09, 0xdb18_772f_ff8e_2c62,
-    0xdd1a_1a81_67ae_636e, 0xdf3a_ef23_e6df_0b24, 0xe1ef_efa8_6dc8_8889, 0xe500_8781_a83e_9e6d, 0xe510_f34f_4e2a_badb, 0xe71c_92f2_a86c_8760,
-    0xe8da_e012_dd07_a9ba, 0xede5_9e0c_382b_d4d9, 0xfb25_1bdc_3c45_0bd3, 0xfc5e_66f8_f873_d3bb, 0xff6f_df23_ce0b_9048,
+/// Programs whose lists go by what is in the picture, and can pass that.
+const BY_CONTENT: &[u64] = &[
+    0x002e_93a6_cc2a_a355, 0x04e3_6794_ef6f_df63, 0x07c9_3bfb_77fe_cebb, 0x0e64_f14f_ae06_0d04, 0x0ea6_fac3_8d09_6770, 0x0f30_3afc_7d91_c03a,
+    0x1963_cfb4_71a3_cf19, 0x4e81_6e1e_f600_ddcf, 0x559d_9f01_84e1_5fe3, 0x96cc_b14e_f981_fd85, 0xa7ea_75e2_653e_54d1, 0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0, 0xdbdb_f362_9872_7135, 0xe6ac_855a_4cdd_b16d, 0xeb9a_057a_81d1_8c42,
 ];
 
-/// How many parts a program's list may need for a picture so large (none: it is not known).
+/// How many parts a program's list may need for a picture so large (none: it is not known). Of every other program no list comes near a part's groups:
+/// it runs as the engine says it, without a dispatch of ours in front and a wait for that (as in Tequila's classic renderer).
 fn needed(hash: u64, picture: Option<[u32; 2]>) -> u32 {
     let has = |all: &[u64]| all.binary_search(&hash).is_ok();
-    if has(NEVER) {
-        return 1;
-    }
     let pixels_each = match () {
         () if has(BY_32) => 32,
         () if has(BY_64) => 64,
         () if has(BY_128) => 128,
-        () => return MOST,
+        () if has(BY_CONTENT) => return MOST,
+        () => return 1,
     };
     let Some([width, height]) = picture.filter(|_| fits()) else { return MOST };
     let pixels = u64::from(width.next_multiple_of(16)) * u64::from(height.next_multiple_of(16));
@@ -84,6 +72,31 @@ fn needed(hash: u64, picture: Option<[u32; 2]>) -> u32 {
 fn fits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_SPLIT_FIT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// Programs of ours of which a group of the card can do two of the engine's, 2g and 2g + 1, each in a wave of its own, where the number of the first
+/// group has the bit [`PAIRED`]. Without it such a group does one, and its second wave leaves at once. (NVIDIA's cards keep 24 groups in a part of
+/// theirs with 48 places for waves: with one wave each, half of it is empty.)
+const PAIRS: &[u64] = &[0x2dc3_64df_5d32_78b8];
+pub(super) const PAIRED: u32 = 1 << 31;
+
+/// Whether compute program `hash` runs so: as `code` in use has groups of two of the engine's (the engine's own code does not).
+/// `LARP_PAIRED_GROUPS=0`: it does not.
+pub(super) fn paired(hash: Option<u64>, code: &[u8]) -> bool {
+    may_pair(hash)
+        && !std::env::var("LARP_PAIRED_GROUPS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        && group(code) == Some([8, 8, 1])
+}
+
+pub(super) fn may_pair(hash: Option<u64>) -> bool {
+    hash.is_some_and(|h| PAIRS.contains(&h))
+}
+
+/// The threads of a group of a compute program (`PSV0`, from its version 2 on).
+fn group(code: &[u8]) -> Option<[u32; 3]> {
+    let word = |at: usize| Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?));
+    let part = (0..word(28)? as usize).filter_map(|i| Some(word(32 + 4 * i)? as usize)).find(|&at| code.get(at..at + 4) == Some(b"PSV0"))? + 8;
+    (word(part)? >= 48).then_some([word(part + 40)?, word(part + 44)?, word(part + 48)?])
 }
 
 /// The size of the picture that was shown last: width, then height in the lower half.
@@ -156,11 +169,11 @@ impl Parts {
         }
     }
 
-    /// Records the cutting of the numbers at `from`; where those of the first part lie in [`Self::numbers`]. The list's compute state is ours then.
+    /// Records the cutting of the numbers at `from` (`pairs`: half as many groups, [`paired`]); where those of the first part lie in [`Self::numbers`]. The list's compute state is ours then.
     ///
     /// # Safety
     /// An open list; three numbers are at `from`, and what wrote them is waited for.
-    pub(super) unsafe fn cut(&self, list: &ID3D12GraphicsCommandList7, from: u64) -> u64 {
+    pub(super) unsafe fn cut(&self, list: &ID3D12GraphicsCommandList7, from: u64, pairs: bool) -> u64 {
         let at = self.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
         let wait = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -175,6 +188,7 @@ impl Parts {
             list.SetPipelineState(&self.program);
             list.SetComputeRootShaderResourceView(0, from);
             list.SetComputeRootUnorderedAccessView(1, self.numbers.GetGPUVirtualAddress() + at);
+            list.SetComputeRoot32BitConstant(2, pairs.into(), 0);
             list.Dispatch(1, 1, 1);
             list.Barrier(&[group]);
         }
@@ -193,12 +207,12 @@ mod tests {
 
     #[test]
     fn a_list_gets_the_parts_its_picture_fills() {
-        for all in [BY_32, BY_64, BY_128, NEVER] {
+        for all in [BY_32, BY_64, BY_128, BY_CONTENT] {
             assert!(all.is_sorted());
         }
         assert_eq!([BY_32, BY_64, BY_128].map(<[_]>::len).iter().sum::<usize>(), 52);
-        // The reflections' rays, a list of tiles, shadows at half the rate; one that goes by what is in the picture; one with a bound of its own.
-        let parts = |size| [0x6d7f_e774_5ab9_c6d8, 0x03e3_e267_83a5_799b, 0xffd9_788b_a9fe_c033, 0x559d_9f01_84e1_5fe3, 0x0184_869d_6e47_e5fa].map(|h| needed(h, size));
+        // The reflections' rays, a list of tiles, shadows at half the rate; one that goes by what is in the picture; particles.
+        let parts = |size| [0x6d7f_e774_5ab9_c6d8, 0x03e3_e267_83a5_799b, 0xffd9_788b_a9fe_c033, 0x559d_9f01_84e1_5fe3, 0x6608_1415_3af4_3185].map(|h| needed(h, size));
         assert_eq!(parts(Some([1920, 1080])), [1, 1, 1, MOST, 1]);
         assert_eq!(parts(Some([2560, 1440])), [2, 1, 1, MOST, 1]);
         assert_eq!(parts(Some([3840, 2160])), [4, 2, 1, MOST, 1]);

@@ -8,8 +8,11 @@ static const uint ALL = 1u << 20;
 
 ByteAddressBuffer given : register(t0);
 RWByteAddressBuffer parts : register(u0);
+// 1: a group of the card does two of the engine's (parts.rs, PAIRS). An odd one at the end does one too many, of the same tile: such lists have four or
+// eight groups for a tile.
+uint pairs : register(b0);
 
-[RootSignature("SRV(t0), UAV(u0)")]
+[RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants = 1, b0)")]
 [numthreads(1, 1, 1)]
 void main() {
     uint3 all = given.Load3(0);
@@ -18,6 +21,7 @@ void main() {
         g.x = all.x;
     if (g.z != 0 && g.x * g.y > ALL / g.z)
         g = 0;
+    g.x = (g.x + pairs) >> pairs;
     for (uint i = 0; i < MOST; i++) {
         uint before = i * PART;
         parts.Store3(12 * i, uint3(g.x > before ? min(g.x - before, PART) : 0, g.yz));

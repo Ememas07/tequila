@@ -87,6 +87,8 @@ pub struct Made {
     /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
     pub signature: Option<ID3D12RootSignature>,
     pub rectangles: Rectangles,
+    /// Its groups do two of the engine's each, if they are told to ([`super::parts::paired`]).
+    pub(super) paired: bool,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -277,6 +279,7 @@ impl Made {
             plan,
             signature,
             rectangles,
+            paired: false,
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),
@@ -659,7 +662,10 @@ impl Shared {
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
         let (plan, recipe) = self.recipe(of, quad)?;
-        Ok(Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name))
+        let paired = super::parts::may_pair(of.compute) && recipe.programs.code(&self.pack).is_ok_and(|(code, _)| super::parts::paired(of.compute, &code));
+        let mut made = Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name);
+        made.paired = paired;
+        Ok(made)
     }
 
     /// What a pipeline reads, and what it is made of.

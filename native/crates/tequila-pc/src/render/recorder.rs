@@ -47,6 +47,7 @@ use super::slow;
 use super::space::{Space, Wants};
 use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
+use super::waits::{self, Wait};
 use super::work;
 use super::views::{BLOCK, Blocks, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
@@ -58,6 +59,10 @@ const PIECE: u64 = 64 << 10;
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
+/// The engine's layout of what shaders write.
+const WRITTEN: u32 = 3;
+/// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
+const WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
@@ -74,6 +79,16 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
+    /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it.
+    pub(crate) behind: u64,
+    pub(crate) leads: bool,
+}
+
+/// Whether lists for graphics begin without a wait for everything, as the one before ended with one, and textures stay where they are over a split of
+/// the engine's list. (`LARP_PC_RENDER_LEAN_LISTS=0`: neither.)
+fn lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_LEAN_LISTS").as_deref() != Ok("0"))
 }
 
 /// What the engine says of textures' states and of memory.
@@ -81,10 +96,12 @@ pub(crate) struct Open {
 pub(crate) enum Said {
     /// It wants a texture in a state for the first time in its segment (`written`: shaders write it).
     First { object: usize, range: [u16; 3], written: bool },
-    /// A barrier: the layouts before and after, the texture, the part.
-    Texture { layouts: [u32; 2], object: usize, sub: [u32; 6] },
-    /// Buffers, or all memory: what was written must be seen.
-    Memory,
+    /// A barrier: what waits for what, the layouts before and after, the texture, the part.
+    Texture { sync: [u32; 2], access: [u32; 2], layouts: [u32; 2], object: usize, sub: [u32; 6] },
+    /// The same for a buffer.
+    Memory { sync: [u32; 2], access: [u32; 2] },
+    /// What nobody knows: all memory.
+    Everything,
 }
 
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
@@ -117,13 +134,21 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
             let (kind, count, records) = (get::<u32>(group), get::<u32>(group + 4), get::<usize>(group + 8));
-            if kind != 1 {
-                said.push(Said::Memory);
-                continue;
-            }
+            let len = match kind {
+                1 => 64,
+                2 => 40,
+                _ => {
+                    said.push(Said::Everything);
+                    continue;
+                }
+            };
             said.extend((0..count as usize).map(|i| {
-                let record = records + 64 * i;
-                Said::Texture { layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
+                let record = records + len * i;
+                let (sync, access) = (get(record), get(record + 8));
+                if kind == 2 {
+                    return Said::Memory { sync, access };
+                }
+                Said::Texture { sync, access, layouts: get(record + 16), object: get(record + 24), sub: get(record + 32) }
             }));
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
@@ -611,6 +636,8 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// The first group of the part of a dispatch that is recorded now ([`super::parts`]).
     first_group: u32,
+    /// The list that left textures where they were for the next one ([`Open::leads`]).
+    led: u64,
     /// The first word of the engine's constants for the dispatch that is recorded now, where it is told something there.
     first_word: Option<u32>,
     /// How the chains of shadows go ([`raw_shadows`]).
@@ -681,6 +708,7 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             first_group: 0,
+            led: 0,
             first_word: None,
             shadows: Default::default(),
             bench: None,
@@ -780,6 +808,7 @@ impl Recorder {
         }
         match r.lists.open(self.compute_queue) {
             Ok(mut open) => {
+                open.behind = if self.tracker.carried() { self.led } else { 0 };
                 self.number = listing::number();
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
@@ -812,22 +841,50 @@ impl Recorder {
             self.copies.clear();
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
-        self.tracker.enter();
+        self.tracker.enter(!self.compute_queue && lean());
         true
     }
 
-    /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
+    /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for. Every texture is at home behind it.
     pub(crate) fn end(&mut self) {
+        // (What a split left away from home goes there before anybody else comes.)
+        // SAFETY: our context, on its thread, as for every end.
+        if self.open.is_none() && self.tracker.carried() && !unsafe { self.begin() } {
+            self.r.why("no list to take textures home in");
+            self.tracker.leave();
+            self.tracker.forget();
+        }
+        self.close(false);
+    }
+
+    /// The same where the engine only goes on with another list of the same segment: that one runs right behind this one.
+    pub(crate) fn split(&mut self) {
+        // (Lists that are written down are whole by themselves.)
+        self.close(lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
+    }
+
+    fn close(&mut self, split: bool) {
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
-        let read = self.tracker.leave();
+        // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
+        let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
+        let read = if split {
+            self.tracker.carry();
+            Vec::new()
+        } else {
+            self.tracker.leave()
+        };
         r.views.settle();
-        if self.worked {
-            if let Some(clock) = clock::running() {
-                clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
+        if worked {
+            open.leads = split;
+            self.led = if split { open.name } else { 0 };
+            if !split {
+                if let Some(clock) = clock::running() {
+                    clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
+                }
+                self.tracker.emit(&open.list);
             }
-            self.tracker.emit(&open.list);
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
                 read.iter().for_each(|t| self.put_in_place(&open.list, t));
@@ -852,7 +909,9 @@ impl Recorder {
             crash::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
-            self.tracker.forget();
+            if !split {
+                self.tracker.forget();
+            }
             self.tally.wasted += 1;
             // SAFETY: as above.
             let _ = unsafe { open.list.Close() };
@@ -955,22 +1014,35 @@ impl Recorder {
         // SAFETY: the caller's.
         said.extend(unsafe { waiting(self.block) });
         for s in said {
+            self.note(|| format!("SAID {s:x?}"));
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
-                Said::Texture { layouts, object, sub } => self.texture_barrier(layouts, object, sub),
-                Said::Memory => self.tracker.memory(),
+                Said::Texture { sync, access, layouts, object, sub } => {
+                    // What a copy or shaders wrote, without a change of our layout to wait for it.
+                    if matches!(layouts[0], WRITTEN | 8 | 10) {
+                        self.wait(Wait::of(sync, access).unwrap_or(Wait::FULL));
+                    }
+                    self.texture_barrier(layouts, object, sub);
+                }
+                Said::Memory { sync, access } => {
+                    if let Some(w) = Wait::of(sync, access) {
+                        self.wait(w);
+                    }
+                }
+                Said::Everything => self.tracker.memory(),
             }
         }
     }
 
+    /// What comes waits for what was before it.
+    fn wait(&mut self, w: Wait) {
+        // (What a compute queue knows no word for is not worth telling apart.)
+        if self.compute_queue || !waits::exact() { self.tracker.memory() } else { self.tracker.wait(w) }
+    }
+
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
-        const WRITTEN: u32 = 3;
-        let [before, after] = layouts;
-        // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
-        }
+        let after = layouts[1];
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
@@ -1035,7 +1107,10 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            self.tracker.emit(&list);
+            if matches!(work, Work::Indirect { .. }) && self.hashes()[2] == Some(WINDOWS) {
+                self.wait(Wait::WINDOWS);
+            }
+            self.tracker.emit_said(&list);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1157,26 +1232,33 @@ impl Recorder {
                 self.mark(object as u64, || names.clone());
             }
             let mut parts = parts::of(&made.plan, self.hashes()[0], indirect.is_none().then_some(groups[0]));
-            let mut cut = None;
-            if parts > 1
+            let (mut cut, mut pairs) = (None, 0);
+            if (parts > 1 || made.paired)
                 && let Some(address) = indirect
             {
-                // (What wrote the numbers is over before they are read here.)
-                self.tracker.emit(&list);
-                cut = self.cut(&list, address);
+                // (What wrote the numbers is over before they are read here: a wait for the numbers is one for shaders too, [`Wait::of`].)
+                self.tracker.emit_said(&list);
+                cut = self.cut(&list, address, made.paired);
                 if cut.is_none() {
                     parts = 1;
+                } else if made.paired {
+                    (parts, pairs) = (parts.div_ceil(2), parts::PAIRED);
                 }
             }
+            self.first_group = pairs;
             if !self.arguments(&list, pipe, made, 0) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            self.tracker.emit(&list);
+            self.tracker.emit_said(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
+                // (A clear of ours, which the engine's waits do not speak of.)
+                self.tracker.memory();
+                self.tracker.emit(&list);
                 self.reflect_nothing(&list, pipe);
+                self.tracker.memory();
                 self.worked = true;
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
@@ -1184,15 +1266,15 @@ impl Recorder {
             }
             let began = slow::begins();
             match indirect {
-                _ if parts > 1 => {
+                _ if parts > 1 || cut.is_some() => {
                     for part in 0..parts {
-                        self.first_group = part * PART;
+                        self.first_group = part * PART | pairs;
                         if part > 0 {
                             self.arguments(&list, pipe, made, 0);
                         }
                         match cut {
                             Some(at) => list.ExecuteIndirect(&r.signatures[2], 1, &r.parts.numbers, Parts::place(at, part), None, 0),
-                            None => list.Dispatch((groups[0] - self.first_group).min(PART), groups[1], groups[2]),
+                            None => list.Dispatch((groups[0] - part * PART).min(PART), groups[1], groups[2]),
                         }
                     }
                     self.first_group = 0;
@@ -1250,13 +1332,13 @@ impl Recorder {
     }
 
     /// Cuts the numbers of groups at a title address into parts: where those lie. The arguments of the engine's dispatch come after it.
-    unsafe fn cut(&mut self, list: &ID3D12GraphicsCommandList7, address: u64) -> Option<u64> {
+    unsafe fn cut(&mut self, list: &ID3D12GraphicsCommandList7, address: u64, pairs: bool) -> Option<u64> {
         let r = self.shared();
         let address = r.space.title_address(address);
         self.reach("arguments of the card's", address, 12);
         let (buffer, at) = r.space.place(address)?;
         // SAFETY: a live buffer; the caller's list.
-        let cut = unsafe { r.parts.cut(list, buffer.GetGPUVirtualAddress() + at) };
+        let cut = unsafe { r.parts.cut(list, buffer.GetGPUVirtualAddress() + at, pairs) };
         self.state = 0;
         self.sets[1].anew(0);
         Some(cut)
@@ -1398,9 +1480,17 @@ impl Recorder {
         self.calls += 1;
     }
 
+    /// Writes down why the open list ends.
+    pub(super) fn says_end(&mut self, why: &'static str) {
+        if self.open.is_some() {
+            self.note(|| format!("ENDS: {why}"));
+        }
+    }
+
     /// Writes down what is neither a draw nor a dispatch.
     fn note(&mut self, what: impl FnOnce() -> String) {
-        if listing::on() {
+        // (Between two lists the engine says things too: there is nowhere to write them.)
+        if listing::on() && self.open.is_some() {
             let list = self.list();
             // SAFETY: the list that is open.
             unsafe { listing::say(self.number, self.calls, format!("- {:x} {}", self.ctx, what()), &list, None, None) };

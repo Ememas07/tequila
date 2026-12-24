@@ -162,6 +162,8 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// The last list left textures where its next one takes them up ([`Open::leads`]): its name, or 0.
+    led: u64,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -193,6 +195,8 @@ pub(crate) struct Counts {
     stale: AtomicU64,
     nowhere: AtomicU64,
     wrong: AtomicU64,
+    /// Lists that did not run right behind the one they go on from, or had another behind them that does not go on from them.
+    torn: AtomicU64,
     /// Time in the queues' `ExecuteCommandLists`.
     microseconds: AtomicU64,
     /// The longest time from a list's beginning until the card was through with it, in microseconds, since the last line. (What lists use is given
@@ -264,6 +268,9 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
+                            if std::mem::replace(&mut g.led, if open.leads { open.name } else { 0 }) != open.behind && self.counts.torn.fetch_add(1, Relaxed) < 8 {
+                                tracing::warn!("PC renderer: list {} does not run right behind list {}, which it goes on from", open.name, open.behind);
+                            }
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
@@ -491,7 +498,7 @@ impl Submission {
             "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
-             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
+             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
             all(&c.ran),
             all(&c.calls),
@@ -505,6 +512,7 @@ impl Submission {
             n(&c.stale),
             n(&c.nowhere),
             n(&c.wrong),
+            n(&c.torn),
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
@@ -536,7 +544,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -547,7 +555,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: false })
     }
 
     fn send(&self, open: Open, token: usize) {

@@ -123,6 +123,7 @@ mod tokens;
 mod trial;
 mod turns;
 pub(crate) mod views;
+mod waits;
 pub(crate) mod warp;
 mod work;
 #[cfg(test)]
