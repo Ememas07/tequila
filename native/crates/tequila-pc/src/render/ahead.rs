@@ -38,7 +38,7 @@ const LISTS: usize = 256 << 10;
 pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
 
 /// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
-pub(super) fn often(names: &[u8], all: &[Pipeline], drawn: &[Wanted]) -> Vec<Wanted> {
+pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
     let mut place: HashMap<Name, usize> = names.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
     drawn.iter().for_each(|(of, quad)| _ = place.remove(&name_of(of, *quad)));
     let mut found = Vec::with_capacity(place.len());
@@ -150,7 +150,12 @@ impl Drawn {
         let order = said.by_use();
         let mut whole = said.whole;
         if said.lists.iter().map(|l| 16 * l.1.len()).sum::<usize>() > LISTS {
-            let anew = order.iter().fold(TAG.to_vec(), |all, &i| [all, record(said.met[i].1, u32::from(said.met[i].0.1))].concat());
+            let mut anew = Vec::with_capacity(said.whole);
+            anew.extend(TAG);
+            for &i in &order {
+                anew.extend(record(said.met[i].1, u32::from(said.met[i].0.1)));
+            }
+            tracing::info!(records = order.len(), bytes = anew.len(), "PC renderer: compacting the list of drawn pipelines");
             drop(file);
             match replace(&path, &anew) {
                 Ok(()) => whole = anew.len(),

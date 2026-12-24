@@ -3,7 +3,6 @@
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -162,8 +161,7 @@ impl Programs {
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
-    pub(crate) fn keep(&self, list: &Path) -> usize {
-        let all = created::pipelines(list).unwrap_or_default();
+    pub(crate) fn keep(&self, all: &[Pipeline]) -> usize {
         all.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count()
     }
 

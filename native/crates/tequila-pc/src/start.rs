@@ -1,12 +1,12 @@
 //! From Windows' first call into our library to the engine's own entry point (`docs/PC_SYSTEM.md`, "The start").
 //!
 //! The game's program starts like any other: Windows maps it and calls its entry point. In the PC version of the file that one is ours
-//! ([`crate::system::program`]), so all the parts of the engine that reached for the console are replaced while nothing of it has run, on the thread
-//! its own beginning runs on. Then that thread goes on there.
+//! ([`crate::system::program`]). The first thread joins the recording setup worker before installing the remaining hooks and entering the engine.
 //!
 //! The order counts. What aims the engine's instructions elsewhere comes before what copies some of them; the settings before whom they concern;
 //! the card before the renderer; and last the system, which fills in what the program asks others for.
 use std::path::PathBuf;
+use std::time::Instant;
 
 use larp_core::Config;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
@@ -21,6 +21,7 @@ use crate::{achievements, advice, engine, impulse, mods, panels, player, render,
 pub fn begin() -> usize {
     larp_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("TEQUILA_BUILD_ID").unwrap_or("dev"));
+    report_start();
     let why = match std::panic::catch_unwind(set_up) {
         Ok(Ok(Some(entry))) => return entry,
         // (It was started to do something for the game, and that is done.)
@@ -35,6 +36,23 @@ pub fn begin() -> usize {
         tell(&why);
     }
     system::gone(1)
+}
+
+/// Include the time Windows spent loading the program before the first log line.
+fn report_start() {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessTimes};
+
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    let [mut start, mut end, mut kernel, mut user, mut now] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 5];
+    // SAFETY: questions about this process, with room for every answer.
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut start, &mut end, &mut kernel, &mut user) != 0 {
+            GetSystemTimePreciseAsFileTime(&mut now);
+            tracing::info!(thread = GetCurrentThreadId(), process_ms = ticks(now).saturating_sub(ticks(start)) / 10_000, "loading: startup thread");
+        }
+    }
 }
 
 /// Says it in a window if nobody can read the log.
@@ -186,13 +204,34 @@ fn set_up() -> Result<Option<usize>, String> {
     let game = game(&at)?;
     session::begins(&game, &at.data);
     let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
+    // Only the recording setup touches the title image here. All later hooks must see the moved arrays.
+    let began = Instant::now();
+    let recording = || {
+        let start = Instant::now();
+        engine::threads::recording_threads(base);
+        start.elapsed()
+    };
+    std::thread::scope(|scope| {
+        let Ok(worker) = std::thread::Builder::new().name("pc-recording".into()).spawn_scoped(scope, recording) else {
+            recording();
+            return render::card();
+        };
+        let card = Instant::now();
+        let made = render::card();
+        let card_ms = card.elapsed().as_millis() as u64;
+        let join = Instant::now();
+        let recorded = worker.join().map_err(|_| "recording thread setup panicked")?;
+        tracing::info!(card_ms, recording_ms = recorded.as_millis() as u64, join_ms = join.elapsed().as_millis() as u64,
+            total_ms = began.elapsed().as_millis() as u64, "loading: device and recording setup");
+        made
+    })?;
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
-        engine::threads::recording_threads(base);
-        render::card()?;
+        let began = Instant::now();
         scale::install(base)?;
         let hooks = larp_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;
+        tracing::info!(ms = began.elapsed().as_millis() as u64, "loading: scale and upscaler on startup thread");
         render::reflex::install(base, hooks);
         tequila_sound::install(base, tequila_sound::Host::from_env())?;
         engine::install(base)?;

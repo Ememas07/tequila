@@ -72,6 +72,12 @@ const KEPT: u64 = 300;
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+/// The first buffers use about 892 MiB here, over 400 MiB in one frame. Count heaps already taken towards that, too.
+const FIRST_HEAPS: u64 = (832 << 20) / HEAP;
+
+fn first_heaps(made: u64, frame: u64, world: bool, short: bool) -> bool {
+    made < FIRST_HEAPS && frame < 150 && !world && !short
+}
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -1096,6 +1102,7 @@ impl Space {
     /// or two either way, which nobody who loads or draws should wait. (Where nobody is in here it happens where it comes up.)
     pub(crate) fn work(&self) {
         self.worker.store(true, Release);
+        self.first_heaps();
         loop {
             if let Err(why) = self.round(true) {
                 // (Whoever needs one at once will say the same, and what went wrong for it.)
@@ -1103,6 +1110,27 @@ impl Space {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
         }
+    }
+
+    /// Only at startup, on pc-memory. Make the first buffers' heaps while the engine starts, outside the lock that a large mapping holds.
+    fn first_heaps(&self) {
+        let began = Instant::now();
+        let mut ahead = 0;
+        let c = &self.counts;
+        while first_heaps(c.ahead.load(Relaxed) + c.at_once.load(Relaxed), self.frames(), super::frames::world_drawn(), card::short()) {
+            // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
+            if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
+                break;
+            }
+            let Ok(heap) = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) else { break };
+            let mut b = self.lock();
+            let n = Self::deal(&mut b, heap);
+            // A heap the engine never touches must still go back by the ordinary rules.
+            b.empty.push_back((self.frames(), n, Instant::now()));
+            c.ahead.fetch_add(1, Relaxed);
+            ahead += 1;
+        }
+        tracing::info!(ahead, on_demand = c.at_once.load(Relaxed), ms = began.elapsed().as_millis() as u64, "pc-memory: first heaps");
     }
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
@@ -1145,13 +1173,14 @@ impl Space {
     }
 
     /// The granules of a heap are there for whoever needs some.
-    fn deal(b: &mut Backing, heap: Heap) {
+    fn deal(b: &mut Backing, heap: Heap) -> u32 {
         let n = b.vacant.pop_first().unwrap_or(b.heaps.len() as u32);
         match b.heaps.get_mut(n as usize) {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
         b.free.extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        n
     }
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
@@ -1894,6 +1923,15 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn the_first_heaps_have_a_budget_and_stop_before_play() {
+        assert!(first_heaps(FIRST_HEAPS - 1, 90, false, false));
+        assert!(!first_heaps(FIRST_HEAPS, 90, false, false));
+        assert!(!first_heaps(1, 150, false, false));
+        assert!(!first_heaps(1, 50, true, false));
+        assert!(!first_heaps(1, 50, false, true));
     }
 
     #[test]
