@@ -55,12 +55,14 @@ impl Samplers {
     }
 }
 
-/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LARP_ANISO_ALL=1`: the others, too.
+/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one; so does Tequila's `LARP_ANISO_16=0`). `LARP_ANISO_ALL=1`:
+/// the others, too.
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
+        let own = var("LARP_ANISO_16").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if own { 0 } else { 16 }, |n| n.min(16));
         (texels, var("LARP_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
     })
 }

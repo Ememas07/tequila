@@ -110,7 +110,10 @@ static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
-    IS_SHORT.store(refused || memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let memory = memory_used();
+    let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
+    IS_SHORT.store(short, Relaxed);
+    super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
 /// Makes something that takes memory of the card's. If there is none to be had, `give` gives back what nobody uses, all others give back theirs in the
@@ -358,6 +361,7 @@ pub(super) fn make() -> Result<(), String> {
             }
         };
         super::guard::for_card(said.VendorId);
+        super::driver::leaves_programs(&device, said.VendorId);
         let can = Can::of(&device, said.VendorId);
         let lacks = can.lacks();
         if !lacks.is_empty() {

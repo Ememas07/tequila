@@ -764,6 +764,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
+| `LARP_D3D_BG_WORK=0`, `1`, `fixed` | whether the driver may compile programs anew beside the game: not on NVIDIA's cards, by default. Windows forbids it only on a PC in developer mode (`driver.rs`) |
+| `LARP_RR_FORCE=1` | Ray Reconstruction stays on a card with less than 9.5 GiB for us while pictures are generated or memory is short (`rr.rs`) |
+| `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |
+| `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
 | `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
@@ -774,7 +778,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
-| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
+| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock |
