@@ -39,6 +39,8 @@ struct Ran {
     tokens: Vec<usize>,
     wasted: usize,
     refuse_next: bool,
+    /// Done once before the next list that runs beside the others.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct AtOnce {
@@ -60,7 +62,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -69,6 +71,15 @@ impl Lists for AtOnce {
         // (Only now is the card through with it: whoever asks [`Self::through`] lets go of what the list works with.)
         self.open.lock().unwrap().remove(&open.number);
         self.ran.lock().unwrap().tokens.push(token);
+    }
+    fn beside(&self) -> bool {
+        true
+    }
+    fn send_beside(&self, open: Open, _: usize) {
+        let meanwhile = self.ran.lock().unwrap().meanwhile.take();
+        meanwhile.into_iter().for_each(|f| f());
+        self.gpu.execute_beside(&open.list);
+        self.open.lock().unwrap().remove(&open.number);
     }
     fn waste(&self, open: Open) {
         self.open.lock().unwrap().remove(&open.number);

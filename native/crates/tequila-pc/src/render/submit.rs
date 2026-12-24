@@ -37,6 +37,9 @@ use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
 pub(crate) const QUEUES: usize = 5;
+/// The card's queues: one for each of those, and one for builds of structures for rays that run beside the graphics queue.
+pub(crate) const CARDS: usize = QUEUES + 1;
+const BESIDE: usize = QUEUES;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 /// How long whoever met it has to say that the device is gone, before the thread that follows the queues does.
@@ -54,6 +57,8 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Order {
     /// Run a list of ours.
     Run(Open),
+    /// Run one with builds on the queue beside the graphics queue, behind all before it here. The first list that needs them waits for it.
+    Beside(Open),
     /// Go on when the word there is at least so much.
     Wait { address: u64, value: u64 },
     /// Write it when all before is done. Others may wait for it.
@@ -165,6 +170,8 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// The signal of the queue beside this one behind builds that no list here has waited for yet (0: there are none).
+    beside: u64,
     /// The last list left textures where its next one takes them up ([`Open::leads`]).
     led: Option<(u64, Box<Split>)>,
 }
@@ -175,8 +182,10 @@ struct Landing {
     /// The pairs that are free again, and what was in them ([`Open::marks`]).
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
-    word: Arc<Word>,
-    value: u64,
+    /// The engine's word for it, and what it says then.
+    word: Option<(Arc<Word>, u64)>,
+    /// The queue for builds has to have come so far too: they read memory of this batch.
+    beside: u64,
 }
 
 /// One of the card's queues.
@@ -191,8 +200,11 @@ struct Card {
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
-    ran: [AtomicU64; QUEUES],
-    calls: [AtomicU64; QUEUES],
+    ran: [AtomicU64; CARDS],
+    calls: [AtomicU64; CARDS],
+    /// Lists that waited for builds beside the graphics queue, and times those were through before anybody needed them.
+    joined: AtomicU64,
+    over: AtomicU64,
     signals: AtomicU64,
     /// Lists that never ran: the engine's began anew or was none of ours, or they are of the wrong kind for the queue.
     stale: AtomicU64,
@@ -221,7 +233,9 @@ pub(crate) struct Submission {
     ready: [Mutex<Vec<usize>>; 2],
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
-    cards: [Card; QUEUES],
+    cards: [Card; CARDS],
+    /// How far the graphics queue is with what builds beside it read.
+    laid: ID3D12Fence,
     dispatch_type: D3D12_COMMAND_LIST_TYPE,
     signals: Signals,
     pub(crate) counts: Counts,
@@ -252,7 +266,9 @@ impl Submission {
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?],
+            // SAFETY: a plain creation.
+            laid: unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for builds"))?,
             dispatch_type,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
@@ -274,9 +290,14 @@ impl Submission {
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
+        // (The list that was given up last: builds that read what it was to write are given up with it.)
+        let mut without = 0;
         for order in orders {
             match order {
                 Order::Run(open) => {
+                    if which == 0 && open.traces {
+                        self.join(&mut g);
+                    }
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
@@ -291,12 +312,14 @@ impl Submission {
                                 }
                                 // A discarded predecessor never established the layouts this list starts in.
                                 if open.behind != 0 {
+                                    without = open.name;
                                     self.give_back(open.number);
                                     continue;
                                 }
                                 // The predecessor ran but its end was discarded. End it before an independent list.
                                 if let Err(why) = self.end_split(&mut g) {
                                     tracing::error!("PC renderer: could not end a split: {why}");
+                                    without = open.name;
                                     self.give_back(open.number);
                                     continue;
                                 }
@@ -310,15 +333,24 @@ impl Submission {
                             g.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
                         }
-                        _ => self.lost(open, &self.counts.wrong),
+                        _ => {
+                            without = open.name;
+                            self.lost(open, &self.counts.wrong);
+                        }
                     }
                 }
+                Order::Beside(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
+                Order::Beside(open) => self.beside(which, &mut g, open),
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
                     self.signals.wait(&card.queue, address, value);
                 }
                 Order::Write { address, value } => {
+                    if which == 0 {
+                        // (Who waits for the word may trace.)
+                        self.join(&mut g);
+                    }
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
                     self.signals.write(&card.queue, address, value);
@@ -326,6 +358,52 @@ impl Submission {
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
         }
+    }
+
+    /// Builds run beside the graphics queue, behind all it was given so far.
+    fn beside(&self, which: usize, g: &mut Going, open: Open) {
+        let card = &self.cards[BESIDE];
+        let kind = lock(&self.pairs)[open.number].kind;
+        let (true, Ok(list)) = (which == 0 && kind == card.kind, open.list.cast::<ID3D12CommandList>()) else {
+            return self.lost(open, &self.counts.wrong);
+        };
+        lock(&self.pairs)[open.number].sent = true;
+        self.flush(which, g);
+        let mut b = lock(&card.going);
+        b.signalled += 1;
+        let n = b.signalled;
+        // SAFETY: fences that live as long as `self`. (If one of these fails the device is gone, and the next call says it.)
+        unsafe {
+            let _ = self.cards[which].queue.Signal(&self.laid, n);
+            let _ = card.queue.Wait(&self.laid, n);
+        }
+        labels::went("beside", BESIDE, open.name, n);
+        b.group.push(Some(list));
+        self.flush(BESIDE, &mut b);
+        self.counts.ran[BESIDE].fetch_add(1, Relaxed);
+        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0 });
+        // SAFETY: as above.
+        let _ = unsafe { card.queue.Signal(&card.done, n) };
+        g.beside = n;
+    }
+
+    /// What the graphics queue is given next needs the structures that are built beside it.
+    fn join(&self, g: &mut Going) {
+        let n = std::mem::take(&mut g.beside);
+        if n == 0 {
+            return;
+        }
+        let done = &self.cards[BESIDE].done;
+        // SAFETY: a plain query.
+        if unsafe { done.GetCompletedValue() } >= n {
+            self.counts.over.fetch_add(1, Relaxed);
+            return;
+        }
+        self.flush(0, g);
+        self.counts.joined.fetch_add(1, Relaxed);
+        labels::went("joins", 0, 0, n);
+        // SAFETY: a fence that lives as long as `self`; its signal is on its queue already.
+        let _ = unsafe { self.cards[0].queue.Wait(done, n) };
     }
 
     fn end_split(&self, g: &mut Going) -> Result<(), String> {
@@ -387,7 +465,8 @@ impl Submission {
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        // (Nobody waits for this on the card: its queues wait for each other by the words of lists alone, and the processor is told in `land`.)
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: Some((word.clone(), value)), beside: g.beside });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -400,23 +479,24 @@ impl Submission {
     }
 
     /// Does what waited for the card, as far as it has come. How far that is.
-    pub(crate) fn land(&self) -> [u64; QUEUES] {
+    pub(crate) fn land(&self) -> [u64; CARDS] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
-        let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
+        let done: [u64; CARDS] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
-        for (card, &done) in self.cards.iter().zip(&done) {
+        let beside = done[BESIDE];
+        for (which, (card, &done)) in self.cards.iter().zip(&done).enumerate() {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || l.beside > beside) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
                 };
                 for (pair, marks) in &l.ran {
                     if let Some(clock) = clock::running() {
-                        clock.landed(card.kind, *pair, marks);
+                        clock.landed(which, *pair, marks);
                     }
                     super::work::landed(card.kind, *pair);
                     super::rings::landed(*pair);
@@ -428,8 +508,10 @@ impl Submission {
                         unsafe { AtomicU32::from_ptr(address as *mut u32) }.store(value, Release);
                     }
                 }
-                labels::went("through", card.kind, l.word.address(), l.value);
-                l.word.reached(l.value);
+                if let Some((word, value)) = l.word {
+                    labels::went("through", card.kind, word.address(), value);
+                    word.reached(value);
+                }
             }
         }
         done
@@ -440,7 +522,7 @@ impl Submission {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         crate::engine::placement::in_front();
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let fences: [Option<ID3D12Fence>; CARDS] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
         let mut gone = false;
         loop {
             let done = self.land();
@@ -460,7 +542,7 @@ impl Submission {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    CARDS as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
@@ -540,7 +622,7 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) = order {
+            if let Order::Run(open) | Order::Beside(open) = order {
                 self.lost(open, &self.counts.stale);
             }
         }
@@ -552,13 +634,16 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+            "lists: {} run in {} calls, on the graphics queue, the four compute queues and the one for builds beside them ({} times a list waited for \
+             those, {} times they were through by then); {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
             all(&c.ran),
             all(&c.calls),
+            n(&c.joined),
+            n(&c.over),
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
             lock(&self.pairs).len(),
@@ -601,7 +686,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, self.dispatch_type][kind];
         // SAFETY: plain creations.
@@ -612,13 +697,25 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false })
     }
 
     fn send(&self, open: Open, token: usize) {
         // SAFETY: the list a context of the engine's has open.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
+            None => self.lost(open, &self.counts.nowhere),
+        }
+    }
+
+    fn beside(&self) -> bool {
+        self.dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+    }
+
+    fn send_beside(&self, open: Open, token: usize) {
+        // SAFETY: as for `send`.
+        match unsafe { objects::List::at(token) } {
+            Some(list) => list.put(Order::Beside(open)),
             None => self.lost(open, &self.counts.nowhere),
         }
     }

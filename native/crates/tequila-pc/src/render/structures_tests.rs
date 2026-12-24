@@ -154,6 +154,63 @@ fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
     Hit { far: z + 10.0, what, all, corners: corners(x, z) }
 }
 
+/// Builds that end with their list run beside the ones that follow. By then the card may have other corners where they were, and the instances may
+/// be others: they are of what was there when the engine asked for them.
+#[test]
+fn builds_beside_the_graphics_queue_are_of_what_was_there() {
+    let Some(mut s) = Scene::new() else { return };
+    let floats = |c: [[f32; 3]; 3]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let counts = |s: &Scene| {
+        let c = &s.d.r.rays.counts;
+        [&c.apart, &c.in_line, &c.copied].map(|c| c.load(Relaxed))
+    };
+    let (plain, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    s.d.write(plain, &floats(corners(0.0, 5.0)));
+    s.d.write(numbers, &[1 << 16, 2]);
+    let one = s.geometry([57, 6], [3, 3], 0, numbers, plain, 12);
+    let size = s.size_object(SIZES);
+    let (a, a_at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &[one], size);
+    let space = s.d.r.clone();
+    let spoils = move |words: Vec<u32>, at: u64| -> Option<Box<dyn FnOnce() + Send>> {
+        let r = space.clone();
+        // SAFETY: the test's own words, in memory it holds.
+        Some(Box::new(move || unsafe { r.space.write(at, words.as_ptr().cast(), 4 * words.len() as u64) }.expect("written")))
+    };
+
+    // Of geometry: the corners are elsewhere before the builds run.
+    s.d.ran.lock().unwrap().meanwhile = spoils(floats(corners(2.0, 9.0)), plain);
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[0]) };
+    s.d.rec.end();
+    assert!(s.d.ran.lock().unwrap().meanwhile.is_none(), "the builds ran in the list itself");
+    // (Three numbers of two bytes, and three corners.)
+    assert_eq!(counts(&s), [1, 0, 6 + 36]);
+    // Of instances, in another list; and one that is used in the list it is asked for in is built there.
+    let away: Vec<u32> = [1.0f32, 0.0, 0.0, 6.0].map(f32::to_bits).to_vec();
+    s.d.ran.lock().unwrap().meanwhile = spoils(away, INSTANCES);
+    s.top(&[(0.0, 1, a_at)]);
+    s.d.rec.end();
+    assert_eq!(counts(&s)[..2], [2, 0]);
+    let of = |got: Vec<Hit>| [(got[0].far, got[0].what), (got[1].far, got[1].what)];
+    assert_eq!(of(s.hits()), [(15.0, 10000), (0.0, 0)]);
+    assert!(s.d.memory(SIZES, 1)[0] > 0x40, "its smaller size");
+    // What lies there by now, built where it is used.
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[1]) };
+    s.top(&[(0.0, 2, a_at)]);
+    assert_eq!(of(s.hits()), [(0.0, 0), (19.0, 20000)]);
+    assert_eq!(counts(&s)[..2], [2, 1]);
+    // Without a list to run beside the others they stay in their own.
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[a], &[a_at], &[1]) };
+    s.d.ran.lock().unwrap().refuse_next = true;
+    s.d.rec.end();
+    assert_eq!(counts(&s)[..2], [2, 2]);
+    s.d.r.whys.lock().unwrap().clear();
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 #[test]
 fn rays_hit_what_the_engine_described() {
     let Some(mut s) = Scene::new() else { return };

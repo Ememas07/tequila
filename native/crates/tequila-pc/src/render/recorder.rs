@@ -79,9 +79,12 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
-    /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it.
+    /// The list it goes on from, which has to run right in front of it (its name; 0: none), and whether another goes on from it. (For builds beside the
+    /// graphics queue: the list that wrote what they read.)
     pub(crate) behind: u64,
     pub(crate) leads: Option<Box<super::layouts::Split>>,
+    /// It reads or changes structures for rays: builds beside the graphics queue have to be through.
+    pub(crate) traces: bool,
 }
 
 /// Whether lists for graphics begin without a wait for everything, as the one before ended with one, and textures stay where they are over a split of
@@ -163,6 +166,15 @@ pub(crate) trait Lists: Send + Sync {
     fn open(&self, compute: bool) -> Result<Open, String>;
     /// The list is closed and runs in front of the engine's list `token`.
     fn send(&self, open: Open, token: usize);
+    /// Whether there is a queue for builds beside the graphics queue.
+    fn beside(&self) -> bool {
+        false
+    }
+    /// The list is closed and runs on that queue, behind what was sent for the engine's list `token` so far.
+    fn send_beside(&self, open: Open, token: usize) {
+        let _ = token;
+        self.waste(open);
+    }
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
@@ -644,6 +656,8 @@ pub(crate) struct Recorder {
     shadows: raw_shadows::Chains,
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+    /// Builds that wait for the end of the open list, to run beside those that follow it ([`Recorder::build_apart`]).
+    apart: Vec<Vec<structures::Build>>,
 }
 
 /// Reads a `T` of the context.
@@ -714,6 +728,7 @@ impl Recorder {
             first_word: None,
             shadows: Default::default(),
             bench: None,
+            apart: Vec::new(),
         })
     }
 
@@ -866,8 +881,17 @@ impl Recorder {
     }
 
     fn close(&mut self, split: bool) {
-        let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
+        // (The list is asked for before this one is over: without one the builds go into this one.)
+        let mut apart = None;
+        if self.open.is_some() && !self.apart.is_empty() {
+            apart = r.lists.open(true).inspect_err(|why| r.why(why)).ok();
+            if apart.is_none() {
+                // SAFETY: our context, on its thread, as for every end.
+                unsafe { self.traces() };
+            }
+        }
+        let Some(mut open) = self.open.take() else { return };
         self.end_queries(&open.list);
         // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
@@ -912,12 +936,23 @@ impl Recorder {
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
                 r.lists.waste(open);
+                self.apart.clear();
+                apart.into_iter().for_each(|open| r.lists.waste(open));
                 return;
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
+            let name = open.name;
             r.lists.send(open, self.token);
+            if let Some(mut open) = apart {
+                open.behind = name;
+                // SAFETY: our context, on its thread; what the builds read was put into the list that was just sent.
+                unsafe { self.build_apart(open) };
+            }
         } else {
+            // (Builds that wait are work: there are none here.)
+            self.apart.clear();
+            apart.into_iter().for_each(|open| r.lists.waste(open));
             if !split {
                 self.tracker.forget();
             }

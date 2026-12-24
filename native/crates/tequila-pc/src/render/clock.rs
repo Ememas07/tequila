@@ -4,12 +4,18 @@
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
 //! overlaps on the card counts for the later one, and a queue's time holds whatever the other queue's work took from it.
-use std::collections::HashMap;
+//!
+//! With work on more than one queue the report also says how long each of them worked and how long two did at once ([`beside`]), and with
+//! `LARP_PC_RENDER_TIMELINE=<folder>` the last lists before each report are written there, one a line: the queue, when it began and ended, and what
+//! was in it. (All queues of a card have one clock.)
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::recorder::Open;
+use super::submit::CARDS;
 use crate::d3d::err;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before. (With 64, long lists of dispatches gave their second half
@@ -17,6 +23,8 @@ use crate::d3d::err;
 const MARKS: usize = 512;
 /// Lists that have some, by their number.
 const LISTS: usize = 2048;
+/// Lists a timeline has: some ten frames.
+const LINED: usize = 1700;
 /// Kinds a report names, on the graphics queue and on the compute queue.
 const NAMED: [usize; 2] = [36, 14];
 
@@ -27,6 +35,9 @@ pub(crate) const CLEARS: u64 = 3;
 pub(crate) const ASIDE: u64 = 4;
 pub(crate) const STRUCTURES: u64 = 5;
 pub(crate) const ROWS: u64 = 6;
+/// Of the structures for rays: what is unpacked and looked up for them, and those of instances.
+pub(crate) const UNPACKING: u64 = 7;
+pub(crate) const TOPS: u64 = 8;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -37,6 +48,8 @@ pub(crate) struct Clock {
     rate: f64,
     sums: Mutex<Sums>,
     names: Mutex<HashMap<u64, String>>,
+    /// Where timelines go, how many there are, and the lists of the next one.
+    lined: Option<(PathBuf, Mutex<(u32, VecDeque<Lined>)>)>,
 }
 
 /// Since the last report.
@@ -48,6 +61,59 @@ struct Sums {
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
     without: u64,
+    /// When each list ran, and on which of the card's queues.
+    spans: Vec<Span>,
+}
+
+/// From when until when, and which queue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    from: u64,
+    to: u64,
+    queue: usize,
+}
+
+/// A list of the timeline: its queue, where each kind of work began, and its end.
+struct Lined {
+    queue: usize,
+    kinds: Vec<u64>,
+    at: Vec<u64>,
+}
+
+/// How long each queue worked, and how long the first one and any other did at once, in ticks.
+fn beside(mut spans: Vec<Span>) -> ([u64; CARDS], u64) {
+    spans.sort_unstable_by_key(|s| s.from);
+    let mut busy = [0; CARDS];
+    let mut until = [0; CARDS];
+    let mut both = 0;
+    for s in &spans {
+        let from = s.from.max(until[s.queue]);
+        if s.to <= from {
+            continue;
+        }
+        busy[s.queue] += s.to - from;
+        until[s.queue] = s.to;
+    }
+    // (Of the compute queues one after the other: what two of them do at once counts once.)
+    let one = |first: bool| {
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for s in spans.iter().filter(|s| (s.queue == 0) == first) {
+            match all.last_mut() {
+                Some(last) if s.from <= last.1 => last.1 = last.1.max(s.to),
+                _ => all.push((s.from, s.to)),
+            }
+        }
+        all
+    };
+    let (graphics, others) = (one(true), one(false));
+    let mut i = 0;
+    for &(from, to) in &others {
+        while i < graphics.len() && graphics[i].1 <= from {
+            i += 1;
+        }
+        both += graphics[i..].iter().take_while(|g| g.0 < to).map(|g| g.1.min(to) - g.0.max(from)).sum::<u64>();
+    }
+    (busy, both)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -81,7 +147,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default() })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), lined: lined() })
         }
     }
 
@@ -110,8 +176,9 @@ impl Clock {
         }
     }
 
-    /// The card is through with list `number`, which ran on `queue` behind those that were told of before.
-    pub(crate) fn landed(&self, queue: usize, number: usize, marks: &[u64]) {
+    /// The card is through with list `number`, which ran on its queue `which` behind those that were told of before.
+    pub(crate) fn landed(&self, which: usize, number: usize, marks: &[u64]) {
+        let queue = usize::from(which != 0);
         let mut s = lock(&self.sums);
         if number >= LISTS || marks.is_empty() {
             s.without += 1;
@@ -124,8 +191,16 @@ impl Clock {
             k.0 += at[i + 1].saturating_sub(at[i]);
             k.1 += 1;
         }
-        let q = &mut s.queues[queue];
         let (from, to) = (at[0], at[marks.len()]);
+        s.spans.push(Span { from, to, queue: which });
+        if let Some((_, lists)) = &self.lined {
+            let lists = &mut lock(lists).1;
+            if lists.len() == LINED {
+                lists.pop_front();
+            }
+            lists.push_back(Lined { queue: which, kinds: marks.to_vec(), at: at.to_vec() });
+        }
+        let q = &mut s.queues[queue];
         if q.lists == 0 {
             (q.first, q.last) = (from, from);
         }
@@ -138,9 +213,39 @@ impl Clock {
         lock(&self.sums).frames += 1;
     }
 
+    /// The last lists, for a file: a line each, by their beginnings. Times in microseconds from the first one's.
+    fn timeline(&self) -> String {
+        let Some((_, lists)) = &self.lined else { return String::new() };
+        let mut all: Vec<Lined> = lock(lists).1.drain(..).collect();
+        all.sort_by_key(|l| l.at[0]);
+        let first = all.first().map_or(0, |l| l.at[0]);
+        let us = |t: u64| t.saturating_sub(first) as f64 * 1000.0 / self.rate;
+        let names = lock(&self.names);
+        let mut text = String::new();
+        for l in &all {
+            let end = l.at[l.kinds.len()];
+            text.push_str(&format!("{} {:.1} {:.1} {:.1}", l.queue, us(l.at[0]), us(end), us(end) - us(l.at[0])));
+            for (i, kind) in l.kinds.iter().enumerate() {
+                text.push_str(&format!(" | {:.1} {}", us(l.at[i + 1]) - us(l.at[i]), names.get(kind).map_or("?", |n| n.as_str())));
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     /// The time since the last report, per frame.
     pub(crate) fn line(&self) -> String {
-        let s = std::mem::take(&mut *lock(&self.sums));
+        if let Some((folder, lists)) = &self.lined {
+            let n = {
+                let n = &mut lock(lists).0;
+                *n += 1;
+                *n
+            };
+            if let Err(e) = std::fs::write(folder.join(format!("timeline-{n}.txt")), self.timeline()) {
+                tracing::warn!("PC renderer: no timeline in {}: {e}", folder.display());
+            }
+        }
+        let mut s = std::mem::take(&mut *lock(&self.sums));
         let names = lock(&self.names);
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
@@ -164,6 +269,11 @@ impl Clock {
             }
             text.push(';');
         }
+        let (busy, both) = beside(std::mem::take(&mut s.spans));
+        if busy[1..].iter().any(|&b| b != 0) {
+            let each: Vec<String> = busy.iter().map(|&b| format!("{:.2}", ms(b))).collect();
+            text.push_str(&format!(" by queue {} ms, {:.2} ms of the graphics queue's beside another;", each.join("+"), ms(both)));
+        }
         text
     }
 }
@@ -179,6 +289,16 @@ static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 pub(crate) fn wanted() -> u32 {
     static WANTED: OnceLock<u32> = OnceLock::new();
     *WANTED.get_or_init(|| std::env::var("LARP_PC_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `LARP_PC_RENDER_TIMELINE=<folder>`: see the module.
+fn lined() -> Option<(PathBuf, Mutex<(u32, VecDeque<Lined>)>)> {
+    let folder = PathBuf::from(std::env::var_os("LARP_PC_RENDER_TIMELINE").filter(|f| !f.is_empty())?);
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        tracing::warn!("PC renderer: no timelines in {}: {e}", folder.display());
+        return None;
+    }
+    Some((folder, Mutex::default()))
 }
 
 /// Kinds a report names of a queue.
@@ -209,6 +329,15 @@ mod tests {
     use super::*;
     use windows::core::Interface;
 
+    /// Work of two queues at once counts for each of them, and once as work beside the other; a queue's own lists that overlap count once.
+    #[test]
+    fn work_beside_other_work_is_told_from_work_alone() {
+        let span = |queue, from, to| Span { from, to, queue };
+        let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
+        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0], 70 + 10 + 20));
+        assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
+    }
+
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
     /// begins anew.
     #[test]
@@ -221,7 +350,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };
