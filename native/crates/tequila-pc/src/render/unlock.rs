@@ -74,7 +74,7 @@ fn load(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn load_int8(modes: [&str; 2]) -> Result<PathBuf, String> {
-    let beside = || std::env::current_exe().map(|exe| exe.with_file_name("dlss-int8")).map_err(|e| e.to_string());
+    let beside = || crate::mods::beside("dlss-int8").ok_or("the program's folder is not known".to_owned());
     let folder = var("LARP_DLSS_INT8_DIR").map_or_else(beside, |f| Ok(f.into()))?;
     let library = folder.join("dlssg_sm86.dll");
     if let Some(missing) = [library.clone(), folder.join(r"dlssg_sm86\backend\sm86_backend.dll")].iter().find(|f| !f.is_file()) {

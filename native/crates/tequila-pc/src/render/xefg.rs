@@ -165,7 +165,7 @@ fn went(code: i32, what: &str) -> Result<(), String> {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let named = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).map(|p| p.trim().into());
-    let beside = || std::env::current_exe().ok().map(|exe| exe.with_file_name("xess"));
+    let beside = || crate::mods::beside("xess");
     let folder: std::path::PathBuf = named.or_else(beside).ok_or("the program's folder is not known")?;
     let open = |name: &str| {
         let path = folder.join(name);

@@ -263,7 +263,7 @@ pub(super) fn provider(fsr: &Library, context: &mut *mut c_void) -> String {
 /// Gets FSR ready if there is a folder with it: the one `LARP_FSR_PATH` names, or `fsr` beside the program.
 pub(super) fn install(device: &ID3D12Device) {
     let named: Option<PathBuf> = std::env::var_os("LARP_FSR_PATH").filter(|p| !p.is_empty()).map(PathBuf::from);
-    let beside = || std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("fsr")));
+    let beside = || crate::mods::beside("fsr");
     // (A folder somebody names is taken as it is.)
     let own = OWN.load(Relaxed) && named.is_none();
     let Some(mut folder) = named.or_else(beside).filter(|f| f.join(LIBRARY).is_file()) else {

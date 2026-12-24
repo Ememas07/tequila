@@ -187,6 +187,17 @@ fn tequilas(program: &Path) -> Option<&Path> {
     if program.file_name().is_some_and(|name| name.eq_ignore_ascii_case(NATIVE)) { program.parent() } else { Some(program) }
 }
 
+/// The folder `name` that lies beside `vodka.exe`, or else beside this program; where neither has it, the first.
+pub(crate) fn beside(name: &str) -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?.parent()?.to_owned();
+    Some(beside_of(&program, name, Path::is_dir))
+}
+
+fn beside_of(program: &Path, name: &str, there: impl Fn(&Path) -> bool) -> PathBuf {
+    let [tequilas, own] = [tequilas(program).unwrap_or(program), program].map(|dir| dir.join(name));
+    if !there(&tequilas) && there(&own) { own } else { tequilas }
+}
+
 /// The folders mods are read from, in order, each once: `named` (`LARP_MODS_DIR`); `mods` beside `vodka.exe`; and `mods` beside this program, whose
 /// folder is `program`.
 fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
@@ -356,6 +367,18 @@ mod tests {
         let beside = dirs_of(Some("mine".into()), Some(Path::new("root/bin")));
         assert_eq!(beside, ["mine", "root/bin/mods"].map(PathBuf::from));
         assert!(dirs_of(None, None).is_empty());
+    }
+
+    #[test]
+    fn what_lies_beside_tequila_is_found_from_the_folder_below_it() {
+        let of = |program: &str, there: &[&str]| {
+            let there: Vec<PathBuf> = there.iter().map(PathBuf::from).collect();
+            super::beside_of(Path::new(program), "ultrawide", |dir| there.contains(&dir.to_owned()))
+        };
+        assert_eq!(of("bin/native", &[]), Path::new("bin/ultrawide"));
+        assert_eq!(of("bin/native", &["bin/native/ultrawide"]), Path::new("bin/native/ultrawide"));
+        assert_eq!(of("bin/native", &["bin/native/ultrawide", "bin/ultrawide"]), Path::new("bin/ultrawide"));
+        assert_eq!(of("bin", &[]), Path::new("bin/ultrawide"));
     }
 
     #[test]

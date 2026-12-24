@@ -1,4 +1,4 @@
-//! `ultrawide\uw-options.ini` beside the program: the classic version's file (`crates/larp-ultrawide/src/options.rs`, after VI-Ultrawide by outcome), made
+//! `ultrawide\uw-options.ini` beside `vodka.exe` (`tequila.exe`), or beside this program: the classic version's file (`crates/larp-ultrawide/src/options.rs`, after VI-Ultrawide by outcome), made
 //! once and never written over. What is empty or missing changes nothing. The window (`display_mode`, `aspect_ratio`) and the upscaler have settings of
 //! their own here, so those lines are not looked at.
 use std::path::Path;
@@ -110,8 +110,7 @@ fn read_in(folder: &Path) -> Options {
 }
 
 pub(super) fn read() -> Options {
-    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("ultrawide")));
-    beside.map(|folder| read_in(&folder)).unwrap_or_default()
+    crate::mods::beside("ultrawide").map(|folder| read_in(&folder)).unwrap_or_default()
 }
 
 #[cfg(test)]
