@@ -844,7 +844,8 @@ It took 1.1 to 1.4 ms on average, other questions of that kind a hundredth. None
 can hold a present up, and no gain in frame times to be seen. What is left are memory for textures (12 to 43 ms) and programs that are made while a draw waits.
 
 With generated pictures there is one more line every five seconds, `with the generated ones a picture every ...`: how far apart the window was given its pictures, the engine's
-and the generated ones, and by how much one step differs from the one before it (nought: perfectly even).
+and the generated ones, and by how much one step differs from the one before it (nought: perfectly even). The first generated one counts from when the card
+has made it, not from when the window was given it: that is up to half a frame earlier.
 
 If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
 threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is

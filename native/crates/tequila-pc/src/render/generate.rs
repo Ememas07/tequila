@@ -754,6 +754,7 @@ impl Pace {
         if done < n && took < most {
             return false;
         }
+        super::frames::first_made(now);
         self.waiting.iter_mut().for_each(|(at, _)| *at += took.min(most));
         self.late = (self.late * 3 + took.min(most)) / 4;
         self.first = None;

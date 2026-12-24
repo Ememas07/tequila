@@ -212,11 +212,13 @@ impl Given {
 }
 
 /// How far apart the window was given its pictures since the log last said so, in microseconds.
-static STEPS: Mutex<Steps> = Mutex::new(Steps { last: None, all: Vec::new() });
+static STEPS: Mutex<Steps> = Mutex::new(Steps { last: None, all: Vec::new(), made: true });
 
 struct Steps {
     last: Option<Instant>,
     all: Vec<u32>,
+    /// The card has made the last one, as far as anybody knows.
+    made: bool,
 }
 
 impl Steps {
@@ -228,6 +230,17 @@ impl Steps {
         {
             self.all.push(now.saturating_duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
         }
+    }
+
+    /// The last one was handed over before the card had made it, and is there only now.
+    fn made(&mut self, now: Instant) {
+        if let Some(last) = self.last.filter(|&last| !self.made && now > last) {
+            if let Some(step) = self.all.last_mut() {
+                *step = step.saturating_add((now - last).as_micros() as u32);
+            }
+            self.last = Some(now);
+        }
+        self.made = true;
     }
 
     /// The steps so far, and from here on new ones. How uneven they are says how much one differs from the one before it.
@@ -249,7 +262,14 @@ pub(super) fn given(generated: bool) {
     if generated { tequila_overlay::generated_frame() } else { tequila_overlay::frame(DRAWN.load(Relaxed)) }
     let now = Instant::now();
     GIVEN.lock().unwrap_or_else(PoisonError::into_inner).one(now, generated);
-    STEPS.lock().unwrap_or_else(PoisonError::into_inner).one(now);
+    let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    steps.one(now);
+    steps.made = !generated;
+}
+
+/// The card has made the first of a frame's generated pictures, which the window got before it was made. (The others and the engine's own wait for it.)
+pub(super) fn first_made(now: Instant) {
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner).made(now);
 }
 
 /// How many pictures it was given in the last second, the generated ones too (none: there were none of those).
@@ -482,7 +502,7 @@ mod tests {
     #[test]
     fn how_evenly_pictures_come_is_said_and_begins_anew() {
         let start = Instant::now();
-        let mut steps = Steps { last: None, all: Vec::new() };
+        let mut steps = Steps { last: None, all: Vec::new(), made: true };
         assert_eq!(steps.said(), None);
         // Steps of 10 and 20 ms in turn, and one of 100.
         let mut at = start;
@@ -495,6 +515,14 @@ mod tests {
         assert_eq!(steps.said(), None, "they were told");
         steps.one(at + Duration::from_millis(5));
         assert_eq!(steps.all, [5000], "the first step goes on from the last picture");
+        // One that the card makes 8 ms after it was handed over counts from there; one that was made already, as it is.
+        let last = steps.last.unwrap();
+        steps.made(last + Duration::from_millis(8));
+        assert_eq!(steps.all, [5000]);
+        steps.made = false;
+        steps.made(last + Duration::from_millis(8));
+        steps.one(last + Duration::from_millis(18));
+        assert_eq!(steps.all, [13_000, 10_000]);
     }
 
     #[test]
