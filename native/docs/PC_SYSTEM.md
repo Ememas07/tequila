@@ -392,6 +392,8 @@ disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old
 threads at the mixer's importance: its waves (XMA2), its streams (Opus), its reverb. The mixer never waits for a decoder; when a voice is about to fall
 silent it decodes a frame itself. Every ten seconds the log says how many voices began, and how often something was late.
 The mixer's own thread is put under Windows' "Pro Audio" (`scheduling.rs`; `LARP_AUDIO_MMCSS=0` leaves it out).
+Waves are decoded some 40 to 85 ms ahead, and the engine has 80 ms more behind that; `LARP_AUDIO_BUFFER_MS=<up to 500>` makes the first part longer. The three
+threads' priority: `LARP_AUDIO_PRIORITY=0` leaves it at the usual one, `LARP_XMA_PRIORITY=highest`, `above_normal` or `normal` sets it.
 
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds

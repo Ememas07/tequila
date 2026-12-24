@@ -43,12 +43,19 @@ pub use reverb::set_echo;
 pub struct Host {
     /// Where recordings of the first voices go, for listening to what the decoder gives; `None` for none.
     pub record: Option<PathBuf>,
+    /// So many milliseconds of every wave are decoded ahead, or a little more; 0 for as many as are needed as a rule.
+    pub ahead: u32,
 }
 
 impl Host {
-    /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`.
+    /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`, and Tequila's `LARP_AUDIO_BUFFER_MS=<up to 500>` for a processor that is so busy that
+    /// waves come too late.
     pub fn from_env() -> Host {
-        Host { record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from) }
+        let milliseconds = std::env::var("LARP_AUDIO_BUFFER_MS").ok().and_then(|ms| ms.trim().parse().ok());
+        Host {
+            record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from),
+            ahead: milliseconds.unwrap_or(0),
+        }
     }
 }
 
@@ -63,10 +70,15 @@ struct Sound {
 }
 
 impl Sound {
+    #[cfg(test)]
     fn new(record: Option<PathBuf>) -> Sound {
+        Sound::of(Host { record, ahead: 0 })
+    }
+
+    fn of(Host { record, ahead }: Host) -> Sound {
         Sound {
             crew: crew::Crew::new(),
-            voices: xma::Voices::new(),
+            voices: xma::Voices::new(xma::room_for(ahead)),
             streams: opus::Streams::new(),
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
@@ -78,7 +90,7 @@ impl Sound {
 static SOUND: OnceLock<Sound> = OnceLock::new();
 
 fn sound() -> &'static Sound {
-    SOUND.get_or_init(|| Sound::new(None))
+    SOUND.get_or_init(|| Sound::of(Host::default()))
 }
 
 /// Puts ours in the place of the engine's functions. The program is compared with the table first, all of it, and not touched if anything in it is
@@ -93,7 +105,10 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     if let Some(folder) = &host.record {
         tracing::info!("sound: the first voices are recorded in {}", folder.display());
     }
-    SOUND.set(Sound::new(host.record)).map_err(|_| "the sound is installed already")?;
+    if host.ahead > 0 {
+        tracing::info!("sound: {} samples of every wave are decoded ahead (LARP_AUDIO_BUFFER_MS={})", xma::room_for(host.ahead), host.ahead);
+    }
+    SOUND.set(Sound::of(host)).map_err(|_| "the sound is installed already")?;
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
