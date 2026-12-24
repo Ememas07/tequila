@@ -405,6 +405,18 @@ fn a_dispatch_reads_everything_the_engine_bound() {
     }
 }
 
+#[test]
+fn a_program_without_the_group_word_cannot_be_told_to_pair() {
+    let Some(code) = compiled("cs_6_6", "[numthreads(8, 8, 1)] void main() {}") else { return };
+    let hash = 0x2dc3_64df_5d32_78b8;
+    let object = Object { programs: vec![(5, hash)], parts: vec![] };
+    let Some(d) = Desk::new("no-group-word", &[(hash, 3, 0, Data::of(COMPUTE).written(), code)], &[object]) else { return };
+    let program = d.r.programs.of(1).unwrap();
+    let made = d.r.programs.ready(&program, false).unwrap();
+    assert!(!parts::told(&made.plan));
+    assert!(!made.paired);
+}
+
 /// A list of rays or tiles with more groups than the card runs in a row: every group runs once, and numbers nobody meant run nothing.
 #[test]
 fn a_long_dispatch_runs_in_parts() {
