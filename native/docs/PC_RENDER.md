@@ -707,8 +707,8 @@ goes on with the next frame at once, which begins with culling and geometry. No 
   frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
   brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
   than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
-* **Rows for the title's processor.** The last thing in a frame are copies of textures to where the processor reads them. Those the end has nothing to do with
-  run in front of it, on the engine's queue.
+* **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
+  else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
   eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.

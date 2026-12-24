@@ -659,9 +659,9 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     let Some(b) = Bench::new() else { return };
     overlap::is_ready(true);
     b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
-    let copy = |compute: bool, from: u64, to: u64, reads: u32, rows: bool| {
+    let copy = |compute: bool, from: u64, to: u64, reads: u32| {
         let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
-        let mut touch = Box::new(overlap::Touch { rows, ..Default::default() });
+        let mut touch = Box::<overlap::Touch>::default();
         touch.reads(reads, overlap::By::Copy);
         open.touch = Some(touch);
         open
@@ -674,7 +674,7 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     // SAFETY: as above.
     unsafe { b.s.cards[LAST].queue.Wait(&hold, 1) }.unwrap();
     // (The end reads texture 9.)
-    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9, false)), Order::Run(copy(false, 1, 5, 8, true)), Order::Run(copy(false, 2, 6, 9, true)), Order::Write { address: at, value: 1 }]);
+    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9)), Order::Run(copy(false, 1, 5, 8)), Order::Run(copy(false, 2, 6, 9)), Order::Write { address: at, value: 1 }]);
     b.s.is_over(&[]);
     b.s.signal(0, &done, 1);
     b.until("what goes ahead", || b.has(8)[5] == 2);
@@ -687,7 +687,7 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     // With the engine's queue held up, the end's word waits for what went ahead.
     // SAFETY: as above.
     unsafe { b.s.cards[0].queue.Wait(&hold, 2) }.unwrap();
-    b.s.go(0, vec![Order::Alone(copy(true, 3, 4, 9, false)), Order::Run(copy(false, 0, 7, 8, true)), Order::Write { address: at, value: 2 }]);
+    b.s.go(0, vec![Order::Alone(copy(true, 3, 4, 9)), Order::Run(copy(false, 0, 7, 8)), Order::Write { address: at, value: 2 }]);
     b.s.is_over(&[]);
     b.s.signal(0, &done, 2);
     std::thread::sleep(Duration::from_millis(20));

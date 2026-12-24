@@ -572,13 +572,13 @@ impl Submission {
         }
     }
 
-    /// The list only brings the title's processor textures that the end of the frame has nothing to do with.
+    /// The list only copies what the end of the frame has nothing to do with.
     fn goes_ahead(&self, g: &mut Going, open: &Open) -> bool {
-        g.led.is_none() && open.touch.as_deref().is_some_and(|t| t.rows && lock(&self.end).of.leaves_alone(t))
+        g.led.is_none() && !open.traces && open.touch.as_deref().is_some_and(|t| lock(&self.end).of.leaves_alone(t))
     }
 
-    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write these textures early on. The end's queue tells the
-    /// processor of both.
+    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write that early on. The end's queue tells the processor
+    /// of both.
     fn runs_ahead(&self, g: &mut Going, open: Open, list: ID3D12CommandList) {
         self.flush(0, g);
         let card = &self.cards[0];

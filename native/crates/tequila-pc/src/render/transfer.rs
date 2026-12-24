@@ -421,9 +421,6 @@ impl Recorder {
                     // SAFETY: as above.
                     unsafe { self.barriers() };
                     self.put_all_in_place(&ahead);
-                    if let Some(touch) = self.touch() {
-                        touch.rows = true;
-                    }
                     self.end();
                     ahead.clear();
                 }

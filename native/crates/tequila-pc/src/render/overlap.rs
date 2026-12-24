@@ -226,8 +226,12 @@ pub(crate) struct Touch {
     pub(super) copied: Vec<Arc<Twin>>,
     /// It writes the light's measure ([`Light`]).
     pub(super) later: Option<Later>,
-    /// All it does is to copy textures to where the title's processor reads them: [`End::leaves_alone`].
-    pub(super) rows: bool,
+    /// A program was at some bytes; and it writes a word that tells how far the card is.
+    pub(super) programs: bool,
+    pub(super) words: bool,
+    /// It wrote data of the frame's own ([`FRAMES`]), or copied from there.
+    pub(super) wrote_own: bool,
+    pub(super) copied_own: bool,
 }
 
 /// Where the engine's block for its frames' data lies on the card, and how long it is. What a frame has there is its own: the engine gives a place to
@@ -241,7 +245,12 @@ pub(super) fn frames_data(va: u64, len: u64) {
 
 impl Touch {
     pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
-        if va != 0 && len != 0 && va.wrapping_sub(FRAMES[0].load(Relaxed)) >= FRAMES[1].load(Relaxed) {
+        let own = va.wrapping_sub(FRAMES[0].load(Relaxed)) < FRAMES[1].load(Relaxed);
+        self.programs |= self.program != 0;
+        self.words |= written && self.program == 0 && len <= 8;
+        self.wrote_own |= own && written;
+        self.copied_own |= own && !written && self.program == 0;
+        if va != 0 && len != 0 && !own {
             let all = if written { &mut self.bytes_written } else { &mut self.bytes_read };
             // (Draws in a row use the same ones.)
             if all.last() != Some(&[va, va + len, self.program]) {
@@ -285,6 +294,8 @@ pub(super) struct End {
     bytes_written: Vec<Bytes>,
     unsaid: bool,
     pub(super) traces: bool,
+    /// It wrote data of the frame's own.
+    wrote_own: bool,
     /// Copies that were made for it, by their places in memory.
     copied: HashSet<usize>,
     /// What was written since it was over.
@@ -314,7 +325,7 @@ impl End {
         self.bytes_written.clear();
         self.copied.clear();
         self.since.clear();
-        (self.unsaid, self.traces) = (false, false);
+        (self.unsaid, self.traces, self.wrote_own) = (false, false, false);
     }
 
     pub(super) fn copied(&mut self, twins: &[Arc<Twin>]) {
@@ -359,14 +370,21 @@ impl End {
                 of.push(by);
             }
         }
+        self.wrote_own |= t.wrote_own;
         self.writes.extend(&t.writes);
         self.bytes_read.extend(&t.bytes_read);
         self.bytes_written.extend(&t.bytes_written);
     }
 
-    /// The end neither reads nor writes what this list reads: it can go in front of the end.
+    /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end. (Not one that tells how far the card is.)
     pub(super) fn leaves_alone(&self, touch: &Touch) -> bool {
-        !self.unsaid && touch.reads.iter().all(|(t, _)| !self.writes.contains(t) && !self.reads.contains_key(t))
+        let apart = |t: &u32| !self.writes.contains(t) && !self.reads.contains_key(t);
+        let copies = !touch.programs && !touch.words && !touch.ours && touch.writes.is_empty() && touch.instead.is_empty() && touch.later.is_none();
+        copies
+            && !(self.wrote_own && touch.copied_own)
+            && touch.reads.iter().all(|(t, by)| *by == By::Copy && apart(t))
+            && !(touch.reads.is_empty() && touch.bytes_read.is_empty())
+            && self.meets(Some(touch)).is_empty()
     }
 
     /// The frame's end is over: what it was at is known to those who record the next ([`at_an_end`]).
@@ -870,6 +888,32 @@ mod tests {
         assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
         end.begin();
         assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
+    }
+
+    #[test]
+    fn only_copies_of_what_the_end_leaves_alone_go_ahead_of_it() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(6, View(0x53bf))], &[414], &[[0x1000, 0x1100, 8]], &[[0x2000, 0x2010, 9]])));
+        let copy = |from: u64, to: u64, len: u64| {
+            let mut t = Touch::default();
+            t.bytes(from, len, false);
+            t.bytes(to, len, true);
+            t
+        };
+        assert!(end.leaves_alone(&copy(0x8000, 0x9000, 0x800)));
+        assert!(end.leaves_alone(&copy(0x1000, 0x9000, 0x100)), "both read it");
+        assert!(!end.leaves_alone(&copy(0x2000, 0x9000, 0x100)) && !end.leaves_alone(&copy(0x8000, 0x1000, 0x100)));
+        assert!(!end.leaves_alone(&copy(0x8000, 0x9000, 8)), "a word for the processor");
+        assert!(end.leaves_alone(&touch(&[(7, By::Copy)], &[], &[], &[])));
+        for (texture, by) in [(6, By::Copy), (414, By::Copy), (7, View(1))] {
+            assert!(!end.leaves_alone(&touch(&[(texture, by)], &[], &[], &[])), "{texture}");
+        }
+        assert!(!end.leaves_alone(&Touch::default()), "nobody knows what it is for");
+        let mut program = Touch { program: 5, ..Default::default() };
+        program.bytes(0x8000, 16, false);
+        assert!(!end.leaves_alone(&program));
+        end.add(None);
+        assert!(!end.leaves_alone(&copy(0x8000, 0x9000, 0x800)));
     }
 
     #[test]
