@@ -96,6 +96,12 @@ pub(crate) struct InPlace {
     waited: AtomicU8,
 }
 
+/// For people: `LARP_PC_RENDER_ROWS_SAID=1` says each copy of those that is made.
+pub(super) fn rows_watched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_ROWS_SAID").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Rows of a texture in the title's memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Rows {

@@ -368,6 +368,9 @@ impl Recorder {
         let from = Spot { resource: t.resource.clone(), rows: None, part };
         // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
         unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
+        if super::super::textures::rows_watched() {
+            tracing::info!("PC renderer: rows: frame {} tex{} {}x{} format {} at {address:#x}, {bytes} bytes", r.space.frames(), t.id, t.title.width, t.title.height, t.title.format);
+        }
         r.textures.counts.rows.fetch_add(1, Relaxed);
         r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
         Ok(())
@@ -389,7 +392,7 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::COPIES, || "rows for the title's processor".into());
+        self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
