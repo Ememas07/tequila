@@ -406,8 +406,9 @@ impl State {
             }
             None => (chain.present(paced), 0),
         };
-        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
-        reflex::present_end(marked);
+        let took = began.elapsed().as_micros() as u64;
+        tickhold::blocked(marked, took);
+        reflex::present_end(marked, took);
         done?;
         (0..more).for_each(|_| frames::given(true));
         frames::given(false);

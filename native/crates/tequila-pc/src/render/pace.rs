@@ -72,6 +72,18 @@ pub(super) struct Pace {
     counts: [AtomicU64; 4],
 }
 
+/// Microseconds the engine was kept waiting for the turn of a picture so far.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn slept() -> u64 {
+    SLEPT.load(Relaxed)
+}
+
+/// A picture that was ready was kept back so long, for the screen's sake.
+pub(super) fn kept_back(time: Duration) {
+    SLEPT.fetch_add(time.as_micros() as u64, Relaxed);
+}
+
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
         let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
@@ -120,6 +132,9 @@ impl Pace {
         if came { with } else { without }.fetch_add(1, Relaxed);
         at_once.fetch_add((came && left.is_zero()).into(), Relaxed);
         time.fetch_add(slept.as_micros() as u64, Relaxed);
+        if event != FRAME {
+            SLEPT.fetch_add(slept.as_micros() as u64, Relaxed);
+        }
         let begins = event == FRAME && (came || how & BEGINS_ANYWAY != 0);
         (came, begins.then(|| (self.begins)(every)))
     }

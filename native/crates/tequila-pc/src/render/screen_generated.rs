@@ -423,8 +423,9 @@ impl State {
         tickhold::synced_to(None);
         let began = Instant::now();
         let done = chain.present(true);
-        tickhold::blocked(marked, began.elapsed().as_micros() as u64);
-        reflex::present_end(marked);
+        let took = began.elapsed().as_micros() as u64;
+        tickhold::blocked(marked, took);
+        reflex::present_end(marked, took);
         done?;
         if let Some(frame) = &mut self.generated.frame {
             frame.begun = true;

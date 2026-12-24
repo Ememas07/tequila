@@ -27,6 +27,7 @@ mod card;
 mod cardawake;
 pub(crate) mod clock;
 pub(crate) mod compiled;
+mod cpubound;
 mod crash;
 pub(crate) mod cvv;
 mod driver;
