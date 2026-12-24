@@ -380,6 +380,7 @@ dependencies = [
  "larp-core",
  "larp-game",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "tracing",
  "windows",

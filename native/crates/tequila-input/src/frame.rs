@@ -14,6 +14,7 @@ use crate::hotkeys::{Hotkeys, OURS};
 use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, with_keys};
 use crate::pad_bindings::Router;
 use crate::script::Scripted;
+use crate::taps::PadTaps;
 use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, strength};
 
 /// The game's window is in front. Until a frame has looked it counts as if it were.
@@ -117,6 +118,10 @@ struct Reader {
     reports: Vec<(u64, PadState)>,
     /// The pads whose motors turn.
     motors: Vec<MotorTarget>,
+    /// The pads' presses since the last frame.
+    taps: PadTaps,
+    /// Which pad was used between the last frame and this one.
+    used: Option<LastInput>,
     /// A pad was used: from then on a keyboard without bindings is a keyboard, and no stand-in for a pad.
     pad_used: bool,
     hotkeys: Hotkeys,
@@ -128,6 +133,8 @@ struct Reader {
     out: bool,
     /// The next frame shows every press since this one, not only the last.
     every_press: bool,
+    /// The keyboard in the frame before.
+    held: Keys,
 }
 
 /// What all pads together read, and which kind of them the player is using.
@@ -146,6 +153,8 @@ impl Reader {
             pads: [None; PADS],
             reports: Vec::new(),
             motors: Vec::new(),
+            taps: PadTaps::default(),
+            used: None,
             pad_used: false,
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
@@ -154,6 +163,7 @@ impl Reader {
             keys: Kept::default(),
             out: false,
             every_press: false,
+            held: Keys::default(),
         }
     }
 
@@ -179,6 +189,15 @@ impl Reader {
         Pads { all: joined_input(mode, &pads, hid), used }
     }
 
+    /// Reads the pads between two frames, so that a press that begins and ends there is in the next frame.
+    fn between(&mut self) {
+        self.pads = pads::read(&mut self.xbox);
+        let now = self.began.elapsed().as_micros() as u64;
+        let Pads { all, used } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
+        self.used = used.or(self.used);
+        self.taps.poll(all, true, now);
+    }
+
     /// What the pads' buttons do that is not the game's, and what is left of them for it or for a panel of ours (`out`).
     fn asks(&mut self, out: bool, mut pad: PadState, now: Instant) -> (PadState, Vec<Asked>) {
         let mut asked = Vec::new();
@@ -201,11 +220,38 @@ impl Reader {
     }
 }
 
+/// The PlayStation pads that SDL does not read.
+fn playstation_pads(out: &mut Vec<(u64, PadState)>) {
+    if !crate::xbox_led::sony_in_sdl() {
+        playstation::pads_into(out);
+    }
+}
+
 static READER: Mutex<Option<Reader>> = Mutex::new(None);
 
 /// The script to play, if there is one. Before the first frame.
 pub(crate) fn begin(script: Option<Scripted>) {
     *lock(&READER) = Some(Reader::new(script));
+}
+
+/// Reads the pads between the frames too, while the game has them: in a busy scene a frame takes longer than a finger.
+pub(crate) fn watch() {
+    const EVERY: Duration = Duration::from_millis(4);
+    let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
+        loop {
+            std::thread::sleep(EVERY);
+            // (The frame reads for itself what it needs; it is not waited for.)
+            if is_the_games()
+                && let Ok(mut reader) = READER.try_lock()
+                && let Some(reader) = reader.as_mut()
+            {
+                reader.between();
+            }
+        }
+    });
+    if let Err(why) = watching {
+        tracing::warn!(%why, "pads: a press shorter than a frame can be missed");
+    }
 }
 
 /// Reads everything for the frame that begins. The answer is the keyboard's keys.
@@ -223,8 +269,12 @@ pub(crate) fn next() -> Keys {
     }
     reader.pads = pads::read(&mut reader.xbox);
     let now = reader.began.elapsed().as_micros() as u64;
-    let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation::pads_into);
+    let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
+    let games = focused && !out;
+    let used = used.or(reader.used.take().filter(|_| games));
+    let all = reader.taps.poll(all, games, now);
+    reader.taps.read(all);
     let (all, asked) = reader.asks(out, all, Instant::now());
     *lock(&PADS_NOW) = all;
     if let Some(input) = used
@@ -257,6 +307,8 @@ pub(crate) fn next() -> Keys {
         strength::frame();
     }
     let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    mnk::update_pad_cursor(all.pressed(), !down.is_empty());
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
     let mut keyboard = held.without(keys::MOUSE);
