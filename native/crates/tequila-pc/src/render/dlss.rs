@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::dlss_inputs::{self, Masks, Numbers, says};
-use super::fsr;
+use super::{fsr, xess};
 use super::passes::{Is, turn};
 use super::recorder::Recorder;
 use super::rr;
@@ -248,6 +248,12 @@ struct Feature {
     quality: i32,
 }
 
+/// Those of others, which do it in DLSS's place.
+enum Other {
+    Fsr(fsr::Context),
+    Xess(xess::Context),
+}
+
 /// Features made before a picture asks for them ([`make_ahead`]): Ray Reconstruction's, and DLSS's own.
 #[derive(Default)]
 struct Ahead {
@@ -274,8 +280,8 @@ struct Asked {
     missed: u32,
     unwanted: u32,
     ahead: Arc<Mutex<Ahead>>,
-    /// AMD's, if that is who does it ([`super::fsr`]).
-    fsr: Option<fsr::Context>,
+    /// AMD's or Intel's, if that is who does it.
+    other: Option<Other>,
     refused: Option<([u32; 2], [u32; 2], u32)>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
@@ -284,8 +290,8 @@ struct Asked {
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
 /// Features nobody records with any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
-/// The same of AMD's contexts.
-static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context)>> = Mutex::new(Vec::new());
+/// The same of others' contexts.
+static LEFT_OTHERS: Mutex<Vec<(Instant, Other)>> = Mutex::new(Vec::new());
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -295,6 +301,12 @@ pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
 
 /// The card is through with everything recorded so long ago.
 pub(super) const GONE: Duration = Duration::from_secs(5);
+
+/// `LARP_XESS_JITTER=negate`: to look for a slip of the sign.
+fn xess_negates() -> bool {
+    static NEGATES: OnceLock<bool> = OnceLock::new();
+    *NEGATES.get_or_init(|| std::env::var("LARP_XESS_JITTER").as_deref() == Ok("negate"))
+}
 
 fn held_here<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -339,16 +351,21 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         }
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
         // (The engine begins anew with every reset, which is when another upscaler counts.)
-        if upscaler::who() == Who::Fsr {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
-            let device = super::card::get().map(|card| card.device.clone());
-            match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc)) {
-                Ok(context) => asked.fsr = Some(context),
-                Err(why) => tracing::warn!("FSR: not made: {why}{}", if there() { "; DLSS does it" } else { "" }),
+        let who = upscaler::who();
+        if matches!(who, Who::Fsr | Who::Xess) {
+            held(&LEFT_OTHERS).retain(|(since, _)| since.elapsed() < GONE);
+            let device = super::card::get().map(|card| card.device.clone()).ok_or("there is no card".to_owned());
+            let made = device.and_then(|device| match who {
+                Who::Fsr => fsr::Context::new(&device, desc).map(Other::Fsr),
+                _ => xess::Context::new(&device, asked.flags, asked.most, [field(desc, 0x1C), field(desc, 0x20)]).map(Other::Xess),
+            });
+            match made {
+                Ok(context) => asked.other = Some(context),
+                Err(why) => tracing::warn!("{}: not made: {why}{}", if who == Who::Fsr { "FSR" } else { "XeSS" }, if there() { "; DLSS does it" } else { "" }),
             }
         }
         tracing::info!("upscaler: the engine begins with it: at most {:?}, to {:?}, marks {:#x}", asked.most, [field::<u32>(desc, 0x1C), field::<u32>(desc, 0x20)], asked.flags);
-        if asked.fsr.is_none() && there() {
+        if asked.other.is_none() && there() {
             make_ahead(&asked, [field(desc, 0x1C), field(desc, 0x20)]);
         }
         let name = NEXT.fetch_add(1, Relaxed);
@@ -368,7 +385,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
         Some(asked) => {
             leave(asked.feature);
             leave(asked.rays);
-            held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
+            held(&LEFT_OTHERS).extend(asked.other.map(|context| (Instant::now(), context)));
         }
         None => return WRONG,
     }
@@ -401,7 +418,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
         // SAFETY: a description of the engine's.
-        let said = all.as_mut().and_then(|all| unsafe { all.get_mut(&name)?.fsr.as_mut()?.query(desc) });
+        let said = all.as_mut().and_then(|all| unsafe { match all.get_mut(&name)?.other.as_mut()? { Other::Fsr(context) => context.query(desc), Other::Xess(_) => None } });
         if let Some(DONE) = said {
             return DONE;
         }
@@ -791,9 +808,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
     // (Nought where the engine has no such mask.)
     let policy = Masks::now().wants();
-    let wants = |i: usize| asked.fsr.is_some() || policy[i];
+    let wants = |i: usize| asked.other.is_some() || policy[i];
     let mut masks = [(0, 0xD8), (1, 0x108)].map(|(i, offset)| if wants(i) { renderer.textures.get(at(offset)) } else { None });
-    if asked.fsr.is_none() && masks[1].as_ref().is_some_and(|b| masks[0].as_ref().is_some_and(|a| a.id == b.id) || dlss_inputs::mask_format(b, render).is_none()) {
+    if asked.other.is_none() && masks[1].as_ref().is_some_and(|b| masks[0].as_ref().is_some_and(|a| a.id == b.id) || dlss_inputs::mask_format(b, render).is_none()) {
         masks[1] = None;
     }
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
@@ -802,7 +819,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
-    if asked.fsr.is_none() {
+    if asked.other.is_none() {
         let nothing = asked.feature.is_none() && asked.rays.is_none();
         let ahead = asked.ahead.clone();
         let there = if nothing { Some(held_here(&ahead)) } else { ahead.try_lock().ok() };
@@ -826,7 +843,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     }
     let refused = asked.feature.is_none() && asked.refused == Some((render, output, MODEL.load(Relaxed)));
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
-    let looked = (rr::on() && asked.fsr.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
+    let looked = (rr::on() && asked.other.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
     if refused && !matches!(looked, Some(Ok(_))) {
         return Err("it was refused for this size and model".into());
     }
@@ -863,7 +880,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let area = if vectors_at_output { output } else { render };
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
-        if let Some(context) = &mut asked.fsr {
+        if let Some(context) = &mut asked.other {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
@@ -874,7 +891,27 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
             let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
-            done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
+            done = unsafe {
+                match context {
+                    Other::Fsr(context) => context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()),
+                    Other::Xess(context) => {
+                        let picture = xess::Picture {
+                            color: a.unwrap_or(&color.resource),
+                            depth: &depth.resource,
+                            vectors: c.unwrap_or(&vectors.resource),
+                            exposure: d,
+                            out: &out.resource,
+                            jitter: if xess_negates() { jitter.map(|j| -j) } else { jitter },
+                            vectors_scale: numbers.vectors_scale,
+                            before_exposure: numbers.before_exposure,
+                            render,
+                            output,
+                            reset,
+                        };
+                        context.record(list, &picture)
+                    }
+                }
+            };
             read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
             clean.iter().flatten().for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);

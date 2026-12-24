@@ -633,7 +633,8 @@ the interface, that lies in the middle in its own shape. At 3840x2160 the interf
 the engine's picture before the interface and the panels are laid over it; its answer lies in a texture of ours, which the present draws in the picture's
 place. It needs the frame's depth and movements: they are copied where the engine calls its upscaler (`neural::copied`, `neural::recorded`), so there is
 nothing for it while the engine's own upscaler makes the picture. NVIDIA's `nvngx_dlssnr.dll` is the player's: it is looked for (`render/nvidia_files.rs`)
-where `LARP_DLSS_PATH` says, in `dlss` beside the program, beside the program, and in the folder `darner get-dlss` fills; a signed one goes first.
+where `LARP_DLSS_PATH` says, in `dlss` beside the program, beside the program, and in the folder `darner get-dlss` fills; a signed one goes first. It is made on a thread while a menu or a loading screen is shown (`LARP_NR_AHEAD`),
+and lets go of its memory while the card has too little (`LARP_NR_GUARDRAILS`).
 With frame generation on, it comes first: the pictures between are made of its answer (`screen_generated.rs`), and both use one copy of depth and movements.
 If the card's device is lost after the model has worked, the next start turns the option off and says so in the log and the settings' menu.
 If file, card or driver will not do, the log has one line that says which, and the picture stays as it is.
@@ -782,11 +783,11 @@ list of ours where they stand.
 
 | Setting | Environment | What it does |
 |---|---|---|
-| `upscaler` | `LARP_UPSCALER` | `dlss`, `fsr`, or `off` for the engine's own (then `LARP_PC_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `LARP_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
+| `upscaler` | `LARP_UPSCALER` | `dlss`, `fsr`, `xess` (`xess.rs`; Intel's `libxess.dll` from `LARP_XESS_PATH` or the folder `xess`, loaded only for this choice), or `off` for the engine's own (then `LARP_PC_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `LARP_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
 | `upscaler_mode` | `LARP_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `ray_reconstruction` | `LARP_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
-| `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
-| `dlss_preset` | `LARP_DLSS_PRESET` | DLSS's model, a letter: M if not set, and K at the full size |
+| `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: E from balanced up and F below that if not set; E where the driver is older than 580.00 |
+| `dlss_preset` | `LARP_DLSS_PRESET` | DLSS's model, a letter: M if not set, K on RTX 20 and 30 |
 | `fsr4_int8` | `LARP_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `%LOCALAPPDATA%\darner\fsr4-int8`, in a copy of AMD's folder; not with `LARP_FSR_PATH` |
 | `upscaler_sharpening` | `LARP_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
 | `upscaler_sharpener` | `LARP_SHARPENER` | with what after DLSS: `rcas` or `cas` |
@@ -798,8 +799,14 @@ targets anew; the log says `upscaler: from now on ...` when it did. `LARP_DLSS_P
 
 Ray Reconstruction wants `nvngx_dlssd.dll` beside `nvngx_dlss.dll`. It needs the surfaces' colours, normals and roughness, how far mirrored light
 went, and the camera; all of those are the engine's, found by the formats of its targets and by a few of its programs. What is not found is said once
-(`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone. It can be switched while the game runs, but the engine's own two
-filters of mirrored light are only left off if it is on at the start; without it their work is then missing until the next start.
+(`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone; one or a few such pictures, and those of a menu, are only made large
+evenly where DLSS's own feature is not there. It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
+Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
+the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
+
+What DLSS, FSR and XeSS read is a copy without texels that are no numbers (`dlss_inputs.rs`; `LARP_DLSS_SANITIZE`, `LARP_DLSS_SANITIZE_FILL`,
+`LARP_UPSCALER_SANITIZE`), and DLSS gets the engine's masks (`LARP_DLSS_BIAS_MASK`, `LARP_DLSS_MASK_COMBINE`). Features are made on a thread as soon as the
+engine begins with its upscaler (`LARP_UPSCALER_AHEAD=0`: by the first picture). The engine draws in steps of 16 pixels and never more than 4096 in a row.
 
 ## Frame Warp
 
@@ -821,7 +828,10 @@ first one, and with the figures how many there were and how it stands. Nobody ha
 
 ## Not done yet
 
-* Frame generation by FSR or XeSS: cards without DLSS's have none.
+* Frame generation by FSR or XeSS: cards without DLSS's have none, and the menu says so.
+* Tequila's raw rays for Ray Reconstruction (`beer_rr`, `LARP_RR_RAW`) and its raw shadows (`LARP_RAW_SHADOWS`), both off by default there. There is no option for them here.
+* The interface in the engine's picture at 3840x2160: `dlssg::Work::record_with` can tell DLSS of it, but nobody has a picture without it yet.
+* The level of textures follows the upscaler's size as it was when the engine made its samplers, at the start.
 * HDR and Reflex are there, but only their parts are tested: nobody has yet seen the game run with them.
-* What Darner tells Ray Reconstruction besides: water, glass, how mirrored things move, colours before what is seen through.
+* What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
 * HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.
