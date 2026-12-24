@@ -631,7 +631,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let now = crate::render::raw::holds(o.def.key).or_else(|| o.value()).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -728,7 +728,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = crate::render::raw::holds(key).or_else(|| o.value()).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));

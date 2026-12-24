@@ -873,7 +873,13 @@ impl Programs {
             (None, None, Some(h)) if p.graphics.is_some() => (Stage::Vertex, h),
             _ => return Err("a description that is neither a compute program nor one first program with its graphics state".to_owned()),
         };
-        let shader = |stage, hash| pack.program(hash, stage).map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings });
+        let shader = |stage, hash| {
+            let program = match p.form {
+                0 => pack.program(hash, stage),
+                form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
+            };
+            program.map(|p| Shader { stage, hash, code: p.code, bindings: p.bindings })
+        };
         let pixel = match p.pixel {
             Some(h) => Pixel::Of(shader(if quad { Stage::Quad } else { Stage::Pixel }, h)?),
             None if quad => Pixel::MaskAlone,
@@ -1169,12 +1175,14 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
-    let Pipeline { compute, mesh, vertex, pixel, graphics } = p;
+    let Pipeline { compute, mesh, vertex, pixel, graphics, form } = p;
     out.push(u8::from(quad));
     for program in [compute, mesh, vertex, pixel] {
         out.push(u8::from(program.is_some()));
         out.extend(program.unwrap_or(0).to_le_bytes());
     }
+    // (Only another form than the usual: what is kept on disk has its name from this.)
+    out.extend((*form != 0).then_some(*form));
     let Some(g) = graphics else { return out };
     let Graphics { blend, sample_mask, rasterizer, depth, inputs, strip_cut, topology, targets, depth_format, samples } = g;
     let mut w = |words: &[u32]| words.iter().for_each(|w| out.extend(w.to_le_bytes()));
@@ -1241,7 +1249,7 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------
 
     fn described(vertex: u64, pixel: Option<u64>, graphics: Graphics) -> Pipeline {
-        Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics) }
+        Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics), form: 0 }
     }
 
     fn drawing_to(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
@@ -1923,7 +1931,7 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         };
         let rectangle = |vertex| described(vertex, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..depth_alone() });
-        let mesh = Pipeline { compute: None, mesh: Some(M_TRIANGLE), vertex: None, pixel: None, graphics: Some(depth_alone()) };
+        let mesh = Pipeline { compute: None, mesh: Some(M_TRIANGLE), vertex: None, pixel: None, graphics: Some(depth_alone()), form: 0 };
         let kinds = [(described(V_TRIANGLE, None, depth_alone()), false), (rectangle(V_CORNERS), false), (mesh, true)];
         // As a triangle the three corners leave a part of the picture empty: what the geometry stage is for.
         let half = card.draw(&pipelines.get(&described(V_CORNERS, None, depth_alone()), false), false, word(0));
@@ -2100,7 +2108,7 @@ pub(crate) mod tests {
             let card = Card::new(device.clone());
             let idle = Pipelines::new(&device, pack.clone(), 0).unwrap();
             for (&(takes, _, behind_vertex, behind_mesh), hash) in pixels.iter().zip(10..) {
-                let after = |vertex, mesh| Pipeline { compute: None, mesh, vertex, pixel: Some(hash), graphics: Some(depth_alone()) };
+                let after = |vertex, mesh| Pipeline { compute: None, mesh, vertex, pixel: Some(hash), graphics: Some(depth_alone()), form: 0 };
                 for (p, want) in [(after(Some(1), None), behind_vertex), (after(None, Some(2)), behind_mesh)] {
                     let is_mesh = p.mesh.is_some();
                     let made = idle.get(&p, false);
@@ -2318,7 +2326,7 @@ pub(crate) mod tests {
     fn the_programs_that_trace_rays_are_made() {
         let device = chosen_device(false);
         let pack = Arc::new(Pack::open(&real()).unwrap());
-        let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None };
+        let of = |hash| Pipeline::compute(hash, 0);
         let all: Vec<Pipeline> = pack.programs().filter(|&(hash, stage)| stage == Stage::Compute && pack.find(hash, stage).is_some_and(|p| !p.bindings.structures.is_empty())).map(|(hash, _)| of(hash)).collect();
         let these: Vec<(&Pipeline, bool)> = all.iter().map(|p| (p, false)).collect();
         println!("{} programs trace rays", these.len());
@@ -2354,7 +2362,7 @@ pub(crate) mod tests {
                 "programs" => key(&Pipeline { graphics: None, ..p.clone() }, quad),
                 "states" => {
                     let written = p.pixel.and_then(|h| pack.find(h, Stage::Pixel)).map(|p| values::handed_on(&p.code).unwrap());
-                    let state = key(&Pipeline { compute: None, mesh: None, vertex: None, pixel: None, graphics: p.graphics.clone() }, quad);
+                    let state = key(&Pipeline { compute: None, mesh: None, vertex: None, pixel: None, graphics: p.graphics.clone(), form: 0 }, quad);
                     [state, format!("{written:?} {}", p.mesh.is_some()).into_bytes()].concat()
                 }
                 _ => n.to_be_bytes().to_vec(),

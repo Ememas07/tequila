@@ -102,7 +102,7 @@ fn picture() -> Option<[u32; 2]> {
 }
 
 /// Whether the programs take the number of their first group.
-fn told(plan: &Plan) -> bool {
+pub(super) fn told(plan: &Plan) -> bool {
     plan.stages.iter().filter_map(|s| s.words.as_ref()).any(|w| w.from.iter().any(|(_, from)| *from == Source::FirstGroupX))
 }
 

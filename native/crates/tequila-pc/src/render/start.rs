@@ -23,6 +23,8 @@ use super::pack::Pack;
 use super::pipelines::{KEPT, Pipelines, kept_here};
 use super::prepare;
 use super::programs::Programs;
+use super::raw;
+use super::raw_shadows;
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
@@ -95,6 +97,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    // SAFETY: the caller's.
+    unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
@@ -107,6 +111,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
+    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted()].concat());
     super::clock::start(&device);
     {
         let space = space.clone();

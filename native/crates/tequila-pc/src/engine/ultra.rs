@@ -545,7 +545,8 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
 
 fn denoise_active_now() -> bool {
     // A reset must use the preset applied to the globals, even during SR fallback.
-    mode() != 3 && WROTE.load(Relaxed) != 3
+    // (And Max Ray Tracing leaves the passes that smooth out.)
+    mode() != 3 && WROTE.load(Relaxed) != 3 && !crate::render::raw::armed()
 }
 
 #[cfg(test)]
