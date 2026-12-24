@@ -43,6 +43,53 @@ fn asked() -> &'static str {
     ASKED.get_or_init(|| std::env::var("LARP_PC_RENDER_OVERLAP").unwrap_or_default().trim().to_ascii_lowercase())
 }
 
+/// What [`notes`] has for a file, which wants to know the textures too.
+static TO_BE_NAMED: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+#[cold]
+fn names(textures: &Textures) {
+    use std::fmt::Write;
+    let Some((ends, mut text)) = held(&TO_BE_NAMED).take() else { return };
+    let mut ids: Vec<u32> = text.lines().filter_map(|l| l.split_once(" T ")?.1.split(' ').next()?.parse().ok()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for tex in ids.iter().filter_map(|&id| textures.numbered(id)) {
+        let _ = writeln!(text, "T {} {}x{} {:?}", tex.id, tex.title.width, tex.title.height, tex.title);
+    }
+    let _ = std::fs::write(std::path::Path::new(asked()).join(format!("overlap-{ends}.txt")), text);
+}
+
+/// `LARP_PC_RENDER_OVERLAP=<folder>`: every 900th end of a frame, with the beginning of the next, is written to a file there: all that each list said it
+/// touches. `E` or `H`, the list, `R` or `W`, and a texture or the first byte, how many and the program.
+pub(super) fn notes(ends: u64, nth: u64, end: bool, touch: Option<&Touch>) {
+    use std::fmt::Write;
+    static TEXT: Mutex<String> = Mutex::new(String::new());
+    if !asked().contains([':', '/', '\\']) {
+        return;
+    }
+    let mut text = held(&TEXT);
+    match ends % 900 {
+        899 => {
+            let side = if end { 'E' } else { 'H' };
+            let Some(t) = touch else {
+                let _ = writeln!(text, "{side} {nth} unsaid");
+                return;
+            };
+            if t.ours || t.looks_up {
+                let _ = writeln!(text, "{side} {nth} ours {} looks up {}", t.ours, t.looks_up);
+            }
+            t.reads.iter().for_each(|(t, by)| _ = writeln!(text, "{side} {nth} R T {t} {by:x?}"));
+            t.writes.iter().for_each(|t| _ = writeln!(text, "{side} {nth} W T {t}"));
+            t.bytes_read.iter().for_each(|[a, b, by]| _ = writeln!(text, "{side} {nth} R B {a:x} {:x} {by:016x}", b - a));
+            t.bytes_written.iter().for_each(|[a, b, by]| _ = writeln!(text, "{side} {nth} W B {a:x} {:x} {by:016x}", b - a));
+        }
+        0 if !text.is_empty() => {
+            *held(&TO_BE_NAMED) = Some((ends, std::mem::take(&mut *text)));
+        }
+        _ => {}
+    }
+}
+
 /// `LARP_PC_RENDER_OVERLAP=0`: the engine's queue does it all.
 fn allowed() -> bool {
     !matches!(asked(), "0" | "off" | "false" | "no")
@@ -50,7 +97,7 @@ fn allowed() -> bool {
 
 /// `LARP_PC_RENDER_OVERLAP=says`: the log has all that stands between the end of a frame and the next, not only what came first.
 pub(super) fn says() -> bool {
-    asked() == "says"
+    asked().starts_with("says") || asked().contains([':', '/', '\\'])
 }
 
 /// Whether the player's settings are such that it is worth it: Ray Reconstruction, and nothing that is made beside the next frame already.
@@ -446,6 +493,9 @@ pub(super) fn learn(whys: &[Why]) -> bool {
 pub(super) fn settle(device: &ID3D12Device, textures: &Textures) {
     if ANY.load(Acquire) {
         add(device, textures);
+    }
+    if says() {
+        names(textures);
     }
 }
 

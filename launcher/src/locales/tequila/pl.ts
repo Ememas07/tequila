@@ -251,7 +251,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "Natywny uruchamia grę jako program Windows utworzony z Twojej własnej kopii; pierwsze uruchomienie trwa kilka minut. Klasyczny uruchamia wersję konsolową. Jeśli natywny nie może się uruchomić, uruchamia się klasyczny.",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "Natywny: program Windows utworzony z Twojej własnej kopii gry. Klasyczny: wersja konsolowa.",
   "No effect with the native engine.": "Bez efektu z silnikiem natywnym.",
-  "With the native engine only the worker count applies.": "Z silnikiem natywnym działa tylko liczba wątków roboczych.",
   "For the classic engine. The native one prepares itself before play.": "Dla silnika klasycznego. Natywny przygotowuje się sam przed grą.",
   "Native version": "Wersja natywna",
   "Files missing": "Brakuje plików",

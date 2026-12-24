@@ -21,7 +21,8 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{KEPT, Pipelines, kept_here};
+use super::pipelines::{Pipelines, kept_here};
+use super::slow;
 use super::prepare;
 use super::programs::Programs;
 use super::raw;
@@ -42,7 +43,8 @@ const TABLES: u64 = 64 << 20;
 const PIPELINE_THREADS: usize = 8;
 /// So many of them on this PC: more help only where a first start has nothing prepared, and all but two sleep otherwise.
 fn pipeline_threads() -> usize {
-    std::thread::available_parallelism().map_or(PIPELINE_THREADS, |n| (n.get() - n.get() / 4).max(PIPELINE_THREADS))
+    let processors = std::thread::available_parallelism().map_or(PIPELINE_THREADS, |n| n.get());
+    super::pipelines::threads_asked(processors).unwrap_or((processors - processors / 4).max(PIPELINE_THREADS))
 }
 /// Threads that lay out textures which came whole with their resource.
 const LOAD_THREADS: usize = 2;
@@ -111,7 +113,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(kept_here() > KEPT && !evicts);
+    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts);
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
@@ -187,7 +189,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
             let (mut driver_last, mut driver_threads) = (None, Default::default());
-            let mut stall = super::slow::Stall::asked(Instant::now());
+            let (mut stall, mut paging) = (slow::Stall::asked(Instant::now()), slow::Paging::new(Instant::now()));
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
@@ -205,6 +207,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 if let Some(line) = stall.look(super::frames::now(), Instant::now(), more) {
                     tracing::warn!("PC renderer: {line}");
                 }
+                if paging.room(super::frames::now(), slow::card_holds()) {
+                    super::files_card::empties();
+                    tracing::warn!("PC renderer: the card has taken nothing for some seconds; what of its memory nobody has goes back");
+                }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
             }
@@ -219,8 +225,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let beats = build.and_then(|build| larp_loader::watchdog_heartbeat(base, &build)).map(|at| unsafe { &*(at as *const AtomicU64) });
         let turns = move || {
             let mut since = None;
+            let mut paging = slow::Paging::new(Instant::now());
             building::turns(&mut || {
                 since = beats.and_then(|beats| alive(beats, r.programs.waiting(), since));
+                if let Some(beats) = beats
+                    && paging.gets_on(super::frames::now(), Instant::now(), slow::card_holds())
+                {
+                    beats.fetch_add(1, Ordering::Relaxed);
+                }
                 r.programs.waits()
             })
         };
@@ -263,7 +275,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
 
 /// The engine ends itself when none of its frames got anywhere for 30 seconds. A draw waits for its pipeline, and where a world is entered for the
 /// first time on a PC that has none of them yet, one frame waits for hundreds, half a minute and more. So the engine is told that it gets on for as long
-/// as pipelines are being made; when none is, a frame that stands still ends it as before. Returns since when they are made without a pause.
+/// as pipelines are being made; when none is, a frame that stands still ends it as before, unless it is the card that holds it up
+/// ([`slow::Paging`]). Returns since when they are made without a pause.
 fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Instant> {
     if waiting == 0 {
         if let Some(began) = since.filter(|s| s.elapsed() >= Duration::from_secs(10)) {

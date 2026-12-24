@@ -91,12 +91,15 @@ fn bias(own: f32, second: f32) -> f32 {
     added(wanted, part, own, second)
 }
 
-/// With `bias` added to the level it reads. (Not where a sampler compares, or takes the least or greatest, or reads one level alone, or mixes no texels:
-/// those are for calculations. From Darner's `mip_bias.rs`, GPL-3.0-or-later.)
+/// Whether it reads a picture to be looked at. (Not where it compares, or takes the least or greatest, or reads one level alone: those are for
+/// calculations. The filter alone says that it compares; how it would is there in others too, unused.)
+fn looks(d: &D3D12_SAMPLER_DESC) -> bool {
+    d.Filter.0 >> 7 == 0 && d.MinLOD < d.MaxLOD
+}
+
+/// With `bias` added to the level it reads, if it [`looks`] and mixes texels. (From Darner's `mip_bias.rs`, GPL-3.0-or-later.)
 fn moved(mut d: D3D12_SAMPLER_DESC, bias: f32) -> D3D12_SAMPLER_DESC {
-    let filter = d.Filter.0;
-    let looks = filter >> 7 == 0 && d.ComparisonFunc.0 <= 1 && d.MinLOD < d.MaxLOD && filter & 0x54 != 0;
-    if bias != 0.0 && looks {
+    if bias != 0.0 && looks(&d) && d.Filter.0 & 0x54 != 0 {
         d.MipLODBias = (d.MipLODBias + bias).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
     }
     d
@@ -133,13 +136,11 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
 }
 
-/// The picture setting of every game on the PC: surfaces seen at a slant are read with up to `texels` samples. (Not where a sampler compares, or takes
-/// the least or greatest, or reads one level alone: those are for calculations.)
+/// The picture setting of every game on the PC: surfaces seen at a slant are read with up to `texels` samples, by those that [look][looks].
 fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAMPLER_DESC {
     let filter = d.Filter.0;
-    let looks = filter >> 7 == 0 && d.ComparisonFunc.0 <= 1 && d.MinLOD < d.MaxLOD;
     let (several, two_levels) = (filter & 0x40 != 0, filter & 0x15 == 0x15);
-    if texels >= 2 && looks && (several || two_levels && all) {
+    if texels >= 2 && looks(&d) && (several || two_levels && all) {
         d.Filter = D3D12_FILTER_ANISOTROPIC;
         d.MaxAnisotropy = d.MaxAnisotropy.max(texels).min(16);
     }

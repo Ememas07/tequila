@@ -105,11 +105,16 @@ pub(crate) fn part() -> Option<f32> {
     (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
 }
 
-/// The same of what the engine was told last, which is what it draws ([`frame_begins`] has it told anew a moment after the player's wish).
+/// The same of what the engine was told last, which is what it draws ([`frame_begins`] has it told anew a moment after the player's wish): the size it
+/// got by the size of the output, once it has asked. (Whole tiles, the bound for very wide pictures and Series S make that another than the wish.)
 pub(super) fn drawn_part() -> Option<f32> {
     let now = (*held(&TAKEN)).unwrap_or_else(asked);
-    (now.who != Who::Own).then(|| f32::from_bits(now.part))
+    let told = Some(DRAWN.load(Relaxed)).filter(|&bits| bits != 0);
+    (now.who != Who::Own).then(|| f32::from_bits(told.unwrap_or(now.part)))
 }
+
+/// The part of the output's width the engine was told to draw, the bits of it (0: it has not asked since the last reset).
+static DRAWN: AtomicU32 = AtomicU32::new(0);
 
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -243,6 +248,9 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
     }
     let part = f32::from_bits(part);
     let [w, h] = drawn(who, [of_width, of_height], part);
+    if of_width > 0 && w > 0 {
+        DRAWN.store((w as f32 / of_width as f32).to_bits(), Relaxed);
+    }
     // SAFETY: the two answers the engine's function has just written.
     unsafe {
         width.write(w);
@@ -256,6 +264,7 @@ extern "system" fn resetting() {
     let wish = asked();
     let was = held(&TAKEN).replace(wish);
     if was != Some(wish) {
+        DRAWN.store(0, Relaxed);
         tracing::info!("upscaler: from now on {wish}");
     }
     // SAFETY: the function whose place this took; it takes nothing and answers nothing.

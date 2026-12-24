@@ -52,6 +52,7 @@ fn crashed(at: usize) {
         tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
         larp_loader::dump_stacks();
     }
+    crate::render::crashed(&larp_loader::locate(at));
     within(Duration::from_secs(4), last_things);
 }
 

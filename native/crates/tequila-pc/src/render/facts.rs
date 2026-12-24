@@ -13,7 +13,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         upscaler::Who::Own => 0,
     };
     let drawn = upscaler::draws_for(output);
-    let memory = card::groups();
+    let (memory, kept) = (card::groups(), super::figures::kept());
     let (count, by) = (generate::wanted().unwrap_or(0), generate::asked().1);
     let size = (output[0] > 0).then_some((output[0], output[1]));
     Now {
@@ -21,7 +21,11 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         output: size,
         upscaler: number,
         model: (who == upscaler::Who::Dlss).then(dlss::model_letter).flatten(),
-        upscaler_version: None,
+        upscaler_version: match who {
+            upscaler::Who::Fsr => super::fsr::version(),
+            upscaler::Who::Xess => super::xess::version(),
+            _ => None,
+        },
         ray_reconstruction: who == upscaler::Who::Dlss && rr::on(),
         neural_asked: neural::asked(),
         neural: neural::works(),
@@ -32,6 +36,8 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         series_s: std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s")),
         warp: warp::stands(),
         memory,
+        pools: [kept.files, kept.drawn, kept.buffers, kept.rays],
+        free: kept.free,
         memory_target: memory.and_then(|[[budget, _], _]| limit::target(budget, limit::of(budget), limit::beside())),
         card_memory: super::card_memory(),
         card: super::card_name().unwrap_or_default(),

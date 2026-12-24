@@ -61,6 +61,8 @@ pub(crate) const BLOCK: u32 = 256;
 pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 /// Entries of the shift and stride lists.
 const LISTED: u32 = 1 << 21;
+/// No card's address has more bits.
+const ADDRESS: u32 = 48;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -385,6 +387,7 @@ pub(crate) struct Views {
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
+    /// (In the bits above the address, for constants, their bytes less one.)
     va_of: Box<[AtomicU64]>,
     /// How many bytes a slot's buffer view shows (0: it shows none; constants do not count), and the number of the texture of ours it shows (0: none).
     /// For [`super::overlap`].
@@ -576,10 +579,16 @@ impl Views {
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
+        self.says_all(slot, va, 0, short, shift, stride);
+    }
+
+    /// The same of constants, so many bytes of them.
+    fn says_all(&self, slot: u32, va: u64, size: u32, short: u32, shift: u32, stride: u32) {
         self.shifts.put(slot, shift);
         self.strides.put(slot, stride);
         let at = slot as usize;
-        self.va_of[at].store(va, Relaxed);
+        debug_assert!(va >> ADDRESS == 0);
+        self.va_of[at].store(va | u64::from(size.clamp(1, 0x1_0000) - 1) << ADDRESS, Relaxed);
         self.len_of[at].store(0, Relaxed);
         self.short_of[at].store(short, Relaxed);
         self.shift_of[at].store((shift / 4) as u8, Release);
@@ -640,7 +649,14 @@ impl Views {
     /// The card's address of the first byte the title's view shows (0: it is no view of bytes).
     #[inline]
     pub(crate) fn va(&self, slot: u32) -> u64 {
-        self.va_of[slot as usize].load(Relaxed)
+        self.bytes(slot).0
+    }
+    /// The same, and how many bytes there are, if they are constants (else 0).
+    #[inline]
+    pub(crate) fn bytes(&self, slot: u32) -> (u64, u32) {
+        let word = self.va_of[slot as usize].load(Relaxed);
+        let size = (word >> ADDRESS) as u32;
+        (word & ((1 << ADDRESS) - 1), if size == 0 { 0 } else { size + 1 })
     }
     /// The number of the texture of ours the slot shows (0: none).
     #[inline]
@@ -784,7 +800,7 @@ impl Views {
             // SAFETY: a view inside a live window (or of nothing), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
         }
-        self.says(slot, va, short, 0, 0);
+        self.says_all(slot, va, size, short, 0, 0);
     }
 
     /// Copies constants out of the title's own memory, for as long as `slot` shows them: where the copy lies.

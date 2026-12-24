@@ -41,6 +41,13 @@ fn on(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
 }
 
+/// `LARP_SMOOTH_FRAME_PACING=1`: a picture behind a late one keeps three quarters of a frame's distance from it. (Off by itself, as in Tequila: it
+/// made the times of frames worse.)
+fn smooth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SMOOTH_FRAME_PACING").is_ok_and(|v| v == "1"))
+}
+
 struct Clock {
     asked: Duration,
     /// The length of a frame now, and for each event since when it is counted, and the tick that was then.
@@ -49,6 +56,8 @@ struct Clock {
     first: [u64; 3],
     /// The tick the last wait for each event ended on.
     last: [u64; 3],
+    /// The soonest the next picture may be shown ([`smooth`]).
+    soonest: Option<Instant>,
 }
 
 impl Clock {
@@ -57,6 +66,13 @@ impl Clock {
         // (Ticks only count up.)
         let first = self.last.into_iter().max().unwrap_or(0);
         (self.every, self.since, self.first) = (every, [now; 3], [first; 3]);
+    }
+
+    /// No picture sooner than three quarters of a frame after the last: that long the wait for it takes, which else would take `left`, or is `limit`.
+    fn smoothed(&mut self, left: Duration, limit: Duration, now: Instant) -> Duration {
+        let at = (now + left).max(self.soonest.unwrap_or(now).min(now + limit));
+        self.soonest = Some(at + (self.every - self.every / 4));
+        at.saturating_duration_since(now)
     }
 
     /// The tick of an event is over that was waited for too late, `now`: the next one comes a whole frame from here.
@@ -103,7 +119,7 @@ pub(super) fn kept_back(time: Duration) {
 
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
-        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: [Instant::now(); 3], first: [0; 3], last: [0; 3] };
+        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: [Instant::now(); 3], first: [0; 3], last: [0; 3], soonest: None };
         Pace { clock: Mutex::new(clock), cap, begins, counts: Default::default() }
     }
 
@@ -131,14 +147,16 @@ impl Pace {
             let mut c = self.clock();
             let now = Instant::now();
             // (The player may have changed it.)
-            let every = length(c.asked, (self.cap)());
+            let every = super::vblanks::paced(length(c.asked, (self.cap)()));
             if every != c.every {
                 c.set(every, now);
             }
             let (tick, left) = c.next(place, limit, now);
             static AFRESH: OnceLock<bool> = OnceLock::new();
-            if left.is_zero() && limit >= every && *AFRESH.get_or_init(|| on("LARP_FLIP_REBASE")) {
-                c.late(place, tick, now);
+            let late = left.is_zero() && limit >= every;
+            let left = if event != FRAME && limit >= every && smooth() { c.smoothed(left, limit, now) } else { left };
+            if late && *AFRESH.get_or_init(|| on("LARP_FLIP_REBASE")) {
+                c.late(place, tick, now + left);
             }
             (tick, left, every)
         };
@@ -232,7 +250,7 @@ mod tests {
     #[test]
     fn an_event_happens_once_a_tick_and_lateness_does_not_add_up() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0; 3] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0; 3], soonest: None };
         let ever = 1000 * MS;
         assert_eq!(c.next(2, ever, start + 3 * MS), (1, 7 * MS));
         c.last[2] = 1;
@@ -256,7 +274,7 @@ mod tests {
     #[test]
     fn behind_a_late_picture_comes_a_whole_frame() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0, 0, 1] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: [start; 3], first: [0; 3], last: [0, 0, 1], soonest: None };
         let ever = 1000 * MS;
         // 28 ms instead of 10: over at once, and the next one not 2 ms later.
         assert_eq!(c.next(2, ever, start + 38 * MS), (3, Duration::ZERO));
@@ -269,6 +287,19 @@ mod tests {
         assert_eq!(c.next(0, Duration::ZERO, start + 38 * MS), (4, 2 * MS));
         c.set(20 * MS, start + 50 * MS);
         assert_eq!([0, 2].map(|event| c.next(event, ever, start + 55 * MS)), [(4, Duration::ZERO), (5, 15 * MS)]);
+    }
+
+    #[test]
+    fn smoothed_a_picture_keeps_its_distance_from_a_late_one() {
+        let start = Instant::now();
+        let mut c = Clock { asked: SIXTIETH, every: 20 * MS, since: [start; 3], first: [0; 3], last: [0; 3], soonest: None };
+        let ever = 1000 * MS;
+        // The first at its tick, and one that comes late at once.
+        assert_eq!([c.smoothed(20 * MS, ever, start), c.smoothed(Duration::ZERO, ever, start + 50 * MS)], [20 * MS, Duration::ZERO]);
+        // The next is ready 2 ms later, and its tick is near: 15 ms behind the late one, not 5.
+        assert_eq!(c.smoothed(3 * MS, ever, start + 52 * MS), 13 * MS);
+        // No longer than the wait lasts.
+        assert_eq!(c.smoothed(Duration::ZERO, 4 * MS, start + 66 * MS), 4 * MS);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use super::overlap;
 use super::slow::{self, On};
 use super::submit::{Submission, lock};
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, warp, xefg};
+use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, vblanks, warp, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -192,7 +192,7 @@ impl Screen {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
             let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
-            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
+            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" })
         });
         format!(
             "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{}",
@@ -901,7 +901,7 @@ impl Chain {
             size[0],
             size[1],
             format.0,
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
@@ -952,8 +952,13 @@ impl Chain {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         let interval = refresh::interval();
         let how = present_flags(interval, !even && self.past_refresh());
+        // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
+        let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
+        let held = vblanks::held(self.window, alone);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
+        unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
+        vblanks::drain_window(&self.swap, held);
+        Ok(())
     }
 }
 
@@ -1219,6 +1224,7 @@ pub(super) struct Asked;
 
 impl Shots for Asked {
     fn wants(&self, frame: u64) -> bool {
+        super::capture::look(frame);
         pictures::wanted(frame)
     }
 

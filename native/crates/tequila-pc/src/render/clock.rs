@@ -303,10 +303,12 @@ unsafe impl Sync for Clock {}
 
 static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 
-/// 0: no clock is wanted.
+/// 0: no clock is wanted. (`LARP_CARD_TIMES=1` is Tequila's name for the first report.)
 pub(crate) fn wanted() -> u32 {
     static WANTED: OnceLock<u32> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("LARP_PC_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    let says = |name| std::env::var(name).ok();
+    let any = |v: String| u32::from(!matches!(v.trim(), "" | "0"));
+    *WANTED.get_or_init(|| says("LARP_PC_RENDER_TIMES").and_then(|v| v.trim().parse().ok()).or_else(|| says("LARP_CARD_TIMES").map(any)).unwrap_or(0))
 }
 
 /// `LARP_PC_RENDER_TIMELINE=<folder>`: see the module.

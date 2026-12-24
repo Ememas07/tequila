@@ -20,7 +20,7 @@
 //! NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -101,6 +101,8 @@ const NOTHING: u8 = u8::MAX;
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(ON);
 static GIVEN: AtomicU8 = AtomicU8::new(NOTHING);
+/// The shortest frame it was last told, in microseconds.
+static LEAST: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIFT: AtomicBool = AtomicBool::new(false);
 
@@ -191,24 +193,82 @@ fn effective(wanted: u8, intel: bool, dlss: bool) -> u8 {
     if intel { OFF } else if dlss && wanted == OFF { ON } else { wanted }
 }
 
-/// What the driver should have been told.
-fn meant() -> u8 {
+/// `LARP_SL_REFLEX_LIMIT`: what the driver is to hold the frames to, whatever is generated between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    None,
+    /// The engine's frames, or all the pictures that are shown.
+    Frames,
+    Pictures,
+    Fixed(u32),
+}
+
+fn limit_by(value: &str) -> Limit {
+    match value.trim() {
+        "" | "0" | "off" => Limit::None,
+        "base" => Limit::Frames,
+        "output" => Limit::Pictures,
+        other => other.parse().ok().filter(|us| (1_000..=200_000).contains(us)).map_or_else(
+            || {
+                tracing::warn!("Reflex: LARP_SL_REFLEX_LIMIT={value} is none of base, output and 1000 to 200000 microseconds; the driver limits nothing");
+                Limit::None
+            },
+            Limit::Fixed,
+        ),
+    }
+}
+
+/// The shortest frame the driver's sleep lets through, in microseconds, 0 for any. By itself the limit is [`super::pace`]'s alone: two clocks for one
+/// rate beat against each other. `LARP_REFLEX_FRAME_LIMIT=1` gives it to the driver too, but not with pictures generated, which it would count; 0 takes
+/// [`Limit`] away as well. From Tequila's `crates/larp-gpu/src/reflex.rs` (GPL-3.0-or-later).
+fn least(on: bool, each: u32, dlss: bool) -> u32 {
+    static ASKED: OnceLock<(Option<bool>, Limit)> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let of = |name| std::env::var(name).unwrap_or_default();
+        (shared_by(&of("LARP_REFLEX_FRAME_LIMIT")), limit_by(&of("LARP_SL_REFLEX_LIMIT")))
+    });
+    if on { least_of(asked, super::vblanks::frame_us(), each, dlss) } else { 0 }
+}
+
+fn shared_by(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn least_of((shared, limit): (Option<bool>, Limit), frame: u32, each: u32, dlss: bool) -> u32 {
+    let limit = if shared == Some(false) || frame == 0 { Limit::None } else { limit };
+    match limit {
+        Limit::Frames => frame,
+        Limit::Pictures => frame.div_ceil(if dlss { each + 1 } else { 1 }),
+        Limit::Fixed(us) => us,
+        Limit::None if shared == Some(true) && each == 0 => frame,
+        Limit::None => 0,
+    }
+}
+
+/// What the driver should have been told: the mode, and the shortest frame.
+fn meant() -> (u8, u32) {
     // (Intel's generated pictures come with a latency library of their own. `LARP_REFLEX_WITH_XEFG=1`: both.)
     static BOTH: OnceLock<bool> = OnceLock::new();
     let intel = super::generate::by_intel() && !*BOTH.get_or_init(|| std::env::var("LARP_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
     let asked = super::generate::asked();
     let each = super::generate::wanted_by(asked).unwrap_or(0);
-    let mode = effective(WANTED.load(Relaxed), intel, each > 0 && asked.1 == super::generate::Generator::Dlss);
+    let dlss = each > 0 && asked.1 == super::generate::Generator::Dlss;
+    let mode = effective(WANTED.load(Relaxed), intel, dlss);
+    let least = least(mode != OFF, each, dlss);
     let who = if mode == OFF {
         0
-    } else if own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up()) {
+    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up()) {
         OWN
     } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
         PAUSED
     } else {
         0
     };
-    mode | who | if LIFT.load(Relaxed) { LIFTED } else { 0 }
+    (mode | who | if LIFT.load(Relaxed) { LIFTED } else { 0 }, least)
 }
 
 /// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: on. Any thread, any time: the engine's next thread that comes by
@@ -232,18 +292,18 @@ fn mode(value: Option<f64>) -> u8 {
 }
 
 fn api() -> Option<&'static Api> {
-    let wanted = meant();
-    if GIVEN.load(Acquire) != wanted {
-        give(wanted);
+    let (wanted, least) = meant();
+    if GIVEN.load(Acquire) != wanted || LEAST.load(Relaxed) != least {
+        give(wanted, least);
     }
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
 #[cold]
-fn give(wanted: u8) {
+fn give(wanted: u8, least: u32) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    if GIVEN.load(Relaxed) == wanted && LEAST.load(Relaxed) == least {
         return;
     }
     let on = wanted & (ON | BOOST) != OFF;
@@ -264,7 +324,7 @@ fn give(wanted: u8) {
                 low_latency: (on && !own && !paused).into(),
                 // (The clocks do not ask for the low latency mode.)
                 boost: (boost || lifted).into(),
-                least_us: 0,
+                least_us: least,
                 markers: 1,
                 least_queue_time: 0,
                 rest: [0; 30],
@@ -281,7 +341,8 @@ fn give(wanted: u8) {
                     _ => "; the driver holds the ticks",
                 };
                 let clocks = if lifted { "; the card's clocks are kept up while next to nothing is drawn" } else { "" };
-                tracing::info!("Reflex: low latency mode {}{holds}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
+                let limit = if least == 0 { String::new() } else { format!(", no frame shorter than {least} microseconds") };
+                tracing::info!("Reflex: low latency mode {}{holds}{limit}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
             }
             on && answer == 0
         }
@@ -299,6 +360,7 @@ fn give(wanted: u8) {
         *submitting() = Submitting::new();
     }
     ACTIVE.store(active, Relaxed);
+    LEAST.store(least, Relaxed);
     GIVEN.store(wanted, Release);
 }
 
@@ -618,6 +680,19 @@ mod tests {
         assert_eq!(["", " Always", "never", "x"].map(slept_by), [Some(Sleeps::Auto), Some(Sleeps::Always), Some(Sleeps::Never), None]);
         let of = |limited, each| [Sleeps::Auto, Sleeps::Always, Sleeps::Never].map(|s| pauses(s, limited, each));
         assert_eq!([of(false, 0), of(true, 0), of(true, 1)], [[false, false, true], [true, false, true], [false; 3]]);
+    }
+
+    #[test]
+    fn the_driver_limits_only_who_asks_for_it() {
+        assert_eq!(["", "1", " Yes", "0", "off", "x"].map(shared_by), [None, Some(true), Some(true), Some(false), Some(false), None]);
+        assert_eq!(["", "off", "base", "output", "25000", "500", "x"].map(limit_by), [Limit::None, Limit::None, Limit::Frames, Limit::Pictures, Limit::Fixed(25_000), Limit::None, Limit::None]);
+        // By itself never, and not with pictures it would count too.
+        assert_eq!([None, Some(false), Some(true)].map(|shared| least_of((shared, Limit::None), 16_667, 0, false)), [0, 0, 16_667]);
+        assert_eq!([1, 3].map(|each| least_of((Some(true), Limit::None), 16_667, each, true)), [0, 0]);
+        // Who names a limit gets that one; 0 takes it away as well.
+        let of = |limit, each, dlss| least_of((None, limit), 40_000, each, dlss);
+        assert_eq!([of(Limit::Frames, 1, true), of(Limit::Pictures, 1, true), of(Limit::Pictures, 1, false), of(Limit::Fixed(9000), 3, true)], [40_000, 20_000, 40_000, 9000]);
+        assert_eq!([least_of((Some(false), Limit::Frames), 40_000, 0, false), least_of((None, Limit::Frames), 0, 0, false)], [0, 0]);
     }
 
     #[test]

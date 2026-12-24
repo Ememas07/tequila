@@ -127,6 +127,7 @@ impl Word {
         }
         let since = Instant::now();
         let mut late = false;
+        let _held = slow::Held::now();
         loop {
             let now = self.now();
             if there(now) {
@@ -545,6 +546,7 @@ impl Submission {
             if let Some(touch) = &open.touch {
                 end.of.copied(&touch.copied);
             }
+            overlap::notes(self.overlaps.ends.load(Relaxed) + 1, open.name, true, open.touch.as_deref());
             end.of.add(open.touch.as_deref());
         }
         labels::went("alone", ALONE, open.name, n);
@@ -609,7 +611,10 @@ impl Submission {
             };
             self.overlaps.shown_anew.fetch_add(end.of.sorts_out(&self.device, touch, side), Relaxed);
         }
+        let ends = self.overlaps.ends.load(Relaxed);
         if of_end {
+            // (An end is of the frame before the one it ends.)
+            overlap::notes(ends + 1, open.name, true, open.touch.as_deref());
             end.of.add(open.touch.as_deref());
             end.of.traces |= open.traces;
             return;
@@ -619,6 +624,7 @@ impl Submission {
         }
         end.of.wrote_since(open.touch.as_deref());
         if which == 0 && overlap::says() {
+            overlap::notes(ends, end.nth + 1, false, open.touch.as_deref());
             end.nth += 1;
             self.overlaps.meets(&end.of.meets(open.touch.as_deref()), end.nth);
         }
@@ -752,6 +758,7 @@ impl Submission {
         }
         let queue = &self.cards[if which == 0 && g.end { LAST } else { which }].queue;
         let began = Instant::now();
+        let _held = slow::Held::now();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.

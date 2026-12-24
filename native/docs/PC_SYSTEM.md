@@ -261,8 +261,8 @@ what was in it, for it is often asked for again.
 **Our own allocator** is mimalloc, as in the classic version. Where the account may lock memory ("Lock pages in memory" in Windows' security policy, which
 nobody has by himself) it begins with 128 MiB in pages of 2 MiB; the log says so then. `LARP_LARGE_PAGES=0` leaves it at the usual pages.
 
-How much the engine aims for (its *budget*) is the console's. A card with less than 10 GiB, or a figure of the player's, lowers it by the same ratio
-for every category.
+How much the engine aims for (its *budget*) is the console's. A card with less than 10 GiB (about 4000 MiB with 8 GiB; `small_card`, Tequila's rule), NVIDIA's
+cards under Wine (3000 MiB), or a figure of the player's lower it by the same ratio for every category.
 
 ## Memory goes back
 
@@ -275,7 +275,7 @@ pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s f
 
 ## Files
 
-`system/files.rs`, `reads.rs`, `streams.rs`, `store.rs`. The console had a chip that read, unpacked and put in place, and a service to give it orders.
+`system/files.rs`, `reads.rs`, `streams.rs`, `store.rs`, `shield.rs`, `ahead.rs`, `quiet.rs`, `warm.rs`. The console had a chip that read, unpacked and put in place, and a service to give it orders.
 The engine has one object for that (its "device" for the game's files) and calls it through its functions only. Those functions are ours, so the service is
 never asked for.
 
@@ -286,7 +286,15 @@ never asked for.
   the engine never asks for less.
 - **Streams**: the engine puts reads into one, hands them in, and asks now and then whether they are done. Handing in is one list appended to another.
 - **Threads**: a quarter of the processor's, 2 to 6. A read has one of three degrees of urgency; the more urgent pays less of what it costs
-  (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten.
+  (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten. Among the urgent ones those a
+  frame already waits for go first (`LARP_DSTORAGE_BARRIER_PRIO=0`: in the order they were asked for).
+- **Rank**: the first threads that read for a waiting frame stand above the engine's own for as long as a read takes, up to a share of the time
+  (`shield.rs`; `LARP_DSTORAGE_SHIELD=0`: only for what is late). With `LARP_DSTORAGE_LOW_IO_PRIO=1` what is read ahead, and is no texture, goes behind
+  other programs' reads (`quiet.rs`); off, for lights of far buildings came late with it.
+- **Ahead**: while one read goes on Windows is told of the one behind it, up to 1 MiB of it (`ahead.rs`; `LARP_DSTORAGE_PREFETCH=0`).
+- **Kept in memory**: what was packed with zlib and is no texture, once unpacked: 768 MiB on a PC with 48 GiB or more, 256 with 24, 192 with 15, else none
+  (`warm.rs`; `LARP_INFLATE_CACHE_MB`, up to 2048, 0 is none). It goes when memory is short.
+- **When there is no room** in memory for what a read unpacks, what waits for the store and what was kept goes, and the read is tried again.
 - **Other files** the engine opens itself. Those it only reads go through Windows' cache here, although it asks for the contrary, so that a second start
   does not read them from the drive again (`opens.rs`; `LARP_FILES_BUFFERED=0`).
 - **What fails** because the file cannot be read just then (a drive wakes up, a cable was touched, Windows has no memory for the read) is tried again
@@ -300,7 +308,9 @@ never asked for.
 Unpacking a texture takes longer than reading it. `<cache>/dstorage/data.bin` and `index.bin` keep them as they are once unpacked, by file (name, size,
 time), place and format; both files begin with a sum over the unpacking code, and another sum empties them. The layout is that of the versions
 before, so their folders are still good. Data goes first and the entry behind it, each with a sum: a run that ends in the middle costs at most what it
-was writing. At most 20 GB (`LARP_DSTORAGE_CACHE_GB`; 0 = none), and 4 GiB of the disk stay free. When it is full the new ones go over the oldest; with
+was writing. At most 256 GB, as in the classic version (`LARP_DSTORAGE_CACHE_GB`; 0 = none), and 40 GiB of the disk stay free (`LARP_KEEP_MIN_FREE_MB`,
+2048 or more; the classic version leaves 4). With less than that free it does not grow, nor does it shrink; one of under 1 GiB takes nothing new then. When it
+is full, or the disk is, the stretch of 256 MiB that nobody has read from for longest is written over; with
 32 GB or less, or on a PC with 24 GiB of memory or less, a large texture is then only kept if a run unpacks it twice (`LARP_DSTORAGE_TWO_HIT`).
 
 ## The window

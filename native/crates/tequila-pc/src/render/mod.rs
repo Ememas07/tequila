@@ -24,6 +24,7 @@ pub mod bindings;
 pub(crate) mod buffers;
 mod cached;
 pub(crate) mod canvas;
+mod capture;
 mod card;
 mod cardawake;
 pub(crate) mod clock;
@@ -135,6 +136,7 @@ mod trial;
 mod turns;
 mod unlock;
 pub(crate) mod views;
+mod vblanks;
 mod waits;
 pub(crate) mod warp;
 mod work;
@@ -179,6 +181,11 @@ pub fn cards() -> Vec<String> {
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
 pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
+}
+
+/// The run ends with a crash at `place` (a library and a place in it).
+pub(crate) fn crashed(place: &str) {
+    neural::crashed(place);
 }
 
 /// How many of the engine's pipelines are asked for and not made yet.

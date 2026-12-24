@@ -1678,3 +1678,10 @@ mod estimate;
 
 #[path = "prove_tests.rs"]
 mod prove;
+
+/// The cases of Tequila's own test (`crates/larp-gpu/src/draw.rs`).
+#[test]
+fn constants_are_copied_longer_where_a_program_reads_past_them() {
+    assert_eq!([padded(256, 260), padded(16, 16), padded(16, 256), padded(32, 0x1_0000)], [512, 0, 256, 0x1_0000]);
+    assert_eq!([padded(260, 260), padded(32, 0x1_0010), padded(0, 100), padded(300, 0)], [0; 4]);
+}

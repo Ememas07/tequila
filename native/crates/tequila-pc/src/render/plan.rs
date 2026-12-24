@@ -57,11 +57,13 @@ pub struct RootView {
     pub param: u32,
 }
 
-/// The constant view at an entry of a table, as a root constant view.
+/// The constant view at an entry of a table, as a root constant view. The program reads up to byte `end` of it at places its code fixes (0: nobody
+/// knows): behind the view's own end the console gives noughts, and a root view here what lies there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableCbv {
     pub slot: u8,
     pub entry: u32,
+    pub end: u32,
     pub param: u32,
 }
 

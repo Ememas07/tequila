@@ -135,8 +135,8 @@ fn game(at: &Folders) -> Result<Game, String> {
         "1" | "on" | "true" | "yes" | "all" => system::EVERY_ADD_ON.to_owned(),
         _ => console,
     };
-    // Textures are kept as they are once unpacked, up to so many bytes.
-    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(20);
+    // Textures are kept as they are once unpacked, up to so many bytes, and never into the last of the disk.
+    let gigabytes = variable("LARP_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(256);
     Ok(Game {
         id: title::ID,
         folder: at.game.clone(),

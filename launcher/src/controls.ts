@@ -79,14 +79,12 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
  *  (`options_noted_as_classic_only_are_not_read_by_native`) fails once it reads one of the launch options here. */
 const noNativeEffect = 'No effect with the native engine.'
 export const nativeNotes: Record<string, string> = {
-  asyncCompute: noNativeEffect,
   lazyPipelines: noNativeEffect,
   keptMipsMb: noNativeEffect,
   texturePolicy: noNativeEffect,
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
   shaderReplace: noNativeEffect,
-  cpuProfile: 'With the native engine only the worker count applies.',
   prepareMode: 'For the classic engine. The native one prepares itself before play.',
   // settings.ini
   rr_mode: noNativeEffect,

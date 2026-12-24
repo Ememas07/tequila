@@ -220,6 +220,7 @@ extern "system" fn done(_device: usize, this: *mut Stream) -> u8 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
     if !stream.handed_in || !stream.left.none() {
+        stream.left.ask();
         return 0;
     }
     stream.reset();
@@ -235,6 +236,7 @@ extern "system" fn wait(_device: usize, this: *mut Stream) -> u64 {
     }
     // SAFETY: as above.
     let stream = unsafe { stream(this) };
+    stream.left.ask();
     stream.left.wait();
     stream.reset();
     stream.handed_in = false;
