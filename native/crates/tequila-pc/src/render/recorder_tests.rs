@@ -1233,6 +1233,31 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
 }
 
 #[test]
+fn readbacks_that_share_memory_keep_the_order_of_split_lists() {
+    let Some(mut d) = Desk::new("readback-order", &[], &[]) else { return };
+    let place = d.m.take(4096) as u64;
+    let [a, b] = [(); 2].map(|()| {
+        let (texture, _, mut desc) = d.texture(28, TARGET, 1, false, place);
+        desc[11] = 0x100;
+        let object = api::plain(desc, place);
+        put(texture + 0x20, object);
+        let tex = d.r.textures.of(object, &desc).unwrap();
+        assert!(tex.in_place.is_some());
+        (d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0), tex.id)
+    });
+    let pixels = [0u32; 64];
+    let from = d.end(1, pixels.as_ptr() as usize, [0, 32], [0; 6], 0);
+    for (first, last) in [(a, b), (b, a)] {
+        d.copy(first.0, from);
+        d.rec.split();
+        d.copy(last.0, from);
+        d.rec.end();
+        assert_eq!(d.r.textures.written().iter().map(|t| t.id).collect::<Vec<_>>(), [first.1, last.1]);
+    }
+    d.quiet();
+}
+
+#[test]
 fn a_readback_survives_failure_to_open_its_list() {
     let Some(mut d) = Desk::new("readback-retry", &[], &[]) else { return };
     let (_, _, mut desc) = d.texture(28, TARGET, 1, false, 0);
