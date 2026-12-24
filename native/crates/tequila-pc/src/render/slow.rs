@@ -41,10 +41,12 @@ pub(crate) enum On {
     Stood,
     /// The renderer's many lines for the log are put together.
     Report,
+    /// A texture of the engine's own (what it draws into, mostly) is made when it is first used.
+    Targets,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 15;
+pub(crate) const KINDS: usize = 16;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -62,6 +64,7 @@ const NAMES: [&str; KINDS] = [
     "compiling programs",
     "programs from disk that stood still",
     "lines for the log",
+    "making the engine's textures",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;

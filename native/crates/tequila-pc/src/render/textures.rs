@@ -22,6 +22,7 @@ use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, Name, Way, What};
+use super::slow::{self, On};
 use super::space::{Space, Wants};
 use crate::d3d::err;
 
@@ -729,7 +730,10 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        let began = Instant::now();
+        let made = self.make(shape);
+        slow::spent(On::Targets, began.elapsed());
+        match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
