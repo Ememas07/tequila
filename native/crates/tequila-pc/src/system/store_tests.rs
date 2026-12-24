@@ -134,9 +134,10 @@ fn what_was_not_used_goes_first() {
         assert!(std::fs::metadata(folder.0.join("data.bin")).unwrap().len() <= most);
     }
     let store = Store::open(&folder.0, most).unwrap();
-    // (Two go where the last run wrote; the third over what was written first.)
+    // (Two go where the last run wrote; the third over what was written first, and with its longer name a byte into the one behind that.)
     store.write(&[new(30, n), new(31, n), new(32, n)]).unwrap();
-    assert!((20..24).chain(30..33).all(|i| there(&store, i, n)) && !store.has(&key(0)) && store.has(&key(1)));
+    assert!((20..24).chain(30..33).all(|i| there(&store, i, n)));
+    assert_eq!([0, 1, 2, 3].map(|i| store.has(&key(i))), [false, false, true, true]);
 }
 
 #[test]
