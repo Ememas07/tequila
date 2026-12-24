@@ -1,7 +1,7 @@
 //! What the panels say of the renderer ([`crate::panels`]), in the words `tequila-overlay` has for it.
 use tequila_overlay::Now;
 
-use super::{card, dlss, frames, generate, hdr, hooks, neural, reflex, rr, upscaler, warp};
+use super::{card, dlss, frames, generate, hdr, hooks, limit, neural, reflex, rr, upscaler, warp};
 
 /// How things stand, for a picture of this size in a window with so many dots an inch, so high inside.
 pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
@@ -13,6 +13,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         upscaler::Who::Own => 0,
     };
     let drawn = upscaler::draws_for(output);
+    let memory = card::groups();
     let (count, by) = (generate::wanted().unwrap_or(0), generate::asked().1);
     let size = (output[0] > 0).then_some((output[0], output[1]));
     Now {
@@ -30,7 +31,8 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         reflex: reflex::now() != 0,
         series_s: std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s")),
         warp: warp::stands(),
-        memory: card::groups(),
+        memory,
+        memory_target: memory.and_then(|[[budget, _], _]| limit::target(budget, limit::of(budget), limit::beside())),
         card_memory: super::card_memory(),
         card: super::card_name().unwrap_or_default(),
         pipelines: hooks::pipelines(),
