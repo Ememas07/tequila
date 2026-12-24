@@ -94,13 +94,41 @@ fn generator() -> Generator {
     }
 }
 
-/// What the driver says of DLSS's.
-pub(super) fn offered(most: Result<u32, String>) {
+/// So many the driver offers of DLSS's for the card by itself, and so many are asked for at the most since it refused more.
+static BY_ITSELF: AtomicU32 = AtomicU32::new(0);
+static REFUSED_ABOVE: AtomicU32 = AtomicU32::new(MOST);
+
+/// How many DLSS makes to a frame, and how many of them the driver offers for the card by itself ([`super::unlock`]).
+pub(super) fn offered(most: Result<(u32, u32), String>) {
     match &most {
-        Ok(most) => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here"),
+        Ok((most, itself)) if most > itself => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here; the driver offers {itself} for this card"),
+        Ok((most, _)) => tracing::info!("frame generation: DLSS makes up to {most} pictures to a frame here"),
         Err(why) => tracing::info!("frame generation: none by DLSS here: {why}"),
     }
-    let _ = DLSS.offered.set(most);
+    BY_ITSELF.store(most.as_ref().map_or(0, |m| m.1), Relaxed);
+    let _ = DLSS.offered.set(most.map(|m| m.0));
+}
+
+/// `each` pictures to a frame are refused: whether fewer are left to ask for, which are no more than the driver offers.
+pub(super) fn fewer(who: Generator, each: u32, why: &str) -> bool {
+    let itself = BY_ITSELF.load(Relaxed);
+    let fewer = who == Generator::Dlss && itself > 0 && each > itself;
+    if fewer {
+        REFUSED_ABOVE.store(itself, Relaxed);
+        tracing::warn!("frame generation: DLSS does not make {each} pictures to a frame ({why}): {itself} from here on, as the driver offers");
+    }
+    fewer
+}
+
+#[cfg(test)]
+pub(super) fn offers() -> (Result<u32, String>, u32) {
+    (DLSS.offers(), BY_ITSELF.load(Relaxed))
+}
+
+/// DLSS's pictures are made past what the driver offers for the card.
+pub(super) fn unlocked() -> bool {
+    let (count, who) = asked();
+    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), BY_ITSELF.load(Relaxed))
 }
 
 /// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
@@ -169,7 +197,7 @@ pub(super) fn wanted() -> Result<u32, String> {
         return Ok(0);
     }
     allowed(count, || match who {
-        Generator::Dlss => DLSS.offers(),
+        Generator::Dlss => DLSS.offers().map(|most| most.min(REFUSED_ABOVE.load(Relaxed))),
         Generator::Fsr => FSR.offers(),
         Generator::Xess => super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err),
     })

@@ -297,4 +297,4 @@ impl Context {
 
 #[cfg(test)]
 #[path = "fsrfg_tests.rs"]
-mod tests;
+pub(super) mod tests;

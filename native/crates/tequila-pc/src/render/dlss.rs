@@ -195,7 +195,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     let there = map.get(slot::GET_I32, c"SuperSampling.Available");
     let why = map.get(slot::GET_I32, c"SuperSampling.FeatureInitResult");
     let rays = [c"SuperSamplingDenoising.Available", c"SuperSamplingDenoising.NeedsUpdatedDriver", c"SuperSamplingDenoising.FeatureInitResult"].map(|n| map.get(slot::GET_I32, n));
-    let generates = super::dlssg::able(map);
+    let generates = super::dlssg::able(map).map(|most| (super::unlock::most(most), most));
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
     if there != Some(1) {
@@ -506,6 +506,7 @@ fn is_older(name: &str) -> bool {
 
 /// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
 /// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
+/// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
 fn models(asked: u32, older: bool) -> Vec<u32> {
     match asked {
         OURS if older => vec![PRESET_K],
@@ -574,7 +575,7 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
         return feature_with(ngx, list, request, true, asked, model(performance), [true, false, false, true, false, false].map(model));
     }
     let asked = MODEL.load(Relaxed);
-    let older = super::figures::card_name().is_some_and(|name| is_older(&name));
+    let older = super::figures::card_name().is_some_and(|name| is_older(&name)) && !super::unlock::int8_wanted();
     let mut said = Err("no model".to_owned());
     for model in models(asked, older) {
         said = feature_with(ngx, list, request, false, asked, model, [model; 6]);

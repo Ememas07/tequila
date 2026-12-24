@@ -327,7 +327,9 @@ impl State {
                 // (It may be what DLSS does not take: the next goes without.)
                 self.warp.refuses(of.size);
             }
-            g.failures += 1;
+            if !generate::fewer(who, each, &why) {
+                g.failures += 1;
+            }
             if g.failures == ENOUGH {
                 let helps = if who == Generator::Dlss { " (a newer nvngx_dlssg.dll in the folder dlss beside the program may help)" } else { "" };
                 generate::give_up(who, format!("{ENOUGH} failures one after the other, the last: {why}{helps}"));

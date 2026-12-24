@@ -344,6 +344,8 @@ pub(super) fn make() -> Result<(), String> {
     for (card, said) in in_turn()? {
         let name = name_of(&said);
         if said.VendorId == driver_profile::NVIDIA {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(super::unlock::before_the_device);
             driver_profile::ask_for_room();
         }
         let device = match device_of(&card) {

@@ -123,6 +123,7 @@ mod xess;
 mod tokens;
 mod trial;
 mod turns;
+mod unlock;
 pub(crate) mod views;
 pub(crate) mod warp;
 mod work;

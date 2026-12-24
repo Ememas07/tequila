@@ -569,6 +569,17 @@ fn guarded() -> bool {
     *ON.get_or_init(|| says("LARP_NR_GUARDRAILS"))
 }
 
+/// The library is called past NGX.
+static PAST: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_NR_DIRECT_LEGACY=0`: whether it has to rest because DLSS makes more pictures than the driver offers for the card ([`super::unlock`]). Both at
+/// once, with this library past NGX, hung some cards; RTX 40 mostly bear it, so nobody is asked to rest otherwise. (From Tequila's `nr/runtime.rs`, and
+/// there from VODKA v0.8.0; GPL-3.0-or-later.)
+fn beside_unlocked() -> bool {
+    static RESTS: OnceLock<bool> = OnceLock::new();
+    *RESTS.get_or_init(|| guarded() && std::env::var("LARP_NR_DIRECT_LEGACY").is_ok_and(|v| v.trim() == "0")) && PAST.load(Relaxed) && super::generate::unlocked()
+}
+
 /// Over its room by so much for so many frames in a row, or by much more once, and the model goes. (To open the phone takes some for a moment.)
 const SLACK: u64 = 64 << 20;
 const STRAINED: u32 = 12;
@@ -783,6 +794,7 @@ fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen
             return Err(why_not(able, ngx, &said));
         }
         let direct = neural_direct::get(device, darners()).and_then(|direct| Feature::new(ngx, Some(direct), list, key.work));
+        PAST.store(direct.is_ok(), Relaxed);
         direct.map_err(|why| format!("{}; past NGX: {why}", why_not(able, ngx, &said)))
     })?;
     WORKED.store(true, Relaxed);
@@ -878,12 +890,19 @@ pub(super) unsafe fn over(
     }
     let made = match s.made.clone().filter(|made| made.key == key) {
         Some(made) => Ok(made),
+        None if beside_unlocked() => Err(String::new()),
         None => {
             // (Lists on their way keep the old one.)
             s.made = None;
             s.make(device, list, key, seen)
         }
     };
+    if beside_unlocked() {
+        made.into_iter().for_each(|made| keeps.push(Box::new(made)));
+        (s.made, s.last) = (None, None);
+        s.say("paused while DLSS makes more pictures than the driver offers for this card (LARP_NR_DIRECT_LEGACY=0)", true);
+        return None;
+    }
     let done = made.and_then(|made| {
         keeps.push(Box::new(made.clone()));
         keeps.push(Box::new(inputs.copies.clone()));

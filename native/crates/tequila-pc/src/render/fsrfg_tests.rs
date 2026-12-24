@@ -92,7 +92,7 @@ fn the_library_makes_a_picture_half_way() {
 }
 
 /// A movement along x alone, as two halves of a float each.
-fn half(x: f32) -> u32 {
+pub(in super::super) fn half(x: f32) -> u32 {
     let bits = x.to_bits();
     let (sign, exponent, rest) = (bits >> 16 & 0x8000, (bits >> 23 & 0xff) as i32 - 112, bits >> 13 & 0x3ff);
     sign | (exponent as u32) << 10 | rest
@@ -101,7 +101,7 @@ fn half(x: f32) -> u32 {
 const PITCH: u32 = 1280 * 4;
 
 /// Every texel of a texture of 1280 to 720 with four bytes each.
-fn fill(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, texel: impl Fn(u32, u32) -> u32) {
+pub(in super::super) fn fill(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, texel: impl Fn(u32, u32) -> u32) {
     let bytes: Vec<u8> = (0..720).flat_map(|y| (0..1280).map(move |x| (x, y))).flat_map(|(x, y)| texel(x, y).to_le_bytes()).collect();
     let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, D3D12_RESOURCE_FLAG_NONE);
     gpu.write_buffer(&buffer, 0, &bytes);
@@ -112,7 +112,7 @@ fn fill(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, texel: impl Fn
     turned(Lie::CopiedInto, Lie::Home);
 }
 
-fn middle_row(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT) -> Vec<u8> {
+pub(in super::super) fn middle_row(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT) -> Vec<u8> {
     let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(PITCH) * 720, D3D12_RESOURCE_FLAG_NONE);
     gpu.copy_rows(texture, &buffer, format, [1280, 720], PITCH, false);
     gpu.read_buffer(&buffer, u64::from(PITCH) * 360, u64::from(PITCH))
