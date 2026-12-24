@@ -17,6 +17,9 @@ Microsoft's D3D12Core.dll of the Agility SDK 1.620.2, with its LICENSE.txt besid
 native\D3D12 of the package, where the game's program looks for it. Defaults to
 TEQUILA_D3D12CORE, then D3D12\D3D12Core.dll in the checkout. Never downloaded here: the launcher's
 Runtimes page or scripts\get-runtimes.ps1 installs one.
+.PARAMETER Lto
+How the programs are linked: fat, as every published build is, or thin, which takes minutes instead of
+the better part of an hour and is for trying the package only. The closing line names it.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -31,6 +34,7 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
+    [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -264,6 +268,7 @@ if ($SkipBuild) {
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $nativeTargetDir
+        CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
     }
     Invoke-Build (Join-Path $repo 'native') $nativeEnv { cargo build --release --locked -p tequila-game --lib --target $targetTriple }
@@ -274,7 +279,7 @@ if ($SkipBuild) {
         }
     }
 
-    # tequila.exe: fat LTO and one codegen unit, as the published builds are. native-pack: it can make
+    # tequila.exe: fat LTO and one codegen unit, as the published builds are (-Lto thin: a test's). native-pack: it can make
     # the native version's render.pack from the player's game.
     Invoke-Build $repo @{
         TEQUILA_NATIVE_DIR = $nativeOutput
@@ -282,8 +287,8 @@ if ($SkipBuild) {
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        CARGO_PROFILE_RELEASE_LTO = $Lto
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
         TEQUILA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --features native-pack --target $targetTriple }
 
@@ -653,4 +658,5 @@ try {
 }
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+$ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote"
