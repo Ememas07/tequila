@@ -6,9 +6,13 @@
 //! written behind the data, so whatever the program was doing when it ended, an entry is whole or it is none. Both begin with sixteen letters and
 //! a sum over the unpacking code and its tables: with another one, they start anew.
 //!
-//! When there is no more room for data, by its own bound or on the disk, it goes on at the beginning, over the oldest. A store that is small, or a PC
-//! with little memory, would then write all day long: from three fifths of the room on, what is large is kept only when it is unpacked a second time in
-//! a run. (That rule is from Tequila's `crates/larp-hle/src/modules/dstorage/store.rs`, GPL-3.0-or-later. `LARP_DSTORAGE_TWO_HIT`: 0 never, 1 always.)
+//! When there is no more room for data, by its own bound or on the disk ([`has_room`]), it goes on over what was not used for the longest time. It
+//! does so by stretches of 256 MiB: what lies in one was written together, and is mostly used together. A run begins with the order in which they
+//! were written.
+//!
+//! A store that is small, or a PC with little memory, would then write all day long: from three fifths of the room on, what is large is kept only
+//! when it is unpacked a second time in a run. (That rule and the stretches are from Tequila's `crates/larp-hle/src/modules/dstorage/store.rs`,
+//! GPL-3.0-or-later. `LARP_DSTORAGE_TWO_HIT`: 0 never, 1 always.)
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -16,7 +20,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -26,7 +30,7 @@ use zlib_rs::crc32::crc32;
 
 use super::files::File;
 use super::Patience;
-use super::saves::roomy;
+use super::saves::has_room;
 
 const LETTERS: &[u8; 16] = b"larp dstorage\0\0\0";
 /// How the two files are laid out.
@@ -41,8 +45,10 @@ const HEAD: usize = 4 + 4 + KEY;
 /// So many bytes may wait to be written. What is more is not kept.
 const WAITING: usize = 64 << 20;
 
-/// With less than this it does not go on over the oldest when the disk is full: it would be gone before it is of use.
+/// With less than this it does not go on over what it has when the disk is full: it would be gone before it is of use.
 const WORTH: u64 = 1 << 30;
+/// How many bytes are given up together. (Of a small store a quarter.)
+const STRETCH: u64 = 256 << 20;
 
 /// What was asked for: which file as it was then, where, and what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,7 +119,46 @@ struct Files {
     data: std::fs::File,
     index: std::fs::File,
     ends: [u64; 2],
+    /// So far the data may go on from there.
+    until: u64,
     laid: Laid,
+}
+
+/// When something of each stretch of the data was used last. (Not in hours: in uses.)
+struct Used {
+    stretch: u64,
+    last: Box<[AtomicU64]>,
+    now: AtomicU64,
+}
+
+impl Used {
+    fn new(most: u64) -> Used {
+        let stretch = STRETCH.min(most / 4).max(1);
+        Used { stretch, last: (0..most.div_ceil(stretch)).map(|_| AtomicU64::new(0)).collect(), now: AtomicU64::new(1) }
+    }
+
+    fn at(&self, at: u64) {
+        if let Some(last) = self.last.get((at / self.stretch) as usize) {
+            last.store(self.now.fetch_add(1, Relaxed), Relaxed);
+        }
+    }
+
+    /// It may reach into the next stretch.
+    fn all_of(&self, place: Place) {
+        self.at(place.at);
+        self.at(place.at + place.all() as u64 - 1);
+    }
+
+    /// Of those that lie before `end`, from where to where so many bytes go over what was not used for the longest time. Not where `now` is, if there is
+    /// another place.
+    fn oldest(&self, bytes: u64, now: u64, end: u64) -> Option<(u64, u64)> {
+        let (n, all) = (bytes.div_ceil(self.stretch).max(1) as usize, end.div_ceil(self.stretch).min(self.last.len() as u64) as usize);
+        let here = (now / self.stretch) as usize;
+        let last = |from: usize| self.last[from..from + n].iter().map(|last| last.load(Relaxed)).max();
+        let place = |from: usize| ((from as u64 * self.stretch).max(START as u64), ((from + n) as u64 * self.stretch).min(end));
+        let fits = |&from: &usize| place(from).0 + bytes <= place(from).1;
+        (0..(all + 1).checked_sub(n)?).filter(fits).min_by_key(|&from| ((from..from + n).contains(&here), last(from))).map(place)
+    }
 }
 
 /// What lies where in the data: from its place to its end, and whose it is.
@@ -136,8 +181,8 @@ impl Laid {
     }
 }
 
-/// What has been unpacked once in this run, as far as it is remembered.
-struct Once(Box<[AtomicU64]>);
+/// What has been unpacked once in this run, as far as it is remembered. And whether that counts in any store, or only when the disk is full.
+struct Once(Box<[AtomicU64]>, bool);
 
 impl Once {
     const PLACES: usize = 1 << 16;
@@ -145,7 +190,11 @@ impl Once {
     const SMALL: usize = 64 << 10;
 
     fn new(on: bool) -> Once {
-        Once((0..if on { Self::PLACES } else { 0 }).map(|_| AtomicU64::new(0)).collect())
+        Once((0..Self::PLACES).map(|_| AtomicU64::new(0)).collect(), on)
+    }
+
+    fn never() -> Once {
+        Once(Box::default(), false)
     }
 
     fn asked(most: u64) -> Once {
@@ -155,11 +204,11 @@ impl Once {
             let known = unsafe { GlobalMemoryStatusEx(&mut all) } != 0;
             known && all.ullTotalPhys.div_ceil(1 << 30) <= 24
         };
-        Once::new(match std::env::var("LARP_DSTORAGE_TWO_HIT").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => true,
-            "0" | "off" | "false" | "no" => false,
-            _ => most <= 32 << 30 || little(),
-        })
+        match std::env::var("LARP_DSTORAGE_TWO_HIT").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Once::new(true),
+            "0" | "off" | "false" | "no" => Once::never(),
+            _ => Once::new(most <= 32 << 30 || little()),
+        }
     }
 
     /// Whether it was before. From now on it was.
@@ -187,6 +236,9 @@ pub(super) struct Store {
     most: u64,
     /// So many it has.
     has: AtomicU64,
+    /// The disk has no room for more.
+    full: AtomicBool,
+    used: Used,
     once: Once,
     folder: PathBuf,
     new: AtomicU64,
@@ -248,7 +300,7 @@ impl Store {
             let mut found = [0; START];
             matches!(file.seek_read(&mut found, 0), Ok(START)) && found == start()
         };
-        let (mut known, mut laid) = (HashMap::new(), Laid::default());
+        let (mut known, mut laid, used) = (HashMap::new(), Laid::default(), Used::new(most));
         let mut ends = [START as u64; 2];
         if begin(&data) && begin(&index) {
             let (there, entries) = (data.metadata()?.len(), std::fs::read(folder.join("index.bin"))?);
@@ -263,14 +315,18 @@ impl Store {
                 if end <= most.max(START as u64) {
                     known.insert(key, place);
                     laid.0.insert(place.at, (end, key));
+                    used.all_of(place);
                     ends[0] = end;
                 }
             }
             ends[1] = (START + whole * ENTRY) as u64;
             if whole > 2 * laid.0.len() + 1000 {
-                // Most entries are of what is gone. Those that count, the oldest first: the last one is where it goes on.
-                let whose = laid.0.range(ends[0]..).chain(laid.0.range(..ends[0]));
-                let entries: Vec<u8> = whose.filter_map(|(at, of)| known.get(&of.1).filter(|p| p.at == *at).map(|p| p.entry(&of.1))).flatten().collect();
+                // Most entries are of what is gone. Those that count, in the same order: the last one is where it goes on.
+                let mut left = known.clone();
+                let whole = entries[START..].chunks_exact(ENTRY).rev().filter(|entry| Place::of(entry).is_some_and(|(key, place)| left.get(&key) == Some(&place) && left.remove(&key).is_some()));
+                let mut whole: Vec<&[u8]> = whole.collect();
+                whole.reverse();
+                let entries = whole.concat();
                 write_at(&index, &entries, START as u64)?;
                 ends[1] = (START + entries.len()) as u64;
             }
@@ -287,15 +343,19 @@ impl Store {
                 file.set_len(end)?;
             }
         }
-        tracing::info!("files: {} textures of earlier runs, {} MiB, in {}", known.len(), has >> 20, folder.display());
+        // (Behind the last one if that is the end of all, else as far as its stretch goes.)
+        let until = if ends[0] >= has { most } else { ends[0].next_multiple_of(used.stretch).min(most) };
+        tracing::info!("files: {} textures of earlier runs, {} MiB of {} at the most, in {}", known.len(), has >> 20, most >> 20, folder.display());
         Ok(Store {
             data: File::open(&path, "")?,
             known: RwLock::new(known),
             queue: Mutex::default(),
             more: Condvar::new(),
-            files: Mutex::new(Files { data, index, ends, laid }),
+            files: Mutex::new(Files { data, index, ends, until, laid }),
             most,
             has: AtomicU64::new(has),
+            full: AtomicBool::new(false),
+            used,
             once: Once::asked(most),
             folder: folder.to_owned(),
             new: AtomicU64::new(0),
@@ -305,8 +365,11 @@ impl Store {
     /// Puts what was kept for `key` into `out`, and says how many bytes it has.
     pub(super) fn get(&self, key: &Key, name: &str, out: &mut [u8], room: &mut Vec<u8>) -> Option<usize> {
         let place = *self.known.read().unwrap_or_else(|e| e.into_inner()).get(key)?;
+        self.used.all_of(place);
         let (all, bytes) = (place.all(), place.bytes as usize);
         if room.len() < all {
+            // (No memory for it: then it is read as the file has it.)
+            room.try_reserve(all - room.len()).ok()?;
             room.resize(all, 0);
         }
         let there = &mut room[..all];
@@ -323,9 +386,20 @@ impl Store {
         Some(bytes)
     }
 
+    /// Whether there is something for it.
+    pub(super) fn has(&self, key: &Key) -> bool {
+        self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    /// Whether what is large has to come twice by now.
+    fn choosy(&self) -> bool {
+        let Once(places, always) = &self.once;
+        !places.is_empty() && (self.full.load(Relaxed) || *always && self.has.load(Relaxed) / 3 >= self.most / 5)
+    }
+
     /// Keeps these for the next time, if there is time to write them.
     pub(super) fn keep(&self, key: Key, name: &str, bytes: &[u8]) {
-        if bytes.len() > Once::SMALL && !self.once.0.is_empty() && self.has.load(Relaxed) / 3 >= self.most / 5 && !self.once.again(&key) {
+        if bytes.len() > Once::SMALL && self.choosy() && !self.once.again(&key) {
             return;
         }
         {
@@ -335,9 +409,27 @@ impl Store {
             }
             queue.bytes += bytes.len();
         }
-        let new = New { key, name: name.into(), bytes: bytes.to_vec() };
-        lock(&self.queue).new.push_back(new);
+        // (With no memory to be had it is not kept.)
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(bytes.len()).is_err() {
+            let mut queue = lock(&self.queue);
+            queue.bytes = queue.bytes.saturating_sub(bytes.len());
+            return;
+        }
+        copy.extend_from_slice(bytes);
+        lock(&self.queue).new.push_back(New { key, name: name.into(), bytes: copy });
         self.more.notify_one();
+    }
+
+    /// The PC is short of memory: what waits to be written is not kept. (What is being written just now is.)
+    pub(super) fn let_go(&self) {
+        let gone = {
+            let mut queue = lock(&self.queue);
+            let gone = std::mem::take(&mut queue.new);
+            queue.bytes = queue.bytes.saturating_sub(gone.iter().map(|new| new.bytes.len()).sum());
+            gone
+        };
+        drop(gone);
     }
 
     /// Writes what is to be kept: what one thread does.
@@ -363,40 +455,58 @@ impl Store {
         }
     }
 
+    /// Where the next so many bytes go: behind the last ones, else behind all of them, else over what was not used for the longest time. Nothing: there
+    /// is no place for so many.
+    fn place(&self, files: &mut Files, all: u64) -> io::Result<Option<u64>> {
+        let (at, last) = (files.ends[0], files.laid.end());
+        // (What the file has already the disk has room for. Behind it, it has to have it now.)
+        let fits = |at: u64, until: u64| at + all <= until && (at + all <= last || has_room(&self.folder, at + all - last));
+        if fits(at, files.until) {
+            return Ok(Some(at));
+        }
+        if last != at && fits(last, self.most) {
+            files.until = self.most;
+            return Ok(Some(last));
+        }
+        if last + all <= self.most && !self.full.swap(true, Relaxed) {
+            tracing::info!("files: the disk has no more room for unpacked textures; from now on new ones take the place of old ones, of {} MiB", last >> 20);
+        }
+        if self.full.load(Relaxed) && last < WORTH {
+            return Err(io::Error::other("there is little room left on the disk"));
+        }
+        // (With its own bound reached it may go to that bound; with a full disk to where it ends now.)
+        let end = if self.full.load(Relaxed) { last } else { self.most };
+        let Some((from, until)) = self.used.oldest(all, at, end) else { return Ok(None) };
+        files.until = until;
+        // (What reaches into that from before may be of use yet.)
+        let before = files.laid.0.range(..from).next_back().map_or(from, |(_, of)| of.0).max(from);
+        Ok(Some(if before + all <= until { before } else { from }))
+    }
+
     fn write(&self, new: &[New]) -> io::Result<()> {
         let mut files = lock(&self.files);
         let files = &mut *files;
-        let mut most = self.most;
-        if !roomy(&self.folder) {
-            // It gets no larger, but goes on over the oldest.
-            most = most.min(files.laid.end());
-            if most < WORTH {
-                return Err(io::Error::other("there is little room left on the disk"));
-            }
-        }
-        let mut end = files.ends[0];
         let (mut entries, mut places, mut keys) = (Vec::new(), Vec::new(), HashSet::new());
         for New { key, name, bytes } in new {
-            let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
-            let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key) || !keys.insert(*key);
+            let place = Place { at: 0, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
+            let there = self.has(key) || !keys.insert(*key);
             let all = place.all() as u64;
-            if there || START as u64 + all > most {
+            if there || START as u64 + all > self.most {
                 continue;
             }
-            if end + all > most {
-                end = START as u64;
-            }
-            let place = Place { at: end, ..place };
+            let Some(at) = self.place(files, all)? else { continue };
+            let place = Place { at, ..place };
             // (Whoever reads one of these right now sees by its sum that it is not whole.)
-            forget(&mut self.known.write().unwrap_or_else(|e| e.into_inner()), files.laid.over(end, end + all));
-            write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), end)?;
-            files.laid.0.insert(end, (end + all, *key));
-            end += all;
+            forget(&mut self.known.write().unwrap_or_else(|e| e.into_inner()), files.laid.over(at, at + all));
+            write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), at)?;
+            files.laid.0.insert(at, (at + all, *key));
+            files.ends[0] = at + all;
+            self.used.all_of(place);
             entries.extend_from_slice(&place.entry(key));
             places.push((*key, place));
         }
         write_at(&files.index, &entries, files.ends[1])?;
-        files.ends = [end, files.ends[1] + entries.len() as u64];
+        files.ends[1] += entries.len() as u64;
         self.has.store(files.laid.end(), Relaxed);
         self.new.fetch_add(places.len() as u64, Relaxed);
         self.known.write().unwrap_or_else(|e| e.into_inner()).extend(places);

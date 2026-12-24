@@ -41,11 +41,12 @@ fn what_is_kept_is_there_the_next_time() {
     let store = Store::open(&folder.0, most).unwrap();
     assert!(there(&store, 1, 1000) && there(&store, 2, 70_000) && there(&store, 3, 0));
     assert_eq!(store.get(&key(1), "g:\\other", &mut [0; 1000], &mut Vec::new()), None);
-    // No more than it may have: what is too large never, and else the oldest go.
+    // No more than it may have: what is too large never, and else one goes that lies where nothing was used for the longest time.
     store.write(&[new(5, 900_000), new(7, 1 << 20)]).unwrap();
     assert!(there(&store, 5, 900_000) && !there(&store, 7, 1 << 20));
     store.write(&[new(6, 100_000)]).unwrap();
-    assert!(there(&store, 6, 100_000) && ![(1, 1000), (2, 70_000), (3, 0), (5, 900_000)].into_iter().any(|(i, n)| there(&store, i, n)));
+    assert!(there(&store, 6, 100_000) && !there(&store, 5, 900_000));
+    assert!([(1, 1000), (2, 70_000), (3, 0)].into_iter().all(|(i, n)| there(&store, i, n)));
 }
 
 /// A full one goes on at the beginning, over the oldest, in this run and the next ones.
@@ -98,6 +99,58 @@ fn what_comes_once_does_not_push_others_out() {
     store.once = Once::new(false);
     store.keep(key(5), "g:\\5.x", &bytes(70_000, 5));
     assert_eq!(waits(&store), 4);
+    // Any store is choosy once the disk is full, unless the player does not want that.
+    store.full.store(true, Relaxed);
+    store.keep(key(6), "g:\\6.x", &bytes(70_000, 6));
+    assert_eq!(waits(&store), 4);
+    store.once = Once::never();
+    store.keep(key(6), "g:\\6.x", &bytes(70_000, 6));
+    assert_eq!(waits(&store), 5);
+}
+
+/// What was used stays, and what nobody asked for goes, whichever was written first. The next run begins with the order of writing.
+#[test]
+fn what_was_not_used_goes_first() {
+    let folder = Folder::new("used");
+    let (most, n) = (1 << 20, 60_000);
+    {
+        let store = Store::open(&folder.0, most).unwrap();
+        // Four in each quarter of it, and a little of the next.
+        for i in 0..17 {
+            store.write(&[new(i, n)]).unwrap();
+        }
+        assert!((0..17).all(|i| there(&store, i, n)));
+        for i in [0, 1, 2, 3, 9, 10] {
+            assert!(there(&store, i, n));
+        }
+        // The second quarter was used longest ago; then the last one, where it wrote before.
+        for i in 20..24 {
+            store.write(&[new(i, n)]).unwrap();
+        }
+        let has: Vec<u32> = (0..24).filter(|&i| store.has(&key(i))).collect();
+        assert!((0..4).all(|i| has.contains(&i)) && has.contains(&9) && has.contains(&10) && (20..24).all(|i| has.contains(&i)), "{has:?}");
+        assert!(![5, 6, 7].iter().any(|i| has.contains(i)), "{has:?}");
+        assert!(std::fs::metadata(folder.0.join("data.bin")).unwrap().len() <= most);
+    }
+    let store = Store::open(&folder.0, most).unwrap();
+    // (Two go where the last run wrote; the third over what was written first.)
+    store.write(&[new(30, n), new(31, n), new(32, n)]).unwrap();
+    assert!((20..24).chain(30..33).all(|i| there(&store, i, n)) && !store.has(&key(0)) && store.has(&key(1)));
+}
+
+#[test]
+fn the_place_for_the_next_ones() {
+    let used = Used::new(1000);
+    assert_eq!((used.stretch, used.last.len()), (250, 4));
+    for at in [100, 300, 600, 900, 10] {
+        used.at(at);
+    }
+    // (Its first bytes are the file's beginning.)
+    assert_eq!(used.oldest(100, 900, 1000), Some((250, 500)));
+    assert_eq!(used.oldest(100, 300, 1000), Some((500, 750)), "not where it writes now");
+    assert_eq!(used.oldest(400, 900, 1000), Some((250, 750)), "over two of them");
+    assert_eq!(used.oldest(990, 900, 1000), None);
+    assert_eq!(used.oldest(150, 100, 380), Some((START as u64, 250)), "the last one ends too soon");
 }
 
 /// However the last run ended, what was whole is there, and what comes next is whole.
@@ -209,4 +262,20 @@ fn earlier_versions_kept_the_same() {
         formats[format as usize] += 1;
     }
     println!("{} entries of {} files, looked at by format: {formats:?}", entries.len(), files.len());
+}
+
+/// With the PC short of memory, what waits for the disk goes; what comes later is kept again.
+#[test]
+fn what_waits_goes_when_memory_is_short() {
+    let folder = Folder::new("short");
+    let store = Store::open(&folder.0, 1 << 20).unwrap();
+    for i in 1..=3 {
+        store.keep(key(i), "a.x", &bytes(1000, i));
+    }
+    assert_eq!((lock(&store.queue).new.len(), lock(&store.queue).bytes), (3, 3000));
+    store.let_go();
+    store.let_go();
+    assert_eq!((lock(&store.queue).new.len(), lock(&store.queue).bytes), (0, 0));
+    store.keep(key(4), "a.x", &bytes(10, 4));
+    assert_eq!(lock(&store.queue).bytes, 10);
 }
