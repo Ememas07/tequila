@@ -135,8 +135,14 @@ extern "system" fn boost(_process: HANDLE, _off: i32) -> i32 {
     1
 }
 
-/// The thread stays where Windows puts it.
-extern "system" fn place(thread: HANDLE, _wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+/// The thread stays where Windows puts it, unless the player wants the console's places ([`placement::of_the_console`]).
+extern "system" fn place(thread: HANDLE, wish: *const GROUP_AFFINITY, before: *mut GROUP_AFFINITY) -> i32 {
+    // SAFETY: what the engine wishes for.
+    let wish = (!wish.is_null()).then(|| unsafe { wish.read_unaligned() });
+    if let Some(mask) = wish.and_then(|w| placement::of_the_console(w.Mask)) {
+        // SAFETY: the engine's thread, its room for the answer, and processors there are.
+        return unsafe { SetThreadGroupAffinity(thread, &GROUP_AFFINITY { Mask: mask, Group: 0, Reserved: [0; 3] }, before) };
+    }
     // SAFETY: the engine's thread, and its room for the answer.
     if before.is_null() { 1 } else { unsafe { GetThreadGroupAffinity(thread, before) } }
 }
