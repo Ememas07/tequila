@@ -99,10 +99,6 @@ pub(crate) mod gpu {
             value.map(str::trim).filter(|v| !v.is_empty()).map_or(Ok(0), parse_preset)
         }
 
-        pub(crate) mod framewarp {
-            pub(crate) use crate::render::warp::offered;
-        }
-
         pub(crate) use crate::render::neural;
     }
 

@@ -1149,7 +1149,7 @@
         "setting.frame_generator.label": "FRAME-GEN-TYP",
         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
-        "setting.frame_warp.about": "Kurz bevor ein Bild gezeigt wird, wird es ein wenig dorthin gedreht, wohin Maus oder Stick bis dahin zielen, sodass eine Drehung ein Bild früher zu sehen ist. Braucht eine RTX-Karte, verfügbares DLSS und NVIDIAs nvngx_latewarp.dll (deine eigene Kopie, in dlss\\ neben tequila.exe oder im DLSS-Modellordner). Mit DLSS-Bildgenerierung wird das Bild des Spiels gedreht, bevor die Zwischenbilder entstehen; nicht mit FSR-, MVFG-, DittoSR- oder Streamline-Bildgenerierung. Die Ränder, die eine Drehung ins Bild bringt, zeigen einen Spiegel des Bildrands.",
+        "setting.frame_warp.about": "Kurz bevor ein Bild gezeigt wird, wird es ein wenig dorthin gedreht, wohin Maus oder Stick bis dahin zielen, sodass eine Drehung ein Bild früher zu sehen ist. Läuft auf jeder Karte; auf einer RTX-Karte mit DLSS und NVIDIAs nvngx_latewarp.dll (deine eigene Kopie, in dlss\\ neben tequila.exe oder im DLSS-Modellordner) dreht NVIDIAs Bibliothek die Bilder, außer in der Egoperspektive. Mit DLSS-Bildgenerierung wird das Bild des Spiels gedreht, bevor die Zwischenbilder entstehen; nicht mit FSR- oder XeSS-Bildgenerierung. Die Ränder, die eine Drehung ins Bild bringt, zeigen einen Spiegel des Bildrands.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Lernt",
         "perf.frame_warp.ready": "Bereit",

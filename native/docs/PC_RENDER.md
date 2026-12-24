@@ -846,14 +846,18 @@ engine begins with its upscaler (`LARP_UPSCALER_AHEAD=0`: by the first picture).
 
 ## Frame Warp
 
-`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on cards that have DLSS. Right before a picture is shown it is turned to where the camera looks by
-then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked for where DLSS's libraries are.
+`warp.rs`, for `frame_warp = on` (`LARP_FRAME_WARP=1`), on any card. Right before a picture is shown it is turned to where the camera looks by then. The
+player's own `nvngx_latewarp.dll`, version 310, does it on cards with DLSS; it is looked for where DLSS's libraries are, and in the folder
+`LARP_LATEWARP_PATH`. Where it is missing or fails, and always in the first person, programs of our own do it, those of Tequila 0.6.0 (`warp/own.rs`,
+`warp_own.hlsl`). `LARP_FRAME_WARP_BACKEND=native` asks for ours everywhere. (Tequila uses its own unless `LARP_FRAME_WARP_BACKEND=ngx` is set.)
 
 * What the mouse and the right stick said after the engine read its camera comes from `tequila-input`'s `aim.rs`; `warp/foretell.rs` makes an angle of it. By
   how much a count of the mouse turns the camera is checked against the camera itself, and until that is known nothing is turned.
 * `frame_warp_reach` (`LARP_FRAME_WARP_MAX_DEG`) is the most a picture is turned, 1.9 degrees if not set: from 2 on NVIDIA's library works another way, which can
   leave holes.
-* `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
+* In the first person the eye is carried on too, by at most 15 cm, unless a vehicle is driven. Ours then moves each thing by its depth: what is nearer than
+  0.75 m (hands, weapon) stays, and what comes into view behind something is what was seen there before.
+* For NVIDIA's library `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
 * The interface and the panels are laid over it afterwards and stay where they are. A picture with the interface in it is not turned.
 * With DLSS frame generation the engine's picture is turned before the others are made from it, only about the eye, and `warp_field.hlsl` writes for DLSS where
   everything went. If DLSS refuses that, pictures of that size are not turned any more.
@@ -872,9 +876,6 @@ shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of bo
 
 ## Not done yet
 
-* Frame generation by FSR or XeSS: cards without DLSS's have none, and the menu says so.
-* The level of textures follows the upscaler's size as it was when the engine made its samplers, at the start.
 * What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
 * HDR, Reflex, the hold of the tick, the interface's own picture at 4K and the window's own queue are there, but only their parts are tested: nobody has yet seen
   the game run with them.
-* Frame Warp by a program of our own, as Tequila has it, for cards without DLSS.

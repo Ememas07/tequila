@@ -536,8 +536,6 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
-        // (On a card that has none of it.)
-        Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
     }
 }

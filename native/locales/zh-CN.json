@@ -1149,7 +1149,7 @@
         "setting.frame_generator.label": "帧生成类型",
         "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
         "setting.frame_rate.label": "帧率上限",
-        "setting.frame_warp.about": "每帧显示前，会将画面朝鼠标或摇杆届时瞄准的方向稍微转动，让转向提前一帧显示。需要 RTX 显卡、可用的 DLSS 以及 NVIDIA 的 nvngx_latewarp.dll（你自己的副本，放在 tequila.exe 旁的 dlss\\ 或 DLSS 模型文件夹中）。使用 DLSS 帧生成时，会在生成中间帧之前转动游戏画面；不支持 FSR、MVFG、DittoSR 或 Streamline 帧生成。转动带入的边缘会显示画面边缘的镜像。",
+        "setting.frame_warp.about": "每帧显示前，会将画面朝鼠标或摇杆届时瞄准的方向稍微转动，让转向提前一帧显示。适用于任何显卡；在具备 DLSS 和 NVIDIA 的 nvngx_latewarp.dll（你自己的副本，放在 tequila.exe 旁的 dlss\\ 或 DLSS 模型文件夹中）的 RTX 显卡上，由 NVIDIA 的库转动画面，第一人称视角除外。使用 DLSS 帧生成时，会在生成中间帧之前转动游戏画面；不支持 FSR 或 XeSS 帧生成。转动带入的边缘会显示画面边缘的镜像。",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "学习中",
         "perf.frame_warp.ready": "就绪",

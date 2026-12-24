@@ -1145,7 +1145,7 @@
         "setting.frame_generator.label": "TIPO DE GERAÇÃO DE QUADROS",
         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de quadros",
-        "setting.frame_warp.about": "Logo antes de cada quadro ser mostrado, ele é girado um pouco para onde o mouse ou o analógico estarão mirando, então um giro aparece um quadro antes. Precisa de uma placa RTX, DLSS disponível e o nvngx_latewarp.dll da NVIDIA (sua própria cópia, em dlss\\ ao lado do tequila.exe ou na pasta de modelos do DLSS). Com a geração de quadros DLSS, o quadro do jogo é girado antes de os quadros intermediários serem criados; não com a geração de quadros FSR, MVFG, DittoSR ou Streamline. As bordas que um giro traz mostram um reflexo da borda da imagem.",
+        "setting.frame_warp.about": "Logo antes de cada quadro ser mostrado, ele é girado um pouco para onde o mouse ou o analógico estarão mirando, então um giro aparece um quadro antes. Funciona em qualquer placa; com uma placa RTX, DLSS e o nvngx_latewarp.dll da NVIDIA (sua própria cópia, em dlss\\ ao lado do tequila.exe ou na pasta de modelos do DLSS), a biblioteca da NVIDIA gira os quadros, exceto em primeira pessoa. Com a geração de quadros DLSS, o quadro do jogo é girado antes de os quadros intermediários serem criados; não com a geração de quadros FSR ou XeSS. As bordas que um giro traz mostram um reflexo da borda da imagem.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Aprendendo",
         "perf.frame_warp.ready": "Pronto",

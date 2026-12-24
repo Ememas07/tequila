@@ -1147,7 +1147,7 @@
         "setting.frame_generator.label": "TIPO DE FRAME GEN",
         "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
         "setting.frame_rate.label": "Límite de fotogramas",
-        "setting.frame_warp.about": "Justo antes de mostrar cada fotograma, se gira un poco hacia donde apuntarán el ratón o el stick en ese momento, para que un giro se vea un fotograma antes. Necesita una tarjeta RTX, DLSS disponible y el nvngx_latewarp.dll de NVIDIA (tu propia copia, en dlss\\ junto a tequila.exe o en la carpeta de modelos DLSS). Con la generación de fotogramas DLSS, el fotograma del juego se gira antes de crear los intermedios; no con la generación de fotogramas FSR, MVFG, DittoSR o Streamline. Los bordes que trae un giro muestran un reflejo del borde de la imagen.",
+        "setting.frame_warp.about": "Justo antes de mostrar cada fotograma, se gira un poco hacia donde apuntarán el ratón o el stick en ese momento, para que un giro se vea un fotograma antes. Funciona con cualquier tarjeta; con una tarjeta RTX, DLSS y el nvngx_latewarp.dll de NVIDIA (tu propia copia, en dlss\\ junto a tequila.exe o en la carpeta de modelos DLSS), la biblioteca de NVIDIA gira los fotogramas, salvo en primera persona. Con la generación de fotogramas DLSS, el fotograma del juego se gira antes de crear los intermedios; no con la generación de fotogramas FSR o XeSS. Los bordes que trae un giro muestran un reflejo del borde de la imagen.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Aprendiendo",
         "perf.frame_warp.ready": "Listo",

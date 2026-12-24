@@ -1077,10 +1077,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                             // leaves the untested group).
                             let o = find(k).filter(|&o| matches!(s.opts[o].def.page, Page::Picture | Page::Untested))?;
                             placed[o] = true;
-                            // Frame Warp only where the card offers it (NGX ready).
-                            if (k == "frame_warp" || k == "frame_warp_reach") && !crate::panels::f1::base::gpu::dlss::framewarp::offered() {
-                                return None;
-                            }
                             Some(Item::Opt(o))
                         })
                         .collect(),

@@ -4,6 +4,9 @@
 //! `LARP_STREAMLINE_DIR` names or is `streamline` beside the program; and the folder `darner get-dlss` fills, once every
 //! file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later). NGX gets the folders in the order they are to count.
 //!
+//! Frame Warp's library may lie in a folder of its own, as in Tequila: `LARP_LATEWARP_PATH` names it or the file, else `reflex2` beside the program, or
+//! where NVIDIA's own programs leave it.
+//!
 //! The library for neural rendering goes about in two kinds with one name: NVIDIA's own, and the one of Darner's releases, which nobody signed and
 //! which NGX refuses. So a folder with one that is not signed goes behind the others where one of those has a signed one.
 use std::path::{Path, PathBuf};
@@ -11,6 +14,9 @@ use std::path::{Path, PathBuf};
 pub(super) const NEURAL: &str = "nvngx_dlssnr.dll";
 /// Frame generation's, which Tequila's launcher keeps in a folder of its own.
 const BETWEEN: &str = "nvngx_dlssg.dll";
+pub(super) const LATE: &str = "nvngx_latewarp.dll";
+/// Where NVIDIA's programs leave it, some folders further down.
+const LATE_LEFT: &str = r"C:\ProgramData\NVIDIA\NGX\models\latewarp";
 /// What `darner get-dlss` fetches: only with all of them did it come to its end.
 const FETCHED: [&str; 8] =
     ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"];
@@ -20,7 +26,33 @@ pub(super) fn folders() -> Vec<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
     let home = of("TEQUILA_HOME");
-    in_order(there(of("LARP_DLSS_PATH"), of("LARP_STREAMLINE_DIR"), program, home), signed)
+    let late = program.as_ref().map(|p| p.join("reflex2"));
+    let all = in_order(there(of("LARP_DLSS_PATH"), of("LARP_STREAMLINE_DIR"), program, home), signed);
+    with_late(all, of("LARP_LATEWARP_PATH"), late, Path::new(LATE_LEFT))
+}
+
+/// Those for DLSS, and one with Frame Warp's library besides if they have none, or the player names one.
+fn with_late(mut all: Vec<PathBuf>, named: Option<PathBuf>, beside: Option<PathBuf>, left: &Path) -> Vec<PathBuf> {
+    let has = |folder: &PathBuf| folder.join(LATE).is_file();
+    let named = named.map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or_default() } else { p }).filter(has);
+    if let Some(named) = named {
+        // (One with DLSS in it does not go before the others: DLSS would come from there too.)
+        let first = !named.join("nvngx_dlss.dll").is_file();
+        all.retain(|f| *f != named);
+        all.insert(if first { 0 } else { all.len() }, named);
+    } else if !all.iter().any(has) {
+        all.extend(beside.filter(has).or_else(|| below(left, 4)));
+    }
+    all
+}
+
+/// The folder with Frame Warp's library in or below this one.
+fn below(folder: &Path, deep: u32) -> Option<PathBuf> {
+    if folder.join(LATE).is_file() {
+        return Some(folder.into());
+    }
+    let all = std::fs::read_dir(folder).ok().filter(|_| deep > 1)?;
+    all.flatten().map(|e| e.path()).filter(|p| p.is_dir()).find_map(|p| below(&p, deep - 1))
 }
 
 fn there(named: Option<PathBuf>, streamline: Option<PathBuf>, program: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
@@ -90,6 +122,27 @@ mod tests {
     fn put(folder: &Path, files: &[&str]) {
         std::fs::create_dir_all(folder).unwrap();
         files.iter().for_each(|f| std::fs::write(folder.join(f), b"x").unwrap());
+    }
+
+    #[test]
+    fn frame_warps_library_may_have_a_folder_of_its_own() {
+        let root = std::env::temp_dir().join(format!("tequila-late-{}", std::process::id()));
+        let [dlss, named, beside, left] = ["dlss", "named", "reflex2", "left"].map(|f| root.join(f));
+        let all = |named: Option<PathBuf>| with_late(vec![dlss.clone()], named, Some(beside.clone()), &left);
+        put(&dlss, &["nvngx_dlss.dll"]);
+        assert_eq!(all(Some(named.clone())), [dlss.clone()], "a folder without it");
+        let deep = left.join("versions").join("1").join("files");
+        put(&deep, &[LATE]);
+        assert_eq!(all(None), [dlss.clone(), deep]);
+        put(&beside, &[LATE]);
+        assert_eq!(all(None), [dlss.clone(), beside.clone()]);
+        put(&named, &[LATE]);
+        assert_eq!(all(Some(named.join(LATE))), [named.clone(), dlss.clone()]);
+        put(&named, &["nvngx_dlss.dll"]);
+        assert_eq!(all(Some(named.clone())), [dlss.clone(), named.clone()]);
+        put(&dlss, &[LATE]);
+        assert_eq!(all(None), [dlss.clone()]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

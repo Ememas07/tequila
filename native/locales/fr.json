@@ -1149,7 +1149,7 @@
         "setting.frame_generator.label": "TYPE DE FRAME GEN",
         "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu.",
         "setting.frame_rate.label": "Limite d'IPS",
-        "setting.frame_warp.about": "Juste avant l'affichage, chaque image est légèrement tournée vers là où la souris ou le stick viseront alors, pour qu'un mouvement de caméra apparaisse une image plus tôt. Nécessite une carte RTX, DLSS disponible et le nvngx_latewarp.dll de NVIDIA (votre propre copie, dans dlss\\ à côté de tequila.exe ou dans le dossier des modèles DLSS). Avec la génération d'images DLSS, l'image du jeu est tournée avant la création des images intermédiaires ; pas avec la génération d'images FSR, MVFG, DittoSR ou Streamline. Les bords qu'une rotation fait apparaître montrent un reflet du bord de l'image.",
+        "setting.frame_warp.about": "Juste avant l'affichage, chaque image est légèrement tournée vers là où la souris ou le stick viseront alors, pour qu'un mouvement de caméra apparaisse une image plus tôt. Fonctionne sur toute carte ; avec une carte RTX, DLSS et le nvngx_latewarp.dll de NVIDIA (votre propre copie, dans dlss\\ à côté de tequila.exe ou dans le dossier des modèles DLSS), c'est la bibliothèque de NVIDIA qui tourne les images, sauf en vue à la première personne. Avec la génération d'images DLSS, l'image du jeu est tournée avant la création des images intermédiaires ; pas avec la génération d'images FSR ou XeSS. Les bords qu'une rotation fait apparaître montrent un reflet du bord de l'image.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Apprentissage",
         "perf.frame_warp.ready": "Prêt",
