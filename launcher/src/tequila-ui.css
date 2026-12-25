@@ -1557,7 +1557,7 @@ input.range:hover::-webkit-slider-thumb {
 
 .live-stat-val {
   color: var(--fg);
-  font: 640 clamp(24px, 2.1vw, 36px)/1.1 var(--font-sans);
+  font: 800 clamp(24px, 2.1vw, 36px)/1.1 var(--font-display);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
 }
@@ -1624,15 +1624,15 @@ input.range:hover::-webkit-slider-thumb {
   display: flex;
   flex: 1 1 236px;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
 .quick-label {
   color: var(--fg);
-  font: 600 var(--fs-m)/1.35 var(--font-sans);
-  letter-spacing: 0;
-  text-transform: none;
+  font: 800 11.5px/1.35 var(--font-display);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
 
 .quick-hint {
@@ -1958,8 +1958,9 @@ button.fact-item:hover {
   min-width: 0;
   margin: 0;
   color: var(--fg);
-  font: 600 var(--fs-m)/1.35 var(--font-sans);
-  letter-spacing: 0;
+  font: 800 11.5px/1.35 var(--font-display);
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
   overflow-wrap: anywhere;
 }
 
@@ -2868,7 +2869,7 @@ button.fact-item:hover {
 
 .shader-pct {
   color: var(--fg);
-  font: 640 20px/1 var(--font-sans);
+  font: 800 18px/1 var(--font-display);
   font-variant-numeric: tabular-nums;
 }
 
@@ -3136,7 +3137,9 @@ button.fact-item:hover {
 
 .vodka-opt-title {
   color: var(--fg);
-  font: 600 var(--fs-m)/1.4 var(--font-sans);
+  font: 800 11.5px/1.35 var(--font-display);
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
 }
 
 .vodka-opt-tile.is-disabled .vodka-opt-title {
