@@ -494,6 +494,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // Native 4K FPS Wave 5 (LMB PresentQueue, HUDLess, RRHit, Pacing, SL tag grace, inline copyback)
     "LARP_PRESENT_QUEUE",
     "LARP_SL_TAG_DROP_GRACE",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
+    "LARP_TITLE_TEX_UPGRADES",
+    "LARP_FG_CAMERA",
+    "LARP_FG_DEPTH_SEPARATION",
+    "LARP_STREAM_SPEED_RULE",
+    "LARP_SUBRENDER_SKIP_YIELD",
     "LARP_FRAME_CAP",
     "LARP_UNFOCUSED_FPS",
     "LARP_ANISO_16",

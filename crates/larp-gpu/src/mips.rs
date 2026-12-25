@@ -1048,7 +1048,7 @@ fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
 }
 
 /// The upload bytes a drain sends before it holds ops back, by default.
-const PACE_BUDGET_MB: u64 = 0;
+const PACE_BUDGET_MB: u64 = 48;
 /// The most drains an op is held back for.
 const PACE_MOST_DRAINS: u32 = 3;
 
@@ -2290,7 +2290,8 @@ impl<T> Drop for Workers<T> {
 
 impl<T: Send + 'static> Workers<T> {
     fn start(name: &'static str, capacity: usize, work: fn(T)) -> Option<Self> {
-        let logical = crate::host::effective_frame_threads();
+        let logical = crate::host::effective_frame_threads()
+            .max(std::thread::available_parallelism().map_or(0, |n| n.get()));
         let queue = Arc::new(WorkQueue::new(capacity));
         let mut started = false;
         for i in 0..pool_workers(logical) {
@@ -2298,6 +2299,7 @@ impl<T: Send + 'static> Workers<T> {
             let label = format!("{name}-{i}");
             let builder = std::thread::Builder::new().name(label.clone());
             let run = move || {
+                crate::host::background_thread(true);
                 crate::texevents::start_texture_worker(&label);
                 while let Some(job) = jobs.pop() {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job))).is_err() {
@@ -6001,7 +6003,7 @@ mod pace_tests {
 
     #[test]
     fn budget_switch_and_footprint_bytes() {
-        assert_eq!(budget_mb(None), 0);
+        assert_eq!(budget_mb(None), PACE_BUDGET_MB);
         assert_eq!(budget_mb(Some("0")), 0);
         assert_eq!(budget_mb(Some(" off")), 0);
         assert_eq!(budget_mb(Some("48")), 48);

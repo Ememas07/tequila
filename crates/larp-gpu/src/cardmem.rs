@@ -853,7 +853,7 @@ static SPILL_TRIMS: AtomicU64 = AtomicU64::new(0);
 
 /// The device is fixed for the run. Avoid GetDesc1 on every pressure
 /// sample and inside the mip store's write lock. Retry unknown sizes.
-pub(crate) fn dedicated_bytes() -> u64 {
+pub fn dedicated_bytes() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(&bytes) = SIZE.get() {
         return bytes;

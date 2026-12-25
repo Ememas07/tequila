@@ -1256,6 +1256,27 @@ fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, 
     key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
 }
 
+/// Raises the title's low texture upgrade cap (5/frame) on 12+ GiB cards when
+/// memory is calm, unless the player set it or asked for `LARP_TITLE_TEX_UPGRADES=1`.
+const TEX_UPGRADES_FLOOR: f64 = 20.0;
+const TEX_UPGRADES_MIN_VRAM: u64 = 12 << 30;
+
+fn title_tex_upgrades_raised(
+    key: &str,
+    written: Option<f64>,
+    title: Option<f64>,
+    keep_title: bool,
+    pressure: u32,
+    dedicated: u64,
+) -> bool {
+    key == "max_tex_upgrades_per_frame"
+        && !keep_title
+        && written.is_none()
+        && title.is_some_and(|t| t < TEX_UPGRADES_FLOOR)
+        && pressure == 0
+        && dedicated >= TEX_UPGRADES_MIN_VRAM
+}
+
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     if title_mip_bias_left_out(key, written, title, larp_gpu::dlss::leaves_out_mip_bias) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1263,6 +1284,27 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
             tracing::info!(title, "settings: manual_mip_bias held at 0 under our upscalers (LARP_TITLE_MIP_BIAS=1 keeps the title's)")
         });
         return Some(0.0);
+    }
+    static KEEP_TITLE_TEX_UPGRADES: OnceLock<bool> = OnceLock::new();
+    let keep_title_tex = *KEEP_TITLE_TEX_UPGRADES
+        .get_or_init(|| std::env::var("LARP_TITLE_TEX_UPGRADES").is_ok_and(|v| v.trim() == "1"));
+    if title_tex_upgrades_raised(
+        key,
+        written,
+        title,
+        keep_title_tex,
+        larp_gpu::cardmem::pressure_level(),
+        larp_gpu::cardmem::dedicated_bytes(),
+    ) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                title,
+                raised = TEX_UPGRADES_FLOOR,
+                "settings: max_tex_upgrades_per_frame raised on 12+ GiB calm card (LARP_TITLE_TEX_UPGRADES=1 keeps the title's)"
+            );
+        });
+        return Some(TEX_UPGRADES_FLOOR);
     }
     if raw_reflections_held(key, crate::rrtitle::armed()) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2593,6 +2635,21 @@ mod tests {
         assert!(!left_out(Some(-1.0), Some(-1.5), true)); // given by the player
         assert!(!left_out(None, None, true));
         assert!(!title_mip_bias_left_out("lod_scale", None, Some(-1.5), || true));
+    }
+
+    #[test]
+    fn texture_upgrades_per_frame_rise_only_on_calm_12gib_cards_when_unset() {
+        let raised = |written, title, keep, pressure, vram| {
+            title_tex_upgrades_raised("max_tex_upgrades_per_frame", written, title, keep, pressure, vram)
+        };
+        assert!(raised(None, Some(5.0), false, 0, 12 << 30));
+        assert!(!raised(None, Some(20.0), false, 0, 16 << 30));
+        assert!(!raised(Some(10.0), Some(5.0), false, 0, 16 << 30));
+        assert!(!raised(None, Some(5.0), true, 0, 16 << 30));
+        assert!(!raised(None, Some(5.0), false, 1, 16 << 30));
+        assert!(!raised(None, Some(5.0), false, 0, 8 << 30));
+        assert!(!raised(None, None, false, 0, 16 << 30));
+        assert!(!title_tex_upgrades_raised("lod_scale", None, Some(5.0), false, 0, 16 << 30));
     }
 
     #[test]
