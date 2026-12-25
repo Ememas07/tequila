@@ -691,6 +691,34 @@ fn tags_last() -> bool {
     crate::abtest::pick("LARP_SL_TAGS_LAST", *ON.get_or_init(|| crate::renderopt::enabled("LARP_SL_TAGS_LAST")))
 }
 
+/// Opt-in `LARP_FG_CAMERA=projection`: send identity prev/curr clip matrices
+/// and origin/unit axes (looking down -Z) so DLSS-G relies purely on motion
+/// vectors (adapted from LMB v0.8.1 `82a3657`, GPL-3.0-or-later). Default stays
+/// `real`.
+fn projection_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let default = *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_FG_CAMERA").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("projection" | "proj")
+        )
+    });
+    crate::abtest::pick("LARP_FG_CAMERA", default)
+}
+
+/// Optional `LARP_FG_DEPTH_SEPARATION` (float, default 40.0 per NVIDIA
+/// `sl_consts.h`): minimum relative linear depth object separation.
+fn depth_separation() -> f32 {
+    static VAL: OnceLock<f32> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_FG_DEPTH_SEPARATION")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(40.0)
+    })
+}
+
 /// A list of the compute queue has written input copies of ours, or one may
 /// have, unseen (its lists are told only by a type of their own,
 /// `crate::queues::async_compute`): the copies' next write is then not known
@@ -2909,6 +2937,17 @@ fn streamline_frame(
     // After a stall, or while DLSS-G was off, nothing is interpolated from
     // the frame before.
     let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset || focus_regained || stall);
+    let proj_only = projection_camera();
+    if proj_only {
+        const IDENTITY: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        constants.clip_to_prev_clip = IDENTITY;
+        constants.prev_clip_to_clip = IDENTITY;
+    }
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2933,10 +2972,18 @@ fn streamline_frame(
             );
         }
     }
-    constants.position = position;
-    constants.up = up;
-    constants.right = right;
-    constants.forward = forward;
+    if proj_only {
+        // Our projection looks down -Z (right-handed), unlike LMB's +Z.
+        constants.position = [0.0, 0.0, 0.0];
+        constants.up = [0.0, 1.0, 0.0];
+        constants.right = [1.0, 0.0, 0.0];
+        constants.forward = [0.0, 0.0, -1.0];
+    } else {
+        constants.position = position;
+        constants.up = up;
+        constants.right = right;
+        constants.forward = forward;
+    }
     constants.near = view.near;
     constants.far = view.far;
     constants.fov = view.fov;
@@ -2945,6 +2992,7 @@ fn streamline_frame(
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
+    constants.min_relative_linear_depth_object_separation = depth_separation();
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&FAILED[Generator::Dlss.index()], "set_constants");
     }

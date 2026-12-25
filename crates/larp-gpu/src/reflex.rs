@@ -593,7 +593,8 @@ const fn hold_is_better(policy: SlSleep, generated: bool, useful: bool) -> bool 
 fn own_hold_now(limit: u32) -> bool {
     let refresh = (crate::host::vsync_requested() && !crate::tickhold::roomy()) || crate::pacing::active();
     let any = fg_now();
-    let other = any && other_fg(any, crate::dlssfg::dlss_wanted_count(), unlocker_active());
+    let each = paced_as(crate::dlssfg::dlss_wanted_count(), native_most(mfg::arch()));
+    let other = any && other_fg(any, each, unlocker_skips_sleep());
     let policy = sl_sleep_policy();
     hold_is_better(policy, any, crate::tickhold::useful())
         && own_hold(policy, other, limit != 0, refresh, crate::tickhold::given_up())
@@ -631,6 +632,35 @@ const fn native_most(arch: Arch) -> u32 {
     }
 }
 
+/// An RTX 40 with its gate opened is paced in 3x and 4x like in its own 2x.
+/// What an RTX 50 makes above 2x stays the driver's to pace.
+const fn paced_as(each: u32, native: u32) -> u32 {
+    if native == 1 && each > 1 { 1 } else { each }
+}
+
+/// Whether an unlocker's generation goes without hold and sleep: only on a card
+/// that makes no frame itself, or with the INT8 proxy.
+const fn skips_sleep(proxy: bool, unlocked: bool, native: u32) -> bool {
+    unlocked && (proxy || native == 0)
+}
+
+fn int8_proxy() -> bool {
+    // The INT8 loader runs before Streamline. Check actual residency too:
+    // a requested proxy that failed to load must never change native pacing.
+    static INT8_FG: OnceLock<bool> = OnceLock::new();
+    *INT8_FG.get_or_init(|| {
+        let enabled = match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
+        };
+        // SAFETY: a terminated module name. We only test the returned handle.
+        enabled && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+            windows::core::w!("dlssg_sm86.dll").as_ptr()
+        ) }.is_null()
+    })
+}
+
 /// Whether the frames generated now are an unlocker's work. One that is only
 /// there does not count: the launcher loads it whatever is asked for, and the
 /// built-in Ada gate opens before any extra frame is. Up to the card's own
@@ -642,29 +672,19 @@ const fn unlocked_generation(proxy: bool, unlocker: bool, generated_each: u32, n
 }
 
 fn unlocker_active() -> bool {
-    // The INT8 loader runs before Streamline. Check actual residency too:
-    // a requested proxy that failed to load must never change native pacing.
-    static INT8_FG: OnceLock<bool> = OnceLock::new();
-    let proxy = *INT8_FG.get_or_init(|| {
-        let enabled = match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
-        };
-        // SAFETY: a terminated module name. We only test the returned handle.
-        enabled && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
-            windows::core::w!("dlssg_sm86.dll").as_ptr()
-        ) }.is_null()
-    });
     let unlocker = crate::streamline::mfg_unlocker_resident() || mfg::external_loaded() || mfg::gate_patched();
-    unlocked_generation(proxy, unlocker, crate::dlssfg::generated_each(), native_most(mfg::arch()))
+    unlocked_generation(int8_proxy(), unlocker, crate::dlssfg::generated_each(), native_most(mfg::arch()))
+}
+
+fn unlocker_skips_sleep() -> bool {
+    skips_sleep(int8_proxy(), unlocker_active(), native_most(mfg::arch()))
 }
 
 fn sl_sleep_now() -> bool {
     let policy = sl_sleep_policy();
     let limited = GIVEN_LIMIT_US.load(Relaxed) != 0;
     let running = policy == SlSleep::Auto && !limited && dlss_running();
-    should_sl_sleep(policy, running, running && unlocker_active(), limited)
+    should_sl_sleep(policy, running, running && unlocker_skips_sleep(), limited)
 }
 
 /// `LARP_REFLEX_CPU_SLEEP`: the driver's sleep while the processor limits
@@ -1387,7 +1407,7 @@ fn give() {
                 own_hold = own,
                 ?sleep,
                 unlocker,
-                sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker, limit != 0),
+                sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker_skips_sleep(), limit != 0),
                 "Reflex: through Streamline"
             );
         } else {
@@ -2195,6 +2215,22 @@ mod tests {
         assert!(!other_fg(true, 1, false));
         // FSR or XeSS, more than one frame each, an unlocker.
         assert!(other_fg(true, 0, false) && other_fg(true, 2, false) && other_fg(true, 1, true));
+    }
+
+    #[test]
+    fn an_rtx_40_with_its_gate_opened_is_paced_like_its_own_2x() {
+        let other = |arch, each, proxy| {
+            let native = native_most(arch);
+            let unlocked = unlocked_generation(proxy, true, each, native);
+            other_fg(true, paced_as(each, native), skips_sleep(proxy, unlocked, native))
+        };
+        assert!((1..=5).all(|each| !other(Arch::Ada, each, false)));
+        // The INT8 proxy, a card that makes none itself, an RTX 50's own 3x and
+        // more, FSR or XeSS: as before.
+        assert!(other(Arch::Ada, 1, true));
+        assert!(other(Arch::AmpereTuring, 1, false));
+        assert!(other(Arch::Blackwell, 3, false));
+        assert!(other(Arch::Ada, 0, false));
     }
 
     #[test]
