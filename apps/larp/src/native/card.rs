@@ -67,7 +67,7 @@ fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device) -> Stri
         (small.Native16BitShaderOpsSupported.as_bool(), "+half"),
         (larp_gpu::is_blackwell_adapter(nvidia, name), "+blackwell"),
         (amd && larp_shader::emit::rdna2_device(said.DeviceId), "+rdna2"),
-        (larp_shader::emit::rx_9000_device(said.VendorId, said.DeviceId), "+rx9000"),
+        (said.VendorId == 0x1002 && matches!(said.DeviceId, 0x7550 | 0x7590), "+rx9000"),
         (larp_gpu::on_wine(), "+wine"),
     ];
     also.iter().filter(|(is, _)| *is).for_each(|(_, word)| kind += word);

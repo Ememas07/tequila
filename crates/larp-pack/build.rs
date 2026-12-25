@@ -10,6 +10,8 @@ mod dxc_path;
 
 // The replacements the classic version ships no more, each with its reason: `RETIRED`.
 include!("../larp-gpu/src/retired_shaders.rs");
+// Additional replacements retired only for the native pack (isolated out of Classic's `retired_shaders.rs`).
+const NATIVE_RETIRED: &[&str] = &["7e39ed4b99383eeb.pixel"];
 
 fn dxc() -> PathBuf {
     let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
@@ -53,17 +55,28 @@ fn profile(name: &str) -> &'static str {
 fn main() {
     // (Asked at run time: with one target folder for several checkouts `env!` may name another of them.)
     let shaders = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../../shaders");
-    let (root, native) = (shaders.join("replace"), shaders.join("native"));
+    let (root, native_replace, native) = (shaders.join("replace"), shaders.join("native-replace"), shaders.join("native"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dxc = dxc();
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", native_replace.display());
     println!("cargo:rerun-if-changed={}", native.display());
     println!("cargo:rerun-if-changed=../larp-gpu/src/retired_shaders.rs");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DXC");
-    let (mut usual, mut raw, native) = (sources(&root), sources(&root.join("raw")), sources(&native));
+    // Overlay `shaders/native-replace` over Classic's untouched `shaders/replace`.
+    let mut merged = std::collections::BTreeMap::new();
+    for (name, path) in sources(&root) {
+        merged.insert(name, path);
+    }
+    if native_replace.is_dir() {
+        for (name, path) in sources(&native_replace) {
+            merged.insert(name, path);
+        }
+    }
+    let (mut usual, mut raw, native) = (merged.into_iter().collect::<Vec<_>>(), sources(&root.join("raw")), sources(&native));
     // (The list is of `shaders/replace`: a program of the other folder may stand for the same one of the game's.)
-    [&mut usual, &mut raw].into_iter().for_each(|all| all.retain(|(name, _)| !RETIRED.contains(&&**name)));
+    [&mut usual, &mut raw].into_iter().for_each(|all| all.retain(|(name, _)| !RETIRED.contains(&&**name) && !NATIVE_RETIRED.contains(&&**name)));
     // (Those with a version for values two to a dword: `shaders/replace/packed_halves.hlsli`.)
     let halves = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#ifdef PACKED_HALVES");
     let packed: Vec<_> = usual.iter().filter(|(_, from)| halves(from)).collect();
@@ -97,6 +110,10 @@ fn main() {
                         .args(if with.is_empty() { vec![] } else { vec!["-D", with] })
                         .arg("-I")
                         .arg(from.parent().expect("a folder"))
+                        .arg("-I")
+                        .arg(&native_replace)
+                        .arg("-I")
+                        .arg(&root)
                         .arg(&source)
                         .arg("-Fo")
                         .arg(to)

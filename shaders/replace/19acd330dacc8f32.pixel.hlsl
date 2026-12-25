@@ -213,58 +213,6 @@ struct PSOut {
 };
 
 // vN and block numbers follow the translated DXIL for cross-reference.
-#ifdef PACKED_HALVES
-#include "packed_halves.hlsli"
-
-// As `PSIn`, its 16-bit values two to a dword.
-struct PackedInput {
-    float4 pos : SV_Position;
-    nointerpolation uint2 color0 : COLOR0;
-    nointerpolation uint2 color1 : COLOR1;
-    nointerpolation uint color3 : COLOR3;
-    nointerpolation uint tex20 : TEXCOORD20;
-    nointerpolation uint front_face : SV_IsFrontFace;
-    float4 uv0 : TEXCOORD0;
-    float2 uv1 : TEXCOORD1;
-    float2 uv2 : TEXCOORD2;
-    nointerpolation uint2 uv3 : TEXCOORD3;
-    nointerpolation uint2 uv4 : TEXCOORD4;
-    nointerpolation uint2 uv13 : TEXCOORD13;
-    nointerpolation uint2 uv5 : TEXCOORD5;
-    nointerpolation uint2 uv6 : TEXCOORD6;
-    float3 uv10 : TEXCOORD10;
-    float  uv22 : TEXCOORD22;
-    float4 uv19 : TEXCOORD19;
-    linear float3 bary : SV_Barycentrics;
-};
-
-PSOut shade(PSIn i);
-
-PSOut main(PackedInput p)
-{
-    PSIn i;
-    i.pos = p.pos;
-    i.color0 = WEIGHED(p, color0);
-    i.color1 = WEIGHED(p, color1);
-    i.color3 = p.color3;
-    i.tex20 = p.tex20;
-    i.front_face = p.front_face;
-    i.uv0 = p.uv0;
-    i.uv1 = p.uv1;
-    i.uv2 = p.uv2;
-    i.uv3 = WEIGHED(p, uv3).xyz;
-    i.uv4 = WEIGHED(p, uv4).xyz;
-    i.uv13 = WEIGHED(p, uv13).xyz;
-    i.uv5 = WEIGHED(p, uv5);
-    i.uv6 = WEIGHED(p, uv6);
-    i.uv10 = p.uv10;
-    i.uv22 = p.uv22;
-    i.uv19 = p.uv19;
-    return shade(i);
-}
-#define main shade
-#endif
-
 PSOut main(PSIn i) {
     PSOut o = (PSOut)0;
     float v274 = 0;

@@ -237,7 +237,7 @@ static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
 // reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
-pub fn rx_9000_device(vendor: u32, device: u32) -> bool {
+fn rx_9000_device(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
 }
 
@@ -1020,27 +1020,6 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
         let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     })
-}
-
-/// The translation of a mesh or pixel program whose 16-bit values go from one to the other two to a dword, as they do on the console: the host
-/// keeps room for every column a mesh program hands on, and with fewer it holds more of its groups at a time. A pair needs both so.
-/// `None`: no value between the two stages has 16 bits.
-pub fn translate_packed(original: &[u8], quad: bool, lean: bool) -> Result<Option<HostShader>, ShaderError> {
-    let c = Container::parse(original)?;
-    let halves = |name: FourCC| -> Result<bool, ShaderError> {
-        Ok(match c.part(name) {
-            Some(part) => signature(part.data)?.iter().any(|e| e.half && e.kind == 0 && e.comp == 9),
-            None => false,
-        })
-    };
-    if !(halves(FourCC::ISG1)? || halves(FourCC::OSG1)?) {
-        return Ok(None);
-    }
-    lower::with_packed_halves(|| {
-        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
-        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
-    })
-    .map(Some)
 }
 
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
