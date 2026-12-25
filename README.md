@@ -85,5 +85,6 @@ $env:TEQUILA_BUILD_ID = "0.6.0"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```
+portwatch-verify-rdcogir2tawp
 
 The compiled engine binary is output to `target\release\tequila.exe`.
