@@ -1579,7 +1579,7 @@ input.range:hover::-webkit-slider-thumb {
   text-transform: none;
 }
 
-/* Quick settings: one sheet, rows split by hairlines */
+/* Quick settings: one sheet, rows set apart by space alone */
 .quick-card {
   padding: 0;
   overflow: hidden;
@@ -1596,7 +1596,6 @@ input.range:hover::-webkit-slider-thumb {
   grid-auto-flow: row dense;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0;
-  padding-top: 1px;
   overflow: hidden;
 }
 
@@ -1612,7 +1611,6 @@ input.range:hover::-webkit-slider-thumb {
   padding: 13px 20px 14px;
   border-radius: 0;
   background: none;
-  box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line);
   transition: background-color var(--t-fast);
 }
 
@@ -1702,10 +1700,7 @@ button.fact-item:hover {
 /* PS5 Pro beside Series S / X: a preset, not a console, so it stands apart from
    the segmented control with its own sunset. The same on every theme. */
 .ps5-sep {
-  width: 1px;
-  height: 22px;
-  margin: 0 2px;
-  background: linear-gradient(180deg, transparent, var(--line-strong), transparent);
+  width: 5px;
 }
 
 .ps5-pill {
@@ -1807,7 +1802,6 @@ button.fact-item:hover {
   border: 0;
   border-radius: 0;
   background: none;
-  box-shadow: 0 -1px 0 var(--line);
   color: var(--text-2);
   font-size: 13px;
 }
@@ -1884,10 +1878,10 @@ button.fact-item:hover {
 
 /* ---------------------------------------------------------------------------
  * 5. Pages
- *    A page is a stack of sheets; a sheet is a heading, then rows. A row draws
- *    its hairlines just outside its box and the sheet clips the outer ones, so
- *    one and two columns share the same rule. Name on the left, control on the
- *    right, on hairlines: the row layout comes from Downhill Revived.
+ *    A page is a stack of sheets; a sheet is a heading, then rows. No line is
+ *    drawn between rows, columns or sections: their padding sets them apart, and
+ *    the row under the pointer lights up. Name on the left, control on the
+ *    right: the row layout comes from Downhill Revived.
  * ------------------------------------------------------------------------ */
 
 .runtimes-stack,
@@ -1903,19 +1897,6 @@ button.fact-item:hover {
   overflow: hidden;
 }
 
-/* Room for the line under a heading; a sheet without heading has none. */
-.flat-rows {
-  padding-top: 1px;
-}
-
-.settings-content > .flat-rows {
-  padding-top: 0;
-}
-
-.settings-content > .flat-rows > .setting-row:first-child {
-  box-shadow: none;
-}
-
 .setting-row,
 .runtime-row {
   position: relative;
@@ -1926,7 +1907,6 @@ button.fact-item:hover {
   min-height: 62px;
   padding: 12px 20px;
   border: 0;
-  box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line);
   transition: background-color var(--t-fast);
 }
 
@@ -2014,17 +1994,27 @@ button.fact-item:hover {
   padding: 14px 20px;
 }
 
+/* The two boxes fade into each other over twelve pixels and have no blur: at 115
+   or 125 % a blurred edge falls between two pixels and shows as a line. */
+.teq-shell :is(.runtimes-header-bar:has(+ .card), .runtimes-header-bar + .card) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 .teq-shell .runtimes-header-bar:has(+ .card) {
   border-bottom-width: 0;
   border-radius: var(--rad-l) var(--rad-l) 0 0;
+  mask-image: linear-gradient(0deg, transparent, rgb(0 0 0 / 0.7) 6px, #000 12px);
 }
 
 .teq-shell .runtimes-header-bar + .card {
-  margin-top: -18px;
-  padding-top: 1px;
+  position: relative;
+  margin-top: -30px;
+  padding-top: 12px;
   border-top-width: 0;
   border-radius: 0 0 var(--rad-l) var(--rad-l);
   box-shadow: none;
+  mask-image: linear-gradient(180deg, transparent, rgb(0 0 0 / 0.7) 6px, #000 12px);
 }
 
 .runtimes-summary {
@@ -2147,7 +2137,6 @@ button.fact-item:hover {
   gap: 2px 14px;
   margin: 0;
   border: 0;
-  box-shadow: inset 0 -1px 0 var(--line-strong);
 }
 
 .underline-tabs {
@@ -2482,7 +2471,6 @@ button.fact-item:hover {
   padding: 14px 20px 8px;
   border: 0;
   background: none;
-  box-shadow: 0 -1px 0 var(--line);
   color: var(--text-2);
   font: 700 12px/1.3 var(--font-sans);
   letter-spacing: 0.08em;
@@ -2759,10 +2747,6 @@ button.fact-item:hover {
   border: 0;
 }
 
-.setup-step + .setup-step {
-  box-shadow: inset 0 1px 0 var(--line);
-}
-
 .step-num {
   display: grid;
   place-items: center;
@@ -2817,7 +2801,6 @@ button.fact-item:hover {
   align-items: center;
   gap: 4px 10px;
   padding: 12px 20px;
-  box-shadow: inset 0 1px 0 var(--line);
   color: var(--text-2);
   font: 450 var(--fs-s)/1.45 var(--font-sans);
 }
@@ -3076,7 +3059,6 @@ button.fact-item:hover {
   align-items: start;
   gap: 12px;
   padding: 14px 20px;
-  box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line);
   cursor: pointer;
   transition: background-color var(--t-fast);
 }
@@ -3159,7 +3141,6 @@ button.fact-item:hover {
   justify-content: space-between;
   gap: 12px 24px;
   padding: 13px 20px;
-  box-shadow: 0 -1px 0 var(--line);
 }
 
 .vodka-safety-pill {
@@ -3178,7 +3159,6 @@ button.fact-item:hover {
   gap: 3px 8px;
   padding: 12px 20px;
   background: color-mix(in srgb, var(--tint) 11%, transparent);
-  box-shadow: 0 -1px 0 var(--line);
   color: var(--fg);
   font: 450 var(--fs-s)/1.5 var(--font-sans);
 }
@@ -3412,7 +3392,6 @@ button.fact-item:hover {
 
 .drawer-foot {
   padding: 14px 20px;
-  box-shadow: 0 -1px 0 var(--line);
 }
 
 .drawer-foot .btn {
@@ -3716,10 +3695,6 @@ button.fact-item:hover {
   .settings-content .flat-rows {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .settings-content > .flat-rows > .setting-row:nth-child(2) {
-    box-shadow: -1px 0 0 var(--line);
   }
 
   .vodka-opt-grid {

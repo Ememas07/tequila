@@ -227,7 +227,7 @@
   /* glass sheets: body, one-pixel edge, line of light along the top, and what
      the pointer light adds to body and edge */
   --sheet-base: var(--bg-elevated);
-  --sheet: color-mix(in srgb, var(--sheet-base) 72%, transparent);
+  --sheet: color-mix(in srgb, var(--sheet-base) 86%, transparent);
   --sheet-solid: color-mix(in srgb, var(--sheet-base) 96%, transparent);
   --sheet-edge: color-mix(in srgb, var(--fg) 11%, transparent);
   --sheet-rim: inset 0 1px 0 color-mix(in srgb, var(--fg) 8%, transparent);
@@ -263,8 +263,8 @@
   --danger-ink: color-mix(in srgb, var(--danger) 80%, var(--fg));
   --live-ink: #245735;
   --live-soft: #e1efe5;
-  --sheet: color-mix(in srgb, #ffffff 92%, transparent);
-  --sheet-solid: color-mix(in srgb, #ffffff 97%, transparent);
+  --sheet: color-mix(in srgb, var(--sheet-base) 92%, transparent);
+  --sheet-solid: color-mix(in srgb, var(--sheet-base) 97%, transparent);
   --sheet-edge: color-mix(in srgb, var(--fg) 13%, transparent);
   --sheet-rim: inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --sheet-glow: rgba(255, 255, 255, 0.9);
@@ -276,7 +276,7 @@
 }
 
 :root[data-theme="ink"] {
-  --sheet: color-mix(in srgb, var(--bg) 78%, transparent);
+  --sheet: color-mix(in srgb, var(--bg) 88%, transparent);
   --line: color-mix(in srgb, var(--fg) 13%, transparent);
 }
 
@@ -332,7 +332,7 @@
   --note: linear-gradient(90deg, rgba(255, 116, 190, 0.16) 0%, rgba(37, 99, 235, 0.12) 100%);
 
   /* navy into violet into plum, and the page still shows through */
-  --sheet-alpha: 0.74;
+  --sheet-alpha: 0.88;
   --sheet-base: #10163a;
   --sheet-edge: rgba(188, 206, 255, 0.13);
   --sheet-rim: inset 0 1px 0 rgba(226, 208, 255, 0.1);
