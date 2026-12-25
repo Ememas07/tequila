@@ -382,7 +382,7 @@ fn lists_are_used_again_when_their_batch_is_through() {
     let c = &b.s.counts;
     assert_eq!([&c.wrong, &c.stale, &c.nowhere].map(|c| c.load(Relaxed)), [1, 1, 1]);
     assert_eq!(b.s.free.each_ref().map(|f| lock(f).len()), [3, 1]);
-    assert!(b.s.line().contains("12+0+0+0+0+0+0+0+0 run in 4+0+0+0+0+0+0+0+0 calls"), "{}", b.s.line());
+    assert!(b.s.line().contains("12+0+0+0+0+0+0+0 run in 4+0+0+0+0+0+0+0 calls"), "{}", b.s.line());
     b.quiet();
 }
 
@@ -650,109 +650,6 @@ fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
     assert!(b.s.overlaps.waited.load(Relaxed) - waited <= 1);
     overlap::is_ready(false);
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
-    b.quiet();
-}
-
-/// What a list in front of the end of a frame put aside is carried on while both the end and the next frame are held up, and the end's word waits for it.
-#[test]
-fn what_was_put_aside_is_carried_on_beside_everything_else() {
-    let Some(b) = Bench::new() else { return };
-    overlap::is_ready(true);
-    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
-    let copy = |compute: bool, from: u64, to: u64, reads: u32, name: u64, behind: u64| {
-        let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
-        let mut touch = Box::<overlap::Touch>::default();
-        touch.reads(reads, overlap::By::Copy);
-        (open.touch, open.name) = (Some(touch), name);
-        open.behind = behind;
-        open
-    };
-    let done = Arc::new(Word::default());
-    let word = AtomicU64::new(0);
-    let at = word.as_ptr() as u64;
-    // SAFETY: a plain creation, and fences that live as long as the test.
-    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    // SAFETY: as above.
-    unsafe { b.s.cards[LAST].queue.Wait(&hold, 1) }.unwrap();
-    // (The end reads texture 9.)
-    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9, 70, 0)), Order::Run(copy(false, 1, 5, 8, 71, 0)), Order::Carry(copy(true, 5, 6, 8, 72, 71)), Order::Write { address: at, value: 1 }]);
-    b.s.is_over(&[]);
-    b.s.signal(0, &done, 1);
-    b.until("what is carried on", || b.has(8)[6] == 2);
-    b.s.land();
-    assert_eq!((done.now(), word.load(Relaxed)), (0, 0));
-    // SAFETY: as above.
-    unsafe { hold.Signal(1) }.unwrap();
-    b.until("the end", || done.now() == 1 && word.load(Relaxed) == 1);
-    // With the queue that carries held up, the engine's goes on, and the end's word waits.
-    // SAFETY: as above.
-    unsafe { b.s.cards[CARRY].queue.Wait(&hold, 2) }.unwrap();
-    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9, 73, 0)), Order::Run(copy(false, 2, 5, 8, 74, 0)), Order::Carry(copy(true, 5, 6, 8, 75, 74)), Order::Write { address: at, value: 2 }]);
-    b.s.is_over(&[]);
-    b.s.signal(0, &done, 2);
-    b.until("what was put aside", || b.has(8)[5] == 3);
-    std::thread::sleep(Duration::from_millis(20));
-    b.s.land();
-    assert_eq!((b.has(8)[6], done.now(), word.load(Relaxed)), (2, 1, 1));
-    // SAFETY: as above.
-    unsafe { hold.Signal(2) }.unwrap();
-    b.until("the second end", || done.now() == 2 && word.load(Relaxed) == 2);
-    assert_eq!(b.has(8)[6], 3);
-    // Behind a list that had to stay with the end (it reads what the end reads), and one of a frame without an end; one behind nobody never runs.
-    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9, 76, 0)), Order::Run(copy(false, 3, 5, 9, 77, 0)), Order::Carry(copy(true, 5, 6, 8, 78, 77)), Order::Write { address: at, value: 3 }]);
-    b.s.is_over(&[]);
-    b.s.signal(0, &done, 3);
-    b.until("the third end", || done.now() == 3 && word.load(Relaxed) == 3);
-    assert_eq!(b.has(8)[6], 4);
-    b.s.go(0, vec![Order::Run(copy(false, 0, 5, 8, 79, 0)), Order::Carry(copy(true, 5, 6, 8, 80, 79)), Order::Write { address: at, value: 4 }]);
-    b.s.signal(0, &done, 4);
-    b.until("a frame without an end", || done.now() == 4 && word.load(Relaxed) == 4);
-    assert_eq!(b.has(8)[6], 1);
-    b.quiet();
-}
-
-/// What prepares the end of a frame runs in front of it on its queue: of the next frame only who writes what it reads waits, on whatever queue.
-#[test]
-fn who_writes_what_the_preparation_reads_waits_for_it() {
-    let Some(b) = Bench::new() else { return };
-    overlap::is_ready(true);
-    b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
-    let copy = |compute: bool, from: u64, to: u64, reads: u32, writes: u32| {
-        let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
-        let mut touch = Box::<overlap::Touch>::default();
-        touch.reads(reads, overlap::By::Ours);
-        touch.writes.push(writes);
-        open.touch = Some(touch);
-        open
-    };
-    // SAFETY: a plain creation, and fences that live as long as the test.
-    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-    for (n, which) in [(1, 0), (2, 1)] {
-        b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
-        // SAFETY: as above.
-        unsafe { b.s.cards[ALONE].queue.Wait(&hold, n) }.unwrap();
-        // (What prepares reads texture 20; the end reads 21 and writes 22.)
-        b.s.go(0, vec![Order::Prepare(copy(true, 0, 4, 20, 30)), Order::Alone(copy(true, 4, 5, 21, 22))]);
-        b.s.is_over(&[]);
-        b.s.go(which, vec![Order::Run(copy(which != 0, 2, 6, 20, 23))]);
-        b.s.sent(which);
-        b.until("who only reads it", || b.has(8)[6] == 3);
-        let before = b.s.overlaps.behind.load(Relaxed);
-        // (It writes over what the preparation has not read yet.)
-        b.s.go(which, vec![Order::Run(copy(which != 0, 3, 0, 23, 20))]);
-        b.s.sent(which);
-        assert_eq!(b.s.overlaps.behind.load(Relaxed) - before, 1);
-        std::thread::sleep(Duration::from_millis(20));
-        // SAFETY: as above.
-        unsafe { hold.Signal(n) }.unwrap();
-        b.until("who writes it", || b.has(8)[0] == 4);
-        b.until("the end, which goes by it", || b.has(8)[4..6] == [1, 1]);
-    }
-    // Without an end behind it, it never runs.
-    b.s.go(0, vec![Order::Prepare(copy(true, 0, 4, 20, 30))]);
-    b.s.go(0, vec![Order::Prepare(copy(true, 0, 4, 20, 30)), Order::Alone(copy(true, 4, 5, 21, 22))]);
-    b.s.is_over(&[]);
-    assert_eq!(b.s.counts.torn.load(Relaxed), 1);
     b.quiet();
 }
 

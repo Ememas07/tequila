@@ -317,11 +317,6 @@ impl Touch {
         self.is_plain() && if asks { self.asks } else { !self.asks && !(self.reads.is_empty() && self.bytes_read.is_empty()) }
     }
 
-    /// It says what it is at, and writes none of these textures.
-    pub(super) fn leaves(&self, textures: &HashSet<u32>) -> bool {
-        !self.looks_up && self.writes.iter().all(|t| !textures.contains(t))
-    }
-
     pub(super) fn reads(&mut self, texture: u32, by: By) {
         if !self.reads.ends_with(&[(texture, by)]) {
             self.reads.push((texture, by));
@@ -553,13 +548,6 @@ impl End {
         }
         whys
     }
-}
-
-/// Whether what prepares Ray Reconstruction runs on its queue too, and not in front of the next frame. Only with
-/// `LARP_PC_RENDER_PREPARE_BESIDE=1`: taking turns within one run it gained nothing (-0.04 ms, give or take 0.03).
-pub(super) fn prepares() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_PREPARE_BESIDE").is_ok_and(|v| v.trim() == "1")) && !super::sides::before("prepare")
 }
 
 /// What the last frame's end was at.
@@ -948,8 +936,6 @@ pub(super) struct Counts {
     /// Nobody waited; the end was over by itself.
     pub(super) free: AtomicU64,
     pub(super) waited: AtomicU64,
-    /// Lists that waited for what prepares an end ([`super::submit::Order::Prepare`]).
-    pub(super) behind: AtomicU64,
     pub(super) unsaid: AtomicU64,
     pub(super) shown_anew: AtomicU64,
     whys: Mutex<HashMap<String, u64>>,
@@ -996,13 +982,12 @@ impl Counts {
         whys.truncate(6);
         Some(format!(
             "; the end of {} frames ran beside the next one: a list waited for it {} times (most often {whys:?}), {} times it was over by then; {} ends that did not say what they \
-             touch, {} views of copies that showed the texture after all, {} lists that waited for what prepares an end",
+             touch, {} views of copies that showed the texture after all",
             n(&self.ends),
             n(&self.waited),
             n(&self.free),
             n(&self.unsaid),
             n(&self.shown_anew),
-            n(&self.behind),
         ))
     }
 }
@@ -1033,95 +1018,6 @@ mod tests {
         assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
         end.begin();
         assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
-    }
-
-    /// Depth with a stencil that draws wrote is copied by lists that only compute as it is, whole and the depth alone.
-    #[test]
-    fn a_queue_that_only_computes_copies_depth() {
-        use crate::render::testgpu::{Gpu, committed};
-        let Some(gpu) = Gpu::get() else { return };
-        let textures = super::super::textures::Textures::new(&gpu.device).expect("textures");
-        let shape = super::super::textures::Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 118, samples: 1, flags: super::super::textures::DEPTH };
-        let tex = textures.make(shape).expect("a texture");
-        assert_eq!(tex.planes, 2);
-        let [whole, half] = [(); 2].map(|()| super::super::generate::Copies::like(&gpu.device, &tex.resource, &tex.resource).expect("copies").depth);
-        let bytes = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4 * 0x4000, D3D12_RESOURCE_FLAG_NONE);
-        type Uses = (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_LAYOUT);
-        let turn = |l: &ID3D12GraphicsCommandList7, r: &ID3D12Resource, from: Uses, to: Uses| {
-            let barrier = D3D12_TEXTURE_BARRIER {
-                SyncBefore: from.0,
-                SyncAfter: to.0,
-                AccessBefore: from.1,
-                AccessAfter: to.1,
-                LayoutBefore: from.2,
-                LayoutAfter: to.2,
-                // SAFETY: nobody counts it.
-                pResource: unsafe { std::mem::transmute_copy(r) },
-                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
-                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-            };
-            let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier } };
-            // SAFETY: an open list of ours.
-            unsafe { l.Barrier(&[group]) };
-        };
-        let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
-        let into = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST);
-        let drawn = (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
-        // SAFETY: a heap and a view of our own; lists run to their end before anything goes.
-        unsafe {
-            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() }).expect("a heap");
-            let view = heap.GetCPUDescriptorHandleForHeapStart();
-            let of = D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            gpu.device.CreateDepthStencilView(&tex.resource, Some(&of), view);
-            gpu.run(|l| {
-                turn(l, &tex.resource, home, drawn);
-                l.ClearDepthStencilView(view, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25, 7, None);
-                turn(l, &tex.resource, drawn, home);
-            });
-            let a: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("allocator");
-            let l: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &a, None).expect("a list");
-            turn(&l, &whole, home, into);
-            l.CopyResource(&whole, &tex.resource);
-            turn(&l, &whole, into, home);
-            let mut known = Known::default();
-            known.readers.insert((tex.id, RAYS));
-            assert_eq!(known.planes(&tex), 1);
-            copy(&l, &known, &tex, &half);
-            l.Close().expect("it closes");
-            gpu.execute_beside(&l);
-            let part = |r: &ID3D12Resource, part: u32, at: u64| {
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(r),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part },
-                };
-                let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(if part == 0 { 39 } else { 60 });
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&bytes),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } },
-                    },
-                };
-                gpu.run(|l| l.CopyTextureRegion(&to, 0, 0, 0, &from, None));
-            };
-            part(&whole, 0, 0);
-            part(&whole, 1, 0x4000);
-            part(&half, 0, 0x8000);
-        }
-        let all = gpu.read_buffer(&bytes, 0, 0xc000);
-        let depth = 0.25f32.to_le_bytes();
-        for at in [0, 0x8000] {
-            assert!(all[at..at + 0x4000].chunks(4).all(|b| b == depth), "{at:x}");
-        }
-        assert!((0..64).all(|y| all[0x4000 + 256 * y..][..64] == [7; 64]));
-        // (That the engine's textures are cleared to what nobody told is as it is.)
-        let said: Vec<_> = gpu.complaints().into_iter().filter(|c| !c.contains("did not pass any clear value")).collect();
-        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     /// The quick look says the same as one at each of them.

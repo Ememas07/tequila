@@ -1024,19 +1024,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         used.extend(twins.iter().map(|t| t.0.clone()));
         used.sort_by_key(|t| t.id);
         used.dedup_by_key(|t| t.id);
-        // First what goes by textures the next frame draws anew: in front of Ray Reconstruction on its queue, and who draws one of them waits for that. (What
-        // the next frame itself reads of the copies is made on the engine's queue.)
+        // First what goes by textures the next frame draws anew, on the engine's queue.
         let mut made = Err("no list to be had".to_owned());
         let mut depth_copy = None;
-        let on_its_queue = overlap::prepares();
-        let (late, now): (Vec<_>, Vec<_>) = twins.iter().partition(|(_, twin)| on_its_queue && twin.late);
-        if !late.is_empty() {
-            let textures: Vec<_> = late.iter().map(|t| t.0.clone()).collect();
-            // SAFETY: the caller's.
-            unsafe { r.aside(&textures, |list| late.iter().for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin))) };
-        }
-        let name = {
-            let record = |list: &ID3D12GraphicsCommandList7| {
+        // SAFETY: the caller's.
+        unsafe {
+            r.aside(&used, |list| {
                 let _one = held(&ONE);
                 sweep(ngx);
                 let clean = dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
@@ -1045,24 +1038,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
                 // (Pictures between the frames are made of a copy of the depth too: one does for both.)
                 depth_copy = inputs.as_ref().map(|i| &i.copies).or(neural.as_ref().map(|i| &i.copies)).filter(|_| known.is_for_rays(depth.id) && !super::sides::before("depth")).map(|c| c.depth.clone());
-                let needed = now.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
+                let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
                 needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
-            };
-            // SAFETY: the caller's.
-            unsafe {
-                if on_its_queue {
-                    r.prepares(&used, record)
-                } else {
-                    r.aside(&used, record);
-                    r.last()
-                }
-            }
-        };
+            });
+        }
         if let Some(inputs) = inputs.take() {
-            super::generate::recorded(name, inputs);
+            super::generate::recorded(r.last(), inputs);
         }
         if let Some(inputs) = neural.take() {
-            super::neural::recorded(name, inputs);
+            super::neural::recorded(r.last(), inputs);
         }
         let made = made.and_then(|(clean, guides)| {
             // (Of the engine's own textures it reads copies too, once it was seen that the next frame waited for one.)

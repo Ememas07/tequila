@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::sheet;
 
 /// Bytes of it: 2.7 MiB go this way in a frame, and up to four frames are on theirs.
-const SHELF: u64 = 32 << 20;
+const SHELF: u64 = 16 << 20;
 /// Where rows may begin.
 const STEP: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 
@@ -20,13 +20,6 @@ const STEP: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_ROWS_LATE").map_or(true, |v| v.trim() != "0"))
-}
-
-/// Whether rows of the engine's graphics queue go this way too where the end of a frame runs beside the next one: that one would wait for the bus
-/// (0.15 ms). (`LARP_PC_RENDER_ROWS_CARRIED=0`: it does.)
-pub(super) fn carries() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_ROWS_CARRIED").map_or(true, |v| v.trim() != "0")) && !super::sides::before("rows")
 }
 
 struct Piece {
@@ -90,7 +83,7 @@ fn lock(ring: &Mutex<Ring>) -> MutexGuard<'_, Ring> {
 }
 
 pub(super) struct Shelf {
-    /// Made when it is needed first.
+    /// Made when it is needed first: without asynchronous compute it never is.
     buffer: OnceLock<Option<ID3D12Resource>>,
     ring: Arc<Mutex<Ring>>,
     /// Rows that went this way, that found no room, and that were written more than once in a frame.
@@ -130,7 +123,7 @@ impl Shelf {
             return String::new();
         }
         let used = self.used() >> 10;
-        format!("; {went} went over the card's own memory, {full} found no room for that, {twice} were not the first of a frame, {used} KiB are on their way")
+        format!("; {went} of a compute queue's went behind its word, {full} found no room for that, {twice} were not the first of a frame, {used} KiB are on their way")
     }
 }
 

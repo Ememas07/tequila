@@ -85,9 +85,6 @@ impl Lists for AtOnce {
         self.gpu.execute_beside(&open.list);
         self.open.lock().unwrap().remove(&open.number);
     }
-    fn send_carrying(&self, open: Open, token: usize) {
-        self.send_late(open, token);
-    }
     fn waste(&self, open: Open) {
         self.open.lock().unwrap().remove(&open.number);
         self.ran.lock().unwrap().wasted += 1;

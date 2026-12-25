@@ -74,8 +74,6 @@ fn the_engine_finds_its_way_through_the_tables() {
         Order::Beside(_) => "beside".to_owned(),
         Order::Alone(_) => "alone".to_owned(),
         Order::Late(_) => "late".to_owned(),
-        Order::Prepare(_) => "prepare".to_owned(),
-        Order::Carry(_) => "carry".to_owned(),
         Order::Wait { address, value } => format!("wait {} {value}", address == at),
         Order::Write { address, value } => format!("write {} {value}", address == at),
         Order::Note { value, .. } => format!("note {value}"),
@@ -108,7 +106,7 @@ fn the_engine_finds_its_way_through_the_tables() {
         assert_eq!(get::<u64>(call!(fence, 0x60) as usize), 9);
     }
     assert_eq!(word.load(Relaxed), 5);
-    assert!(s.line().contains("2+0+0+0+0+0+0+0+0 run in 2+0+0+0+0+0+0+0+0 calls"), "{}", s.line());
+    assert!(s.line().contains("2+0+0+0+0+0+0+0 run in 2+0+0+0+0+0+0+0 calls"), "{}", s.line());
 
     // One that begins anew has nothing of what was in it, and the last one to let go of it frees it with the rest.
     s.send(ours(false), list);

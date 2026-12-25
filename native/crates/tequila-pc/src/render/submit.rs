@@ -40,12 +40,10 @@ use crate::d3d::err;
 pub(crate) const QUEUES: usize = 5;
 /// The card's queues: one for each of those, one for builds of structures for rays that run beside the graphics queue, and two for the end of a frame that
 /// runs beside the next ([`overlap`]): for Ray Reconstruction, and for all behind it up to the present.
-pub(crate) const CARDS: usize = QUEUES + 4;
+pub(crate) const CARDS: usize = QUEUES + 3;
 const BESIDE: usize = QUEUES;
 const ALONE: usize = QUEUES + 1;
 const LAST: usize = QUEUES + 2;
-/// Carries rows for the title's processor over the bus ([`Order::Carry`]).
-const CARRY: usize = QUEUES + 3;
 /// How often words are looked at that no signal of a batch tells of (milliseconds).
 const LOOK: u32 = 1;
 /// How long whoever met it has to say that the device is gone, before the thread that follows the queues does.
@@ -67,15 +65,9 @@ pub(crate) enum Order {
     Beside(Open),
     /// Run one that only computes on a queue for itself, behind all before it here. With it begins the end of the frame ([`overlap`]).
     Alone(Open),
-    /// Run one that only computes in front of the next one of those, on the same queue. It reads the engine's textures as they are now: who writes one of them
-    /// next waits for it.
-    Prepare(Open),
     /// Run a list of ours that nobody on the card waits for: behind the word that is written next, or in front of the next list here. (The engine's
     /// processor hears of this batch only when it is through too.)
     Late(Open),
-    /// Run a list of ours that only carries on what the list in front of it put aside ([`super::shelf`]), on a queue for that: what is told of the frame waits
-    /// for it, the frame behind it does not.
-    Carry(Open),
     /// Go on when the word there is at least so much.
     Wait { address: u64, value: u64 },
     /// Write it when all before is done. Others may wait for it.
@@ -228,10 +220,6 @@ struct Going {
     end: bool,
     /// Lists that go behind the next word ([`Order::Late`]).
     late: Vec<Open>,
-    /// The last list that ran in front of the end of a frame ([`Submission::runs_ahead`]), and the signal behind it.
-    ahead: (u64, u64),
-    /// The list that is to run in front of what the next end begins with ([`Order::Prepare`]).
-    prepares: Option<Open>,
 }
 
 /// The end of a frame that ran, or runs, beside the next one.
@@ -253,16 +241,7 @@ struct End {
     nth: u64,
     /// One began since the last present.
     began: bool,
-    prepares: Option<Prepares>,
     light: overlap::Light,
-}
-
-/// What runs in front of the end of a frame, on the queue that begins with ([`Order::Prepare`]): that queue's signal behind it, the textures it reads, and
-/// the queues that wait for it already.
-struct Prepares {
-    n: u64,
-    reads: HashSet<u32>,
-    waited: [bool; CARDS],
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -365,12 +344,9 @@ impl Submission {
         };
         let dispatch_type = dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
         tracing::info!("dispatch queues: async compute {}", if dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "on" } else { "off" });
-        // (Ray Reconstruction's does not go first: the end of a frame beside the next one is over no sooner for it. `LARP_PC_RENDER_COMPUTE_FIRST=1`:
-        // the engine's do, before it.)
-        let first = std::env::var("LARP_PC_RENDER_COMPUTE_FIRST").is_ok_and(|v| v.trim() == "1");
-        let compute = |which: usize| {
-            let priority = if first && which < QUEUES { D3D12_COMMAND_QUEUE_PRIORITY_HIGH } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL };
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: dispatch_type, Priority: priority.0, ..Default::default() };
+        // (None goes first: the end of a frame beside the next one is over no sooner for it.)
+        let compute = || {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: dispatch_type, ..Default::default() };
             // SAFETY: a plain creation.
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
@@ -381,7 +357,7 @@ impl Submission {
         overlap::has_queue(device, &last.queue);
         let signals = Signals::new(device, last.done.clone())?;
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute(1)?, compute(2)?, compute(3)?, compute(4)?, compute(BESIDE)?, compute(ALONE)?, last, compute(CARRY)?],
+            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?, compute()?, last],
             end: Mutex::default(),
             overlaps: overlap::Counts::default(),
             // SAFETY: a plain creation.
@@ -463,22 +439,11 @@ impl Submission {
                         }
                     }
                 }
-                Order::Beside(open) | Order::Late(open) | Order::Carry(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
+                Order::Beside(open) | Order::Late(open) if open.behind != 0 && open.behind == without => self.lost(open, &self.counts.torn),
                 Order::Late(open) => g.late.push(open),
                 Order::Beside(open) => self.beside(which, &mut g, open),
-                Order::Carry(open) => self.carry(which, &mut g, open),
-                Order::Prepare(open) => {
-                    if let Some(old) = g.prepares.replace(open) {
-                        self.lost(old, &self.counts.torn);
-                    }
-                }
                 Order::Alone(open) if which != 0 => self.lost(open, &self.counts.wrong),
-                Order::Alone(open) => {
-                    self.alone(&mut g, open);
-                    if let Some(open) = g.prepares.take() {
-                        self.lost(open, &self.counts.torn);
-                    }
-                }
+                Order::Alone(open) => self.alone(&mut g, open),
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
@@ -602,7 +567,7 @@ impl Submission {
         let mut end = lock(&self.end);
         let ours = &self.cards[0];
         // From here on nobody can meet the end before this one. (They come here long after it, as a rule.)
-        for (which, card) in self.cards.iter().enumerate().filter(|(which, _)| ![LAST, CARRY].contains(which)) {
+        for (which, card) in self.cards.iter().enumerate().filter(|(which, _)| *which != LAST) {
             if self.is_ahead(&mut end, which) {
                 end.waited[which] = true;
                 // SAFETY: a fence that lives as long as `self`; its signal is on its queue already.
@@ -615,15 +580,14 @@ impl Submission {
         }
         g.signalled += 1;
         let mut a = lock(&card.going);
+        a.signalled += 1;
+        let n = a.signalled;
         // SAFETY: as above.
         unsafe {
             let _ = ours.queue.Signal(&ours.done, g.signalled);
             let _ = card.queue.Wait(&ours.done, g.signalled);
         }
         super::tickhold::sent(&ours.queue, at);
-        end.prepares = g.prepares.take().and_then(|open| self.prepares(&mut a, open));
-        let n = a.signalled + 1;
-        a.signalled = n;
         g.end = overlap::ready() && open.touch.is_some();
         if g.end {
             end.of.begin();
@@ -644,52 +608,6 @@ impl Submission {
             let _ = card.queue.Signal(&card.done, n);
             let _ = self.cards[if g.end { LAST } else { 0 }].queue.Wait(&card.done, n);
         }
-    }
-
-    /// It runs now, on the queue of what the end begins with. What others have to know of it (none: it does not run).
-    fn prepares(&self, a: &mut Going, open: Open) -> Option<Prepares> {
-        let card = &self.cards[ALONE];
-        let kind = lock(&self.pairs)[open.number].kind;
-        let (true, Ok(list)) = (kind == card.kind, open.list.cast::<ID3D12CommandList>()) else {
-            self.lost(open, &self.counts.wrong);
-            return None;
-        };
-        lock(&self.pairs)[open.number].sent = true;
-        a.signalled += 1;
-        let n = a.signalled;
-        super::listing::ran(open.name, ALONE);
-        super::neural::ran(open.name);
-        super::generate::ran(open.name);
-        labels::went("prepares", ALONE, open.name, n);
-        a.group.push(Some(list));
-        self.flush(ALONE, a);
-        self.counts.ran[ALONE].fetch_add(1, Relaxed);
-        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
-        // SAFETY: a fence that lives as long as `self`. (If it fails the device is gone, and the next call says it.)
-        let _ = unsafe { card.queue.Signal(&card.done, n) };
-        // (What it copied into is ours, and whoever takes it from there comes behind the end's first list.)
-        let reads = open.touch.iter().flat_map(|t| t.reads.iter().map(|r| r.0)).collect();
-        Some(Prepares { n, reads, waited: std::array::from_fn(|which| which == ALONE || which == LAST) })
-    }
-
-    /// Who writes what the preparation of an end reads waits for that. (As a rule it is over long before.)
-    fn keeps_behind(&self, end: &mut End, which: usize, g: &mut Going, touch: Option<&overlap::Touch>) {
-        let Some(p) = end.prepares.as_mut().filter(|p| !p.waited[which]) else { return };
-        let done = &self.cards[ALONE].done;
-        // SAFETY: a plain query.
-        if unsafe { done.GetCompletedValue() } >= p.n {
-            end.prepares = None;
-            return;
-        }
-        if touch.is_some_and(|t| t.leaves(&p.reads)) {
-            return;
-        }
-        p.waited[which] = true;
-        self.flush(which, g);
-        labels::went("behind the preparation", which, p.n, 0);
-        self.overlaps.behind.fetch_add(1, Relaxed);
-        // SAFETY: a fence that lives as long as `self`; its signal is on its queue already.
-        let _ = unsafe { self.cards[which].queue.Wait(done, p.n) };
     }
 
     /// The list only copies what the end of the frame has nothing to do with.
@@ -722,55 +640,9 @@ impl Submission {
             let _ = card.queue.Signal(&card.done, n);
             let _ = self.cards[LAST].queue.Wait(&card.done, n);
         }
-        g.ahead = (open.name, n);
         self.counts.ran[0].fetch_add(1, Relaxed);
         self.counts.calls[0].fetch_add(1, Relaxed);
         lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
-    }
-
-    /// What a list put aside goes on from there beside the lists behind it. (Those that run where that one did wait for it: they may write the same rows.)
-    fn carry(&self, which: usize, g: &mut Going, mut open: Open) {
-        let card = &self.cards[CARRY];
-        let kind = lock(&self.pairs)[open.number].kind;
-        let (true, Ok(list)) = (which == 0 && kind == card.kind, open.list.cast::<ID3D12CommandList>()) else {
-            return self.lost(open, &self.counts.wrong);
-        };
-        {
-            let pair = &mut lock(&self.pairs)[open.number];
-            pair.sent = true;
-            pair.holds.append(&mut open.holds);
-        }
-        let (name, at) = g.ahead;
-        let ahead = name != 0 && name == open.behind;
-        if !ahead {
-            self.flush(0, g);
-        }
-        let mut c = lock(&card.going);
-        c.signalled += 1;
-        let n = c.signalled;
-        // SAFETY: fences that live as long as `self`. (If one of these fails the device is gone, and the next call says it.)
-        unsafe {
-            if ahead {
-                let _ = card.queue.Wait(&self.cards[0].done, at);
-            } else if g.end {
-                let at = self.signals_last(&mut lock(&self.end));
-                let _ = card.queue.Wait(&self.cards[LAST].done, at);
-            } else {
-                g.signalled += 1;
-                let _ = self.cards[0].queue.Signal(&self.cards[0].done, g.signalled);
-                let _ = card.queue.Wait(&self.cards[0].done, g.signalled);
-            }
-        }
-        labels::went("carries", CARRY, open.name, n);
-        c.group.push(Some(list));
-        self.flush(CARRY, &mut c);
-        self.counts.ran[CARRY].fetch_add(1, Relaxed);
-        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
-        // SAFETY: as above.
-        unsafe {
-            let _ = card.queue.Signal(&card.done, n);
-            let _ = self.cards[if g.end { LAST } else { 0 }].queue.Wait(&card.done, n);
-        }
     }
 
     /// The list writes the light's measure: at the end of a frame into our own memory, if it can be ([`overlap::Light`]).
@@ -851,9 +723,6 @@ impl Submission {
         {
             self.measures(which, g, end, touch, &later);
         }
-        if !of_end {
-            self.keeps_behind(end, which, g, open.touch.as_deref());
-        }
         let ends = self.overlaps.ends.load(Relaxed);
         if of_end {
             // (An end is of the frame before the one it ends.)
@@ -917,9 +786,6 @@ impl Submission {
         let mut g = lock(&self.cards[0].going);
         if g.end {
             return self.rejoin(&mut g);
-        }
-        if let Some(open) = g.prepares.take() {
-            self.lost(open, &self.counts.torn);
         }
         let end = &mut *lock(&self.end);
         if !std::mem::take(&mut end.began) {
@@ -1206,7 +1072,7 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) | Order::Beside(open) | Order::Alone(open) | Order::Late(open) | Order::Carry(open) | Order::Prepare(open) = order {
+            if let Order::Run(open) | Order::Beside(open) | Order::Alone(open) | Order::Late(open) = order {
                 self.lost(open, &self.counts.stale);
             }
         }
@@ -1220,7 +1086,7 @@ impl Submission {
         self.overlaps.all().iter().for_each(|l| tracing::info!("PC renderer: beside the end of a frame: {l}"));
         format!(
             "lists: {} run in {} calls, on the graphics queue, the four compute queues, the one for builds beside them ({} times a list waited for \
-             those, {} times they were through by then) and the two for the end of a frame{}, and the one that carries rows, {} of them behind a word that others wait for; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+             those, {} times they were through by then) and the two for the end of a frame{}, {} of them behind a word that others wait for; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
@@ -1304,22 +1170,6 @@ impl Lists for Submission {
         // SAFETY: as for `send`.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Late(open)),
-            None => self.lost(open, &self.counts.nowhere),
-        }
-    }
-
-    fn send_preparing(&self, open: Open, token: usize) {
-        // SAFETY: as for `send`.
-        match unsafe { objects::List::at(token) } {
-            Some(list) => list.put(Order::Prepare(open)),
-            None => self.lost(open, &self.counts.nowhere),
-        }
-    }
-
-    fn send_carrying(&self, open: Open, token: usize) {
-        // SAFETY: as for `send`.
-        match unsafe { objects::List::at(token) } {
-            Some(list) => list.put(Order::Carry(open)),
             None => self.lost(open, &self.counts.nowhere),
         }
     }
