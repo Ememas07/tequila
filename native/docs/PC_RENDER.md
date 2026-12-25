@@ -990,6 +990,10 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 * What makes the plants slow is not the length of the chain of loads alone: a version with every load at the start and four gusts a turn had the
   shortest chain, held the most, and took 0.50 ms. For things on bones it is: fifteen to twenty loads one after the other, now seven.
 * `1c451759513efb4c`, `867e520305f703b2`, `89a622617919c92a` and `fe660f2d6d57de76` have few groups and many pixels: another mesh program gains nothing.
+* Compute programs that hold fewer values are not quicker for it. Eleven big ones for tiles (`f3c00fa863debb3b` and its kin) and `be6ce5d849d51127`
+  were rewritten so that what only waits through their fullest place is made again after it: 8 to 28 % fewer values held in the DXIL, the same flow of
+  data. The eleven took 0.914 ms before and 0.909 after, the last one 0.276 and 0.296 (one day run, 4 samples against 9). Whether the driver does
+  this itself already was not looked into.
 * `VW=56` or `72` for `replay.exe`: words a vertex, as `probe.py` made them (more than 28 values). `LOW=19,21`: words with a single half in them, whose
   upper bits nobody reads (the translation leaves something there). `synth_touched.py` is `synth.py` for `df4b2c7798c14c90`.
 
