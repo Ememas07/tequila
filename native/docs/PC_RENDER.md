@@ -735,6 +735,32 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 * **Tried and left out.** What prepares Ray Reconstruction (0.4 ms: clean colours and movements, guides, copies) on its queue as well, with a signal of its own for the
   lists that draw those textures anew: -0.04 ms, give or take 0.03. The rows for the title's processor over the bus on a queue of their own:
   0.21 ms slower, give or take 0.02. The engine's queues for computing in front of its graphics queue, with its own asynchronous work and an end beside the next frame: slower.
+* **Tried and left out: the title's asynchronous compute for some of its passes only.** The title has a word at `+0x76b8fe0` with a bit for each pass that may go to a
+  compute queue (`+0x522dda0` asks it; `0xde4f` at the start, 11 bits). Once a frame `+0x2629530` copies it for the threads that record. A word written right behind that
+  copy holds for whole frames, so the choice can change in play. Each word in turns of 4 s with an empty word between, standing by day at 4K, an end beside the
+  next frame, no generated pictures; milliseconds a frame against the empty word, with the standard error over the turns:
+
+  | word | passes, by the program they begin with | by day |
+  |---|---|---|
+  | `0x800` | 0e45e59e, before the geometry | -0.20 ± 0.04; again: -0.25 ± 0.04 |
+  | `0x808` | that and `0x8` | -0.22 ± 0.06 |
+  | `0x1808` | that and `0x1000` | -0.17 ± 0.05 |
+  | `0x8` | cabb8759, 2561af95 | -0.11 ± 0.04 |
+  | `0x5c08` | `0x1808`, `0x400`, `0x4000` | -0.10 ± 0.06 |
+  | `0x5400` | 42848ef4, 2c21eabe, 627936a2 | -0.03 ± 0.08 |
+  | `0x8000` | a1f6cdf8, late | +0.23 ± 0.09 |
+  | `0x8045` | all four late ones | +0.30 ± 0.12 |
+  | `0x5` | 2f03a2df and 4e7bba07, late | +0.40 ± 0.09 |
+  | `0x40` | 82a2ad6d, late | +0.44 ± 0.06 |
+  | `0xde4f` | all, as the title has it | +1.18 ± 0.10 |
+
+  The night decides nothing: that scene moves between 22 and 30 ms by itself, and the errors are 0.1 to 1 ms. The two large late passes lose because they are not late enough. The end of
+  the frame before is through only 9 to 11 ms after the geometry begins, and they start at 7 and 9 ms. The list of 82a2ad6d (with the
+  structures for rays) takes 0.45 ms on the graphics queue and 3 ms beside the end: two of its programs, 0.04 and 0.02 ms long, wait 1.1 and 1.6 ms for their turn. It is
+  done when the end is, and the graphics queue waited 0.8 ms in the frame looked at. a1f6cdf8 is small and comes about when the end is through; why it loses is not known.
+  `0x2` and `0x200` (91b10a73 and be54fcb6, early, 3 and 5 ms long beside Ray Reconstruction) were measured only with all the others.
+  `0x800` is left out too: asynchronous compute needs the title's five recording threads in place of eight, the empty word had five as well, and what
+  the three threads are worth was not measured against these 0.2 ms.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
 * **The next frame but one.** The engine's thread for the frames waits until the card is done with the one before the last (`+0x2474740`), and then has little more than
   half a frame's time to get the first lists out. If it waits for the end too, they come too late, and the card runs dry for 1.3 to 2.4 ms in each frame. So it goes
@@ -753,7 +779,8 @@ The log says how many ends ran beside the next frame, how often a list had to wa
 every reason to wait there is, with the list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch.
 
 The title's own asynchronous compute wants the same units of the card at the same time: with both a frame takes longer than with this alone. So where it is chosen for the
-player (`ASYNC_BY_ITSELF` in `settings/held.rs`; it is not now) that is only where the end of a frame does not run beside the next. It is settled at the start, with the
+player (`ASYNC_BY_ITSELF` in `settings/held.rs`; it is not now) that is only where the end of a frame does not run beside the next. (There it is worth it: DLSS without Ray Reconstruction,
+standing by day, 23.85 ms without and 22.67 ms with it, two pairs of runs, -0.88 and -1.48.) It is settled at the start, with the
 number of recording threads. When the player's settings change that in play, asynchronous compute goes off or comes back at once if the title runs with its own five threads;
 with eight it cannot come, and the log says that the next start has it. What the player says about it himself counts always.
 
