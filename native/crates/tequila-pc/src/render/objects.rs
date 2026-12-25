@@ -401,15 +401,16 @@ pub(super) fn report_loading() {
     }
 }
 
-/// The calling thread sleeps until the fence at `fence` is at least at `value`. `false`: that is none of ours.
+/// The calling thread sleeps until the fence at `fence` is at least at `value` (`soon`: but for the end of a frame, [`Word::wait_soon`]). `false`: that
+/// is none of ours.
 ///
 /// # Safety
 /// As [`one_of`].
-pub(super) unsafe fn wait(fence: usize, value: u64) -> bool {
+pub(super) unsafe fn wait(fence: usize, value: u64, soon: bool) -> bool {
     // SAFETY: the caller's.
     let Some(f) = (unsafe { one_of::<Fence, _>(fence, &FENCES) }) else { return false };
     if super::frames::world_drawn() {
-        f.word.wait(value);
+        if soon { f.word.wait_soon(value) } else { f.word.wait(value) }
         return true;
     }
     let sent = f.sent.load(Relaxed).wrapping_sub(value) & 1 << 55 == 0;

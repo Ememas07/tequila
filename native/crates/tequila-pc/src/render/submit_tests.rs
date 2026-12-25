@@ -678,7 +678,12 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     b.s.is_over(&[]);
     b.s.signal(0, &done, 1);
     b.until("what goes ahead", || b.has(8)[5] == 2);
-    b.s.land();
+    // Who begins a frame goes on meanwhile: nothing of the end is any of his business.
+    b.until("who begins the next frame but one", || {
+        b.s.land();
+        done.soon.load(Relaxed) == 1
+    });
+    done.wait_soon(1);
     assert_eq!((b.has(8)[6], done.now(), word.load(Relaxed)), (0, 0, 0));
     // SAFETY: as above.
     unsafe { hold.Signal(1) }.unwrap();
@@ -692,11 +697,47 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     b.s.signal(0, &done, 2);
     std::thread::sleep(Duration::from_millis(20));
     b.s.land();
-    assert_eq!((done.now(), word.load(Relaxed)), (1, 1));
+    assert_eq!((done.now(), word.load(Relaxed), done.soon.load(Relaxed)), (1, 1, 1));
     // SAFETY: as above.
     unsafe { hold.Signal(2) }.unwrap();
     b.until("the second end", || done.now() == 2 && word.load(Relaxed) == 2);
     assert_eq!(b.has(8), [1, 2, 3, 4, 4, 2, 3, 1]);
+    // An end with an answer for the processor is waited for.
+    let asks = Order::Run({
+        let mut open = copy(false, 2, 6, 9);
+        open.touch.as_mut().unwrap().asks = true;
+        open
+    });
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 3) }.unwrap();
+    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9)), asks]);
+    b.s.is_over(&[]);
+    b.s.signal(0, &done, 3);
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), done.soon.load(Relaxed)), (2, 2));
+    // SAFETY: as above.
+    unsafe { hold.Signal(3) }.unwrap();
+    b.until("the third end", || done.now() == 3);
+    // A frame without an end is not behind the end of the one before it: that is waited for.
+    // SAFETY: as above.
+    unsafe { b.s.cards[LAST].queue.Wait(&hold, 4) }.unwrap();
+    b.s.go(0, vec![Order::Alone(copy(true, 0, 4, 9)), Order::Run(copy(false, 1, 5, 8))]);
+    b.s.is_over(&[]);
+    b.s.goes_on();
+    b.s.signal(0, &done, 4);
+    b.s.goes_on();
+    b.s.signal(0, &done, 5);
+    b.until("the fourth frame", || {
+        b.s.land();
+        done.soon.load(Relaxed) == 4
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    b.s.land();
+    assert_eq!((done.now(), done.soon.load(Relaxed)), (3, 4));
+    // SAFETY: as above.
+    unsafe { hold.Signal(4) }.unwrap();
+    b.until("the frame without an end", || done.now() == 5);
     overlap::is_ready(false);
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
 }
