@@ -116,8 +116,11 @@ struct Load {
     list: ID3D12CommandList,
     fence: ID3D12Fence,
     sent: u64,
+    /// When the card began and ended the last one, in ticks of its clock, and how many make a millisecond.
+    times: usize,
+    rate: f64,
     /// What the list needs as long as it is sent.
-    _kept: (ID3D12CommandAllocator, ID3D12RootSignature, ID3D12PipelineState, ID3D12Resource),
+    _kept: (ID3D12CommandAllocator, ID3D12RootSignature, ID3D12PipelineState, [ID3D12Resource; 2], ID3D12QueryHeap),
 }
 
 // SAFETY: D3D12's queues, lists, fences and device children may be used from any
@@ -164,18 +167,41 @@ impl Load {
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let mut marks: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut marks)?;
+            let marks = marks.ok_or_else(windows::core::Error::empty)?;
+            let mut said: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &super::space::buffer_desc(256, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut said,
+            )?;
+            let said = said.ok_or_else(windows::core::Error::empty)?;
+            // (It stays mapped as long as it lives.)
+            let mut times = std::ptr::null_mut();
+            said.Map(0, None, Some(&mut times))?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
             list.SetComputeRootSignature(&root);
             list.SetComputeRoot32BitConstant(0, rounds, 0);
             list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
+            list.EndQuery(&marks, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.Dispatch(1, 1, 1);
+            // (The second time is taken when the count is over, not when it was begun.)
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            list.EndQuery(&marks, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&marks, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &said, 0);
             list.Close()?;
             Ok(Self {
+                times: times as usize,
+                rate: queue.GetTimestampFrequency()? as f64 / 1000.0,
                 queue,
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 sent: 0,
-                _kept: (allocator, root, pso, sums),
+                _kept: (allocator, root, pso, [sums, said], marks),
             })
         }
     }
@@ -190,6 +216,12 @@ impl Load {
             self.fence.SetEventOnCompletion(self.sent, Default::default())?;
             Ok(self.fence.GetCompletedValue() != u64::MAX)
         }
+    }
+
+    /// From when until when the last one ran.
+    fn ran(&self) -> [u64; 2] {
+        // SAFETY: two times in memory that stays mapped, which the card has written: the list is through.
+        unsafe { (self.times as *const [u64; 2]).read_volatile() }
     }
 }
 
@@ -248,6 +280,9 @@ impl Counts {
 
 static SENT: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
+/// How long they took on the card since the last black screen, in microseconds: all of them, and the longest.
+static TOOK: AtomicU64 = AtomicU64::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// How many counts went to the card, and how many frames came before those of the last one were through.
 pub(super) fn counted() -> (u64, u64) {
@@ -273,6 +308,13 @@ fn counts() -> Option<&'static Counts> {
                     return Ok(());
                 }
                 SENT.fetch_add(1, Relaxed);
+                let ran = load.ran();
+                if let Some(clock) = super::clock::running() {
+                    clock.counted(ran);
+                }
+                let took = (ran[1].saturating_sub(ran[0]) as f64 * 1000.0 / load.rate) as u64;
+                TOOK.fetch_add(took, Relaxed);
+                LONGEST.fetch_max(took, Relaxed);
             }
         };
         let work = move || {
@@ -324,7 +366,10 @@ pub(super) fn frame(draws: u64) {
     }
     static COUNTING: AtomicBool = AtomicBool::new(false);
     if load && (dark || COUNTING.load(Relaxed)) {
-        COUNTING.store(dark, Relaxed);
+        if COUNTING.swap(dark, Relaxed) && !dark {
+            tracing::info!("behind a black screen: the card has counted {} times so far, since the last one for {:.1} ms, {:.2} ms the longest", SENT.load(Relaxed),
+                TOOK.swap(0, Relaxed) as f64 / 1000.0, LONGEST.swap(0, Relaxed) as f64 / 1000.0);
+        }
         let counts_at_most = if super::frames::world_drawn() { u32::MAX } else { STARTING };
         let wish = dark.then(|| Wish { until: now + FRAME, drawn: drawn(), counts: counts_at_most });
         if let Some(of) = counts() {
@@ -446,6 +491,8 @@ mod tests {
             for _ in 0..3 {
                 load.run().unwrap();
             }
+            let [began, ended] = load.ran();
+            println!("{rounds} rounds take the card {:.3} ms", (ended - began) as f64 / load.rate);
             std::thread::scope(|s| {
                 let began = Instant::now();
                 let load = &mut load;
@@ -455,8 +502,49 @@ mod tests {
                 // SAFETY: separate buffers, alive until the copy is over.
                 unsafe { gpu.run(|list| list.CopyBufferRegion(&to, 0, &from, 0, 256)) };
                 let copy = began.elapsed();
-                println!("{rounds} rounds: a copy asked for at {asked:?} was over at {copy:?}, the count at {:?}", count.join().unwrap());
+                let count = count.join().unwrap();
+                println!("{rounds} rounds: a copy asked for at {asked:?} was over at {copy:?}, the count at {count:?}");
             });
+        }
+    }
+
+    /// What the card's clocks do while it counts as Tequila has it, as we do, and not at all: the core's and the memory's in MHz, as nvidia-smi says.
+    #[test]
+    #[ignore = "measures the clocks of the PC's card for 12 seconds"]
+    fn clocks_beside_counts() {
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let clocks = || {
+            let said = std::process::Command::new("nvidia-smi").args(["--query-gpu=clocks.gr,clocks.mem", "--format=csv,noheader,nounits"]).output();
+            said.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        };
+        let mut old = Load::of(&device, 4_000_000).unwrap();
+        let mut new = Load::new(&device).unwrap();
+        for how in ["Tequila's", "ours", "Tequila's", "ours", "none"] {
+            let (began, mut said) = (Instant::now(), Vec::new());
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !done.load(Relaxed) {
+                        let frame = Instant::now();
+                        match how {
+                            "ours" => drop(new.run().unwrap()),
+                            "none" => std::thread::sleep(Duration::from_millis(5)),
+                            // (One goes out with a frame of the title's, if the last one is through.)
+                            _ => {
+                                old.run().unwrap();
+                                let into = frame.elapsed().as_micros() as u64 % 16_667;
+                                std::thread::sleep(Duration::from_micros(16_667 - into));
+                            }
+                        }
+                    }
+                });
+                while began.elapsed() < Duration::from_millis(2400) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    said.push(clocks());
+                }
+                done.store(true, Relaxed);
+            });
+            println!("{how}, the core's and the memory's MHz: {}", said.join(" | "));
         }
     }
 
@@ -464,9 +552,13 @@ mod tests {
     fn a_count_ends_and_is_sent_again() {
         let Some(device) = crate::d3d::tests::device() else { return };
         let mut load = Load::new(&device).unwrap();
-        let began = Instant::now();
+        let (began, mut last) = (Instant::now(), 0);
         while began.elapsed() < Duration::from_millis(200) {
             assert!(load.run().unwrap());
+            // (Each has its own times, one behind the other.)
+            let [began, ended] = load.ran();
+            assert!(last <= began && began < ended, "{last} {began} {ended}");
+            last = ended;
         }
         println!("{} counts in {:?}", load.sent, began.elapsed());
         assert!(load.sent > 3);
