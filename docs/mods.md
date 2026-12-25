@@ -9,10 +9,11 @@ A mod is a `.dll` or `.asi` file in the `mods` folder beside `tequila.exe`. Grap
 input proxy DLLs (such as `dxgi.dll`, `xinput1_4.dll` and `winmm.dll`) load early before the
 game image is mapped; native mods and plugin hosts (`ViceHook.dll`, trainers and `.asi` plugins)
 load after the title image, TLS rewrites, import binding and Tequila's hooks are in place, right
-before the title starts. Because they no longer race hook installation, Tequila's job-system CPU
-hooks stay on by default while mods are loaded. If a specific mod clashes with one of them, set
-`LARP_MODS_DISABLE_JOB_HOOKS=<list|all>` (for example `LARP_TTAS_SPINFIX`) or
-`LARP_MODS_KEEP_JOB_HOOKS=0` to turn them off. Changes made with any of the tools below apply at
+before the title starts. Tequila's job-system CPU hooks clash with most ASI
+mods, so they are off while mods are loaded, which is a little slower.
+`LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;
+`LARP_MODS_DISABLE_JOB_HOOKS=<list>` (for example `LARP_TTAS_SPINFIX`) turns off only the ones
+you name. Changes made with any of the tools below apply at
 the next start.
 
 ## The mods folder

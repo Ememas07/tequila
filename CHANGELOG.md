@@ -10,7 +10,7 @@ Hotfix. Your shaders are not rebuilt.
 
 ### Fixed
 - **Mods (by Ememas07)** load once the game is mapped and ready, instead of before it.
-- **Ultrawide pause map (by moistman7):** the map follows the wider interface instead of staying in the middle.
+- **Ultrawide pause map (by moistman7):** the icons on the map keep their right shape instead of being stretched sideways.
 - **Launcher (by Katkat95):** the top bar no longer overlaps in narrow windows, number fields are wide enough for their numbers, and the French update texts are complete.
 
 ## v0.6.0 (2026-12-23) — Max Ray Tracing, smoother play, less input lag, DualSense

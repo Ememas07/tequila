@@ -23,7 +23,7 @@ Hotfix, no shader rebuild: your shader cache is kept.
 
 - **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
 - **Mods load once the game is ready.**
-- **Ultrawide:** the pause map follows the wider interface.
+- **Ultrawide:** the icons on the pause map are no longer stretched sideways.
 - **Shader progress** shows its speed and the time left, and the launcher's top bar no longer overlaps.
 
 ## What's New in v0.6.0

@@ -444,9 +444,10 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads early proxy DLLs ([`EARLY_PROXIES`]) immediately, applies any
-/// explicit job-system hook overrides when mods are present, and returns the
-/// deferred native mods and plugin hosts to load right before the title starts.
+/// Loads early proxy DLLs ([`EARLY_PROXIES`]) immediately, turns off the
+/// job-system hooks that clash with mods when mods are present
+/// ([`quiet_job_hooks`]), and returns the deferred native mods and plugin hosts
+/// to load right before the title starts.
 /// Does nothing when `LARP_NO_MODS=1` or an `all-off.txt` marker exists.
 pub fn load_early() -> DeferredMods {
     if larp_modman::env_off() {
@@ -485,8 +486,7 @@ pub fn load_early() -> DeferredMods {
     }
 }
 
-/// The job-system hooks (from larp-more-better) that previously clashed with
-/// ASI mods when mods loaded before image mapping and hook installation.
+/// The job-system hooks (from larp-more-better) that clash with most ASI mods.
 const JOB_HOOKS: &[&str] = &[
     "LARP_JOB_FUTEX",
     "LARP_TTAS_SPINFIX",
@@ -529,13 +529,16 @@ fn asks_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-/// With native mods deferred until after mapping and hook installation, all
-/// six [`JOB_HOOKS`] stay ON by default. Users can still opt out for a
-/// clashing mod via `LARP_MODS_KEEP_JOB_HOOKS=0` or
-/// `LARP_MODS_DISABLE_JOB_HOOKS=all` (turning off every hook the user did not
-/// explicitly set), or via `LARP_MODS_DISABLE_JOB_HOOKS=<comma list>` (turning
-/// off only the named hooks). An explicit `LARP_MODS_KEEP_JOB_HOOKS=1` always
-/// wins and keeps every hook on.
+/// With mods loaded, the [`JOB_HOOKS`] the user did not set are turned off,
+/// unless `LARP_MODS_KEEP_JOB_HOOKS=1`: they clash with most ASI mods, even
+/// now that native mods load after mapping and hook installation. A hook the
+/// user set (to a non-empty value) is left as set, so `LARP_JOB_FUTEX=1` alone
+/// keeps that one hook on and the other five off. A hook asked for that needs
+/// another ([`JOB_HOOK_PARENTS`]) keeps that one too, unless the user set it.
+/// `LARP_MODS_DISABLE_JOB_HOOKS` narrows the hooks turned off to those it names
+/// ([`named_job_hooks`]), so a tester can find the one that clashes with their
+/// mods and keep the others; `LARP_MODS_KEEP_JOB_HOOKS=0` turns off every hook
+/// the user did not set, whatever that list says.
 /// `value` reads a switch. Returns the switches to set to `0`.
 fn quiet_job_hooks(
     value: impl Fn(&str) -> Option<String>,
@@ -544,15 +547,6 @@ fn quiet_job_hooks(
 ) -> Vec<&'static str> {
     if keep.is_some_and(asks_on) {
         tracing::info!("mods: job-system hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
-        return Vec::new();
-    }
-    let disable_all = keep.is_some_and(asks_off)
-        || only.is_some_and(|l| l.trim().eq_ignore_ascii_case("all"));
-    let only_trimmed = only.map(str::trim).filter(|l| !l.is_empty());
-    if !disable_all && only_trimmed.is_none() {
-        tracing::info!(
-            "mods: job-system CPU hooks kept on (deferred mod load; LARP_MODS_DISABLE_JOB_HOOKS=all or LARP_MODS_KEEP_JOB_HOOKS=0 turns them off)"
-        );
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -571,7 +565,7 @@ fn quiet_job_hooks(
             Some(_) => {}
         }
     }
-    let named = if disable_all { None } else { named_job_hooks(only) };
+    let named = if keep.is_some_and(asks_off) { None } else { named_job_hooks(only) };
     let off: Vec<&'static str> = JOB_HOOKS
         .iter()
         .copied()
@@ -585,15 +579,15 @@ fn quiet_job_hooks(
         tracing::info!(
             off = ?off,
             kept = ?kept,
-            "mods: job-system hooks off as requested (LARP_MODS_KEEP_JOB_HOOKS=0 or LARP_MODS_DISABLE_JOB_HOOKS=all)"
+            "mods: job-system hooks off, they clash with ASI mods (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them)"
         );
-        eprintln!("mods: job-system CPU hooks turned off as requested while mods are loaded.");
+        eprintln!("mods: job-system CPU hooks are off while mods are loaded (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them).");
         if !kept.is_empty() {
             eprintln!("mods: job-system CPU hooks kept as set: {kept:?}.");
         }
         eprintln!("mods: to test one hook with your mods, set it alone, e.g. LARP_JOB_FUTEX=1.");
         eprintln!(
-            "mods: to turn off only some, set e.g. LARP_MODS_DISABLE_JOB_HOOKS=LARP_TTAS_SPINFIX."
+            "mods: to find the one that clashes, turn off only some, e.g. LARP_MODS_DISABLE_JOB_HOOKS=LARP_TTAS_SPINFIX."
         );
     }
     off
@@ -650,9 +644,9 @@ mod tests {
     }
 
     #[test]
-    fn job_hooks_stay_on_by_default_with_deferred_mods() {
-        assert!(quiet_job_hooks(env(&[]), None, None).is_empty());
-        assert!(quiet_job_hooks(env(&[]), Some(" "), Some(" ")).is_empty());
+    fn job_hooks_are_off_by_default_while_mods_are_loaded() {
+        assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
+        assert_eq!(quiet_job_hooks(env(&[]), Some(" "), Some(" ")), JOB_HOOKS);
         assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
         assert!(quiet_job_hooks(env(&[]), Some("on"), Some("LARP_TTAS_SPINFIX")).is_empty());
     }
