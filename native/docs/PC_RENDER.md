@@ -943,10 +943,30 @@ A mesh program is compared and timed without the game, on what it read in a fram
 * `shaders/native`: programs of ours with the bindings of the translated ones ([MAKING_THE_PACK.md](MAKING_THE_PACK.md), "Mesh programs in the
   translation's terms"). The pack has both; to try one, `LARP_PC_RENDER_SWAP` takes `<hash>.mesh.dxil` and `<hash>.mesh-packed.dxil` from a folder.
 
-`a6a6702e5c2a8ba9` (184 draws of a frame by day, 2821 groups, 285569 vertices; RTX 4080): 0.48 ms translated, 0.29 ms ours. Counts and triangles are
-the same, positions differ at 116 vertices, by 0.015 pixels at the most, tangents and normals not at all, texture coordinates in the last place. What
-the translated program loses is not the length of its chain of loads alone: a version with every load at the start and four gusts a turn had the
-shortest chain, held the most, and took 0.50 ms. Not measured in the game yet, and not on data of the night.
+Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), and what else differs:
+
+| program | draws, groups | usual form: translated, ours | packed form: translated, ours |
+|---|---|---|---|
+| `a6a6702e5c2a8ba9`, plants | 184, 2821 | 0.470, 0.285 | 0.355, 0.220 |
+| `df4b2c7798c14c90`, plants that flutter and give way | 302, 2768 | 0.616, 0.430 | 0.477, 0.334 |
+| `fd08d25a8c755b78`, things on one bone | 23, 633 | 0.188, 0.071 | 0.095, 0.037 |
+| `0a2ea81ca59d6510`, the same with less handed on | 132, 532 | 0.067, 0.026 | 0.067, 0.026 |
+| `29f7805ffefc2e63`, things on up to four bones | 36, 267 | 0.034, 0.019 | 0.034, 0.019 |
+
+* In all five, in both forms, by day and by night: counts, triangles and SV_Position are the same bits. All values in 16 bits are too. Texture
+  coordinates differ in the last place at a few vertices in a hundred. Normals and tangents of the plants are the same bits.
+* The largest difference left is in the plants' motion: where a vertex was in the frame before differs at 82 of 267569 vertices in the picture
+  (`a6a6702e5c2a8ba9`, by 0.012 pixels at the most) and at 298 of 231731 (`df4b2c7798c14c90`, by 0.058). By night at none. It is the translation that is
+  off: it works some values out a second time for the frame before, free to be fused. On made-up draws where nothing moves it says at up to 67 of 68813
+  vertices that something did; ours says so at none.
+* SV_Position has to be `precise`. The depth pass draws some of `fd08d25a8c755b78`'s pieces first, with `3cb9c0c4c2b74d03`, and the main pass tests
+  GREATER_EQUAL against that depth: one bit less, and what is behind shows. It costs nothing. In 139 frames the plants were drawn by no other program
+  and in no other pass; shadows have maps of their own. A list of a frame's draws (`<shot>-list.txt`) says it: the same address at `T3` is the same mesh.
+* What makes the plants slow is not the length of the chain of loads alone: a version with every load at the start and four gusts a turn had the
+  shortest chain, held the most, and took 0.50 ms. For things on bones it is: fifteen to twenty loads one after the other, now seven.
+* `1c451759513efb4c`, `867e520305f703b2`, `89a622617919c92a` and `fe660f2d6d57de76` have few groups and many pixels: another mesh program gains nothing.
+* `VW=56` or `72` for `replay.exe`: words a vertex, as `probe.py` made them (more than 28 values). `LOW=19,21`: words with a single half in them, whose
+  upper bits nobody reads (the translation leaves something there). `synth_touched.py` is `synth.py` for `df4b2c7798c14c90`.
 
 ## Switches
 

@@ -24,7 +24,9 @@ ByteAddressBuffer gustsThen_ : register(t2, space2);
 #endif
 SamplerState nearest : register(s0, space0);
 
-// (The place is `precise`, the same bits as the translated program's. It costs nothing.)
+// (The place is `precise`, the same bits as the translated program's. It costs nothing. Both frames go through the same loops, so the place in
+// the frame before, t4 and t7, is worked out as exactly as this one's: where nothing moves the two are the same bits. The translated program works
+// part of it out a second time, free to be fused, and is a little off at one vertex in a thousand. Loops written out one by one do the same.)
 struct Out {
     float clip : SV_ClipDistance0;
     precise float4 pos : SV_Position;
