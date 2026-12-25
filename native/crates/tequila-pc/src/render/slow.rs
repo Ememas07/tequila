@@ -5,7 +5,7 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,11 @@ static SPENT: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0
 
 /// The longest of each kind (nanoseconds) since the last frame.
 static LONGEST: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+/// Since when and until when those of each kind lasted that took [`HELD`] or more, since the last frame: several one after the other hold a frame up
+/// together, several side by side do not.
+static WHEN: [Mutex<Vec<(Instant, Instant)>>; NAMES.len()] = [const { Mutex::new(Vec::new()) }; NAMES.len()];
+/// So many of a kind are remembered in a frame.
+const REMEMBERED: usize = 256;
 /// A frame of the world that takes longer than this has a line of its own.
 const FELT: Duration = Duration::from_millis(50);
 
@@ -89,6 +94,25 @@ pub(crate) fn spent(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+    if time >= HELD {
+        let now = Instant::now();
+        let mut when = WHEN[on as usize].lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(began) = now.checked_sub(time).filter(|_| when.len() < REMEMBERED) {
+            when.push((began, now));
+        }
+    }
+}
+
+/// For how long at least one of these lasted.
+fn covered(when: &mut [(Instant, Instant)]) -> Duration {
+    when.sort_unstable();
+    let (mut all, mut until) = (Duration::ZERO, None::<Instant>);
+    for &mut (from, to) in when {
+        let from = until.map_or(from, |u| u.max(from));
+        all += to.saturating_duration_since(from);
+        until = Some(until.map_or(to, |u| u.max(to)));
+    }
+    all
 }
 
 /// How long since the start, of each kind (nanoseconds, all threads together).
@@ -247,6 +271,7 @@ impl Slow {
     /// A frame is over. If a player felt it: what it went to, in a line.
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
+        let mut when = WHEN.each_ref().map(|w| std::mem::take(&mut *w.lock().unwrap_or_else(PoisonError::into_inner)));
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
         let mut of = now;
         for (new, old) in of.iter_mut().flatten().zip(self.before.iter().flatten()) {
@@ -263,7 +288,10 @@ impl Slow {
         }
         static TOLD_FROM: OnceLock<Option<Duration>> = OnceLock::new();
         let from = *TOLD_FROM.get_or_init(|| told_from(std::env::var("LARP_HITCH_MS").ok().as_deref()));
-        from.is_some_and(|from| took > from).then(|| went_to(number, took, usual, &longest, &of))
+        from.is_some_and(|from| took > from).then(|| {
+            let together = when.each_mut().map(|w| covered(w));
+            went_to(number, took, usual, &longest, &together, &of)
+        })
     }
 
     /// The longest since the last call, one a line.
@@ -319,15 +347,21 @@ impl Stall {
     }
 }
 
-/// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, and how many there were. What is left when
-/// the usual time and the longest of all are taken away is the engine's own, the card's or Windows'.
-fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], of: &Sums) -> String {
-    let mut held: Vec<_> = longest.iter().zip(of).zip(NAMES).map(|((&time, &[_, n]), name)| (time, n, name)).filter(|h| h.0 >= LITTLE).collect();
+/// What a long frame's time went to: of each kind the longest one, for those side by side do not add up, how many there were, and for how long there was
+/// any (`together`), if several came one after the other. What is left when the usual time and the kind that lasted longest are taken away is the
+/// engine's own, the card's or Windows'.
+fn went_to(number: u64, took: Duration, usual: Duration, longest: &[Duration; NAMES.len()], together: &[Duration; NAMES.len()], of: &Sums) -> String {
+    let kinds = longest.iter().zip(together).zip(of).zip(NAMES);
+    let mut held: Vec<_> = kinds.map(|(((&time, &all), &[_, n]), name)| (time, n, name, all.max(time))).filter(|h| h.0 >= LITTLE).collect();
     held.sort_by_key(|h| std::cmp::Reverse(h.0));
-    let left = took.saturating_sub(usual).saturating_sub(held.first().map_or(Duration::ZERO, |h| h.0));
+    let left = took.saturating_sub(usual).saturating_sub(held.iter().map(|h| h.3).max().unwrap_or_default());
     let mut line = format!("long frame {number}: {:.1} ms, usual {:.1}; the longest of each kind:", ms(took), ms(usual));
-    for (time, n, name) in &held {
-        let _ = write!(line, " {name} {:.1} ms ({n}),", ms(*time));
+    for &(time, n, name, all) in &held {
+        let _ = write!(line, " {name} {:.1} ms ({n}", ms(time));
+        if all > time + HELD {
+            let _ = write!(line, ", together {:.1}", ms(all));
+        }
+        line.push_str("),");
     }
     let _ = write!(line, " unexplained {:.1} ms", ms(left));
     line
@@ -425,6 +459,24 @@ mod tests {
         assert_eq!([look(3, 71), look(3, 80)], [None, None]);
         let mut never = Stall::after(0, began);
         assert_eq!([never.look(1, at(1), String::new), never.look(1, at(900), String::new)], [None, None]);
+    }
+
+    #[test]
+    fn waits_one_after_the_other_count_together_and_those_side_by_side_once() {
+        let began = Instant::now();
+        let of = |all: &[(u64, u64)]| {
+            let mut all: Vec<_> = all.iter().map(|&(from, to)| (began + Duration::from_millis(from), began + Duration::from_millis(to))).collect();
+            covered(&mut all).as_millis()
+        };
+        assert_eq!(of(&[]), 0);
+        assert_eq!(of(&[(52, 101), (0, 52)]), 101, "one after the other");
+        assert_eq!(of(&[(0, 40), (10, 30), (5, 45)]), 45, "side by side");
+        assert_eq!(of(&[(0, 10), (30, 40), (35, 60)]), 40, "with a gap");
+        let (mut longest, mut together, mut sums) = ([Duration::ZERO; KINDS], [Duration::ZERO; KINDS], Sums::default());
+        let at = On::Programs as usize;
+        (longest[at], together[at], sums[at]) = (Duration::from_millis(52), Duration::from_millis(101), [0, 2]);
+        let line = went_to(7, Duration::from_millis(130), Duration::from_millis(28), &longest, &together, &sums);
+        assert!(line.ends_with("waiting for graphics programs 52.0 ms (2, together 101.0), unexplained 1.0 ms"), "{line}");
     }
 
     #[test]

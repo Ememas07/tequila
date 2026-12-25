@@ -356,6 +356,53 @@ mod tests {
         println!("gone: {:.0} MiB of ordinary memory, {:.0} on the card", after.0 - before.0, after.1 - before.1);
     }
 
+    /// What the first set of a state costs whoever records a draw, and whether it is less when somebody has set it before in a list that is never sent.
+    /// `TEQUILA_TEST_MOST`: of so many pipelines. (See [`of_a_run`]: the second run says it, with all of them from disk.)
+    #[test]
+    #[ignore = "needs the pack and the list a run of the game kept"]
+    fn what_the_first_set_of_a_state_costs() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let (pipelines, drawn) = of_a_run(&gpu.device);
+        let most = std::env::var("TEQUILA_TEST_MOST").map_or(900, |v| v.parse().expect("a number"));
+        let pipelines = pipelines.at_most(4 * KEPT);
+        let made: Vec<_> = drawn.iter().take(most).map(|(p, quad)| pipelines.get(p, *quad)).collect();
+        made.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+        let made: Vec<_> = made.into_iter().filter(|m| m.state().is_some()).collect();
+        let set = |state: &ID3D12PipelineState, list: &ID3D12GraphicsCommandList| {
+            let began = Instant::now();
+            // SAFETY: a list that is being recorded, and a state that lives.
+            unsafe { list.SetPipelineState(state) };
+            began.elapsed().as_secs_f64() * 1000.0
+        };
+        let line = |what: &str, mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            let at = |p: f64| all[(p * (all.len() - 1) as f64) as usize];
+            println!("{what}: {} sets, {:.2} ms in all, median {:.4}, p99 {:.3}, longest {:.2}, {} of 0.5 ms or more", all.len(), all.iter().sum::<f64>(), at(0.5), at(0.99), at(1.0), all.iter().filter(|&&t| t >= 0.5).count());
+        };
+        // SAFETY: lists of our own; the first is never sent, the second ends before its allocator goes.
+        unsafe {
+            let list = || {
+                let of: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                let list: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &of, None).expect("a list");
+                (of, list)
+            };
+            let state = |i: usize| made[i].state().expect("it is made");
+            // Every other one is set by the side first.
+            let aside = list();
+            line("aside", (1..made.len()).step_by(2).map(|i| set(state(i), &aside.1)).collect());
+            aside.1.Close().expect("the list closes");
+            drop(aside);
+            let draws = list();
+            let (first, second): (Vec<_>, Vec<_>) = (0..made.len()).map(|i| (i, set(state(i), &draws.1))).partition(|(i, _)| i % 2 == 0);
+            line("first set of all", first.into_iter().map(|t| t.1).collect());
+            line("set aside before", second.into_iter().map(|t| t.1).collect());
+            line("once more", (0..made.len()).map(|i| set(state(i), &draws.1)).collect());
+            draws.1.Close().expect("the list closes");
+        }
+        println!("{}", pipelines.kept());
+    }
+
     /// How well [`in_order`] knows beforehand what a run will draw with: of all that was ever met (`TEQUILA_TEST_KEPT`: the folder of a run) it is told
     /// the first `TEQUILA_TEST_MET`, and has to have the others early.
     #[test]

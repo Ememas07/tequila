@@ -199,7 +199,7 @@ fn without_a_list_the_compute_programs_are_compiled() {
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap();
     let run = |lists: &[PathBuf]| {
         let last = std::cell::Cell::new(Far::default());
-        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, &|far| (last.set(far), true).1).unwrap();
+        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, When::Before, &|far| (last.set(far), true).1).unwrap();
         (last.get().missing, last.get().made, whole)
     };
     let no_list = [folder.join("not there")];
@@ -213,6 +213,57 @@ fn without_a_list_the_compute_programs_are_compiled() {
     std::fs::write(&list, [&created::TAG[..], &(words.len() as u32).to_le_bytes(), &words].concat()).unwrap();
     assert_eq!(run(&[list]), (0, 0, true));
     drop(pipelines);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn who_goes_on_with_what_is_left() {
+    assert_eq!([(None, 24), (Some(0), 24), (Some(6), 24), (Some(99), 8)].map(|(asked, all)| rest_on(asked, all)), [None, None, Some(6), Some(8)]);
+    assert!(!has_rest(Came::Whole));
+    let far = |first| Far { missing: 9, made: 4, first, ..Far::default() };
+    let of = |came: Result<bool, ()>, wish, first| Came::of(&came.map(|whole| (whole, Vec::new())).map_err(|()| "it failed".to_owned()), wish, &far(first));
+    assert_eq!([of(Ok(true), Wish::Wait, 0), of(Ok(false), Wish::GoOn, 0)], [Came::Whole, Came::Left]);
+    // It stood still, for all or for the compute programs alone, or it failed: nobody tries that in the game.
+    assert_eq!([of(Ok(false), Wish::Wait, 0), of(Ok(false), Wish::GoOn, 2), of(Err(()), Wish::GoOn, 0)], [Came::Unknown; 3]);
+}
+
+/// Somebody does not wait for all of it. What is left stays undone then until somebody goes on with it: beside the game, and it is all there at the next
+/// start.
+#[test]
+fn what_is_left_goes_on_beside_the_game() {
+    let Some(gpu) = Gpu::get() else { return };
+    let source = |n: u32| format!("[numthreads({n}, 2, 1)] void main() {{}}");
+    let Some(codes) = (1..=24).map(|n| program("cs_6_0", &source(n))).collect::<Option<Vec<_>>>() else { return };
+    let programs: Vec<_> = codes.into_iter().zip(1u64..).map(|(code, hash)| (hash, 3, 0, Data::of(COMPUTE).written(), code)).collect();
+    let pack = Arc::new(pack_of("the rest", &programs));
+    let folder = test_folder("the-rest");
+    std::fs::create_dir_all(&folder).unwrap();
+    let words = |hash: u64| [&[1, 5][..], &hash.to_le_bytes(), &[0]].concat();
+    let list = folder.join("some.pipelines");
+    let records = (1..=24).flat_map(|hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
+    std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
+    let kept = folder.join("kept");
+    let open = || Pipelines::with(&gpu.device, pack.clone(), 2, Some(Compiled::open(&kept, compiled::card(&gpu.device).unwrap()).unwrap())).unwrap();
+    let last = std::cell::Cell::new(Far::default());
+    let run = |pipelines: &Pipelines, when, most: u32| {
+        let look = |far: Far| (last.set(far), far.made < most).1;
+        let (_, whole) = all(pipelines, &pack, std::slice::from_ref(&list), Vec::new(), 1, when, &look).unwrap();
+        (whole, last.get().missing, last.get().made)
+    };
+    // The player goes on after the first of them.
+    let before = open();
+    let (whole, missing, made) = run(&before, When::Before, 1);
+    assert!(!whole && missing == 24 && (1..24).contains(&made), "{made} of {missing}");
+    drop(before);
+    // The game: by itself it does nothing about the rest, however long it runs.
+    let game = open();
+    let left = || (1..=24).filter(|&hash| game.missing(&Pipeline::compute(hash, 0), false).unwrap() != Missing::Nothing).count() as u32;
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(left(), 24 - made);
+    assert_eq!(run(&game, When::Beside, u32::MAX), (true, 24 - made, 24 - made));
+    assert_eq!((left(), game.stats().made), (0, 0), "all are kept, and none stays in memory");
+    drop(game);
+    assert_eq!(run(&open(), When::Before, u32::MAX), (true, 0, 0), "the next start has nothing to do");
     let _ = std::fs::remove_dir_all(&folder);
 }
 

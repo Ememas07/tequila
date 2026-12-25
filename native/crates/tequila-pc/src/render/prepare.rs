@@ -11,6 +11,8 @@
 //!
 //! Where there is no list of what the engine creates, what a program alone makes is compiled ([`alone`]): that is known from the pack.
 //!
+//! What is left when somebody would rather play goes on beside the game ([`beside_play`]), as in the classic version.
+//!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
@@ -29,7 +31,9 @@ use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+};
 
 use super::ahead::{OFTEN, Wanted, in_order, often};
 use super::compiled::{self, NAMELESS, Name};
@@ -47,6 +51,8 @@ use crate::system::{gone, roomy};
 const COMPILES: &str = "LARP_PC_RENDER_COMPILE";
 /// `0`: the start does not look whether something is missing.
 const LOOKS: &str = "LARP_PC_RENDER_PREPARE";
+/// How many threads go on beside the game with what was left ([`beside_play`]); `0`: none, the next start goes on.
+const RESTS: &str = "LARP_PC_RENDER_REST";
 /// For the process that compiles: handles of the sheet and of the game's process.
 const SHARED: &str = "TEQUILA_SHARED";
 
@@ -314,23 +320,23 @@ impl Drop for Shared {
 // ---- The game's side ---------------------------------------------------------------------------------------------------------------------
 
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with. Whether nothing is missing.
-pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
-    let Some(folder) = folder(places) else { return false };
+/// begin behind this; what is not kept is compiled when it is first drawn with.
+pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
+    let Some(folder) = folder(places) else { return Came::Unknown };
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
-        return false;
+        return Came::Unknown;
     }
     // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return false };
-    let Ok(program) = std::env::current_exe() else { return false };
+    let Ok(head) = compiled::card(device) else { return Came::Unknown };
+    let Ok(program) = std::env::current_exe() else { return Came::Unknown };
     let seconds = seconds();
     let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));
     if ready.is() {
-        return true;
+        return Came::Whole;
     }
     if !roomy(&folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return false;
+        return Came::Unknown;
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
@@ -378,7 +384,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     other.env(SECONDS, seconds);
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
-    let whole = matches!(came, Ok((true, _)));
+    let is = Came::of(&came, waiting::wish(), &last);
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
@@ -392,8 +398,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
         Ok(_) => {
             let part = f64::from(done) / f64::from(work.max(1)) * 100.0;
             tracing::info!(
-                "PC renderer: {made} of {missing} pipelines ({part:.0} % of the work) are compiled before play, {minutes:.1} minutes; the next start goes \
-                 on there"
+                "PC renderer: {made} of {missing} pipelines ({part:.0} % of the work) are compiled before play, {minutes:.1} minutes; {} are left, and \
+                 {}",
+                missing - made,
+                if is == Came::Left && rest_threads().is_some() { "that goes on beside the game" } else { "the next start goes on there" }
             );
         }
         Err(why) => tracing::warn!(why, "PC renderer: pipelines are not compiled before play"),
@@ -404,7 +412,108 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
-    whole
+    is
+}
+
+/// What came of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Came {
+    /// Nothing is missing.
+    Whole,
+    /// The player did not want to wait for all of it.
+    Left,
+    /// Nobody looked, or it did not work.
+    Unknown,
+}
+
+impl Came {
+    /// `came`: of [`by_another`]. (Where that process failed, or stood still at what the game needs first, whatever it was would happen to the game.)
+    fn of(came: &Result<(bool, Vec<String>), String>, wish: Wish, far: &Far) -> Came {
+        match came {
+            Ok((true, _)) => Came::Whole,
+            Ok(_) if wish == Wish::GoOn && far.enough() => Came::Left,
+            _ => Came::Unknown,
+        }
+    }
+}
+
+/// On how many threads the rest is compiled beside the game: on none unless somebody asks. (What it costs the game is not measured yet; the classic version
+/// takes two. Its `LARP_IN_PLAY_WORKERS` counts here, too.)
+fn rest_threads() -> Option<usize> {
+    let asked = std::env::var(RESTS).ok().and_then(|v| v.trim().parse::<usize>().ok()).or_else(super::pipelines::ahead_asked);
+    rest_on(asked, std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+fn rest_on(asked: Option<usize>, processors: usize) -> Option<usize> {
+    asked.map(|n| n.min(processors)).filter(|&n| n != 0)
+}
+
+/// Whether the rest is compiled beside the game: when the player did not wait for it, or whenever somebody says on how many threads.
+pub(super) fn has_rest(came: Came) -> bool {
+    rest_threads().is_some() && (came == Came::Left || came == Came::Unknown && std::env::var_os(RESTS).is_some())
+}
+
+/// Goes on with what the step before play left, until nothing is missing or the game ends: behind the game's own threads, and only while nobody wants a
+/// pipeline of the renderer's. `drawn`: what goes first ([`in_order`]). Nothing of it stays in memory: a draw has it from disk in no time.
+pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, pipelines: &Pipelines, mut drawn: Vec<Wanted>) {
+    let (Some(threads), Some(folder)) = (rest_threads(), folder(places)) else { return };
+    // (What this start still compiles is what it needs first.)
+    lets_go(pipelines);
+    pipelines.finishes(finished(device, Some(&folder)));
+    drawn.extend(named_in(&seconds()));
+    let began = Instant::now();
+    let goes_on = AtomicBool::new(true);
+    let looked = AtomicU32::new(0);
+    let look = |far: Far| {
+        // (Every ten seconds: a full disk is nobody's gain.)
+        if looked.fetch_add(1, Relaxed) % 200 == 199 && !roomy(&folder) {
+            goes_on.store(false, Relaxed);
+        }
+        far.missing == 0 || goes_on.load(Relaxed)
+    };
+    let minutes = || began.elapsed().as_secs_f64() / 60.0;
+    match all(pipelines, pack, &known(places), drawn, threads, When::Beside, &look) {
+        Ok((said, true)) => tracing::info!("PC renderer: the rest is compiled beside the game, after {:.1} minutes: {said}", minutes()),
+        Ok((said, false)) => tracing::info!("PC renderer: the rest is not compiled whole beside the game, after {:.1} minutes: {said}", minutes()),
+        Err(why) => tracing::warn!(why, "PC renderer: the rest is not compiled beside the game"),
+    }
+}
+
+/// Returns when nobody waits for a pipeline of the renderer's, and there is memory for the compiler.
+fn lets_go(pipelines: &Pipelines) {
+    const FOR_OTHERS: u64 = 3 << 30;
+    while pipelines.busy() || super::limit::ordinary_left().is_some_and(|left| left < FOR_OTHERS) {
+        std::thread::sleep(LOOK);
+    }
+}
+
+/// When it is compiled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// By a process of its own, while somebody waits.
+    Before,
+    /// By the game's.
+    Beside,
+}
+
+impl When {
+    /// Before each pipeline, on the thread that makes it.
+    fn begins(self, pipelines: &Pipelines) {
+        if self == When::Beside {
+            // SAFETY: this thread's own priority.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            crate::engine::placement::behind(true);
+            lets_go(pipelines);
+        }
+    }
+
+    /// For the log: what it is called, and how often that says how far it is.
+    fn says(self) -> (&'static str, Duration) {
+        match self {
+            When::Before => ("compiling before play", SAID),
+            When::Beside => ("compiling beside the game", Duration::from_secs(300)),
+        }
+    }
 }
 
 /// Which compute programs the player's choices want in other forms than the engine's own, for the process that compiles: `hash:form,..`.
@@ -600,7 +709,7 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
 }
 
 fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
-    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, When::Before, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
     // (While they are open.)
     let files = driver::files();
     // Behind this all of it is on disk.
@@ -624,6 +733,7 @@ fn all(
     lists: &[PathBuf],
     drawn: Vec<Wanted>,
     threads: usize,
+    when: When,
     look: &dyn Fn(Far) -> bool,
 ) -> Result<(String, bool), String> {
     let mut listed = Vec::new();
@@ -644,17 +754,25 @@ fn all(
     let wanted = in_order(listed, [drawn, others].concat());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
-    let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
-        Ok(Missing::Nothing) => {}
-        Ok(what) => lock(&missing).push((i, what)),
-        Err(why) => lock(&failed).push(why),
+    let looked = each(wanted.len(), threads, &mut looks, &|i| {
+        when.begins(pipelines);
+        match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
+            Ok(Missing::Nothing) => {}
+            Ok(what) => lock(&missing).push((i, what)),
+            Err(why) => lock(&failed).push(why),
+        }
     });
     let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
     missing.sort_unstable_by_key(|(i, _)| *i);
-    let there = wanted.len() - missing.len() - lock(&failed).len();
-    let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
+    let (many, there) = (wanted.len(), wanted.len() - missing.len() - lock(&failed).len());
+    // (Of the others nothing is kept: beside the game this may take hours.)
+    let turn: Vec<(Wanted, u32)> = {
+        let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
+        let mut wanted: Vec<_> = wanted.into_iter().map(|(_, of)| Some(of)).collect();
+        turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work)).collect()
+    };
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
-    let leads = || turn.iter().filter(|(i, _)| first(&wanted[*i].1.0));
+    let leads = || turn.iter().filter(|(of, _)| first(&of.0));
     let (early, first_left) = (leads().map(|(_, work)| work).sum(), AtomicU32::new(leads().count() as u32));
     let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
     let said = |made: usize| {
@@ -664,37 +782,41 @@ fn all(
              there, {} cannot be; {}{}",
             turn.len(),
             f64::from(done) / f64::from(work.max(1)) * 100.0,
-            wanted.len(),
+            many,
             failed.len(),
             pipelines.kept(),
             failed.first().map_or(String::new(), |f| format!("; the first that cannot be: {f}"))
         )
     };
+    let (called, often_said) = when.says();
+    if when == When::Beside && !turn.is_empty() {
+        tracing::info!("PC renderer: {} pipelines are left, {:.0} s of a thread: they are compiled beside the game on {threads} threads, behind all else", turn.len(), f64::from(work) / 1000.0);
+    }
     let (mut last, mut at) = (Instant::now(), 0);
     let mut looks = |made: usize| {
         at = made;
-        if last.elapsed() >= SAID {
+        if last.elapsed() >= often_said {
             last = Instant::now();
-            tracing::info!("PC renderer: compiling before play: {}", said(made));
+            tracing::info!("PC renderer: {called}: {}", said(made));
         }
-        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), early, first: first_left.load(Acquire) };
+        let far = Far { looked: many as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), early, first: first_left.load(Acquire) };
         look(far) && pipelines.not_kept() < LOST
     };
     let whole = looked
         && each(turn.len(), threads, &mut looks, &|k| {
-            let (i, work) = turn[k];
-            let (_, (of, quad)) = &wanted[i];
+            when.begins(pipelines);
+            let ((of, quad), work) = &turn[k];
             let began = Instant::now();
             if let Err(why) = pipelines.keep(of, *quad) {
                 lock(&failed).push(why);
             }
             took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
-            done.fetch_add(work, Relaxed);
+            done.fetch_add(*work, Relaxed);
             if first(of) {
                 first_left.fetch_sub(1, Release);
             }
         });
-    if whole && !turn.is_empty() {
+    if whole && !turn.is_empty() && when == When::Before {
         // (What it gives Windows it betters behind everybody's back.)
         let since = Instant::now();
         driver::quiet(&mut |_| since.elapsed() < BETTERED && looks(turn.len()));

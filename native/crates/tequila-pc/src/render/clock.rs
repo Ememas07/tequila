@@ -38,6 +38,8 @@ pub(crate) const ROWS: u64 = 6;
 /// Of the structures for rays: what is unpacked and looked up for them, and those of instances.
 pub(crate) const UNPACKING: u64 = 7;
 pub(crate) const TOPS: u64 = 8;
+/// What keeps the card awake ([`super::cardawake`]).
+const AWAKE: u64 = 9;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
@@ -65,6 +67,8 @@ struct Sums {
     without: u64,
     /// When each list ran, and on which of the card's queues.
     spans: Vec<Span>,
+    /// ... and what keeps the card awake, on a queue of its own.
+    counts: Vec<[u64; 2]>,
 }
 
 /// From when until when, and which queue.
@@ -117,6 +121,22 @@ fn beside(mut spans: Vec<Span>) -> ([u64; CARDS], u64) {
         both += graphics[i..].iter().take_while(|g| g.0 < to).map(|g| g.1.min(to) - g.0.max(from)).sum::<u64>();
     }
     (busy, both)
+}
+
+/// What keeps the card awake and the lists: for how long each queue had some at the same time, how many lists began while a count ran, and how long the
+/// count went on behind such a beginning at the most.
+fn against(counts: &[[u64; 2]], spans: &[Span]) -> ([u64; CARDS], usize, u64) {
+    let (mut at_once, mut began, mut longest) = ([0; CARDS], 0, 0);
+    for &[from, to] in counts {
+        for s in spans {
+            at_once[s.queue] += s.to.min(to).saturating_sub(s.from.max(from));
+            if (from..to).contains(&s.from) {
+                began += 1;
+                longest = longest.max(to - s.from);
+            }
+        }
+    }
+    (at_once, began, longest)
 }
 
 /// How often no queue had anything to do for at least so long, and how long in all: then the card waited for the processor, or did what has no clock. (Sorts them.)
@@ -231,6 +251,19 @@ impl Clock {
         q.last = q.last.max(to);
     }
 
+    /// What keeps the card awake ran from then until then.
+    pub(crate) fn counted(&self, ran: [u64; 2]) {
+        lock(&self.sums).counts.push(ran);
+        if let Some((_, lists)) = &self.lined {
+            lock(&self.names).entry(AWAKE).or_insert_with(|| "keeps the card awake".into());
+            let lists = &mut lock(lists).1;
+            if lists.len() == LINED {
+                lists.pop_front();
+            }
+            lists.push_back(Lined { queue: CARDS, name: 0, kinds: vec![AWAKE], at: ran.to_vec() });
+        }
+    }
+
     pub(crate) fn frame(&self) {
         lock(&self.sums).frames += 1;
     }
@@ -294,6 +327,20 @@ impl Clock {
         // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
         let (times, ticks) = idle(&mut s.spans, self.rate as u64);
         text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
+        if !s.counts.is_empty() {
+            let all = |t: u64| t as f64 / self.rate;
+            let took = |c: &[u64; 2]| c[1].saturating_sub(c[0]);
+            let (at_once, began, longest) = against(&s.counts, &s.spans);
+            text.push_str(&format!(
+                " kept awake by {} counts, {:.1} ms in all and {:.2} the longest, beside lists of each queue for {} ms, {began} lists began while one ran, which \
+                 went on for {:.2} ms at the most;",
+                s.counts.len(),
+                all(s.counts.iter().map(took).sum()),
+                all(s.counts.iter().map(took).max().unwrap_or(0)),
+                at_once.map(|t| format!("{:.2}", all(t))).join("+"),
+                all(longest),
+            ));
+        }
         let (busy, both) = beside(std::mem::take(&mut s.spans));
         if busy[1..].iter().any(|&b| b != 0) {
             let each: Vec<String> = busy.iter().map(|&b| format!("{:.2}", ms(b))).collect();
@@ -363,6 +410,15 @@ mod tests {
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
         assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
+    }
+
+    #[test]
+    fn a_list_that_begins_while_the_card_is_kept_awake_is_seen() {
+        let span = |queue, from, to| Span { from, to, queue };
+        let spans = [span(0, 100, 200), span(0, 260, 400), span(2, 190, 300), span(1, 500, 600)];
+        // (The first count ran beside the end of one list and over the beginning of another.)
+        assert_eq!(against(&[[180, 250], [420, 440]], &spans), ([20, 0, 60, 0, 0, 0, 0, 0], 1, 60));
+        assert_eq!(against(&[[590, 700]], &spans), ([0, 10, 0, 0, 0, 0, 0, 0], 0, 0));
     }
 
     #[test]

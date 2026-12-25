@@ -50,6 +50,9 @@ pub const REFLECTIONS: u8 = 80;
 pub const RAW_SHADOWS: u8 = 81;
 /// The title's own program where the usual form is one of ours.
 pub const TITLES: u8 = 82;
+/// Ours in the terms of the title's own, which has the usual form ([`theirs::instead`]), and the same for the packed form.
+pub const NATIVE: u8 = 83;
+const NATIVE_PACKED: u8 = 84;
 
 /// The file in memory, for as long as anything of it is in use.
 struct Map {
@@ -202,7 +205,13 @@ impl Pack {
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = self.bindings(entry)?;
-        Ok(Program { code: self.other(hash, stage, "").unwrap_or_else(|| self.code(entry)), bindings })
+        let code = self.other(hash, stage, "").or_else(|| self.native(hash, stage, NATIVE)).unwrap_or_else(|| self.code(entry));
+        Ok(Program { code, bindings })
+    }
+
+    /// Ours for the place of the usual or the packed form, which binds and hands on what that does.
+    fn native(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
+        self.entry((hash, stage, form)).filter(|_| theirs::instead(hash)).map(|e| self.code(e))
     }
 
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
@@ -229,9 +238,13 @@ impl Pack {
     }
 
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
-    /// `<hash>.<stage>-packed.dxil`.)
+    /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        self.other(hash, stage, "-packed").or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)))
+        if theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some() {
+            return None;
+        }
+        let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
+        self.other(hash, stage, "-packed").or_else(ready)
     }
 
     fn code(&self, entry: &Entry) -> Code {
@@ -400,6 +413,18 @@ pub(crate) mod tests {
         assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
         assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
         assert_eq!((pack.programs().count(), pack.seconds().count()), (2, 0));
+    }
+
+    #[test]
+    fn ours_in_the_terms_of_the_titles_runs_in_its_place() {
+        let words = |n| Data::of(MESH).with_words(n).written();
+        let of = |form, code: &[u8]| (7, 4, form, if form == PACKED { vec![] } else { words(3) }, code.to_vec());
+        let pack = pack("native", &[of(USUAL, b"title's"), of(PACKED, b"title's, packed"), of(NATIVE, b"ours"), of(NATIVE_PACKED, b"ours, packed"), (8, 4, USUAL, words(3), b"title's".to_vec())]);
+        // (The switches are unset here: `theirs`.)
+        let found = pack.program(7, Stage::Mesh).unwrap();
+        assert_eq!((&found.code[..], found.bindings.word_count()), (&b"ours"[..], 4));
+        assert_eq!((&pack.packed(7, Stage::Mesh).unwrap()[..], &pack.program(8, Stage::Mesh).unwrap().code[..]), (&b"ours, packed"[..], &b"title's"[..]));
+        assert_eq!((pack.programs().count(), pack.seconds().count(), pack.of_form(NATIVE).count()), (2, 2, 1));
     }
 
     #[test]

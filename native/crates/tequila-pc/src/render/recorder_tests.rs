@@ -1679,6 +1679,9 @@ mod estimate;
 #[path = "prove_tests.rs"]
 mod prove;
 
+#[path = "keep_draws_tests.rs"]
+mod keep_draws;
+
 /// The cases of Tequila's own test (`crates/larp-gpu/src/draw.rs`).
 #[test]
 fn constants_are_copied_longer_where_a_program_reads_past_them() {

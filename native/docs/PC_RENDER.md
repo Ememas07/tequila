@@ -91,7 +91,9 @@ quarters of a frame between two ticks after a late one; off, as in Tequila. With
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 `cardawake.rs` (`LARP_CARD_AWAKE`) gives the card a little to do behind menus and black pictures, so that its clocks are up when the world is back. It stands
-back while `idle.rs` rests. `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
+back while `idle.rs` rests. What the card is given on a black screen goes there in pieces of 1.3 ms, one behind the other, from a thread of its own (`pc-awake`),
+which stops as soon as the engine draws again: the graphics queue waits until such a piece is over. In Tequila one takes 42 ms and goes out with every empty
+frame, the one between two shots too, and the frame behind it stood for 39.5 ms (`LARP_CARD_AWAKE=boost`: no pieces at all). `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
 engine's frames while another program is in front; both are off by themselves.
 
 ## Memory
@@ -487,6 +489,19 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * The window stays until the game's own is in front: otherwise Windows gives the foreground to another program, and the game begins behind that one.
   * `LARP_PC_RENDER_COMPILE=<threads>` (1: all of the processor's but two) starts a process that only does this and ends, by hand as well.
     `LARP_PC_RENDER_PREPARE=0`: the start does not look.
+  * **What is left after "Play now" can go on beside the game** (`prepare.rs`, `beside_play`), as in the classic version. It is **off** until a session
+    has shown what it costs the game; `LARP_PC_RENDER_REST=2` turns it on. Without it the other process ends, and of the rest a draw has to want each one,
+    or the next start goes on with it. The game's own process does it, on as many threads as asked for (the classic version takes two), below normal
+    priority and on the processors the game leaves free. It begins when all that the start itself asks for is made, and waits before each
+    pipeline while a draw or the start wants any other, or while the PC has less than 3 GB of memory left. What was drawn with goes first, then what is made
+    of programs something was drawn with. Each is written to disk and let go: a draw has it from there in some milliseconds. The log says how many are left
+    when it begins, every five minutes how far it is, and when it is through; whatever is left then, the next start goes on with.
+    It does not begin where the other process failed or stood still, because the same would happen to the game.
+    `LARP_PC_RENDER_REST=<threads>`: so many, also where the start does not look; `0` or unset: none.
+  * **The first time a state is set** the driver finishes something, on the thread that records. Setting it once before in a list that is never sent takes
+    that away. Measured outside the game (`what_the_first_set_of_a_state_costs`, 900 pipelines a run drew with, all from disk, no debug layer, one thread,
+    one run): 450 first sets took 30.6 ms in all, median 0.042, longest 0.57; 450 that had been set aside before took 1.7 ms, median 0.002, longest 0.25.
+    Aside it cost the same 30 ms, 0.07 ms a state. In the game first sets of up to 6.5 ms were seen; that is not explained by this. Not built in.
 
   `render.pipelines` is made on the player's PC at a start (`darner pipeline-list <out>` by hand): from the list `darner.exe` carries and those the runs
   here wrote. The one it carries is handed in when it is built (`DARNER_NATIVE_LIST`) and has the hashes of the programs and the states the engine draws
@@ -814,8 +829,8 @@ When no frame has begun for 20 s the log says so once, with what is waited for a
 told that the game goes on, for two minutes at the most, and after five seconds spare card memory is given back once (`Paging`, Tequila's `stall.rs`;
 `LARP_PC_PAGING_HOLD=0`: neither).
 
-A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
-when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
+A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, for how long there
+was any where several came one after the other (`together`), what is left unexplained when the usual time and the kind that lasted longest are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
 (one that takes 5 ms or more has a line of its own, with what it is); `waiting for the window`: the thread that shows generated pictures has it, and is
@@ -846,13 +861,17 @@ that took 5 ms or more:
 
 | Drive | Asked once a second | Long calls | Of them the question | Late frames | Longest frame |
 |---|---|---|---|---|---|
-| 1 | yes | 3 | 3 (6.6, 6.6, 19.1 ms) | 1 | 128.9 ms, two programs one after the other |
+| 1 | yes | 3 | 3 (6.6, 6.6, 19.1 ms) | 1 | 128.9 ms, two programs one after the other (*) |
 | 2 | no | 1 | - | 1 | 68.0 ms, memory for a texture |
-| 3 | no | 3 | - | 3 | 171.7 ms, two programs one after the other |
+| 3 | no | 3 | - | 3 | 171.7 ms, two programs one after the other (*) |
 | 4 | yes | 4 | 1 (15.7 ms) | 1 | 52.9 ms, memory for textures |
 
 It took 1.1 to 1.4 ms on average, other questions of that kind a hundredth. None of these late frames was its doing: without it there is one thing less that
-can hold a present up, and no gain in frame times to be seen. What is left are memory for textures (12 to 43 ms) and programs that are made while a draw waits.
+can hold a present up, and no gain in frame times to be seen. What is left is memory for textures (12 to 43 ms).
+
+(*) The folder these drives ran from had never been through the step before play, so Windows had no finished code for programs new to it ("Pipelines before
+play"). It does not happen where that step was: in ten minutes of play on 12-24 480 programs were made at 5.7 ms each, and no draw waited 20 ms for one from
+disk. So measure with a prepared folder, and leave out the first run after programs changed: it takes 18 to 65 ms for each while it loads, and not 4.
 
 With generated pictures there is one more line every five seconds, `with the generated ones a picture every ...`: how far apart the window was given its pictures, the engine's
 and the generated ones, and by how much one step differs from the one before it (nought: perfectly even). The first generated one counts from when the card
@@ -936,6 +955,48 @@ every place in the code that has memory now, the largest first, with who called 
   the raw forms (they write another picture on purpose), and what has no form 82.
 * It costs up to 640 MB of the card's memory and frames; it is no run to measure.
 
+### Mesh programs outside the game
+
+A mesh program is compared and timed without the game, on what it read in a frame of it.
+
+* `LARP_PC_RENDER_KEEP_DRAWS=<file>` with a `shot`: the draws of the programs the file names are kept with all they read, in `<file>.kept`
+  (`keep_draws.rs`; about 600 MB for the ground cover of a frame). A line of the file is a program and the entries it takes, `<hash> <slot>.<entry> ..`,
+  or `follow <hash> <slot>.<entry> <stride> <first> <step> <count>`: numbers of textures in that buffer. `kept.txt` has the draws and what lies in
+  which `<n>.bin`; `LOST` is what was not there or too large. `native/tools/meshes/ground-cover.txt` has the nine programs of the ground cover.
+* `native/tools/meshes`: `b.bat replay` and `b.bat asm` make the tools (Visual Studio's compiler and the Windows SDK). `probe.py` and `asm.exe`
+  make a program that also writes its outputs down, from the text of either one (`dxc -dumpbin`); `replay.exe <kept> <hash> compare A B` says for
+  every output how often and by how much two of them differ, over all vertices, `time` how long the card takes for all the draws (programs in
+  turns; `SMALL=1`: without their pixels; `SECS`). With a game beside it the lowest tenth of short runs is what repeats. `fill.py` stands in for
+  the list of a packed draw's pieces, which is too large to keep: every group is taken for full. `synth.py` makes up draws that reach the
+  branches a frame does not.
+* `shaders/native`: programs of ours with the bindings of the translated ones ([MAKING_THE_PACK.md](MAKING_THE_PACK.md), "Mesh programs in the
+  translation's terms"). The pack has both; to try one, `LARP_PC_RENDER_SWAP` takes `<hash>.mesh.dxil` and `<hash>.mesh-packed.dxil` from a folder.
+
+Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), and what else differs:
+
+| program | draws, groups | usual form: translated, ours | packed form: translated, ours |
+|---|---|---|---|
+| `a6a6702e5c2a8ba9`, plants | 184, 2821 | 0.470, 0.285 | 0.355, 0.220 |
+| `df4b2c7798c14c90`, plants that flutter and give way | 302, 2768 | 0.616, 0.430 | 0.477, 0.334 |
+| `fd08d25a8c755b78`, things on one bone | 23, 633 | 0.188, 0.071 | 0.095, 0.037 |
+| `0a2ea81ca59d6510`, the same with less handed on | 132, 532 | 0.067, 0.026 | 0.067, 0.026 |
+| `29f7805ffefc2e63`, things on up to four bones | 36, 267 | 0.034, 0.019 | 0.034, 0.019 |
+
+* In all five, in both forms, by day and by night: counts, triangles and SV_Position are the same bits. All values in 16 bits are too. Texture
+  coordinates differ in the last place at a few vertices in a hundred. Normals and tangents of the plants are the same bits.
+* The largest difference left is in the plants' motion: where a vertex was in the frame before differs at 82 of 267569 vertices in the picture
+  (`a6a6702e5c2a8ba9`, by 0.012 pixels at the most) and at 298 of 231731 (`df4b2c7798c14c90`, by 0.058). By night at none. It is the translation that is
+  off: it works some values out a second time for the frame before, free to be fused. On made-up draws where nothing moves it says at up to 67 of 68813
+  vertices that something did; ours says so at none.
+* SV_Position has to be `precise`. The depth pass draws some of `fd08d25a8c755b78`'s pieces first, with `3cb9c0c4c2b74d03`, and the main pass tests
+  GREATER_EQUAL against that depth: one bit less, and what is behind shows. It costs nothing. In 139 frames the plants were drawn by no other program
+  and in no other pass; shadows have maps of their own. A list of a frame's draws (`<shot>-list.txt`) says it: the same address at `T3` is the same mesh.
+* What makes the plants slow is not the length of the chain of loads alone: a version with every load at the start and four gusts a turn had the
+  shortest chain, held the most, and took 0.50 ms. For things on bones it is: fifteen to twenty loads one after the other, now seven.
+* `1c451759513efb4c`, `867e520305f703b2`, `89a622617919c92a` and `fe660f2d6d57de76` have few groups and many pixels: another mesh program gains nothing.
+* `VW=56` or `72` for `replay.exe`: words a vertex, as `probe.py` made them (more than 28 values). `LOW=19,21`: words with a single half in them, whose
+  upper bits nobody reads (the translation leaves something there). `synth_touched.py` is `synth.py` for `df4b2c7798c14c90`.
+
 ## Switches
 
 | switch | |
@@ -943,6 +1004,7 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LARP_PC_RENDER_REST=<n>` | on so many threads what was left after "Play now" is compiled beside the game; `0` or unset: only when it is wanted, or at the next start |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
@@ -982,13 +1044,14 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
+| `LARP_NATIVE_MESHES=0` | the title's mesh programs as translated, none of those written anew (`shaders/native`) |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock (`LARP_CARD_TIMES=1`: the first) |
 | `LARP_CAPTURE=<folder>` | pictures of what the window shows, at half the size (`LARP_CAPTURE_FULLRES=1`: whole): of the frames 1, 2, 4, 8 and so on, or of those `LARP_CAPTURE_FRAMES=<n,n,..>` names. A file `now` in the folder asks for one more, or for as many as `LARP_CAPTURE_FRAMES=<n>` says; `LARP_CAPTURE_WORLD=1` counts from when the world is there, every `LARP_CAPTURE_WORLD_EVERY` frames (8) (`capture.rs`; docs/visual-regression.md) |
 | `LARP_FRAME_TIMES=<file>` | every five seconds a line more in it: the clock in milliseconds and how long each frame took, in microseconds |
 | `LARP_PIPELINE_WORKERS=<low, medium, high, max or 1 to 32>` | threads that make pipelines, at the start and in play (`LARP_PRELOAD_THREADS`, `LARP_PRELOAD_CPU` are older names) |
-| `LARP_IN_PLAY_WORKERS=<n>` | so many of them at the most make things ahead of their time while one plays (six; `LARP_IN_WORLD_PIPELINE_WORKERS` too) |
+| `LARP_IN_PLAY_WORKERS=<n>` | so many of them at the most make things ahead of their time while one plays (six; `LARP_IN_WORLD_PIPELINE_WORKERS` too), and so many compile what was left after "Play now" (none) |
 | `LARP_PIPELINE_BANNER=off`, `=startup`, `LARP_HIDE_PIPELINE_BANNER=1` | no note while a draw waits for a pipeline in play |
 | `LARP_REFLEX_FRAME_LIMIT=1` | NVIDIA's driver holds the frame limit as well, if nothing is generated; `LARP_SL_REFLEX_LIMIT=base`, `=output` or microseconds: with generated pictures too |
 | `LARP_SHARPEN_RCAS_TILE=1` | the sharpener for pictures of light reads each pixel once for a group; the same picture |
@@ -1011,6 +1074,7 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_PC_RENDER_PROVE_TO=<folder>` | where what comes of it goes (`tequila-proofs` in the folder for temporary files), 8 GB at the most |
 | `LARP_PC_RENDER_PROVE_MOST=<n>` | so many calls of one program (48) |
 | `LARP_PC_RENDER_PROVE_WHOLE=<hash>+<hash>` | the first calls of these are kept with all they read, whatever comes of them |
+| `LARP_PC_RENDER_KEEP_DRAWS=<file>` | with a `shot`, the draws of the mesh programs it names are kept with all they read ("Mesh programs outside the game") |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
