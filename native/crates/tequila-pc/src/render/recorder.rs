@@ -191,6 +191,16 @@ pub(crate) trait Lists: Send + Sync {
     fn send_late(&self, open: Open, token: usize) {
         self.send(open, token);
     }
+    /// The list is closed and runs in front of the next one of those, on the same queue: who writes a texture it reads waits for it.
+    fn send_preparing(&self, open: Open, token: usize) {
+        let _ = token;
+        self.waste(open);
+    }
+    /// The list is closed and only carries on what the last one that was sent put aside: it runs on a queue for that, and the next frame does not wait for
+    /// it. (Where there is none: right behind that one.)
+    fn send_carrying(&self, open: Open, token: usize) {
+        self.send(open, token);
+    }
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
@@ -636,6 +646,8 @@ pub(crate) struct Recorder {
     open: Option<Open>,
     /// The engine's list that has ours run.
     token: usize,
+    /// The name of the last list of ours that was sent.
+    sent: u64,
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
@@ -732,6 +744,7 @@ impl Recorder {
             compute_queue,
             open: None,
             token: 0,
+            sent: 0,
             number: 0,
             calls: 0,
             inbox,
@@ -984,6 +997,7 @@ impl Recorder {
             self.tally.lists += 1;
             crash::sent(&mut open);
             let name = open.name;
+            self.sent = name;
             r.lists.send(open, self.token);
             if let Some(mut open) = late {
                 open.behind = name;
@@ -1065,21 +1079,36 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(super) unsafe fn alone(&mut self, reads: &[u32], writes: &[u32], copied: Vec<Arc<overlap::Twin>>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        let mut touch = Box::<Touch>::default();
+        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
+        touch.writes.extend(writes);
+        touch.copied = copied;
+        self.computes(touch, f, |lists, open, token| lists.send_alone(open, token)) != 0
+    }
+
+    /// What is to be ready for [`Self::alone`], which has to follow: something of our own that only computes and copies, reads these textures (at home before
+    /// and after) and writes none that anybody else has. The list's name; 0: there is no list to be had, and nothing was recorded.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn prepares(&mut self, reads: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> u64 {
+        let mut touch = Box::<Touch>::default();
+        reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
+        self.computes(touch, f, |lists, open, token| lists.send_preparing(open, token))
+    }
+
+    fn computes(&mut self, touch: Box<Touch>, f: impl FnOnce(&ID3D12GraphicsCommandList7), sends: impl FnOnce(&dyn Lists, Open, usize)) -> u64 {
         self.end();
         let r = self.shared();
         let mut open = match r.lists.open(true) {
             Ok(open) => open,
             Err(why) => {
                 r.why(&why);
-                return false;
+                return 0;
             }
         };
-        open.name = listing::number();
-        let mut touch = Box::<Touch>::default();
-        reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
-        touch.writes.extend(writes);
-        touch.copied = copied;
-        open.touch = Some(touch);
+        let name = listing::number();
+        (open.name, open.touch) = (name, Some(touch));
         work::begins(&open);
         if let Some(clock) = clock::running() {
             clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
@@ -1093,11 +1122,11 @@ impl Recorder {
         if let Err(e) = unsafe { open.list.Close() } {
             r.why(&format!("a list that does not close: {e}"));
             r.lists.waste(open);
-            return true;
+            return name;
         }
         crash::sent(&mut open);
-        r.lists.send_alone(open, self.token);
-        true
+        sends(&*r.lists, open, self.token);
+        name
     }
 
     /// What the open list is said to touch, if anybody asks.

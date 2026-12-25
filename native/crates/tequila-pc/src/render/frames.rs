@@ -241,6 +241,9 @@ pub(super) fn shown() {
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
         if world_drawn() {
+            super::sides::shown(took, usual);
+        }
+        if world_drawn() {
             crate::engine::jobs::frame(took);
         }
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());

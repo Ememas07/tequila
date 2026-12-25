@@ -420,8 +420,7 @@ impl Recorder {
                 if unsafe { self.begin() } {
                     // SAFETY: as above.
                     unsafe { self.barriers() };
-                    self.put_all_in_place(&ahead);
-                    self.end();
+                    self.put_ahead(&ahead);
                     ahead.clear();
                 }
                 // SAFETY: as above.
@@ -434,11 +433,31 @@ impl Recorder {
         }
         // SAFETY: as above.
         unsafe { self.barriers() };
-        self.put_all_in_place(&written);
+        self.put_all_in_place(&written, None);
+    }
+
+    /// These go in front of the frame's end, and the next frame is right behind them: the open list, which ends with that, only puts them aside, and another
+    /// carries them over the bus beside that frame ([`super::super::shelf`]).
+    fn put_ahead(&mut self, written: &[Arc<Tex>]) {
+        let mut carrier = if shelf::carries() { self.carrier() } else { None };
+        self.put_all_in_place(written, carrier.as_mut());
+        let name = self.open.as_ref().map_or(0, |o| o.name);
+        self.end();
+        let Some(mut open) = carrier.and_then(|c| self.closes(c)) else { return };
+        let r = self.shared();
+        if name == 0 || self.sent != name {
+            r.why("rows that were put aside by a list that did not run");
+            r.lists.waste(open);
+            return;
+        }
+        open.behind = name;
+        crash::sent(&mut open);
+        r.lists.send_carrying(open, self.token);
     }
 
     /// These textures go to where the title's processor reads them, in the open list.
-    fn put_all_in_place(&mut self, written: &[Arc<Tex>]) {
+    /// (`carrier`: the list that carries them on, if that one is only to put them aside.)
+    fn put_all_in_place(&mut self, written: &[Arc<Tex>], mut carrier: Option<&mut Open>) {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         if let Some(touch) = self.touch() {
             written.iter().for_each(|t| touch.reads(t.id, By::Copy));
@@ -447,7 +466,7 @@ impl Recorder {
         let list = self.list();
         self.tracker.emit(&list);
         for t in written {
-            self.worked |= self.put_in_place(&list, t, None);
+            self.worked |= self.put_in_place(&list, t, carrier.as_deref_mut());
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
@@ -469,17 +488,29 @@ impl Recorder {
         };
         mark(open);
         // (A frame that is written down has everything in its lists.)
-        let mut late = if shelf::on() && !listing::on() { r.lists.open(true).inspect_err(|why| r.why(why)).ok() } else { None };
-        if let Some(late) = &mut late {
-            late.name = listing::number();
-            work::begins(late);
-            super::super::rays::barrier(&late.list);
-            mark(late);
-        }
+        let mut late = if shelf::on() && !listing::on() { self.carrier() } else { None };
         for t in wanted {
             self.put_in_place(&open.list, t, late.as_mut());
         }
-        let mut late = late?;
+        self.closes(late?)
+    }
+
+    /// A list that is to carry rows on from the shelf.
+    fn carrier(&self) -> Option<Open> {
+        let r = self.shared();
+        let mut late = r.lists.open(true).inspect_err(|why| r.why(why)).ok()?;
+        late.name = listing::number();
+        work::begins(&mut late);
+        super::super::rays::barrier(&late.list);
+        if let Some(clock) = clock::running() {
+            clock.mark(&mut late, clock::ROWS, || "rows for the title's processor".into());
+        }
+        Some(late)
+    }
+
+    /// It is complete (none: it has nothing to carry).
+    fn closes(&self, mut late: Open) -> Option<Open> {
+        let r = self.shared();
         let empty = late.holds.is_empty();
         if !empty && let Some(clock) = clock::running() {
             clock.close(&mut late);

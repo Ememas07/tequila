@@ -401,7 +401,7 @@ mod tests {
     fn work_beside_other_work_is_told_from_work_alone() {
         let span = |queue, from, to| Span { from, to, queue };
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
-        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0], 70 + 10 + 20));
+        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
@@ -410,8 +410,8 @@ mod tests {
         let span = |queue, from, to| Span { from, to, queue };
         let spans = [span(0, 100, 200), span(0, 260, 400), span(2, 190, 300), span(1, 500, 600)];
         // (The first count ran beside the end of one list and over the beginning of another.)
-        assert_eq!(against(&[[180, 250], [420, 440]], &spans), ([20, 0, 60, 0, 0, 0, 0, 0], 1, 60));
-        assert_eq!(against(&[[590, 700]], &spans), ([0, 10, 0, 0, 0, 0, 0, 0], 0, 0));
+        assert_eq!(against(&[[180, 250], [420, 440]], &spans), ([20, 0, 60, 0, 0, 0, 0, 0, 0], 1, 60));
+        assert_eq!(against(&[[590, 700]], &spans), ([0, 10, 0, 0, 0, 0, 0, 0, 0], 0, 0));
     }
 
     #[test]
