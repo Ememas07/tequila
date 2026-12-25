@@ -282,4 +282,7 @@ export default {
   "This folder cannot be read: {0}. Windows says: {1}": "Не удаётся прочитать эту папку: {0}. Сообщение Windows: {1}",
   "Preparing the native version: step {0} of {1}, {2}%": "Подготовка нативной версии: шаг {0} из {1}, {2} %",
   "Preparing · {0}%": "Подготовка · {0} %",
+  "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "Передаёт собственные эффекты триггеров PS5 из игры на L2/R2 (сопротивление оружия, упор педали газа в автомобилях), с кривой вибрации PS5 и световой полосой. USB и Bluetooth; включается самостоятельно при подключении DualSense.",
+  "How stiff the adaptive triggers feel.": "Насколько туго ощущаются адаптивные триггеры.",
+  "Dynamic follows the game (police lights flash red and blue, as on PS5).": "«Динамический» следует за игрой (полицейские маячки мигают красным и синим, как на PS5).",
 } satisfies Record<string, string>

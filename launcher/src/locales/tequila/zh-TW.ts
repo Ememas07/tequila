@@ -282,4 +282,7 @@ export default {
   "This folder cannot be read: {0}. Windows says: {1}": "無法讀取此資料夾：{0}。Windows 訊息：{1}",
   "Preparing the native version: step {0} of {1}, {2}%": "正在準備原生版：第 {0} 步，共 {1} 步，{2}%",
   "Preparing · {0}%": "準備中 · {0}%",
+  "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "將遊戲本身的 PS5 扳機效果傳送到 L2/R2（槍械阻力、汽車油門的限制點），並套用 PS5 震動曲線與燈條。支援 USB 和藍牙；連接 DualSense 後會自動開啟。",
+  "How stiff the adaptive triggers feel.": "自適應扳機的按壓阻力。",
+  "Dynamic follows the game (police lights flash red and blue, as on PS5).": "動態跟隨遊戲（警燈像在 PS5 上一樣紅藍閃爍）。",
 } satisfies Record<string, string>

@@ -282,4 +282,7 @@ export default {
   "This folder cannot be read: {0}. Windows says: {1}": "이 폴더를 읽을 수 없습니다: {0}. Windows 메시지: {1}",
   "Preparing the native version: step {0} of {1}, {2}%": "네이티브 버전 준비 중: {1}단계 중 {0}단계, {2}%",
   "Preparing · {0}%": "준비 중 · {0}%",
+  "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "게임 자체의 PS5 트리거 효과를 L2/R2에 보냅니다(총기 저항, 차량 가속 페달의 걸림). PS5 진동 곡선과 라이트 바를 함께 적용합니다. USB와 Bluetooth를 지원하며, DualSense가 연결되면 자동으로 켜집니다.",
+  "How stiff the adaptive triggers feel.": "적응형 트리거가 얼마나 단단하게 느껴지는지 조절합니다.",
+  "Dynamic follows the game (police lights flash red and blue, as on PS5).": "다이내믹은 게임을 따라갑니다(PS5처럼 경찰 불빛이 빨간색과 파란색으로 깜빡입니다).",
 } satisfies Record<string, string>

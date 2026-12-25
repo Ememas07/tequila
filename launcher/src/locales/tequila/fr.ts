@@ -282,4 +282,7 @@ export default {
   "This folder cannot be read: {0}. Windows says: {1}": "Impossible de lire ce dossier : {0}. Windows indique : {1}",
   "Preparing the native version: step {0} of {1}, {2}%": "Préparation de la version native : étape {0} sur {1}, {2} %",
   "Preparing · {0}%": "Préparation · {0} %",
+  "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "Envoie les effets de gâchette PS5 du jeu sur L2/R2 (résistance des armes, butée de l'accélérateur en voiture), avec la courbe de vibrations PS5 et la barre lumineuse. USB et Bluetooth ; s'active tout seul quand une DualSense est connectée.",
+  "How stiff the adaptive triggers feel.": "Fermeté ressentie des gâchettes adaptatives.",
+  "Dynamic follows the game (police lights flash red and blue, as on PS5).": "Dynamique suit le jeu (les gyrophares de police clignotent en rouge et bleu, comme sur PS5).",
 } satisfies Record<string, string>
