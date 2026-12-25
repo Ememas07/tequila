@@ -389,10 +389,23 @@ mod tests {
             };
             let state = |i: usize| made[i].state().expect("it is made");
             // Every other one is set by the side first.
+            let before = memory(&gpu.device).0;
             let aside = list();
             line("aside", (1..made.len()).step_by(2).map(|i| set(state(i), &aside.1)).collect());
+            let with_list = memory(&gpu.device).0;
             aside.1.Close().expect("the list closes");
             drop(aside);
+            let after = memory(&gpu.device).0;
+            println!("memory: {:.2} MiB more for {} states, {:.2} once the list is gone", with_list - before, made.len() / 2, after - before);
+            // Whether that counts for a list of compute, too.
+            let of: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
+            let compute: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &of, None).expect("a list");
+            let of_compute = |odd: usize| (0..made.len()).filter(|i| i % 2 == odd && made[*i].is_compute()).collect::<Vec<_>>();
+            let some = of_compute(1);
+            if !some.is_empty() {
+                line("set aside before, in a list of compute", some.into_iter().map(|i| set(state(i), &compute)).collect());
+            }
+            compute.Close().expect("the list closes");
             let draws = list();
             let (first, second): (Vec<_>, Vec<_>) = (0..made.len()).map(|i| (i, set(state(i), &draws.1))).partition(|(i, _)| i % 2 == 0);
             line("first set of all", first.into_iter().map(|t| t.1).collect());
@@ -400,6 +413,100 @@ mod tests {
             line("once more", (0..made.len()).map(|i| set(state(i), &draws.1)).collect());
             draws.1.Close().expect("the list closes");
         }
+        println!("{}", pipelines.kept());
+    }
+
+    /// Whether a set waits for what another thread does with the driver: sets others for the first time, or makes pipelines (a run that has them on disk,
+    /// and one that compiles them). `TEQUILA_TEST_MOST`: so many are made beside it, twice. The first 900 of the list are there already.
+    #[test]
+    #[ignore = "needs the pack and the list a run of the game kept"]
+    fn what_holds_up_a_set_on_another_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows::Win32::Graphics::Direct3D12::*;
+        const EACH: usize = 100;
+        const AT_ONCE: usize = 300;
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let (pipelines, drawn) = of_a_run(&gpu.device);
+        let beside = std::env::var("TEQUILA_TEST_MOST").map_or(150, |v| v.parse().expect("a number"));
+        let pipelines = pipelines.at_most(4 * KEPT);
+        let made: Vec<_> = drawn.iter().take(900).map(|(p, quad)| pipelines.get(p, *quad)).collect();
+        made.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+        let states: Vec<ID3D12PipelineState> = made.iter().filter_map(|m| m.state().cloned()).collect();
+        let list = || {
+            // SAFETY: plain creations.
+            unsafe {
+                let of: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                let list: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &of, None).expect("a list");
+                (list, of)
+            }
+        };
+        let (warm, fresh) = states.split_at(10);
+        let (at_once, mut fresh) = fresh.split_at(AT_ONCE);
+        let line = |what: &str, mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            let at = |p: f64| all[(p * (all.len() - 1) as f64) as usize];
+            println!("  {what}: {} sets, median {:.4}, p99 {:.3}, longest {:.2}, {} of 0.5 ms or more", all.len(), at(0.5), at(0.99), at(1.0), all.iter().filter(|&&t| t >= 0.5).count());
+        };
+        // Records as the game does, a little at a time.
+        let mut records = |what: &str| {
+            let (now, rest) = fresh.split_at(EACH);
+            fresh = rest;
+            let (list, _of) = list();
+            // SAFETY: a list that is recorded and never sent, and states that live.
+            let set = |state: &ID3D12PipelineState| unsafe {
+                let began = Instant::now();
+                list.SetPipelineState(state);
+                began.elapsed().as_secs_f64() * 1000.0
+            };
+            warm.iter().for_each(|s| _ = set(s));
+            let (began, (mut first, mut again)) = (Instant::now(), (Vec::new(), Vec::new()));
+            for state in now {
+                first.push(set(state));
+                again.extend(warm.iter().map(set));
+                let step = Instant::now();
+                while step.elapsed() < Duration::from_micros(500) {
+                    std::hint::spin_loop();
+                }
+            }
+            println!("{what}: {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+            line("first sets", first);
+            line("sets of what was set before", again);
+        };
+        // All processors have something to do, at the rank of the game's own threads.
+        let with_all_busy = |what: &mut dyn FnMut()| {
+            let over = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                (0..std::thread::available_parallelism().map_or(8, |n| n.get())).for_each(|_| {
+                    s.spawn(|| while !over.load(Relaxed) { std::hint::spin_loop() });
+                });
+                what();
+                over.store(true, Relaxed);
+            });
+        };
+        records("alone");
+        with_all_busy(&mut || records("alone, all processors busy"));
+        std::thread::scope(|s| {
+            let sets = s.spawn(|| {
+                let (list, _of) = list();
+                let began = Instant::now();
+                // SAFETY: as above.
+                at_once.iter().for_each(|state| unsafe { list.SetPipelineState(state) });
+                began.elapsed().as_secs_f64() * 1000.0
+            });
+            records("beside a thread that sets others for the first time");
+            println!("  (that one was through after {:.0} ms)", sets.join().unwrap());
+        });
+        let mut others = drawn[drawn.len().min(900)..].chunks(beside);
+        let mut beside_making = |what: &str, records: &mut dyn FnMut(&str)| {
+            let before = pipelines.stats();
+            let some: Vec<_> = others.next().unwrap_or_default().iter().map(|(p, quad)| pipelines.prepare(p, *quad)).collect();
+            records(what);
+            let after = pipelines.stats();
+            println!("  ({} made meanwhile, {} of them from disk, {} still to do)", after.made - before.made, after.from_disk - before.from_disk, after.waiting);
+            some.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+        };
+        beside_making("beside six threads that make others", &mut records);
+        beside_making("beside six threads that make others, all processors busy", &mut |what| with_all_busy(&mut || records(what)));
         println!("{}", pipelines.kept());
     }
 

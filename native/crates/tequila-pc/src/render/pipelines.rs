@@ -242,6 +242,11 @@ impl Made {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn is_compute(&self) -> bool {
+        self.recipe.as_ref().is_some_and(|r| r.programs.first.stage == Stage::Compute)
+    }
+
     /// Why there is no pipeline state and never will be.
     pub fn failed(&self) -> Option<&str> {
         self.failed.get().map(String::as_str)

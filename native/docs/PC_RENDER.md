@@ -496,10 +496,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     when it begins, every five minutes how far it is, and when it is through; whatever is left then, the next start goes on with.
     It does not begin where the other process failed or stood still, because the same would happen to the game.
     `LARP_PC_RENDER_REST=<threads>`: so many, also where the start does not look; `0` or unset: none.
-  * **The first time a state is set** the driver finishes something, on the thread that records. Setting it once before in a list that is never sent takes
-    that away. Measured outside the game (`what_the_first_set_of_a_state_costs`, 900 pipelines a run drew with, all from disk, no debug layer, one thread,
-    one run): 450 first sets took 30.6 ms in all, median 0.042, longest 0.57; 450 that had been set aside before took 1.7 ms, median 0.002, longest 0.25.
-    Aside it cost the same 30 ms, 0.07 ms a state. In the game first sets of up to 6.5 ms were seen; that is not explained by this. Not built in.
+  * **States that take long to set** (tried and left out, 12-24). The first time a state is set the driver finishes something, on the thread that records.
+    Outside the game setting it once before, in a list that is never sent, takes that away (`what_the_first_set_of_a_state_costs`, 900 pipelines, all from
+    disk, one thread): 450 first sets took 31 ms in all and 450 that had been set aside before 1 to 2 ms, also in a list of compute. In the game it did
+    not help: the threads that make pipelines ahead set 4,998 of 5,000 aside, and 111 first sets still took a millisecond or more (246 ms in all, every one
+    of a state set aside), against 122 (258 ms) without (one pair of drives). It cost 43 MiB of ordinary memory for 450 states. So it is not built in.
+    What those drives showed: of 538 sets of a millisecond and more (1.3 s in all, on eight threads) 416 were of states set before, 406 of them of mesh
+    pipelines, most of them once in the state's life after some 20 sets, and in bursts when the world appears and when play begins. Nothing was new around
+    409 of them (formats and sizes of the targets, topology, root signature). At the most they held groups of lists up by 0.4 s in 100 s, one by 14 to
+    26 ms. First sets on one thread hold up first sets on another, never sets of what was set before (`what_holds_up_a_set_on_another_thread`); threads
+    that make pipelines do not make the longest longer. Why the driver takes long a second time is open. The log tells of the first 500 long calls alone:
+    a whole drive has more.
 
   `render.pipelines` is made on the player's PC at a start (`darner pipeline-list <out>` by hand): from the list `darner.exe` carries and those the runs
   here wrote. The one it carries is handed in when it is built (`DARNER_NATIVE_LIST`) and has the hashes of the programs and the states the engine draws
