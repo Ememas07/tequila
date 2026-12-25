@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "Ограничения FPS, прогресс шейдеров, лаунчер",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "Форк VODKA, распространяется по лицензии GPL-3.0-or-later. ATTRIBUTION.md перечисляет каждого автора, версию и библиотеку.",
   "Choose a supported Frame Generation camera": "Выберите поддерживаемую камеру Frame Generation",
+  "Benchmark": "Бенчмарк",
+  "Results": "Результаты",
+  "No benchmark result yet": "Результатов бенчмарка пока нет",
+  "Benchmark finished": "Бенчмарк завершён",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "Прогон бенчмарка недействителен или отменён: смотрите консоль и папку результатов",
+  "The benchmark refused this setup: see the Console for what to change": "Бенчмарк отклонил эту конфигурацию: что изменить, указано в консоли",
 } satisfies Record<string, string>

@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "Limites de FPS, progresso dos shaders, iniciador",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "Fork do VODKA, licenciado ao abrigo da GPL-3.0-or-later. ATTRIBUTION.md lista cada autor, versão e biblioteca.",
   "Choose a supported Frame Generation camera": "Escolha uma câmara de Frame Generation compatível",
+  "Benchmark": "Benchmark",
+  "Results": "Resultados",
+  "No benchmark result yet": "Ainda não há resultados do benchmark",
+  "Benchmark finished": "Benchmark concluído",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "O benchmark foi inválido ou cancelado: consulte a consola e a pasta de resultados",
+  "The benchmark refused this setup: see the Console for what to change": "O benchmark recusou esta configuração: consulte na consola o que alterar",
 } satisfies Record<string, string>;

@@ -85,7 +85,6 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 const noNativeEffect = 'No effect with the native engine.'
 export const nativeNotes: Record<string, string> = {
   lazyPipelines: noNativeEffect,
-  keptMipsMb: noNativeEffect,
   texturePolicy: noNativeEffect,
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,

@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "حدود FPS، تقدم المظللات، المشغّل",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "تفرّع من VODKA، مرخّص بموجب GPL-3.0-or-later. يسرد ATTRIBUTION.md كل مؤلف وإصدار ومكتبة.",
   "Choose a supported Frame Generation camera": "اختر كاميرا Frame Generation مدعومة",
+  "Benchmark": "اختبار الأداء",
+  "Results": "النتائج",
+  "No benchmark result yet": "لا توجد نتائج اختبار أداء بعد",
+  "Benchmark finished": "انتهى اختبار الأداء",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "كان اختبار الأداء غير صالح أو أُلغي: راجع وحدة التحكم ومجلد النتائج",
+  "The benchmark refused this setup: see the Console for what to change": "رفض اختبار الأداء هذا الإعداد: راجع وحدة التحكم لمعرفة ما يجب تغييره",
 } satisfies Record<string, string>

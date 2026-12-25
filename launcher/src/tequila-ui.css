@@ -3209,6 +3209,34 @@ button.fact-item:hover {
   gap: 10px 20px;
 }
 
+/* The benchmark of a development build */
+.benchmark-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 12px 10px 16px;
+}
+
+.benchmark-status {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.benchmark-bar .console-actions {
+  flex: none;
+}
+
+.benchmark-bar .btn {
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
 .pill-bar {
   display: inline-flex;
   align-items: center;

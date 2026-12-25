@@ -217,6 +217,9 @@ let shaderPipelineSum = 0
 let discordStatus: DiscordRpcStatus | undefined
 /** A game runs that this launcher did not start, or had started before it was closed and opened again. */
 let outsideGame = false
+/** Only a development build has a benchmark beside its launcher. */
+let benchmarkAvailable = false
+let benchmarkResult: string | null = null
 /** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
 let mfgStatus: MfgStatus | undefined
 let mfgRequest = 0
@@ -998,6 +1001,7 @@ function updatePaletteTrigger(): void {
 
 function updateChrome(): void {
   el('app-frame')?.setAttribute('data-tab', tab)
+  updateBenchmark()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const selected = btn.dataset.tab === tab
     btn.setAttribute('aria-selected', String(selected))
@@ -3145,7 +3149,7 @@ function updateConsoleFilterCounts(): void {
 function renderConsole(): string {
   const counts = logFilterCounts()
   return `
-    <div class="console-shell">
+    <div class="console-shell">${renderBenchmark()}
       <div class="console-toolbar">
         <div class="pill-bar" role="group" aria-label="Console output filter">
           <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
@@ -3173,6 +3177,39 @@ function renderConsole(): string {
         <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>Jump to latest</button>
       </div>
     </div>`
+}
+
+/** The benchmark of a development build: nothing at all where it is not installed. */
+function renderBenchmark(): string {
+  if (!benchmarkAvailable) return ''
+  return `
+      <div class="card benchmark-bar" role="group" aria-label="Benchmark">
+        <span class="benchmark-status" id="benchmark-status"></span>
+        <div class="console-actions">
+          <button type="button" class="btn sm primary" id="start-benchmark" data-action="start-benchmark">Benchmark</button>
+          <button type="button" class="btn sm" data-action="benchmark-results">Results</button>
+        </div>
+      </div>`
+}
+
+function updateBenchmark(): void {
+  const start = el<HTMLButtonElement>('start-benchmark')
+  if (start) start.disabled = !ready || isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling
+  const status = el('benchmark-status')
+  if (!status) return
+  const text = benchmarkResult ?? 'No benchmark result yet'
+  // Compared with what was asked for: the page translates the text and the title after this.
+  if (status.dataset.text !== text) {
+    status.dataset.text = text
+    status.textContent = text
+    status.title = text
+  }
+}
+
+async function refreshBenchmark(): Promise<void> {
+  if (!benchmarkAvailable) return
+  benchmarkResult = await invoke<string | null>('latest_benchmark_result').catch(() => null)
+  updateBenchmark()
 }
 
 function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
@@ -3738,7 +3775,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   starting = true
@@ -3749,7 +3786,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -4786,6 +4823,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       appendConsoleLines([], true)
       setNotice()
       break
+    case 'start-benchmark':
+      if (benchmarkAvailable && !gameRuns() && !updateInstalling) await launchProcess('play', true)
+      break
+    case 'benchmark-results': await invoke<void>('open_benchmark_results'); break
     case 'open-logs':
       await invoke<void>('open_logs')
       break
@@ -5722,14 +5763,17 @@ async function main(): Promise<void> {
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
   watchHeader()
-  const [started, running] = await Promise.all([
+  const [started, running, benchmark] = await Promise.all([
     invoke<Bootstrap>('bootstrap'),
     invoke<boolean>('game_running').catch(() => false),
+    invoke<boolean>('benchmark_available').catch(() => false),
   ])
   boot = started
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true
+  benchmarkAvailable = benchmark === true
+  void refreshBenchmark()
   syncGameRunning()
 
   await Promise.all([
@@ -5755,6 +5799,7 @@ async function main(): Promise<void> {
           setNotice(process.message, process.failed)
         }
         if (process.kind === 'play') {
+          void refreshBenchmark()
           void refreshSettings()
           if (tab === 'Setup') void refreshSetup()
         }

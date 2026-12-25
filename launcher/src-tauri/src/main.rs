@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod benchmark;
 mod bindings;
 mod budget;
 mod config;
@@ -244,13 +245,14 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    benchmark: Option<bool>,
 ) -> Reply<()> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false)))
 }
 
 #[tauri::command]
@@ -788,6 +790,9 @@ fn main() {
             mods::move_mod,
             mods::set_mods_off,
             mods::open_mods_folder,
+            benchmark::benchmark_available,
+            benchmark::open_benchmark_results,
+            benchmark::latest_benchmark_result,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

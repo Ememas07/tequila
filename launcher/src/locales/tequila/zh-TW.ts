@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "FPS 上限、著色器進度、啟動器",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "VODKA 的分支，採用 GPL-3.0-or-later 授權。ATTRIBUTION.md 列出了每位作者、版本與函式庫。",
   "Choose a supported Frame Generation camera": "選擇支援的 Frame Generation 鏡頭",
+  "Benchmark": "效能測試",
+  "Results": "結果",
+  "No benchmark result yet": "尚無效能測試結果",
+  "Benchmark finished": "效能測試已完成",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "效能測試無效或已取消：請查看主控台和結果資料夾",
+  "The benchmark refused this setup: see the Console for what to change": "效能測試拒絕了此設定：請在主控台查看需要變更的內容",
 } satisfies Record<string, string>

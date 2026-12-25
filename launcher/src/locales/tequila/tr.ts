@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "FPS sınırları, shader ilerlemesi, başlatıcı",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "VODKA çatalı, GPL-3.0-or-later ile lisanslanmıştır. ATTRIBUTION.md her yazarı, sürümü ve kütüphaneyi listeler.",
   "Choose a supported Frame Generation camera": "Desteklenen bir Frame Generation kamerası seçin",
+  "Benchmark": "Benchmark",
+  "Results": "Sonuçlar",
+  "No benchmark result yet": "Henüz benchmark sonucu yok",
+  "Benchmark finished": "Benchmark tamamlandı",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "Benchmark geçersizdi veya iptal edildi: konsola ve sonuç klasörüne bakın",
+  "The benchmark refused this setup: see the Console for what to change": "Benchmark bu yapılandırmayı reddetti: neyin değiştirileceği için konsola bakın",
 } satisfies Record<string, string>

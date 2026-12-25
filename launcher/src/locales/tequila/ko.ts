@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "FPS 제한, 셰이더 진행률, 런처",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "VODKA의 포크이며 GPL-3.0-or-later 라이선스입니다. ATTRIBUTION.md에 모든 작성자, 버전 및 라이브러리가 나열되어 있습니다.",
   "Choose a supported Frame Generation camera": "지원되는 Frame Generation 카메라를 선택하세요",
+  "Benchmark": "벤치마크",
+  "Results": "결과",
+  "No benchmark result yet": "아직 벤치마크 결과가 없습니다",
+  "Benchmark finished": "벤치마크 완료",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "벤치마크가 유효하지 않거나 취소되었습니다. 콘솔과 결과 폴더를 확인하세요",
+  "The benchmark refused this setup: see the Console for what to change": "벤치마크가 이 구성을 거부했습니다. 변경할 내용은 콘솔에서 확인하세요",
 } satisfies Record<string, string>

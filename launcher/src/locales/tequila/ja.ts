@@ -315,4 +315,10 @@ export default {
   "FPS caps, shader progress, launcher": "FPS 上限、シェーダーの進行状況、ランチャー",
   "Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.": "VODKA のフォーク。GPL-3.0-or-later の下でライセンスされています。ATTRIBUTION.md にすべての作者、バージョン、ライブラリが記載されています。",
   "Choose a supported Frame Generation camera": "対応する Frame Generation カメラを選択してください",
+  "Benchmark": "ベンチマーク",
+  "Results": "結果",
+  "No benchmark result yet": "ベンチマーク結果はまだありません",
+  "Benchmark finished": "ベンチマークが完了しました",
+  "The benchmark run was invalid or canceled: see the Console and the results folder": "ベンチマークが無効か、キャンセルされました。コンソールと結果フォルダーを確認してください",
+  "The benchmark refused this setup: see the Console for what to change": "この構成ではベンチマークを実行できません。変更点はコンソールで確認してください",
 } satisfies Record<string, string>

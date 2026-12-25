@@ -1012,6 +1012,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        benchmark: bool,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
@@ -1019,6 +1020,10 @@ impl Runner {
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
+        if benchmark {
+            ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
+            crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
+        }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let mut details = false;
@@ -1106,6 +1111,7 @@ impl Runner {
                     Ok(report) if report.exit.success() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
+                    Ok(report) if report.exit.success() && benchmark => "Benchmark finished".into(),
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
@@ -1114,6 +1120,10 @@ impl Runner {
                         output.status.failed = true;
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
+                        } else if benchmark
+                            && let Some(reason) = crate::benchmark::explain_exit(report.exit.code())
+                        {
+                            reason.into()
                         } else {
                             diagnose_exit(kind, &report, &root, &config.paths.data_dir)
                         }
