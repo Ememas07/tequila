@@ -36,14 +36,22 @@ use crate::title::get;
 mod generated;
 use generated::{Engines, Generated};
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into. (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
 fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| buffers_asked(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
+    *COUNT.get_or_init(|| {
+        let fg_ready = super::generate::asked().0 > 0 || super::unlock::loaded();
+        buffers_for(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref(), fg_ready)
+    })
 }
 
+fn buffers_for(said: Option<&str>, fg_ready: bool) -> u32 {
+    said.and_then(|v| v.trim().parse::<i64>().ok()).map_or(if fg_ready { 4 } else { 3 }, |n| n.clamp(2, 4) as u32)
+}
+
+#[cfg(test)]
 fn buffers_asked(said: Option<&str>) -> u32 {
-    said.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(3).clamp(2, 4) as u32
+    buffers_for(said, false)
 }
 
 /// Presents the card may not be through with. The next one waits.

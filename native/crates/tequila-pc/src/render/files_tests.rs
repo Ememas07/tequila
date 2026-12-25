@@ -585,3 +585,28 @@ fn blocks_of_memory_are_used_again() {
     drop(other);
     assert_eq!(lock(&all.0).1, 8192 + 4096);
 }
+
+#[test]
+fn kept_textures_are_capped_by_vram_tier_pressure_and_override() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    // User's 16 GB RTX 4080 SUPER case: previously allowed 3,913 MiB kept; now capped at 768 MiB.
+    assert_eq!(kept_most(Some((14_808 * MIB, 13_512 * MIB)), 73 * MIB, 3_612 * MIB, 0, None), 768 * MIB);
+    // 8 GB card caps at 256 MiB.
+    assert_eq!(kept_most(Some((7_200 * MIB, 4_000 * MIB)), 0, 500 * MIB, 0, None), 256 * MIB);
+    // 24 GB card caps at 1,536 MiB when plenty of room exists.
+    assert_eq!(kept_most(Some((22_000 * MIB, 10_000 * MIB)), 0, 2_000 * MIB, 0, None), 1_536 * MIB);
+    // Tight VRAM pressure lowers the limit below the cap, down to 0 when over budget - reserve.
+    assert_eq!(kept_most(Some((14_000 * MIB, 14_000 * MIB)), 0, 2_500 * MIB, 0, None), 500 * MIB);
+    assert_eq!(kept_most(Some((14_000 * MIB, 14_000 * MIB)), 0, 1_500 * MIB, 0, None), 0);
+    // Shared/beside spill reduces room below the cap.
+    assert_eq!(kept_most(Some((14_808 * MIB, 13_512 * MIB)), 73 * MIB, 3_612 * MIB, 2_500 * MIB, None), 433 * MIB);
+    // Manual LARP_KEPT_MIPS_MB overrides the tier cap while still respecting room.
+    assert_eq!(kept_most(Some((14_808 * MIB, 13_512 * MIB)), 73 * MIB, 3_612 * MIB, 0, Some("0")), 0);
+    assert_eq!(kept_most(Some((14_808 * MIB, 13_512 * MIB)), 73 * MIB, 3_612 * MIB, 0, Some("512")), 512 * MIB);
+    assert_eq!(kept_most(Some((14_808 * MIB, 13_512 * MIB)), 73 * MIB, 3_612 * MIB, 0, Some("2048")), 2_048 * MIB);
+    assert_eq!(kept_most(Some((14_808 * MIB, 14_500 * MIB)), 0, 1_000 * MIB, 0, Some("2048")), 0);
+    // Unknown DXGI budget falls back to UNTOLD and honors manual override.
+    assert_eq!(kept_most(None, 0, 0, 0, None), GIB);
+    assert_eq!(kept_most(None, 0, 0, 0, Some("512")), 512 * MIB);
+}

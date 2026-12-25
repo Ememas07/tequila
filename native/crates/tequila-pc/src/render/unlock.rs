@@ -17,6 +17,10 @@ static UNLOCKER: AtomicBool = AtomicBool::new(false);
 /// The package with models in whole numbers is there, and makes pictures too.
 static INT8_MAKES: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn loaded() -> bool {
+    UNLOCKER.load(Relaxed)
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
