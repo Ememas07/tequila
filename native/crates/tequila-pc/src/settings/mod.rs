@@ -900,6 +900,12 @@ extern "system" fn asked(manager: usize) -> u64 {
         // SAFETY: as below.
         unsafe { hdr_again(manager, m) };
     }
+    if held::async_turns()
+        && let Some(s) = state().as_mut()
+    {
+        s.changed.push("async_compute_enabled");
+        CHANGED.store(true, Release);
+    }
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())

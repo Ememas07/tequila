@@ -57,6 +57,11 @@ pub(super) fn offered(there: bool, why: &str) {
     }
 }
 
+/// The player wants it, whether or not it is to be had.
+pub(super) fn asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
 /// Whether it is to make the pictures.
 #[inline]
 pub(super) fn on() -> bool {

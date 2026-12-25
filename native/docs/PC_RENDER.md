@@ -748,6 +748,11 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=0`: all on the engine's queue; `says`: the log has
 every reason to wait there is, with the list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch.
 
+The title's own asynchronous compute wants the same units of the card at the same time: with both a frame takes longer than with this alone. So where it is chosen for the
+player (`ASYNC_BY_ITSELF` in `settings/held.rs`; it is not now) that is only where the end of a frame does not run beside the next. It is settled at the start, with the
+number of recording threads. When the player's settings change that in play, asynchronous compute goes off or comes back at once if the title runs with its own five threads;
+with eight it cannot come, and the log says that the next start has it. What the player says about it himself counts always.
+
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), a pixel is the mean of what is under it, as light. Beside an interface that
 is narrower than the picture all is black while a menu stops the game (`pause_bars`), and the engine's bars of its scenes go on there. A picture of a
@@ -874,6 +879,10 @@ can hold a present up, and no gain in frame times to be seen. What is left is me
 play"). It does not happen where that step was: in ten minutes of play on 12-24 480 programs were made at 5.7 ms each, and no draw waited 20 ms for one from
 disk. So measure with a prepared folder, and leave out the first run after programs changed: it takes 18 to 65 ms for each while it loads, and not 4.
 
+With generated pictures there is one more line every five seconds, `with the generated ones a picture every ...`: how far apart the window was given its pictures, the engine's
+and the generated ones, and by how much one step differs from the one before it (nought: perfectly even). The first generated one counts from when the card
+has made it, not from when the window was given it: that is up to half a frame earlier.
+
 If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
 threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
 stopped for some microseconds then, and only if it worked since the last look. One usual frame every three seconds is told of too, to compare with.
@@ -897,7 +906,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
   also says how long each of them worked and how long the graphics queue did so beside another. "No queue had work" counts the times
   none of our lists ran for a millisecond or longer: then the card waited for the processor. (Shorter ones are left out, as what puts the picture on the
   screen has no clock and takes up to 0.55 ms.) `LARP_PC_RENDER_TIMELINE=<folder>` with it writes the
-  last 1700 lists before each report to a file: queue, begin, end and length in microseconds, and what was in it.
+  last 1700 lists before each report to a file: queue, begin, end and length in microseconds, its name (as in the notes of `LARP_PC_RENDER_LABELS=1`,
+  which say who waits for whom), and what was in it.
 * `LARP_PC_RENDER_MEMORY=1`: with those lines comes one that says who has the card's memory, by the library that made it ("Whose memory it is").
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.

@@ -50,6 +50,8 @@ pub(crate) struct Clock {
     rate: f64,
     sums: Mutex<Sums>,
     names: Mutex<HashMap<u64, String>>,
+    /// For timelines: the names of lists that are closed, by their numbers.
+    called: Mutex<HashMap<usize, u64>>,
     /// Where timelines go, how many there are, and the lists of the next one.
     lined: Option<(PathBuf, Mutex<(u32, VecDeque<Lined>)>)>,
 }
@@ -77,9 +79,10 @@ struct Span {
     queue: usize,
 }
 
-/// A list of the timeline: its queue, where each kind of work began, and its end.
+/// A list of the timeline: its queue, its name (as in the notes of [`super::labels`]), where each kind of work began, and its end.
 struct Lined {
     queue: usize,
+    name: u64,
     kinds: Vec<u64>,
     at: Vec<u64>,
 }
@@ -182,7 +185,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), lined: lined() })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined: lined() })
         }
     }
 
@@ -201,6 +204,9 @@ impl Clock {
     pub(crate) fn close(&self, open: &mut Open) {
         if open.marks.is_empty() {
             return;
+        }
+        if self.lined.is_some() {
+            lock(&self.called).insert(open.number, open.name);
         }
         let first = (open.number * MARKS) as u32;
         let count = open.marks.len() as u32;
@@ -233,7 +239,8 @@ impl Clock {
             if lists.len() == LINED {
                 lists.pop_front();
             }
-            lists.push_back(Lined { queue: which, kinds: marks.to_vec(), at: at.to_vec() });
+            let name = lock(&self.called).remove(&number).unwrap_or(0);
+            lists.push_back(Lined { queue: which, name, kinds: marks.to_vec(), at: at.to_vec() });
         }
         let q = &mut s.queues[queue];
         if q.lists == 0 {
@@ -253,7 +260,7 @@ impl Clock {
             if lists.len() == LINED {
                 lists.pop_front();
             }
-            lists.push_back(Lined { queue: CARDS, kinds: vec![AWAKE], at: ran.to_vec() });
+            lists.push_back(Lined { queue: CARDS, name: 0, kinds: vec![AWAKE], at: ran.to_vec() });
         }
     }
 
@@ -272,7 +279,7 @@ impl Clock {
         let mut text = String::new();
         for l in &all {
             let end = l.at[l.kinds.len()];
-            text.push_str(&format!("{} {:.1} {:.1} {:.1}", l.queue, us(l.at[0]), us(end), us(end) - us(l.at[0])));
+            text.push_str(&format!("{} {:.1} {:.1} {:.1} #{}", l.queue, us(l.at[0]), us(end), us(end) - us(l.at[0]), l.name));
             for (i, kind) in l.kinds.iter().enumerate() {
                 text.push_str(&format!(" | {:.1} {}", us(l.at[i + 1]) - us(l.at[i]), names.get(kind).map_or("?", |n| n.as_str())));
             }
