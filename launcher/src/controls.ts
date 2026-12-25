@@ -67,6 +67,10 @@ export interface LaunchFieldMeta {
   description: string
   control: LaunchControlType
   choices?: [string, string][]
+  /** A switch between two words instead of false and true: what off and on are saved as. */
+  words?: [string, string]
+  /** More paragraphs below the description. */
+  notes?: string[]
   placeholder?: string
   unit?: string
   min?: number
@@ -75,8 +79,9 @@ export interface LaunchFieldMeta {
 
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
-/** Rows the native version of the game does not read (docs/notes/native-launcher-options.md). A launcher test
- *  (`options_noted_as_classic_only_are_not_read_by_native`) fails once it reads one of the launch options here. */
+/** Options only the classic engine reads (docs/notes/native-launcher-options.md). While the native one is chosen their
+ *  rows are greyed out and say this instead. A launcher test (`options_noted_as_classic_only_are_not_read_by_native`)
+ *  fails once native reads one of the launch options here. */
 const noNativeEffect = 'No effect with the native engine.'
 export const nativeNotes: Record<string, string> = {
   lazyPipelines: noNativeEffect,
@@ -93,10 +98,14 @@ export const nativeNotes: Record<string, string> = {
 export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'engine',
-    label: 'Game engine',
-    description: 'Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.',
-    control: 'segmented',
-    choices: [['native', 'Native'], ['classic', 'Classic']],
+    label: 'Experimental: Native PC renderer',
+    description: 'Off: the classic engine, with the same shaders as 0.6.1, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.',
+    control: 'toggle',
+    words: ['classic', 'native'],
+    notes: [
+      'Tested for 34 minutes on one PC (RTX 4080 SUPER, 3440×1440, DLSS Quality) without an error: 42 FPS on average, against 30 with the classic engine. AMD, Intel, RTX 50 and low-memory cards are untested.',
+      'Also checked there: ultrawide, 4K HDR, Frame Generation up to 4×, Ray Reconstruction, the screen effect switches and .asi mods.',
+    ],
   },
   {
     key: 'texturePolicy',
@@ -140,6 +149,13 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Built-in MFG-Unlocker',
     description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
     control: 'toggle',
+  },
+  {
+    key: 'fgCamera',
+    label: 'Frame Gen Camera',
+    description: 'What DLSS Frame Generation knows of the camera. Real, the default, is the game\'s own. Projection tells it nothing of the camera\'s movement: try it if wheels flicker in the generated frames. In our test at 4× both had the same delay. No shader is rebuilt.',
+    control: 'segmented',
+    choices: [['real', 'Real'], ['projection', 'Projection']],
   },
   {
     key: 'perfOverlay',
@@ -560,6 +576,7 @@ export const upscalingTabFields: string[] = [
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
+  'fgCamera',
   'reflex',
   'frame_warp',
   'frame_warp_reach',

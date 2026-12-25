@@ -78,6 +78,8 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
+  fgCamera: string
 }
 
 export interface Theme {
@@ -193,6 +195,8 @@ export interface ProcessStatus {
 export interface LogLine {
   source: string
   text: string
+  /** When it came, in milliseconds since 1970: while a game is in front the page gets its lines later. */
+  at?: number
 }
 
 export interface StoredLogLine extends LogLine {
@@ -266,6 +270,14 @@ export interface NativeState {
   madeBytes: number
   pipelineBytes: number
   freeBytes: number | null
+}
+
+/** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
+export interface MfgStatus {
+  found: boolean
+  path: string | null
+  /** NVIDIA Streamline is there, without which a start does not use the file. */
+  streamline: boolean
 }
 
 export interface SetupCheck {

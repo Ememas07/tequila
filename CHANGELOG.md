@@ -1,14 +1,46 @@
 # Changelog — Tequila
 
-## Unreleased — the native version (optional, a preview)
+## v0.7.0 (2026-12-25) — Native PC option, faster streaming, 3D launcher intro
 
-**The classic version stays the default.** Launcher → Play → Game engine → Native turns the new one on. When it cannot start, the classic one does and says why.
+**Classic stays the default and your shaders are NOT rebuilt:** Classic 0.6.1 shaders (`crates/larp-shader`, `shaders/replace`, `retired_shaders.rs`) are unchanged byte-for-byte, and every 0.6.1 fix (>60 FPS caps, mod load order, ultrawide pause map, launcher fixes) is included.
 
-- **The game as a Windows program of its own,** made on your PC from your own copy of the game, with a Direct3D 12 renderer, input, sound and system parts of its own. It comes from Hustler by CoinTosser, Darner by TrustNo1 and LarpSandwich Native by MochaMishu (see ATTRIBUTION.md).
-- **Still Tequila:** the same `settings.ini`, key bindings, saves, mods folders, F9, F10 and F11 panels, presets, upscalers, Ray Reconstruction, Max Ray Tracing, neural rendering, frame generation, Reflex and Frame Warp, and Tequila's hand-written shaders.
-- **The first start prepares the game once:** its shaders are converted (about 10 minutes on a fast processor), then the graphics driver compiles them (a few minutes up to half an hour).
-- **Ray Reconstruction runs beside the next frame** instead of holding it up: about 1.1 ms less per frame at 4K on an RTX 4080.
-- **Known limits:** played on one PC with an NVIDIA card only. AMD, Intel, RTX 50 and small cards are untested.
+Most measurements below were run on one PC (RTX 4080 SUPER, Intel i5-14600KF, 32 GB, 3440×1440) using VIrage. AMD, Intel, RTX 50 and 8 GB cards were not tested in this build.
+
+### Experimental: Native PC renderer (off by default)
+- **Opt-in toggle** on Play and Settings → Game & Paths (**Experimental: Native PC renderer**, unchecked by default). When unchecked, Classic runs identically with zero shader recompilation. When it cannot start, Classic starts instead and says why.
+- **Carries `render.pipelines`** (83,596 pipelines, 50.81 MB) so the first native session starts compiling ahead of play instead of discovering pipelines during play.
+- **Measured on one PC (RTX 4080 SUPER, 3440×1440, DLSS Quality):**
+  - 34-minute soak (26/26 valid VIrage `city_60s` laps, 0 errors): **42.10 FPS** average (vs **30.04 FPS** Classic), P99 28.79 ms, 0 hitches > 100 ms, VRAM plateau ~14.0 GiB.
+  - Also checked on the same PC: ultrawide `3440×1440`, 4K HDR with Frame Generation 2× (36.8 real FPS), Frame Generation 3×/4× with `MFGUnlocker.dll` (4×: 38.1 real → 149 generated FPS), Ray Reconstruction (model E), the screen effect switches (`vignette`, `depth_of_field`, `motion_blur`, `dark_edges`, `heat_haze`), and `.asi` mods (VIrage).
+- **Renderer updates:** async compute enabled by itself on native (`O-05`), `max_tex_upgrades_per_frame = 20` on cards above 12 GiB, and opt-in `LARP_FG_CAMERA=projection`.
+- **First start:** prepares the native files and builds pipelines once (can take half an hour or more). Later starts skip it.
+- **Known limits:** AMD, Intel, RTX 50 and low-memory cards are untested.
+
+### Classic 0.7 — streaming, GPU stability and Frame Generation
+- **Faster texture streaming (`#19`):** DirectStorage workers scale on hybrid CPUs, `max_tex_upgrades_per_frame = 20` on cards with more than 12 GiB of VRAM (16+ GB in practice), and `PACE_BUDGET_MB = 48`. On a 36-minute VIrage `city_60s` soak (26/26 valid laps, 0 errors, identical `sources=7f0fdd4a8897250b` cache), Classic averaged **30.04 FPS** (drift -1.0%), P99 39.76 ms, 0 hitches > 100 ms; after the initial spawn window, the worst mip trace window was 205 ms (`level=0` throughout; last 30 windows: p95 5 ms, max 51 ms).
+- **Adaptive `cardawake` (`C-01`):** replaces fixed stalls behind menus and black screens with an adaptive `larp-card-awake` thread (`longest_ms` 0.94 ms across the 36-minute soak).
+- **Hair and Ray Reconstruction fixes (`C-06`, `C-07`):** updated `hair.rs` and fixed the negated camera eye sign in `rr.rs` (note: `observe_rr_dispatch` still reads the previous frame's view).
+- **GPU & upscaler:** `LARP_PRELUDE_UPLOADS` enabled by default on NVIDIA (set `=0` to revert), hybrid thin-list worker scaling, removed the `< 10 GiB` default in `present_queue.rs`, and DLSS-NR relapse backoff (from VODKA 0.9.2).
+- **Frame Generation:** RTX 40 3×/4× pacing aligned with 2× (`reflex.rs`), plus opt-in `LARP_FG_CAMERA=projection` and `LARP_FG_DEPTH_SEPARATION` (`dlssfg.rs`, runtime-only, no shader rebuild).
+
+### Launcher 0.7.0
+- **3D WebGL2 chrome intro cinematic** (pure WebGL2, extruded chrome emblem over a clean midnight Vice twilight halo, ~3 s, instant skip on click/key, replay button in About, full GPU cleanup on exit).
+- **Cleaner transparent layout** on Play and Settings while preserving the 0.6.1 Vice backdrop (`cinema-stage.jpg`), Play button, Fluxer/Buy Me a Coffee buttons, Unbounded headings and active accents across all 4 themes (`Vice`, `Obsidian`, `Paper`, `Ink`).
+- **Experimental Native toggle** (unchecked by default) with Classic-only rows dimmed and explained, plus live `MFGUnlocker.dll` status indicator for RTX 40 3×/4×.
+- **Zero background activity while playing:** pauses all CSS animations, glass tracking, timers and non-essential polling behind the game.
+- **Crash diagnostics:** added `nvgpucomp64.dll` NVIDIA shader compiler crash hint.
+- **Frame Gen Camera** setting (`Real` default / `Projection` opt-in, runtime-only).
+- **Updated credits and 14 translations** (30 new strings added across all 14 `locales/tequila/` catalogs).
+
+### Known limitations / not tested
+- Wheel flickering in generated frames (`#3`) still needs a motion-vector pass; `LARP_FG_CAMERA=projection` is only offered as an opt-in experiment and did not reduce delay in our matched 4× test.
+- Classic 4× foreground latency (outside background test mode) still needs confirmation.
+- Reports on 8 GB cards (`#38`, `#39`) and multi-GPU device loss (`#37`) remain open; cold PSO eviction stays off by default.
+- In French, the Play title `Ready to <b>play</b>` stays in English because of the inline `<b>` gradient split.
+- Non-hybrid CPUs up to 16 threads stay at 2 DirectStorage workers by default.
+
+### Credits
+Thanks to **VIrage-bench**, **TrustNo1** (Darner), **skuza** / **skuzadev** (VODKA up to 0.9.2), **larp-more-better** (LMB up to 0.8.1), **CoinTosser** (Hustler), **MochaMishu** (LarpSandwich Native), **WaterFB** (PadLights), **Ememas07**, **CubanLegend**, **Katkat95**, and **moistman7**. See [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## v0.6.1 (2026-12-25) — FPS caps above 60, mods, ultrawide map
 

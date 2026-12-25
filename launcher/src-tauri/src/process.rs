@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -9,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -18,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    native,
+    foreground, native,
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
@@ -51,10 +52,43 @@ struct Status {
     failed: bool,
 }
 
+/// How often a running game is looked at, and what it wrote is taken. A game goes on for hours, and nobody waits for
+/// either: the runner sleeps in between.
+const PLAY_PACE: Duration = Duration::from_millis(500);
+/// The same for the short jobs, whose progress is watched.
+const JOB_PACE: Duration = Duration::from_millis(60);
+/// So many lines are kept for a page that is not shown: as many as it keeps itself (`MAX_LOG_LINES` in src/main.ts).
+const HELD_LINES: usize = 8000;
+
 #[derive(Serialize, Clone)]
 pub struct Line {
     pub source: &'static str,
     pub text: String,
+    /// When it came, in milliseconds since 1970: the page may get it much later.
+    pub at: u64,
+}
+
+impl Line {
+    fn new(source: &'static str, text: impl Into<String>) -> Self {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+        Self { source, text: text.into(), at }
+    }
+}
+
+/// The last lines the page has not been given yet.
+#[derive(Default)]
+struct Held(VecDeque<Line>);
+
+impl Held {
+    fn add(&mut self, lines: Vec<Line>) {
+        self.0.extend(lines);
+        let over = self.0.len().saturating_sub(HELD_LINES);
+        self.0.drain(..over);
+    }
+
+    fn take(&mut self) -> Vec<Line> {
+        std::mem::take(&mut self.0).into()
+    }
 }
 
 #[derive(Default)]
@@ -174,15 +208,12 @@ fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str)
         .find(|dir| dir.join(marker).is_file())
 }
 
-fn resolve_mfg_unlocker(
-    root: &Path,
-    game_dir: &Path,
-    launch: &config::LaunchOptions,
-    streamline_present: bool,
-) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
-        return Ok(None);
-    }
+fn streamline_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    resolve_runtime_dir(root, game_dir, "streamline", "sl.interposer.dll")
+}
+
+/// The player's own unlocker, or the one the Runtimes page installs, if there is one.
+fn find_mfg_unlocker(root: &Path, game_dir: &Path, launch: &config::LaunchOptions) -> Result<Option<PathBuf>> {
     if !launch.mfg_unlocker.as_os_str().is_empty() {
         config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
         return Ok(Some(launch.mfg_unlocker.clone()));
@@ -193,6 +224,37 @@ fn resolve_mfg_unlocker(
     ]
     .into_iter()
     .find(|file| file.is_file()))
+}
+
+fn resolve_mfg_unlocker(
+    root: &Path,
+    game_dir: &Path,
+    launch: &config::LaunchOptions,
+    streamline_present: bool,
+) -> Result<Option<PathBuf>> {
+    if !launch.use_mfg_unlocker || !streamline_present {
+        return Ok(None);
+    }
+    find_mfg_unlocker(root, game_dir, launch)
+}
+
+/// What the page says of the unlocker. The classic engine makes 3x and 4x on an RTX 40 by itself; the native one asks
+/// for this file.
+#[derive(Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfgStatus {
+    pub found: bool,
+    pub path: Option<PathBuf>,
+    /// NVIDIA Streamline is there, without which a start does not get the file.
+    pub streamline: bool,
+}
+
+/// The same places a start looks in ([`resolve_mfg_unlocker`]), whether the option is on or not.
+pub fn mfg_status(config: &Config) -> MfgStatus {
+    let Ok(root) = runtime_dir(&config.paths.larp_exe) else { return MfgStatus::default() };
+    let game_dir = &config.paths.game_dir;
+    let path = find_mfg_unlocker(&root, game_dir, &config.launch).unwrap_or_default();
+    MfgStatus { found: path.is_some(), path, streamline: streamline_dir(&root, game_dir).is_some() }
 }
 
 /// The MFG Unlocker's overlay settings, beside the working directory.
@@ -291,6 +353,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OVERLAY_THEME",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
+    "LARP_FG_CAMERA",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
@@ -447,8 +510,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
-    let streamline_dir =
-        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let streamline_dir = streamline_dir(root, &paths.game_dir);
     child
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
@@ -524,6 +586,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
     child.env("LARP_ENGINE", &launch.engine);
+    // Unset, both engines take the game's own camera.
+    if launch.fg_camera == config::FG_CAMERA_PROJECTION {
+        child.env("LARP_FG_CAMERA", &launch.fg_camera);
+    }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -686,15 +752,12 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
                 let text = String::from_utf8_lossy(&bytes)
                     .trim_end_matches(['\n', '\r'])
                     .to_owned();
-                if output.send(Line { source, text }).is_err() {
+                if output.send(Line::new(source, text)).is_err() {
                     break;
                 }
             }
             Err(error) => {
-                let _ = output.send(Line {
-                    source,
-                    text: format!("Reading process output: {error}"),
-                });
+                let _ = output.send(Line::new(source, format!("Reading process output: {error}")));
                 break;
             }
         }
@@ -813,7 +876,7 @@ impl Tail {
         let whole: Vec<u8> = self.rest.drain(..=end).collect();
         String::from_utf8_lossy(&whole)
             .lines()
-            .map(|text| Line { source: "stdout", text: text.trim_end().to_owned() })
+            .map(|text| Line::new("stdout", text.trim_end()))
             .collect()
     }
 }
@@ -872,6 +935,9 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    /// A game is there, not only what is made before it.
+    playing: bool,
+    held: Held,
 }
 
 impl Output {
@@ -880,24 +946,40 @@ impl Output {
         let _ = self.app.emit("process-status", &self.status);
     }
 
-    fn lines(&mut self, lines: &[Line]) {
-        for line in lines {
+    fn game_runs(&mut self, message: &str) {
+        self.playing = true;
+        self.message(message);
+    }
+
+    fn lines(&mut self, lines: Vec<Line>) {
+        for line in &lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
         }
-        let _ = self.app.emit("process-log", lines);
+        self.held.add(lines);
+        self.show();
+    }
+
+    /// Gives the page the lines it lacks: at once, or, while a game runs, when the launcher is in front. Each batch
+    /// wakes the page, which nobody sees behind a game.
+    fn show(&mut self) {
+        if !self.held.0.is_empty() && (!self.playing || foreground::is_ours()) {
+            let _ = self.app.emit("process-log", self.held.take());
+        }
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.lines(&[Line {
-            source: "launcher",
-            text: text.into(),
-        }]);
+        self.lines(vec![Line::new("launcher", text)]);
     }
 }
 
 impl Runner {
+    /// What runs now.
+    pub fn kind(&self) -> Option<Kind> {
+        self.active.lock().unwrap().kind
+    }
+
     pub fn busy(&self) -> bool {
-        self.active.lock().unwrap().kind.is_some()
+        self.kind().is_some()
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -981,6 +1063,8 @@ impl Runner {
                 total: None,
                 failed: false,
             },
+            playing: false,
+            held: Held::default(),
         };
         *active = Active {
             kind: Some(kind),
@@ -1002,6 +1086,7 @@ impl Runner {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
             let result = runner.run(first, &config, &root, &mut output);
+            output.playing = false;
             if kind == Kind::Play
                 && let Ok(report) = &result
                 && (report.lost || lost_device(report.removal_reason, report.exit.code()))
@@ -1155,7 +1240,7 @@ impl Runner {
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.message(follow.message());
+        output.game_runs(follow.message());
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
@@ -1169,7 +1254,7 @@ impl Runner {
                 if lines.is_empty() {
                     break;
                 }
-                output.lines(&lines);
+                output.lines(lines);
             }
             if self.active.lock().unwrap().native.is_none() {
                 self.look(&mut follow, starter, output);
@@ -1191,11 +1276,8 @@ impl Runner {
                     (last, follow.ended) = (Some(ended), Some(ended));
                     break;
                 }
-                let lines = follow.read();
-                if !lines.is_empty() {
-                    output.lines(&lines);
-                }
-                thread::sleep(Duration::from_millis(250));
+                output.lines(follow.read());
+                thread::sleep(PLAY_PACE);
             }
             // It may have started itself again: the new one waits for the end of this one.
             self.active.lock().unwrap().native = None;
@@ -1221,7 +1303,7 @@ impl Runner {
         if follow.is_some() {
             output.message("Starting the native version");
         } else if output.status.kind == Kind::Play {
-            output.message("Game running");
+            output.game_runs("Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
@@ -1235,14 +1317,22 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        let play = output.status.kind == Kind::Play;
+        let (pace, most) = if play { (PLAY_PACE, 4096) } else { (JOB_PACE, 256) };
         while exit.is_none() || !disconnected {
             let mut lines = Vec::new();
-            match receive.recv_timeout(Duration::from_millis(60)) {
-                Ok(line) => lines.push(line),
+            match receive.recv_timeout(pace) {
+                Ok(line) => {
+                    lines.push(line);
+                    if play {
+                        // (What comes in the meantime goes with it.)
+                        thread::sleep(pace);
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            for _ in 0..255 {
+            for _ in 1..most {
                 match receive.try_recv() {
                     Ok(line) => lines.push(line),
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -1269,9 +1359,7 @@ impl Runner {
                     }
                 }
             }
-            if !lines.is_empty() {
-                output.lines(&lines);
-            }
+            output.lines(lines);
             if let Some(message) = update {
                 output.message(message);
             }
@@ -1280,9 +1368,8 @@ impl Runner {
             {
                 self.look(follow, child_pid, output);
                 // (Both write to one console: the game's lines come as they are written.)
-                let lines = if follow.classic { Vec::new() } else { follow.read() };
-                if !lines.is_empty() {
-                    output.lines(&lines);
+                if !follow.classic {
+                    output.lines(follow.read());
                 }
             }
             if exit.is_none() {
@@ -1302,7 +1389,7 @@ impl Runner {
                 break;
             }
             if disconnected && exit.is_none() {
-                thread::sleep(Duration::from_millis(60));
+                thread::sleep(pace);
             }
         }
         self.active.lock().unwrap().child = None;
@@ -1442,6 +1529,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
+            } else if lower.contains("nvgpucomp64.dll") {
+                "Crash (0xC0000005 in NVIDIA shader compiler): Update or roll back your NVIDIA driver and clear the shader cache folder.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("larp-image-") {
@@ -1652,6 +1741,25 @@ mod tests {
         File::options().write(true).open(&again).unwrap().set_modified(later).unwrap();
         assert_eq!(text(tail.lines()), ["four"]);
         assert!(tail.lines().is_empty());
+    }
+
+    #[test]
+    fn a_page_that_is_not_shown_misses_only_what_it_would_have_dropped() {
+        let lines = |of: std::ops::Range<usize>| of.map(|n| Line::new("stdout", n.to_string())).collect::<Vec<_>>();
+        let mut held = Held::default();
+        assert!(held.take().is_empty());
+        held.add(lines(0..3));
+        held.add(Vec::new());
+        held.add(lines(3..5));
+        let all = held.take();
+        assert_eq!(all.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["0", "1", "2", "3", "4"]);
+        // (Each with the time it came, not that at which it is shown.)
+        assert!(all.iter().all(|line| line.at > 1_700_000_000_000) && all.is_sorted_by_key(|line| line.at));
+        held.add(lines(0..HELD_LINES));
+        held.add(lines(HELD_LINES..HELD_LINES + 2));
+        let last = held.take();
+        assert_eq!((last.len(), last[0].text.as_str()), (HELD_LINES, "2"));
+        assert!(held.take().is_empty());
     }
 
     #[test]
@@ -1965,6 +2073,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_page_is_told_where_the_unlocker_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, game) = (temp.path().join("bin"), temp.path().join("game"));
+        fs::create_dir_all(root.join("mfg")).unwrap();
+        fs::create_dir_all(root.join("streamline")).unwrap();
+        let mut config = Config::default();
+        config.paths.game_dir = game.clone();
+        assert_eq!(mfg_status(&config), MfgStatus::default());
+        config.paths.larp_exe = root.join("tequila.exe");
+        fs::write(&config.paths.larp_exe, b"exe").unwrap();
+        assert_eq!(mfg_status(&config), MfgStatus::default());
+
+        let shipped = root.join("mfg").join("MFGUnlocker.dll");
+        fs::write(&shipped, b"dll").unwrap();
+        assert_eq!(mfg_status(&config), MfgStatus { found: true, path: Some(shipped), streamline: false });
+        fs::write(root.join("streamline").join("sl.interposer.dll"), b"dll").unwrap();
+        // (Whether it is switched on is the page's to say.)
+        config.launch.use_mfg_unlocker = false;
+        assert!(mfg_status(&config).found && mfg_status(&config).streamline);
+
+        let own = temp.path().join("own.dll");
+        config.launch.mfg_unlocker = own.clone();
+        assert_eq!(mfg_status(&config), MfgStatus { found: false, path: None, streamline: true });
+        fs::write(&own, b"dll").unwrap();
+        assert_eq!(mfg_status(&config).path, Some(own));
+    }
+
+    #[test]
+    fn the_frame_generation_camera_reaches_play_only_when_it_is_not_the_games_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.game_dir = root.into();
+        cfg.paths.larp_exe = root.join("tequila.exe");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.data_dir = root.join("data");
+        // (Balanced preparation is given the options of Play: this is none that changes a shader.)
+        cfg.launch.prepare_mode = "balanced".into();
+        let camera = |cfg: &Config, kind| {
+            let cmd = prepare_command(cfg, root, kind).unwrap();
+            cmd.get_envs().find(|(k, _)| *k == "LARP_FG_CAMERA").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(cfg.launch.fg_camera, config::FG_CAMERA_REAL);
+        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
+            cfg.launch.engine = engine.into();
+            cfg.launch.fg_camera = config::FG_CAMERA_REAL.into();
+            assert_eq!(camera(&cfg, Kind::Play), None);
+            cfg.launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
+            assert_eq!(camera(&cfg, Kind::Play).as_deref(), Some("projection"));
+            for kind in [Kind::Shaders, Kind::Profile] {
+                assert_eq!(camera(&cfg, kind), None);
+            }
+        }
+        assert!(is_managed_larp_env("LARP_FG_CAMERA"));
+    }
+
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
     fn prepare_command_literal_keys() -> Vec<String> {
@@ -2046,6 +2214,7 @@ mod tests {
         launch.quad_prewarm = true;
         launch.rain_barriers = Some("off".into());
         launch.dstorage_cache_gb = Some(4);
+        launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2053,7 +2222,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

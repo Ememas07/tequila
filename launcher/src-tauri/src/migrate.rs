@@ -510,7 +510,9 @@ pub fn import_from_vodka(
 
         // Merge launch options with TEQUILA's safety invariants
         let mut launch = vcfg.launch;
+        // (VODKA's file knows neither: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
+        launch.fg_camera = current_config.launch.fg_camera.clone();
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
@@ -613,7 +615,11 @@ mod tests {
                 bindings: PathBuf::new(),
                 shader_replace: teq_shaders.clone(),
             },
-            launch: LaunchOptions::default(),
+            launch: LaunchOptions {
+                engine: crate::config::ENGINE_NATIVE.into(),
+                fg_camera: crate::config::FG_CAMERA_PROJECTION.into(),
+                ..LaunchOptions::default()
+            },
             theme: Theme::default(), // sunset (default theme)
             ..Config::default()
         };
@@ -671,6 +677,8 @@ mod tests {
         assert_eq!(report.config.paths.data_dir, teq_data);
         assert_eq!(report.config.paths.shader_replace, teq_shaders);
         assert_eq!(report.config.theme.preset, "sunset");
+        assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
+        assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
 
         // Verify VODKA paths & options were imported
         assert_eq!(report.config.paths.game_dir, vodka_game);

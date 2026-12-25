@@ -5,6 +5,7 @@ mod budget;
 mod config;
 mod cpu_profile;
 mod discord_rpc;
+mod foreground;
 mod game_state;
 mod hardware;
 mod migrate;
@@ -405,6 +406,22 @@ async fn native_state(config: Config) -> Reply<native::State> {
         .map_err(|error| error.to_string())?
 }
 
+/// Whether a game runs: this launcher's, or one it did not start. The page rests while one does.
+#[tauri::command(async)]
+fn game_running(state: State<'_, Launcher>) -> bool {
+    match state.runner.kind() {
+        Some(process::Kind::Play) => true,
+        // (That `tequila.exe` is at work for the launcher.)
+        Some(_) => native::running(),
+        None => game_state::sample(None, None).is_some(),
+    }
+}
+
+#[tauri::command(async)]
+fn mfg_status(config: Config) -> process::MfgStatus {
+    process::mfg_status(&config)
+}
+
 /// Deletes what the native version made from the game's files. Returns the bytes freed.
 #[tauri::command]
 async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
@@ -753,6 +770,8 @@ fn main() {
             pc_fix,
             native_state,
             clean_native,
+            game_running,
+            mfg_status,
             find_saves,
             import_saves,
             discover_external_saves,

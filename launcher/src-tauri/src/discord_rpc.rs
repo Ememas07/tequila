@@ -24,11 +24,14 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     config::DiscordRpc as DiscordConfig,
+    foreground,
     game_state::{self, GameSnapshot, RegionTable, ScreenState},
     process, updater,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// The same while a game runs: what Discord shows of it changes slowly, and the processor is the game's.
+const PLAY_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(8);
 const REMOTE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -231,6 +234,26 @@ pub struct RpcStatus {
     pub regions_file: String,
 }
 
+impl RpcStatus {
+    fn disabled(regions_file: String) -> Self {
+        Self {
+            state: "disabled",
+            message: "Disabled".into(),
+            app_id_source: None,
+            details: None,
+            activity_state: None,
+            started_at: None,
+            game_running: false,
+            telemetry_available: false,
+            on_mission: false,
+            coords: None,
+            region: None,
+            travel: None,
+            regions_file,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PresencePayload {
     details: String,
@@ -402,6 +425,17 @@ struct Shared {
     child_pid: Option<u32>,
     shutdown: bool,
     status: RpcStatus,
+    /// What the page was last told.
+    told: RpcStatus,
+    /// Counts what the loop is woken for, so that it misses nothing that comes while it is at work.
+    changes: u64,
+}
+
+impl Shared {
+    fn new(config: DiscordConfig, status: RpcStatus) -> Self {
+        let told = status.clone();
+        Self { config, active_job: None, child_pid: None, shutdown: false, status, told, changes: 0 }
+    }
 }
 
 #[derive(Clone)]
@@ -428,16 +462,7 @@ impl DiscordRpcService {
             travel: None,
             regions_file: regions_file.clone(),
         };
-        let inner = Arc::new((
-            Mutex::new(Shared {
-                config: initial,
-                active_job: None,
-                child_pid: None,
-                shutdown: false,
-                status: initial_status,
-            }),
-            Condvar::new(),
-        ));
+        let inner = Arc::new((Mutex::new(Shared::new(initial, initial_status)), Condvar::new()));
         let worker_inner = Arc::clone(&inner);
         thread::Builder::new()
             .name("tequila-discord-rpc".into())
@@ -448,49 +473,28 @@ impl DiscordRpcService {
 
     #[cfg(test)]
     pub fn inert() -> Self {
-        let inner = Arc::new((
-            Mutex::new(Shared {
-                config: DiscordConfig::default(),
-                active_job: None,
-                child_pid: None,
-                shutdown: true,
-                status: RpcStatus {
-                    state: "disabled",
-                    message: "Disabled".into(),
-                    app_id_source: None,
-                    details: None,
-                    activity_state: None,
-                    started_at: None,
-                    game_running: false,
-                    telemetry_available: false,
-                    on_mission: false,
-                    coords: None,
-                    region: None,
-                    travel: None,
-                    regions_file: String::new(),
-                },
-            }),
-            Condvar::new(),
-        ));
-        Self { inner }
+        let mut shared = Shared::new(DiscordConfig::default(), RpcStatus::disabled(String::new()));
+        shared.shutdown = true;
+        Self { inner: Arc::new((Mutex::new(shared), Condvar::new())) }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Shared)) {
+        let (lock, cv) = &*self.inner;
+        let mut shared = lock.lock().unwrap();
+        change(&mut shared);
+        shared.changes += 1;
+        cv.notify_all();
     }
 
     pub fn update_config(&self, config: DiscordConfig) {
-        let (lock, cv) = &*self.inner;
-        lock.lock().unwrap().config = config;
-        cv.notify_all();
+        self.change(|shared| shared.config = config);
     }
 
     pub fn set_process_state(&self, kind: Option<process::Kind>, pid: Option<u32>) {
-        let (lock, cv) = &*self.inner;
-        let mut shared = lock.lock().unwrap();
-        shared.active_job = kind.map(|k| (k, game_state::now_unix_secs()));
-        shared.child_pid = if kind == Some(process::Kind::Play) {
-            pid
-        } else {
-            None
-        };
-        cv.notify_all();
+        self.change(|shared| {
+            shared.active_job = kind.map(|k| (k, game_state::now_unix_secs()));
+            shared.child_pid = pid.filter(|_| kind == Some(process::Kind::Play));
+        });
     }
 
     pub fn status(&self) -> RpcStatus {
@@ -498,16 +502,24 @@ impl DiscordRpcService {
     }
 
     pub fn shutdown(&self) {
-        let (lock, cv) = &*self.inner;
-        lock.lock().unwrap().shutdown = true;
-        cv.notify_all();
+        self.change(|shared| shared.shutdown = true);
     }
+}
+
+/// Whether the page is told of `now` after `told`. During play something of it changes at every look: where nobody sees
+/// the page, only the start and the end of a game and Discord's coming and going count.
+fn worth_telling(told: &RpcStatus, now: &RpcStatus, seen: bool) -> bool {
+    if seen || !now.game_running {
+        return told != now;
+    }
+    (told.game_running, told.state) != (now.game_running, now.state)
 }
 
 fn emit_status(app: &AppHandle, inner: &(Mutex<Shared>, Condvar), status: RpcStatus) {
     let mut shared = inner.0.lock().unwrap();
-    if shared.status != status {
-        shared.status = status.clone();
+    shared.status = status.clone();
+    if worth_telling(&shared.told, &status, foreground::is_ours()) {
+        shared.told = status.clone();
         drop(shared);
         let _ = app.emit("discord-rpc-status", &status);
     }
@@ -533,13 +545,14 @@ fn run_loop(
     let mut nonce: u64 = 1;
 
     loop {
-        let (config, active_job, child_pid, shutdown) = {
+        let (config, active_job, child_pid, shutdown, seen) = {
             let shared = inner.0.lock().unwrap();
             (
                 shared.config.clone(),
                 shared.active_job,
                 shared.child_pid,
                 shared.shutdown,
+                shared.changes,
             )
         };
 
@@ -559,26 +572,8 @@ fn run_loop(
             }
             connected_client_id.clear();
             last_payload = None;
-            emit_status(
-                &app,
-                &inner,
-                RpcStatus {
-                    state: "disabled",
-                    message: "Disabled".into(),
-                    app_id_source: None,
-                    details: None,
-                    activity_state: None,
-                    started_at: None,
-                    game_running: false,
-                    telemetry_available: false,
-                    on_mission: false,
-                    coords: None,
-                    region: None,
-                    travel: None,
-                    regions_file: regions_file.clone(),
-                },
-            );
-            wait_or_wake(&inner, POLL_INTERVAL);
+            emit_status(&app, &inner, RpcStatus::disabled(regions_file.clone()));
+            wait_or_wake(&inner, seen, None);
             continue;
         }
 
@@ -588,6 +583,7 @@ fn run_loop(
         } else {
             game_state::sample(child_pid, None)
         };
+        let interval = Some(if snap.is_some() { PLAY_INTERVAL } else { POLL_INTERVAL });
         let payload = match &snap {
             Some(s) => build_game_presence(s, config.show_activity),
             None => build_launcher_presence(launcher_started_at, active_job),
@@ -600,7 +596,8 @@ fn run_loop(
 
         let needs_remote = config.client_id.trim().is_empty()
             && BUILD_APP_ID.is_none_or(|id| !is_valid_app_id(id));
-        if needs_remote {
+        // (What was fetched before has to do while a game runs.)
+        if needs_remote && snap.is_none() {
             let url = effective_remote_url(&config);
             remote_cache.refresh_if_due(&url);
         }
@@ -653,7 +650,7 @@ fn run_loop(
                                     regions_file: regions_file.clone(),
                                 },
                             );
-                            wait_or_wake(&inner, POLL_INTERVAL);
+                            wait_or_wake(&inner, seen, interval);
                             continue;
                         }
                     }
@@ -735,15 +732,18 @@ fn run_loop(
             },
         );
 
-        wait_or_wake(&inner, POLL_INTERVAL);
+        wait_or_wake(&inner, seen, interval);
     }
 }
 
-fn wait_or_wake(inner: &(Mutex<Shared>, Condvar), timeout: Duration) {
+/// Waits until something has changed since `seen`, for `timeout` at the most.
+fn wait_or_wake(inner: &(Mutex<Shared>, Condvar), seen: u64, timeout: Option<Duration>) {
     let (lock, cv) = inner;
     let guard = lock.lock().unwrap();
-    if !guard.shutdown {
-        let _ = cv.wait_timeout(guard, timeout);
+    let same = |shared: &mut Shared| shared.changes == seen;
+    match timeout {
+        Some(timeout) => drop(cv.wait_timeout_while(guard, timeout, same)),
+        None => drop(cv.wait_while(guard, same)),
     }
 }
 
@@ -1108,6 +1108,42 @@ mod tests {
         let hidden = build_game_presence(&mission, false);
         assert_eq!(hidden.details, "Playing GTA 6");
         assert_eq!(hidden.state, "In game");
+    }
+
+    #[test]
+    fn the_page_is_left_alone_while_nobody_sees_it_behind_a_game() {
+        let off = RpcStatus::disabled(String::new());
+        let playing = RpcStatus { state: "connected", game_running: true, coords: Some([1, 2, 3]), ..off.clone() };
+        let walked = RpcStatus { coords: Some([4, 5, 6]), region: Some("Vice Beach".into()), ..playing.clone() };
+        for seen in [true, false] {
+            assert!(!worth_telling(&playing, &playing, seen));
+            // The game begins, ends, or Discord goes.
+            assert!(worth_telling(&off, &playing, seen) && worth_telling(&walked, &off, seen));
+            assert!(worth_telling(&playing, &RpcStatus { state: "waiting", ..walked.clone() }, seen));
+            assert_eq!(worth_telling(&playing, &walked, seen), seen);
+        }
+        // Without a game nothing is held back.
+        assert!(worth_telling(&off, &RpcStatus { message: "Waiting".into(), ..off.clone() }, false));
+    }
+
+    #[test]
+    fn a_change_ends_the_wait_even_when_it_came_before() {
+        let service = DiscordRpcService::inert();
+        let seen = service.inner.0.lock().unwrap().changes;
+        let began = Instant::now();
+        wait_or_wake(&service.inner, seen, Some(Duration::from_millis(30)));
+        assert!(began.elapsed() >= Duration::from_millis(30));
+        // (Without the count this one would wait for ever.)
+        service.set_process_state(None, None);
+        wait_or_wake(&service.inner, seen, None);
+        let other = service.clone();
+        let later = service.inner.0.lock().unwrap().changes;
+        let change = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            other.update_config(DiscordConfig::default());
+        });
+        wait_or_wake(&service.inner, later, None);
+        change.join().unwrap();
     }
 
     #[test]

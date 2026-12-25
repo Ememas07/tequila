@@ -89,7 +89,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
 
-- **Turn it on:** launcher → **Play** → **Game engine** → **Native**. Saves, `settings.ini`, key bindings and mods are the same for both.
+- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
 - **The first start prepares the game once.** A window shows both steps and the time left:
   1. *Converting the game's shaders*, about 10 minutes on a fast processor. **Start classic** plays the classic version meanwhile.
   2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.

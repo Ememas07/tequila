@@ -15,6 +15,10 @@ pub const ENGINE_NATIVE: &str = "native";
 pub const ENGINE_CLASSIC: &str = "classic";
 /// What new profiles, and those from before the choice, start with.
 pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
+/// What DLSS Frame Generation is told of the camera, in the words `LARP_FG_CAMERA` takes: the game's own, or one that
+/// never moves. Both engines read it while they run: no shader is made again for it.
+pub const FG_CAMERA_REAL: &str = "real";
+pub const FG_CAMERA_PROJECTION: &str = "projection";
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -117,6 +121,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
+    pub fg_camera: String,
 }
 
 fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -228,6 +234,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            fg_camera: FG_CAMERA_REAL.into(),
         }
     }
 }
@@ -493,6 +500,9 @@ impl Config {
         if !crate::cpu_profile::is_known(&launch.cpu_profile) {
             launch.cpu_profile = defaults.cpu_profile;
         }
+        if !fg_camera_supported(&launch.fg_camera) {
+            launch.fg_camera = defaults.fg_camera;
+        }
         launch.mip_bias = launch.mip_bias.filter(|value| value.is_finite());
         launch.texture_policy = launch.texture_policy.take().filter(|v| texture_policy_supported(v));
         launch.rain_barriers = launch.rain_barriers.take().filter(|v| rain_barriers_supported(v));
@@ -533,6 +543,7 @@ impl Config {
             crate::cpu_profile::is_known(&options.cpu_profile),
             "Choose a supported CPU profile"
         );
+        ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
@@ -571,6 +582,10 @@ impl Config {
 
 fn engine_supported(engine: &str) -> bool {
     matches!(engine, ENGINE_NATIVE | ENGINE_CLASSIC)
+}
+
+fn fg_camera_supported(value: &str) -> bool {
+    matches!(value, FG_CAMERA_REAL | FG_CAMERA_PROJECTION)
 }
 
 fn console_supported(value: &str) -> bool {
@@ -1092,6 +1107,22 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_generation_camera_is_the_games_own_unless_chosen() {
+        // A 0.6.1 file has no fgCamera.
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
+        assert_eq!(config.launch.fg_camera, FG_CAMERA_REAL);
+        for camera in [FG_CAMERA_REAL, FG_CAMERA_PROJECTION] {
+            config.launch.fg_camera = camera.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!("\"fgCamera\":\"{camera}\"")), "{saved}");
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap().launch.fg_camera, camera);
+        }
+        config.launch.fg_camera = "synced".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported Frame Generation camera");
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -1136,7 +1167,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
             ),
         )
         .unwrap();
@@ -1150,6 +1181,7 @@ mod tests {
         assert_eq!(launch.dlss_int8, "off");
         assert_eq!((launch.mip_bias, launch.mip_bias_mode.as_str()), (None, "stable"));
         assert_eq!(launch.cpu_profile, "custom");
+        assert_eq!(launch.fg_camera, FG_CAMERA_REAL);
         assert_eq!((&launch.texture_policy, &launch.rain_barriers), (&None, &None));
         assert_eq!((launch.stream_budget, launch.card_budget, launch.dstorage_cache_gb), (None, None, None));
         // What was right stays.
@@ -1158,7 +1190,7 @@ mod tests {
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
-        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
+        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);

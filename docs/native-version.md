@@ -10,7 +10,7 @@ The launcher starts Classic unless you choose otherwise. Both use the same saves
 
 ## Choosing it
 
-Launcher: Play page, or Settings > Game & Paths, **Game engine**: Native or Classic.
+Launcher: Play page, or Settings > Game & Paths, **Experimental: Native PC renderer** (off by default).
 
 ## What you need
 
@@ -26,7 +26,7 @@ Launcher: Play page, or Settings > Game & Paths, **Game engine**: Native or Clas
 ## The first start
 
 The first native start makes its files from your game and prepares your graphics card's programs.
-That takes several minutes and shows its progress. Later starts skip it. Some of it is done again
+That can take half an hour or more and shows its progress. Later starts skip it. Some of it is done again
 after a new graphics driver or a Tequila update that needs it.
 
 If the native version cannot start, the classic one starts instead, and the launcher says so.

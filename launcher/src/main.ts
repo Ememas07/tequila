@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import tequilaLogoUrl from './assets/tequila-logo.png'
 import cinemaStageUrl from './assets/cinema-stage.jpg'
+import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
 import { playSignatureSplash } from './splash'
@@ -65,6 +66,7 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  MfgStatus,
   ModList,
   ModRow,
   NativeState,
@@ -213,6 +215,11 @@ let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
 let shaderPipelineSum = 0
 let discordStatus: DiscordRpcStatus | undefined
+/** A game runs that this launcher did not start, or had started before it was closed and opened again. */
+let outsideGame = false
+/** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
+let mfgStatus: MfgStatus | undefined
+let mfgRequest = 0
 
 /* ============================================================================
  * Utilities
@@ -257,8 +264,9 @@ function formatDuration(ms: number): string {
   return hours > 0 ? `${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`
 }
 
-function formatTimestamp(): string {
-  const d = new Date()
+/** Of the milliseconds since 1970 given, or of now. */
+function formatTimestamp(at?: number): string {
+  const d = at ? new Date(at) : new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
@@ -282,17 +290,38 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
+/** What 3x and 4x of the native engine wait for on an RTX 40. */
+type NativeMfg = 'found' | 'missing' | 'streamline' | 'off'
+
+const nativeMfgTexts: Record<NativeMfg, string> = {
+  found: 'MFGUnlocker.dll found: with the native engine, an RTX 40 can make 3× and 4×.',
+  missing: 'MFGUnlocker.dll not found: with the native engine, an RTX 40 stays at 2×.',
+  streamline: 'NVIDIA Streamline not found: MFGUnlocker.dll needs it.',
+  off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2×.',
+}
+
+/** That, or nothing where it is no question: the classic engine makes them without the file, an RTX 50 does by itself. */
+function nativeMfg(): NativeMfg | undefined {
+  if (config.launch.engine !== 'native' || !mfgStatus) return undefined
+  if (!isNvidiaGpu() || /RTX\s*50\d\d/i.test(hardware?.gpu ?? '')) return undefined
+  if (['fsr', 'xess'].includes(settingValue('frame_generator'))) return undefined
+  if (!mfgStatus.found) return 'missing'
+  if (mfgStatus.streamline === false) return 'streamline'
+  return config.launch.useMfgUnlocker ? 'found' : 'off'
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
-  )
+  const above2x = (change: Partial<SegmentedOption>): SegmentedOption[] =>
+    segmentedTitleControls.frame_generation.map(opt =>
+      opt.value === '3x' || opt.value === '4x' ? { ...opt, ...change } : opt,
+    )
+  if (gen === 'fsr') return above2x({ disabled: true, title: 'FSR Frame Generation supports 2× only.' })
+  if (gen === 'xess' && !isIntelGpu()) {
+    return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).' })
+  }
+  const mfg = nativeMfg()
+  return mfg ? above2x({ title: nativeMfgTexts[mfg] }) : segmentedTitleControls.frame_generation
 }
 
 function larpRootDir(): string {
@@ -346,8 +375,13 @@ function dlssFgStackState(): {
   return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
 }
 
+type DimState = { disabled: boolean; offHint?: string }
+
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
-function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+function getFieldDimState(key: string): DimState {
+  // (First: with the native engine nothing else brings such a row to life.)
+  if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
+
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
@@ -389,7 +423,83 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
+  if (key === 'fgCamera') {
+    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to change its camera.' }
+    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+  }
   return { disabled: false }
+}
+
+/** Why a row is greyed out, for the mouse that rests on it. */
+function dimTitle(dim: DimState): string {
+  return dim.disabled && dim.offHint ? ` title="${esc(dim.offHint)}"` : ''
+}
+
+/* ============================================================================
+ * While a Game Runs
+ *
+ * The processor, the disk and the graphics card are the game's. The page then has no clock running, the styles stop
+ * every animation (`data-game-running` on <html>), and what can wait is done once the game has ended. The launcher's
+ * own game is told of by `process-status`; only one it did not start has to be looked for.
+ * ============================================================================ */
+
+function gameRuns(): boolean {
+  return outsideGame || (!!process?.active && process.kind === 'play')
+}
+
+/** What waits for the end of the game, by name: of two alike the later one is done. */
+const postponed = new Map<string, () => void>()
+
+function whenIdle(name: string, work: () => void): void {
+  if (gameRuns()) postponed.set(name, work)
+  else work()
+}
+
+const timers = new Map<string, number>()
+
+/** Repeats `work` every `pace` milliseconds for as long as it is wanted, and has no timer otherwise. */
+function keepTimer(name: string, wanted: boolean, work: () => void, pace: number): void {
+  const timer = timers.get(name)
+  if (wanted === (timer !== undefined)) return
+  if (wanted) {
+    timers.set(name, window.setInterval(work, pace))
+  } else {
+    window.clearInterval(timer)
+    timers.delete(name)
+  }
+}
+
+/** Follows each change of what runs. */
+function syncGameRunning(): void {
+  const running = gameRuns()
+  document.documentElement.dataset.gameRunning = String(running)
+  keepTimer('idle', !running, idleTick, 2500)
+  keepTimer('outside-game', outsideGame, () => void lookForGame(), 5000)
+  keepTimer('shader-clock', !!process?.active && process.kind === 'shaders', updateShaderDrawer, 1000)
+  if (running) return
+  const waiting = [...postponed.values()]
+  postponed.clear()
+  for (const work of waiting) work()
+}
+
+let idleTicks = 0
+
+/** settings.ini can change on the disk, and a game be started without the launcher. */
+function idleTick(): void {
+  if (document.hidden) return
+  if (tab === 'Settings' || tab === 'Play') void refreshSettings()
+  // (That game would be in front.)
+  if (!document.hasFocus() && ++idleTicks % 4 === 0) void lookForGame()
+}
+
+async function lookForGame(): Promise<void> {
+  if (process?.active) return
+  const running = (await invoke<boolean>('game_running').catch(() => false)) === true
+  if (process?.active || running === outsideGame) return
+  outsideGame = running
+  syncGameRunning()
+  if (!running) void refreshSettings()
+  updateChrome()
 }
 
 /* ============================================================================
@@ -673,8 +783,11 @@ function scheduleColorSave(): void {
 
 // Only show paths observed in the current game session. A queue can be
 // available while the title submits no work to it.
-const runtime = { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
-function observeRuntime(text: string): void {
+const runtime = { told: false, workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
+/** Whether the line says any of it. (Those of the native engine do not.) */
+function observeRuntime(text: string): boolean {
+  if (!/Tequila runtime |on larp-submit-ahead|LARP_(?:REBAR_FAST_PATH|(?:HEAP|OBJECT)_DIRECT)/.test(text)) return false
+  if (text.includes('Tequila runtime ')) runtime.told = true
   const workers = text.match(/Tequila runtime workers=([5-8])\b/)
   if (workers) runtime.workers = Number(workers[1])
   if (text.includes('Tequila runtime async_work=disabled')) runtime.async = 'off'
@@ -682,10 +795,11 @@ function observeRuntime(text: string): void {
   if (text.includes('title queue calls run in order on larp-submit-ahead')) runtime.ahead = true
   if (/LARP_REBAR_FAST_PATH:.*cpu_detile=true/.test(text)) runtime.cpuDetile = true
   if (/LARP_(HEAP|OBJECT)_DIRECT=1.*?\b(?!0+(?:\.0+)? %)[0-9.]+ % in place/.test(text)) runtime.direct = true
+  return true
 }
 
 function resetLiveMetrics(kind: ProcessKind): void {
-  Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
+  Object.assign(runtime, { told: false, workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   nativePreparation = null
   if (kind === 'shaders') {
@@ -703,16 +817,16 @@ function preparationNow(): typeof nativePreparation {
   return now && (now.percent < 100 || now.step !== now.steps) ? now : null
 }
 
-function ingestLogMetrics(line: LogLine): void {
+/** Takes from a line what the page shows of it, and says whether there was any. */
+function ingestLogMetrics(line: LogLine): boolean {
   const text = line.text
   if (process?.active && process.kind === 'play') {
     const step = text.match(/^PROGRESS \d+\/\d+ .*\(step (\d+) of (\d+)\), (\d+) %/)
     if (step) {
       nativePreparation = { step: step[1], steps: step[2], percent: Number(step[3]) }
-      updateTopbarLiveChip()
-      return
+      return true
     }
-    observeRuntime(text)
+    const told = observeRuntime(text)
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
       const fps = Number.parseFloat(fpsMatch[1])
@@ -721,9 +835,8 @@ function ingestLogMetrics(line: LogLine): void {
         const ms = Number.parseFloat(fpsMatch[2])
         if (Number.isFinite(ms)) telemetry.frameMs = ms
       }
-      updateHeroLiveReadout()
-      updateTopbarLiveChip()
     }
+    return told || !!fpsMatch
   }
 
   if (process?.active && process.kind === 'shaders') {
@@ -763,8 +876,31 @@ function ingestLogMetrics(line: LogLine): void {
         changed = true
       }
     }
-    if (changed) updateShaderDrawer()
+    return changed
   }
+  return false
+}
+
+/** Draws what new lines have changed: once, however many came. */
+function updateLiveFigures(): void {
+  updateTopbarLiveChip()
+  updateHeroLiveReadout()
+  updateShaderDrawer()
+}
+
+/** Behind a game the page gets no new lines (src-tauri/src/process.rs): the last frame rate would stay there for hours. */
+function dropFrameRate(): void {
+  telemetry.fps = telemetry.frameMs = null
+}
+
+/** The time of day in the player's own way of writing it. */
+function clockTime(at: number): string {
+  return new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+/** When this game began. (How long it has run would need a clock that runs beside it.) */
+function playingSince(): string {
+  return telemetry.startedAt ? `Playing since ${clockTime(telemetry.startedAt)}` : 'Game running'
 }
 
 /* ============================================================================
@@ -775,10 +911,12 @@ function ingestLogMetrics(line: LogLine): void {
 const NATIVE_STARTING = 'Starting the native version'
 const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
 
+const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of play'
+
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC <b>Setup</b>'
   if (tab !== 'Play') return esc(tab)
-  if (process?.active && process.kind === 'play') return 'Playing'
+  if (gameRuns()) return 'Playing'
   if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
   if (!ready) return 'Set up <b>TEQUILA</b>'
   return 'Ready to <b>play</b>'
@@ -815,13 +953,12 @@ function updateTopbarLiveChip(): void {
     const label = el('topbar-live-label')
     if (label) {
       if (process.kind === 'play') {
-        const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         // (The first native start makes its files for some time before there is a game.)
         const making = preparationNow()
         label.textContent = making
           ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
-          : process.message === NATIVE_STARTING ? NATIVE_STARTING : `Running ${elapsed}${fpsPart}`
+          : process.message === NATIVE_STARTING ? NATIVE_STARTING : `${playingSince()}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -891,9 +1028,8 @@ function updateChrome(): void {
     } else if (process?.active) {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
-        const elapsed = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
         const making = preparationNow()
-        statusText.textContent = making ? `Preparing · ${making.percent}%` : `Running · ${elapsed}`
+        statusText.textContent = making ? `Preparing · ${making.percent}%` : playingSince()
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -912,6 +1048,9 @@ function updateChrome(): void {
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
       statusText.textContent = 'Installing…'
+    } else if (outsideGame) {
+      statusDot.classList.add('live')
+      statusText.textContent = 'Game running'
     } else if (process?.failed) {
       statusDot.classList.add('danger')
       statusText.textContent = 'Last run failed'
@@ -953,7 +1092,9 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    const notNeeded = btn.dataset.process === 'shaders' && config.launch.engine === 'native'
+    btn.disabled = notNeeded || isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    if (btn.dataset.process === 'shaders') btn.title = notNeeded ? nativeNotes.prepareMode : PREPARE_SHADERS_HINT
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -963,6 +1104,9 @@ function updateChrome(): void {
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
     btn.disabled = presetDisabled()
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
+    btn.disabled = gameRuns()
   }
 }
 
@@ -1097,6 +1241,7 @@ function updateHeroLiveReadout(): void {
 
   const effective = el('telemetry-runtime')
   if (effective) {
+    effective.hidden = !runtime.told
     const asyncState = runtime.workers > 5 ? 'off (worker limit)' : runtime.async
     effective.textContent = [
       'Workers ' + (runtime.workers || '…'),
@@ -1106,12 +1251,10 @@ function updateHeroLiveReadout(): void {
       ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
     ].join(' · ')
   }
-  const elapsedEl = el('telemetry-elapsed')
+  const sinceEl = el('telemetry-since')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
-  if (elapsedEl) {
-    elapsedEl.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
-  }
+  if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
   if (fpsEl) {
     fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
@@ -1312,6 +1455,8 @@ function renderQuickGraphicsInner(): string {
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
+  const native = config.launch.engine === 'native'
+  const mfg = fg === '3x' || fg === '4x' ? nativeMfg() : undefined
 
   const row = (label: string, hint: string, control: string): string => `
       <div class="quick-item">
@@ -1324,14 +1469,19 @@ function renderQuickGraphicsInner(): string {
 
   return `
     <div class="quick-grid">
-      ${row(
-        'Game engine',
-        'Native: a Windows program made from your own copy of the game. Classic: the console version.',
-        renderSegmentedHtml('option', 'engine', config.launch.engine, [
-          { value: 'native', label: 'Native' },
-          { value: 'classic', label: 'Classic' },
-        ]),
-      )}
+      <div class="quick-item native-switch" data-engine="${native ? 'native' : 'classic'}">
+        <div class="quick-copy">
+          <label class="quick-label" for="quick-engine">Experimental: Native PC renderer</label>
+          <small class="quick-hint">A Windows program made from your own copy of the game. Its first start can take half an hour or more.</small>
+        </div>
+        <div class="quick-pair">
+          <label class="switch">
+            <input id="quick-engine" type="checkbox" data-option="engine"${native ? ' checked' : ''}>
+            <span class="switch-track"></span>
+          </label>
+          <small class="quick-hint engine-state">${native ? 'Native' : 'Classic'}</small>
+        </div>
+      </div>
       ${row(
         'Console profile',
         'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset. With 12 GB of VRAM or more it turns on Max Ray Tracing.',
@@ -1353,7 +1503,9 @@ function renderQuickGraphicsInner(): string {
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
+            : mfg
+              ? nativeMfgTexts[mfg]
+              : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1438,10 +1590,10 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-ms">—</span>
         </div>
         <div class="live-stat">
-          <span class="live-stat-label">Session</span>
-          <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
+          <span class="live-stat-label">Playing since</span>
+          <span class="live-stat-val" id="telemetry-since">—</span>
         </div>
-        <div class="live-runtime" id="telemetry-runtime"></div>
+        <div class="live-runtime" id="telemetry-runtime" hidden></div>
       </section>
         <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
@@ -1541,14 +1693,13 @@ function renderTitleSettingRow(def: Definition): string {
   }
 
   return `
-    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
+    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}"${dimTitle(dim)}>
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(def.label)}</label>
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
-        ${nativeNote(def.key)}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1564,17 +1715,10 @@ function describeCpuValues(workers: number, asyncCompute: boolean): string {
   return `${w}, async compute ${asyncCompute ? 'on' : 'off'}`
 }
 
-/** Says so where a row does nothing, or less, with the native version of the game chosen. */
-function nativeNote(key: string): string {
-  if (config.launch.engine !== 'native') return ''
-  let note: string | undefined = nativeNotes[key]
-  // (Only some of these rows' values are unknown to it.)
-  if (key === 'frame_generator' && settingValue(key) === 'fsr') {
-    note = 'The native engine generates frames with DLSS or XeSS, not with FSR.'
-  } else if (key === 'cardBudget' && config.launch.cardBudget != null && ![4096, 6144, 8192, 10240, 12288].includes(config.launch.cardBudget)) {
-    note = 'The native engine takes only 4096, 6144, 8192, 10240 or 12288 MB here.'
-  }
-  return note ? `<p class="setting-desc exp-note">${esc(note)}</p>` : ''
+/** Whether 3x and 4x are to be had, while the native engine is chosen. */
+function nativeMfgNote(): string {
+  const mfg = nativeMfg()
+  return mfg ? `<p class="setting-desc mfg-status" data-state="${mfg}">${esc(nativeMfgTexts[mfg])}</p>` : ''
 }
 
 /** Warning line + plain-English summary of what the CPU Profile will apply. */
@@ -1631,7 +1775,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
               <span class="mod-dot" title="Modified from default"></span>
             </div>
             <p class="setting-desc">${esc(desc)}</p>
-            ${nativeNote(field.key)}
           </div>
           <button type="button" class="btn sm icon-only ghost revert-btn"
             data-revert-kind="option" data-revert-key="${esc(field.key)}"
@@ -1673,10 +1816,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
       <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
+    const on = field.words ? val === field.words[1] : !!val
     controlHtml = `
       ${extraAction}
       <label class="switch">
-        <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${val ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
+        <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${on ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
         <span class="switch-track"></span>
       </label>`
   } else {
@@ -1693,8 +1837,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   }
 
+  const engine = field.key === 'engine'
   return `
-    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
+    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}${engine ? ' native-switch' : ''}" data-row-key="${esc(field.key)}"${engine ? ` data-engine="${esc(val)}"` : ''}${dimTitle(dim)}>
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
@@ -1702,8 +1847,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
+        ${field.notes?.map(note => `<p class="setting-desc engine-note">${esc(note)}</p>`).join('') ?? ''}
         ${field.key === 'cpuProfile' ? cpuProfileNotes() : ''}
-        ${nativeNote(field.key)}
+        ${field.key === 'useMfgUnlocker' ? nativeMfgNote() : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -1720,13 +1866,15 @@ function renderPathSettingRow(key: keyof Paths): string {
   const st = pathStates[key]
   const dotCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? 'hollow' : 'warn'
   const stateCls = st.state === 'ok' ? 'ok' : st.state === 'optional' ? '' : 'warn'
+  const dim = getFieldDimState(key)
+  const off = dim.disabled ? ' disabled' : ''
   const clearBtn =
     field.optional && val
-      ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}">${icons.close}</button>`
+      ? `<button type="button" class="btn sm icon-only ghost" data-clear-path="${field.key}" title="Clear ${esc(field.label)}" aria-label="Clear ${esc(field.label)}"${off}>${icons.close}</button>`
       : ''
 
   return `
-    <div class="setting-row is-path-row" data-path-row="${field.key}">
+    <div class="setting-row is-path-row${dim.disabled ? ' is-dimmed' : ''}" data-path-row="${field.key}"${dimTitle(dim)}>
       <div class="setting-path-head">
         <div class="setting-info">
           <div class="setting-label-row">
@@ -1734,15 +1882,14 @@ function renderPathSettingRow(key: keyof Paths): string {
             <label class="setting-label" for="path-${field.key}">${esc(field.label)}</label>
             <span class="path-state-inline ${stateCls}" id="path-state-${field.key}">${esc(st.detail)}</span>
           </div>
-          <p class="setting-desc">${esc(field.help)}</p>
-          ${nativeNote(field.key)}
+          <p class="setting-desc">${esc(dim.offHint ?? field.help)}</p>
         </div>
       </div>
       <div class="path-input-group">
         <input class="input" id="path-${field.key}" data-path="${field.key}" spellcheck="false"
-          value="${esc(val)}" placeholder="${esc(field.help)}" title="${esc(val)}">
+          value="${esc(val)}" placeholder="${esc(field.help)}" title="${esc(val)}"${off}>
         ${clearBtn}
-        <button type="button" class="btn sm" data-pick="${field.key}">${icons.folder}<span>Browse</span></button>
+        <button type="button" class="btn sm" data-pick="${field.key}"${off}>${icons.folder}<span>Browse</span></button>
       </div>
     </div>`
 }
@@ -2154,6 +2301,13 @@ function renderDiscordRpcSection(): string {
       </div>`
 }
 
+async function refreshDiscordStatus(): Promise<void> {
+  const status = await invoke<DiscordRpcStatus>('discord_rpc_status').catch(() => undefined)
+  if (!status) return
+  discordStatus = status
+  updateDiscordStatusLine()
+}
+
 function updateDiscordStatusLine(): void {
   const line = el('discord-rpc-status-line')
   if (line) {
@@ -2498,6 +2652,36 @@ function renderKeybindsTab(): string {
     ${groupsHtml}`
 }
 
+/** Whose work is in Tequila, in short: ATTRIBUTION.md, which comes with it, says all of it. The names stay as they are
+ *  in every language. */
+const CREDITS: [string, string][] = [
+  ['Tequila', 'recompdev · Xmarc'],
+  ['Base, shader translator and launcher', 'VODKA (skuza-oss, ≤ v0.9.2)'],
+  ['Stability, Max Ray Tracing, DualSense audio', 'larp-more-better (≤ v0.8.1)'],
+  ['Native PC renderer', 'Hustler (CoinTosser) · Darner (TrustNo1, v2026.12.23.01–24.04) · LarpSandwich Native (MochaMishu)'],
+  ['Benchmark and test flights', 'VIrage (VIrage-bench)'],
+  ['Mod loader and pipeline list', 'LarpCity (gamingwithhomie69, deebsy, SASKOMANDO, wh0am-i)'],
+  ['Controller lights', 'PadLights (WaterFB)'],
+  ['Ultrawide', 'VI-Ultrawide (outcome) · moistman7'],
+  ['Performance, shadows, weather and fixes', 'Whiskey (nerofrizzy) · NEAT (clemthohere) · larp-weather-fix (sov87) · Beer (readmet3xt-lab) · DarlingLucia'],
+  ['DualSense, Photo Mode, Discord, mod order', 'Ememas07'],
+  ['FPS caps, shader progress, launcher', 'CubanLegend · Katkat95'],
+]
+
+function renderAbout(): string {
+  const credits = CREDITS.map(
+    ([part, names]) => `<p class="about-credit"><strong>${part}</strong> · <span data-no-i18n>${esc(names)}</span></p>`,
+  ).join('')
+  return `
+      <div class="adv-section about-section" id="about-tequila">
+        <h3 class="adv-section-title">About</h3>
+        <p class="about-line"><span data-no-i18n>Tequila v${esc(boot?.appVersion || packageVersion)}</span>
+          <button type="button" class="link-btn about-replay" data-action="replay-intro">Replay intro</button></p>
+        <div class="about-credits">${credits}</div>
+        <p class="about-credit">Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.</p>
+      </div>`
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -2580,12 +2764,7 @@ function drawSettingsTabContent(): void {
           </div>
         </div>
       </div>
-      <div class="adv-section about-section" id="about-tequila">
-        <h3 class="adv-section-title">About</h3>
-        <p class="about-line">Tequila v${esc(boot?.appVersion || '0.4.2')}</p>
-        <p class="about-credit">Fork of VODKA (skuza-oss/vodka). Includes ports from larp-more-better and LarpCity. Licensed under GPL-3.0-or-later.</p>
-        <p class="about-credit">PadLights: WaterFB · DualSense, Photo Mode, Discord: Ememas07</p>
-      </div>`
+      ${renderAbout()}`
     updateChrome()
     return
   }
@@ -2719,18 +2898,15 @@ function syncSliderInPlace(key: string): void {
 }
 
 function refreshSettingsViewPreservingFocus(): void {
-  if (tab === 'Play') {
-    updateQuickGraphics()
-    return
-  }
-  if (tab !== 'Settings') return
+  if (tab !== 'Play' && tab !== 'Settings') return
   const activeEl = document.activeElement
   const activeKey =
     activeEl instanceof HTMLElement
       ? activeEl.id || activeEl.dataset.segKey || activeEl.dataset.option || activeEl.dataset.setting
       : undefined
   const activeSegVal = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
-  drawSettingsTabContent()
+  if (tab === 'Play') updateQuickGraphics()
+  else drawSettingsTabContent()
   if (activeKey) {
     const nextFocus = activeSegVal
       ? document.querySelector<HTMLElement>(
@@ -3445,6 +3621,17 @@ async function refreshReady(): Promise<void> {
   } else {
     updateChrome()
   }
+  void refreshMfgStatus()
+}
+
+/** Looks for MFGUnlocker.dll where a start does. The classic engine does not need it. */
+async function refreshMfgStatus(): Promise<void> {
+  if (config.launch.engine !== 'native') return
+  const request = ++mfgRequest
+  const next = await invoke<MfgStatus>('mfg_status', { config }).catch(() => undefined)
+  if (!next || request !== mfgRequest || JSON.stringify(next) === JSON.stringify(mfgStatus)) return
+  mfgStatus = next
+  if (tab === 'Play' || settingsTab === 'upscaling') refreshSettingsViewPreservingFocus()
 }
 
 async function refreshSettings(report = false): Promise<void> {
@@ -3594,6 +3781,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
     if (request === runtimeRequest) {
       packages = next
       runtimesChecked = true
+      void refreshMfgStatus()
     }
   } catch (error) {
     if (request === runtimeRequest && rerender) setNotice(error, true)
@@ -3638,6 +3826,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
   } finally {
     runtimeBusy = false
     runtimeProgress = undefined
+    void refreshMfgStatus()
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
@@ -3691,6 +3880,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   } finally {
     runtimeBusy = false
     runtimeProgress = undefined
+    void refreshMfgStatus()
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
@@ -3738,11 +3928,13 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
+  const label = key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key === 'engine') && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const on = field?.words ? value === field.words[1] : value
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
+  if (key === 'engine') void refreshMfgStatus()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
@@ -3757,7 +3949,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
       return
     }
   } else if (target instanceof HTMLInputElement) {
-    if (target.type === 'checkbox') value = target.checked
+    if (target.type === 'checkbox') value = field?.words ? field.words[target.checked ? 1 : 0] : target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
@@ -4021,6 +4213,8 @@ function recommendedPreset(): { console: string; texture: string } | null {
 async function refreshSetup(): Promise<void> {
   if (setupLoading) return
   setupLoading = true
+  // (The settings it recommends go by the card.)
+  void detectHardware()
   if (tab === 'Setup') renderPane()
   try {
     const [checks, saves, native] = await Promise.all([
@@ -4158,7 +4352,7 @@ function renderNative(): string {
       <article class="runtime-row">
         <div class="runtime-info">
           <p class="runtime-detail">Made from your game: ${formatBytes(n.madeBytes)} · Pipelines: ${formatBytes(n.pipelineBytes)}${n.freeBytes == null ? '' : ` · Free: ${formatBytes(n.freeBytes)}`}</p>
-          <p class="runtime-detail">${nativeAsked ? 'The next native start makes them again. That takes several minutes.' : 'Every native start uses these files. Saves and settings are not among them.'}</p>
+          <p class="runtime-detail">${nativeAsked ? 'The next native start makes them again, which can take half an hour or more.' : 'Every native start uses these files. Saves and settings are not among them.'}</p>
           ${nativeResult ? `<p class="runtime-files-note">${esc(nativeResult)}</p>` : ''}
         </div>
       </article>
@@ -4377,8 +4571,15 @@ function selectTab(next: Tab, focus = false): void {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
-    if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
-    if (tab === 'Setup') void refreshSetup()
+    // (Both read much from the disk. During play what is known already has to do.)
+    if (tab === 'Runtimes' && !runtimeBusy) {
+      if (runtimesChecked) whenIdle('runtimes', () => void refreshRuntimes())
+      else void refreshRuntimes()
+    }
+    if (tab === 'Setup') {
+      if (setupChecks.length) whenIdle('setup', () => void refreshSetup())
+      else void refreshSetup()
+    }
     if (tab === 'Mods') {
       modReplace = undefined
       void refreshMods()
@@ -4729,6 +4930,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
+    case 'replay-intro': {
+      const frame = el('app-frame')
+      if (!frame || gameRuns()) break
+      const { replaySignatureSplash } = (await import('./splash')) as any
+      replaySignatureSplash?.(frame, tequilaLogoUrl, cinemaStageUrl)
+      break
+    }
     case 'check-update':
       await checkForUpdates(true)
       break
@@ -4747,7 +4955,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.4.2'
+  const version = boot?.appVersion || packageVersion
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5239,26 +5447,18 @@ function wireEvents(): void {
     { capture: true, passive: false },
   )
 
+  // What may have changed while the launcher was not in front.
   window.addEventListener('focus', () => {
     void refreshSettings()
+    void refreshMfgStatus()
+    void lookForGame()
+    if (el('discord-rpc-status-line')) void refreshDiscordStatus()
   })
-
-  window.setInterval(() => {
-    if (!document.hidden && (tab === 'Settings' || tab === 'Play')) {
-      void refreshSettings()
-    }
-  }, 2500)
-
-  window.setInterval(() => {
-    if (!process?.active || !telemetry.startedAt) return
-    updateTopbarLiveChip()
-    updateHeroLiveReadout()
-    updateShaderDrawer()
-    const statusText = el('rail-status-text')
-    if (statusText && process.kind === 'play') {
-      statusText.textContent = `Running · ${formatDuration(Date.now() - telemetry.startedAt)}`
-    }
-  }, 1000)
+  window.addEventListener('blur', () => {
+    if (!gameRuns()) return
+    dropFrameRate()
+    updateLiveFigures()
+  })
 }
 
 /* ============================================================================
@@ -5424,7 +5624,7 @@ function mountShell(): void {
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
-            <span class="rail-update-ver">v${esc(boot?.appVersion || '0.4.2')}</span>
+            <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>
           </button>
           <div class="win-controls" aria-label="Window controls">
             <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
@@ -5464,7 +5664,7 @@ function mountShell(): void {
                   <button type="button" class="btn primary btn-launch teq-play-cta" id="topbar-launch" data-action="topbar-launch">
                     ${icons.play}<span>Play</span>
                   </button>
-                  <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="Translate and cache the game's shaders ahead of play">
+                  <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="${PREPARE_SHADERS_HINT}">
                     ${icons.shaders}<span>Prepare Shaders</span>
                   </button>
                 </div>
@@ -5493,20 +5693,55 @@ function mountShell(): void {
     </aside>`
 }
 
+let hardwareAsked = false
+
+/** Once is enough: neither the card nor the processor changes meanwhile. */
+async function detectHardware(): Promise<void> {
+  if (hardwareAsked) return
+  hardwareAsked = true
+  try {
+    hardware = await invoke<Hardware>('hardware_info')
+  } catch (error) {
+    hardwareAsked = false
+    setNotice(error, true)
+    return
+  }
+  if (tab === 'Play') {
+    updateFactsBar()
+    updateQuickGraphics()
+  } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+    drawSettingsTabContent()
+  }
+  const meta = el('topbar-meta')
+  if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
+}
+
 async function main(): Promise<void> {
+  document.documentElement.dataset.gameRunning = 'false'
   watchDom()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
   watchHeader()
-  boot = await invoke<Bootstrap>('bootstrap')
+  const [started, running] = await Promise.all([
+    invoke<Bootstrap>('bootstrap'),
+    invoke<boolean>('game_running').catch(() => false),
+  ])
+  boot = started
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
+  outsideGame = running === true
+  syncGameRunning()
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
+      const wasStarting = wasActive && process?.message === NATIVE_STARTING
       process = payload
+      if (process.kind === 'play') outsideGame = false
+      syncGameRunning()
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
+      // (A first native start makes its files for a long time before there is a game.)
+      else if (process.active && wasStarting && process.message !== NATIVE_STARTING) telemetry.startedAt = Date.now()
       if (process.active && process.message === NATIVE_FELL_BACK) {
         setNotice(NATIVE_FELL_BACK, true, [{ label: 'Open Logs Folder', action: 'open-logs' }])
       }
@@ -5519,24 +5754,29 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          if (tab === 'Setup') void refreshSetup()
+        }
       }
       updateChrome()
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
-      const ts = formatTimestamp()
       const currentKind = process?.kind
+      let news = false
       const stamped: StoredLogLine[] = payload.map(line => {
-        ingestLogMetrics(line)
+        news = ingestLogMetrics(line) || news
         const looksShader =
           currentKind === 'shaders' ||
           /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
         return {
           ...line,
           category: looksShader ? 'shaders' : 'game',
-          timestamp: ts,
+          timestamp: formatTimestamp(line.at),
         }
       })
+      if (process?.kind === 'play' && !document.hasFocus()) dropFrameRate()
+      if (news) updateLiveFigures()
       logLines.push(...stamped)
       if (logLines.length > MAX_LOG_LINES) {
         logLines.splice(0, logLines.length - MAX_LOG_LINES)
@@ -5556,15 +5796,11 @@ async function main(): Promise<void> {
     listen<DiscordRpcStatus>('discord-rpc-status', ({ payload }) => {
       discordStatus = payload
       updateDiscordStatusLine()
+      if (payload.gameRunning !== gameRuns()) void lookForGame()
     }),
   ])
 
-  void invoke<DiscordRpcStatus>('discord_rpc_status')
-    .then(status => {
-      discordStatus = status
-      updateDiscordStatusLine()
-    })
-    .catch(() => undefined)
+  void refreshDiscordStatus()
 
   applyThemeToDocument(config.theme)
   wireEvents()
@@ -5585,14 +5821,14 @@ async function main(): Promise<void> {
   void refreshBindings()
   void loadPs5PresetValues()
   if (config.paths.larpExe) {
-    void refreshRuntimes(false)
+    whenIdle('runtimes', () => void refreshRuntimes(false))
   }
   drawUpdateUi()
   initLiquidGlass()
   const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
+  if (frameEl && !gameRuns()) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   window.setTimeout(() => {
-    void checkForUpdates(false)
+    whenIdle('update', () => void checkForUpdates(false))
   }, 1200)
 
   // First start: open PC Setup once so new users see the recommended fixes.
@@ -5604,21 +5840,9 @@ async function main(): Promise<void> {
     // No storage: skip the first-run jump.
   }
   if (!setupSeen) selectTab('Setup')
-  else void refreshSetup()
+  else whenIdle('setup', () => void refreshSetup())
 
-  void invoke<Hardware>('hardware_info')
-    .then(result => {
-      hardware = result
-      if (tab === 'Play') {
-        updateFactsBar()
-        updateQuickGraphics()
-      } else if (tab === 'Settings' && settingsTab === 'upscaling') {
-        drawSettingsTabContent()
-      }
-      const meta = el('topbar-meta')
-      if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
-    })
-    .catch(error => setNotice(error, true))
+  whenIdle('hardware', () => void detectHardware())
 }
 
 void main().catch(error => setNotice(error, true))

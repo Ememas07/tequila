@@ -648,8 +648,8 @@ pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
 /// Opt-in variant builds of release shaders: none in this release (PR245 and
 /// the facing walk ship in the plain builds).
 const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "eb1f39e0bbc89ce30287f3e6180a0085ec9e61ce4fe1011e760141b3b702c6e2";
-const PACK_OD_SHA256: &str = "0cdd498c7a42ce02e7c84b916722c972244deb8b012fcd22bdd89ebd39e6b844";
+const PACK_SHA256: &str = "b6554c617fa83cb6711804563674ff80114ad578cefd2747e81f0fc1c5ec3473";
+const PACK_OD_SHA256: &str = "7c82943bcccd5d07f1d41f5620f3b332be470206338b2e6045ac095d5d3b2b4a";
 
 macro_rules! bundled_sidecars {
     ($($name:literal),+ $(,)?) => {
@@ -802,6 +802,9 @@ const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
     "7c649c422f6208e4.pixel.cbvs",
     "7c649c422f6208e4.pixel.srvs",
     "7c649c422f6208e4.pixel.tsrvs",
+    "7e39ed4b99383eeb.pixel.cbvs",
+    "7e39ed4b99383eeb.pixel.srvs",
+    "7e39ed4b99383eeb.pixel.tsrvs",
     "7ec122fc9eedf367.compute.views",
     "804b342cb4b9d1e9.compute.cbvs",
     "804b342cb4b9d1e9.compute.srvs",
