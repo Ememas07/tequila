@@ -487,6 +487,19 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * The window stays until the game's own is in front: otherwise Windows gives the foreground to another program, and the game begins behind that one.
   * `LARP_PC_RENDER_COMPILE=<threads>` (1: all of the processor's but two) starts a process that only does this and ends, by hand as well.
     `LARP_PC_RENDER_PREPARE=0`: the start does not look.
+  * **What is left after "Play now" can go on beside the game** (`prepare.rs`, `beside_play`), as in the classic version. It is **off** until a session
+    has shown what it costs the game; `LARP_PC_RENDER_REST=2` turns it on. Without it the other process ends, and of the rest a draw has to want each one,
+    or the next start goes on with it. The game's own process does it, on as many threads as asked for (the classic version takes two), below normal
+    priority and on the processors the game leaves free. It begins when all that the start itself asks for is made, and waits before each
+    pipeline while a draw or the start wants any other, or while the PC has less than 3 GB of memory left. What was drawn with goes first, then what is made
+    of programs something was drawn with. Each is written to disk and let go: a draw has it from there in some milliseconds. The log says how many are left
+    when it begins, every five minutes how far it is, and when it is through; whatever is left then, the next start goes on with.
+    It does not begin where the other process failed or stood still, because the same would happen to the game.
+    `LARP_PC_RENDER_REST=<threads>`: so many, also where the start does not look; `0` or unset: none.
+  * **The first time a state is set** the driver finishes something, on the thread that records. Setting it once before in a list that is never sent takes
+    that away. Measured outside the game (`what_the_first_set_of_a_state_costs`, 900 pipelines a run drew with, all from disk, no debug layer, one thread,
+    one run): 450 first sets took 30.6 ms in all, median 0.042, longest 0.57; 450 that had been set aside before took 1.7 ms, median 0.002, longest 0.25.
+    Aside it cost the same 30 ms, 0.07 ms a state. In the game first sets of up to 6.5 ms were seen; that is not explained by this. Not built in.
 
   `render.pipelines` is made on the player's PC at a start (`darner pipeline-list <out>` by hand): from the list `darner.exe` carries and those the runs
   here wrote. The one it carries is handed in when it is built (`DARNER_NATIVE_LIST`) and has the hashes of the programs and the states the engine draws
@@ -798,8 +811,8 @@ When no frame has begun for 20 s the log says so once, with what is waited for a
 told that the game goes on, for two minutes at the most, and after five seconds spare card memory is given back once (`Paging`, Tequila's `stall.rs`;
 `LARP_PC_PAGING_HOLD=0`: neither).
 
-A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
-when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
+A frame of the world over 50 ms (`LARP_HITCH_MS`; 0: none) has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, for how long there
+was any where several came one after the other (`together`), what is left unexplained when the usual time and the kind that lasted longest are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
 again what it learnt: `LARP_PC_RENDER_LEARN=0`). `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `making the engine's textures`: what the engine draws into, made at its first use
 (one that takes 5 ms or more has a line of its own, with what it is); `waiting for the window`: the thread that shows generated pictures has it, and is
@@ -830,13 +843,17 @@ that took 5 ms or more:
 
 | Drive | Asked once a second | Long calls | Of them the question | Late frames | Longest frame |
 |---|---|---|---|---|---|
-| 1 | yes | 3 | 3 (6.6, 6.6, 19.1 ms) | 1 | 128.9 ms, two programs one after the other |
+| 1 | yes | 3 | 3 (6.6, 6.6, 19.1 ms) | 1 | 128.9 ms, two programs one after the other (*) |
 | 2 | no | 1 | - | 1 | 68.0 ms, memory for a texture |
-| 3 | no | 3 | - | 3 | 171.7 ms, two programs one after the other |
+| 3 | no | 3 | - | 3 | 171.7 ms, two programs one after the other (*) |
 | 4 | yes | 4 | 1 (15.7 ms) | 1 | 52.9 ms, memory for textures |
 
 It took 1.1 to 1.4 ms on average, other questions of that kind a hundredth. None of these late frames was its doing: without it there is one thing less that
-can hold a present up, and no gain in frame times to be seen. What is left are memory for textures (12 to 43 ms) and programs that are made while a draw waits.
+can hold a present up, and no gain in frame times to be seen. What is left is memory for textures (12 to 43 ms).
+
+(*) The folder these drives ran from had never been through the step before play, so Windows had no finished code for programs new to it ("Pipelines before
+play"). It does not happen where that step was: in ten minutes of play on 12-24 480 programs were made at 5.7 ms each, and no draw waited 20 ms for one from
+disk. So measure with a prepared folder, and leave out the first run after programs changed: it takes 18 to 65 ms for each while it loads, and not 4.
 
 If next to nothing is there, the engine itself was slow. `LARP_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread looks at the stacks of all
 threads every eight milliseconds, and when a frame was late the log has every look at it, from its beginning, by numbers, and each stack once. A thread is
@@ -922,6 +939,7 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LARP_PC_RENDER_REST=<n>` | on so many threads what was left after "Play now" is compiled beside the game; `0` or unset: only when it is wanted, or at the next start |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
@@ -965,7 +983,7 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_CAPTURE=<folder>` | pictures of what the window shows, at half the size (`LARP_CAPTURE_FULLRES=1`: whole): of the frames 1, 2, 4, 8 and so on, or of those `LARP_CAPTURE_FRAMES=<n,n,..>` names. A file `now` in the folder asks for one more, or for as many as `LARP_CAPTURE_FRAMES=<n>` says; `LARP_CAPTURE_WORLD=1` counts from when the world is there, every `LARP_CAPTURE_WORLD_EVERY` frames (8) (`capture.rs`; docs/visual-regression.md) |
 | `LARP_FRAME_TIMES=<file>` | every five seconds a line more in it: the clock in milliseconds and how long each frame took, in microseconds |
 | `LARP_PIPELINE_WORKERS=<low, medium, high, max or 1 to 32>` | threads that make pipelines, at the start and in play (`LARP_PRELOAD_THREADS`, `LARP_PRELOAD_CPU` are older names) |
-| `LARP_IN_PLAY_WORKERS=<n>` | so many of them at the most make things ahead of their time while one plays (six; `LARP_IN_WORLD_PIPELINE_WORKERS` too) |
+| `LARP_IN_PLAY_WORKERS=<n>` | so many of them at the most make things ahead of their time while one plays (six; `LARP_IN_WORLD_PIPELINE_WORKERS` too), and so many compile what was left after "Play now" (none) |
 | `LARP_PIPELINE_BANNER=off`, `=startup`, `LARP_HIDE_PIPELINE_BANNER=1` | no note while a draw waits for a pipeline in play |
 | `LARP_REFLEX_FRAME_LIMIT=1` | NVIDIA's driver holds the frame limit as well, if nothing is generated; `LARP_SL_REFLEX_LIMIT=base`, `=output` or microseconds: with generated pictures too |
 | `LARP_SHARPEN_RCAS_TILE=1` | the sharpener for pictures of light reads each pixel once for a group; the same picture |
