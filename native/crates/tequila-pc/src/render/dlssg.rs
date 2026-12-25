@@ -124,6 +124,18 @@ fn tells() -> [bool; 2] {
     *ON.get_or_init(|| ["LARP_FG_HUDLESS", "LARP_FG_UI_ALPHA"].map(super::dlss_inputs::says))
 }
 
+/// Opt-in `LARP_FG_CAMERA=projection`: identity prev/curr clip matrices and
+/// origin/unit axes (looking down -Z, right-handed); default stays `real`.
+fn projection_camera() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_FG_CAMERA").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("projection" | "proj")
+        )
+    })
+}
+
 impl Feature {
     /// Records all of them; the picture has no interface in it.
     ///
@@ -146,8 +158,13 @@ impl Feature {
         let map = Map(self.params as *mut Params);
         let (said, view) = (&work.inputs.said, work.view);
         let (to_clip, from_clip) = (single(&view.to_clip), single(&view.from_clip));
-        let (to_earlier, from_earlier) = (single(&view.to(work.earlier)), single(&work.earlier.to(view)));
         let same: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(u8::from(i == j))));
+        let proj_only = projection_camera();
+        let (to_earlier, from_earlier) = if proj_only {
+            (same, same)
+        } else {
+            (single(&view.to(work.earlier)), single(&work.earlier.to(view)))
+        };
         let _one = held(&ONE);
         for (name, texture) in [(c"DLSSG.Backbuffer", work.picture), (c"DLSSG.MVecs", &work.inputs.copies.vectors), (c"DLSSG.Depth", &work.inputs.copies.depth)] {
             map.resource(name, texture.as_raw());
@@ -177,7 +194,11 @@ impl Feature {
             map.pointer(name, matrix.as_ptr().cast());
         }
         let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
-        let [right, up, forward, at] = view.axes();
+        let [right, up, forward, at] = if proj_only {
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 0.0]]
+        } else {
+            view.axes()
+        };
         for (name, value) in [
             // (On the screen: twice as much, and upwards.)
             (c"DLSSG.JitterOffsetX", 2.0 * said.jitter[0] / said.render[0].max(1) as f32),
