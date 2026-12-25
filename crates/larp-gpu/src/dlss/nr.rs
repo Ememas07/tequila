@@ -997,14 +997,22 @@ struct Recovery {
     clean: u16,
     last: Option<u64>,
     /// Paused far past the budget, or again soon after a resume: only
-    /// [`SLOW_FRAMES`] good frames resume.
+    /// [`Self::slow_wait`] good frames resume.
     slow: bool,
+    /// Consecutive relapses within [`THRASH_FRAMES`]: doubles the slow wait
+    /// (up to 32x, adapted from VODKA v0.9.2 `2fd4ae3d47`).
+    relapses: u8,
 }
 
 impl Recovery {
+    fn slow_wait(&self) -> u16 {
+        let shift = self.relapses.saturating_sub(1).min(5);
+        SLOW_FRAMES.saturating_mul(1u16 << shift)
+    }
+
     /// The frames F10 says this pause waits for.
     fn shown(&self) -> u16 {
-        if self.slow { SLOW_FRAMES } else { QUICK_FRAMES }
+        if self.slow { self.slow_wait() } else { QUICK_FRAMES }
     }
 
     /// Whether NR may resume after `frame`. `clean` counts only with `good`.
@@ -1018,7 +1026,7 @@ impl Recovery {
         }
         self.last = Some(frame);
         if self.slow {
-            self.good >= SLOW_FRAMES
+            self.good >= self.slow_wait()
         } else {
             self.clean >= QUICK_FRAMES || self.good >= RESUME_FRAMES
         }
@@ -1114,6 +1122,8 @@ struct Presenter {
     recovery: Option<Recovery>,
     /// The frame the last pause for memory resumed at ([`THRASH_FRAMES`]).
     resumed: Option<u64>,
+    /// Consecutive relapses within [`THRASH_FRAMES`] (reset after a calm span).
+    relapses: u8,
     /// Frames in a row over the budget past [`OVER_SLACK`] ([`CARD_FRAMES`]).
     card_strain: Strain,
     /// Frames in a row of [`streaming_tight`] ([`LEVEL_FRAMES`]).
@@ -1124,6 +1134,7 @@ static STATE: Mutex<Presenter> = Mutex::new(Presenter {
     state: None,
     recovery: None,
     resumed: None,
+    relapses: 0,
     card_strain: Strain::NEW,
     level_strain: Strain::NEW,
 });
@@ -1169,11 +1180,13 @@ impl Presenter {
 
     /// The pause for memory, begun at `frame` if there is none: slow
     /// ([`SLOW_FRAMES`]) when `severe` or within [`THRASH_FRAMES`] of the
-    /// last resume.
+    /// last resume, doubling on consecutive relapses (up to 32x).
     fn recovery(&mut self, frame: u64, severe: bool) -> &mut Recovery {
         let repeat = self.resumed.is_some_and(|at| frame.saturating_sub(at) <= THRASH_FRAMES);
+        let relapses = &mut self.relapses;
         self.recovery.get_or_insert_with(|| {
-            let recovery = Recovery { slow: severe || repeat, ..Recovery::default() };
+            *relapses = if repeat { relapses.saturating_add(1).min(6) } else { 0 };
+            let recovery = Recovery { slow: severe || repeat, relapses: *relapses, ..Recovery::default() };
             WAITING.store(u32::from(recovery.shown()), Relaxed);
             recovery
         })
@@ -2459,6 +2472,7 @@ mod tests {
             state: None,
             recovery: None,
             resumed: None,
+            relapses: 0,
             card_strain: Strain::NEW,
             level_strain: Strain::NEW,
         }
@@ -2700,6 +2714,10 @@ mod tests {
         assert!(p.recovery.as_ref().unwrap().slow);
         assert_eq!(WAITING.load(Relaxed), u32::from(SLOW_FRAMES));
         assert_eq!(resume(&mut p, &mut frame, calm), u64::from(SLOW_FRAMES));
+        // Consecutive relapse doubles the wait (600 frames).
+        pause(&mut p, &mut frame, over);
+        assert_eq!(WAITING.load(Relaxed), u32::from(SLOW_FRAMES * 2));
+        assert_eq!(resume(&mut p, &mut frame, calm), u64::from(SLOW_FRAMES * 2));
         // Long after: quick again; a frame above the target restarts the
         // clean count, and room alone resumes after RESUME_FRAMES.
         frame += THRASH_FRAMES + 1;

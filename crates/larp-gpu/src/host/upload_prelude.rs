@@ -43,9 +43,16 @@ use super::*;
 const BULK_BYTES: u64 = 32 << 20;
 
 /// Whether uploads go ahead of the lists: `setting`
-/// (`LARP_PRELUDE_UPLOADS`), else no.
+/// (`LARP_PRELUDE_UPLOADS`), else on by default on NVIDIA (A/B measured).
+fn asked_for(setting: Option<&str>, nvidia: bool) -> bool {
+    match setting.map(str::trim) {
+        None | Some("") => nvidia,
+        Some(v) => ["1", "on", "true", "yes", "all"].iter().any(|w| v.eq_ignore_ascii_case(w)),
+    }
+}
+
 fn asked(setting: Option<&str>) -> bool {
-    setting.is_some_and(|v| ["1", "on", "true", "yes", "all"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    asked_for(setting, larp_shader::emit::host_nvidia())
 }
 
 /// Whether a drain of `bytes` goes ahead of the lists. A bulk one keeps the
@@ -398,11 +405,16 @@ mod tests {
 
     #[test]
     fn it_is_asked_for() {
-        for value in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2"), Some("all1")] {
-            assert!(!asked(value), "{value:?}");
+        for value in [None, Some("")] {
+            assert!(asked_for(value, true), "{value:?} on NVIDIA");
+            assert!(!asked_for(value, false), "{value:?} outside NVIDIA");
+        }
+        for value in [Some("0"), Some("off"), Some("no"), Some("2"), Some("all1")] {
+            assert!(!asked_for(value, true), "{value:?}");
+            assert!(!asked_for(value, false), "{value:?}");
         }
         for value in ["1", " 1 ", "on", "ON", "true", "yes", "all"] {
-            assert!(asked(Some(value)), "{value}");
+            assert!(asked_for(Some(value), false), "{value}");
         }
     }
 

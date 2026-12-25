@@ -1,7 +1,7 @@
 //! Dedicated `DIRECT` queue for native swap chains. Defaults on for native
-//! frame generation, Frame Warp, and GPUs with less than 10 GiB of dedicated
-//! VRAM; off for native presents without frame generation on a large card
-//! (native 4K), so that path pays no `staging -> backbuffer` copy.
+//! frame generation and Frame Warp; off for plain native presents (including
+//! under-10-GiB cards, per LMB v0.7.0-experimental `862f596`), so that path
+//! pays no `staging -> backbuffer` copy and keeps ShadowPlay captures clean.
 //! `LARP_PRESENT_QUEUE=0` disables it and `1` or `fallback` enables it.
 //!
 //! Ported from `larp-more-better v0.6.3` (GPL-3.0-or-later), itself from
@@ -243,23 +243,15 @@ unsafe impl Send for PresentQueue {}
 // SAFETY: as above.
 unsafe impl Sync for PresentQueue {}
 
-/// Cards with less dedicated memory than this get the dedicated queue by
-/// default (`larp-more-better` `heaps::LOW_END`).
-const LOW_END: u64 = 10 << 30;
-
-/// Whether a card of `dedicated` bytes of its own memory (0: unknown) is a
-/// low-VRAM one.
-pub(crate) fn low_end(dedicated: u64) -> bool {
-    dedicated != 0 && dedicated < LOW_END
-}
-
 /// Whether a native swap chain goes on a dedicated `PresentQueue`:
-/// - Unset / empty: enabled for native FG, Frame Warp, or a low-VRAM GPU
+/// - Unset / empty: enabled for native FG or Frame Warp (dropped under-10-GiB
+///   default per LMB v0.7.0-experimental `862f596` to avoid ShadowPlay black
+///   captures and an extra full-screen copy)
 /// - `0` / `off` / `false`: OFF
 /// - Any other value (`1`, `on`, `fallback`): ON
-fn wanted(value: Option<&str>, dedicated: u64, frame_generation: bool, frame_warp: bool) -> bool {
+fn wanted(value: Option<&str>, _dedicated: u64, frame_generation: bool, frame_warp: bool) -> bool {
     match value.map(str::trim) {
-        None | Some("") => frame_generation || frame_warp || low_end(dedicated),
+        None | Some("") => frame_generation || frame_warp,
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("off")
@@ -698,14 +690,6 @@ mod tests {
     }
 
     #[test]
-    fn low_end_is_under_ten_gib_and_unknown_is_not() {
-        assert!(!low_end(0));
-        assert!(low_end(8 << 30));
-        assert!(!low_end(10 << 30));
-        assert!(!low_end(16 << 30), "a 16 GiB card at native 4K stays on the graphics queue by default");
-    }
-
-    #[test]
     fn free_or_new_reuses_retired_lists_and_settle_drops_unsent() {
         let mut lists: Vec<u64> = vec![5, 9];
         assert_eq!(free_or_new(&mut lists, 6, |l| l, || Some(0)), Some(0));
@@ -762,11 +746,11 @@ mod tests {
     }
 
     #[test]
-    fn the_present_queue_defaults_to_native_fg_frame_warp_or_low_vram() {
-        for (dedicated, low_end) in [(0, false), (6 << 30, true), ((10 << 30) - 1, true), (10 << 30, false), (32 << 30, false)] {
+    fn the_present_queue_defaults_to_native_fg_or_frame_warp() {
+        for dedicated in [0, 6 << 30, (10 << 30) - 1, 10 << 30, 32 << 30] {
             for (fg, warp) in [(false, false), (true, false), (false, true), (true, true)] {
-                assert_eq!(wanted(None, dedicated, fg, warp), fg || warp || low_end);
-                assert_eq!(wanted(Some(" "), dedicated, fg, warp), fg || warp || low_end);
+                assert_eq!(wanted(None, dedicated, fg, warp), fg || warp);
+                assert_eq!(wanted(Some(" "), dedicated, fg, warp), fg || warp);
                 for value in ["0", " 0 ", "off", "false", "no"] {
                     assert!(!wanted(Some(value), dedicated, fg, warp), "{value}");
                 }

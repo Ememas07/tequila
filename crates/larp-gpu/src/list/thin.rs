@@ -2549,7 +2549,10 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit)
+        // Translators float over every logical CPU on hybrids (not pinned to P-cores).
+        let logical = crate::host::effective_frame_threads()
+            .max(std::thread::available_parallelism().map_or(0, |n| n.get()));
+        threads_for(logical, TOPOLOGY.get().map_or(0, |t| t.0), explicit)
     })
 }
 
