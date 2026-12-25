@@ -1026,6 +1026,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         used.dedup_by_key(|t| t.id);
         // First what goes by textures the next frame draws anew, on the engine's queue.
         let mut made = Err("no list to be had".to_owned());
+        let mut depth_copy = None;
         // SAFETY: the caller's.
         unsafe {
             r.aside(&used, |list| {
@@ -1035,7 +1036,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 made = rays_guides(&renderer, list, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter).map(|guides| (clean, guides));
                 inputs = super::generate::copied(list, &depth, &vectors, said);
                 neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
-                twins.iter().for_each(|(tex, twin)| overlap::copy(list, tex, &twin.twin));
+                // (Pictures between the frames are made of a copy of the depth too: one does for both.)
+                depth_copy = inputs.as_ref().map(|i| &i.copies).or(neural.as_ref().map(|i| &i.copies)).filter(|_| known.is_for_rays(depth.id) && !super::sides::before("depth")).map(|c| c.depth.clone());
+                let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
+                needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
             });
         }
         if let Some(inputs) = inputs.take() {
@@ -1054,7 +1058,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     tex.resource.clone()
                 })
             };
-            let (color, depth, vectors) = (seen(&color, clean[0].as_ref()), seen(&depth, None), seen(&vectors, clean[1].as_ref()));
+            let (color, depth, vectors) = (seen(&color, clean[0].as_ref()), seen(&depth, depth_copy.as_ref()), seen(&vectors, clean[1].as_ref()));
             let exposure = exposure.as_ref().map(|t| seen(t, None));
             let mut done = Err("no list to be had".to_owned());
             let record = |list: &ID3D12GraphicsCommandList7| {

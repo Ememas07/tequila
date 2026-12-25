@@ -67,6 +67,36 @@ pub(crate) fn halves(container: &[u8], outputs: bool) -> bool {
     kinds().is_some_and(|all| all.iter().any(|&(system, kind)| system == 0 && kind == 6))
 }
 
+/// What the mesh program `code` hands on, and to how many vertices and primitives of which kind (first): as D3D12 has to find it for another to stand
+/// in its place, a line for each value. (In whatever row: behind a mesh program a value is found by its name.)
+pub(crate) fn interface(code: &[u8]) -> Result<Vec<String>, String> {
+    let c = Container::parse(code).map_err(|e| e.to_string())?;
+    let psv = c.part(FourCC::PSV0).ok_or("the code does not say what it hands on")?.data;
+    let short = "the code's list of what it hands on is cut short";
+    let byte = |at: usize| psv.get(at).copied().ok_or(short);
+    let word = |at: usize| psv.get(at..).and_then(|b| b.first_chunk()).map(|b| u32::from_le_bytes(*b)).ok_or(short);
+    let maxima = word(4 + 12)?;
+    let mut out = vec![format!("{} vertices and {} primitives of kind {}", maxima & 0xffff, maxima >> 16, byte(4 + 27)?)];
+    let [first, count] = [byte(4 + 28)?, byte(4 + 29)?.checked_add(byte(4 + 30)?).ok_or(short)?].map(usize::from);
+    // Behind the resources: the names, the numbers behind them, and the values.
+    let mut at = 4 + word(0)? as usize;
+    let resources = word(at)? as usize;
+    at += if resources == 0 { 4 } else { 8 + resources * word(at + 4)? as usize };
+    let names = at + 4;
+    at = names + word(at)? as usize;
+    let numbers = at + 4;
+    at = numbers + 4 * word(at)? as usize;
+    let size = if count == 0 { 0 } else { word(at)? as usize };
+    for value in (first..first + count).map(|i| at + 4 + i * size) {
+        let name = psv.get(names + word(value)? as usize..).and_then(|s| s.split(|&b| b == 0).next()).ok_or(short)?;
+        let (name, number) = (String::from_utf8_lossy(name).to_ascii_lowercase(), word(numbers + 4 * word(value + 4)? as usize)?);
+        let [rows, _, columns, system, kind, weighed] = *psv.get(value + 8..).and_then(|b| b.first_chunk()).ok_or(short)?;
+        let name = if system == 0 { name } else { format!("system value {system}, number ") };
+        out.push(format!("{name}{number} ({rows} x {} of type {kind}, weighed as {weighed})", columns & 15));
+    }
+    Ok(out)
+}
+
 /// Whether the translation `code` of the mesh program in `container` hands on less than that does: too much for a PC.
 pub(crate) fn too_much(container: &[u8], code: &[u8]) -> Result<bool, String> {
     Ok(of(container, FourCC::OSG1)?.len() > of(code, FourCC::OSG1)?.len())

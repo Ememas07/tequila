@@ -4,6 +4,10 @@
 //! the programs in it are made for the classic version's bindings. `LARP_SHADER_REPLACE_SKIP=<hash>,<hash>` asks for some, and
 //! `LARP_STEADY_SHADOW_EDGES=0` for the four that draw the edge of the sun's shadow. `LARP_PC_RENDER_TITLES` is the native version's own word: `1`, or hashes
 //! with `+` between them. On NVIDIA's Blackwell cards the drivers 616 to 620 make one of Tequila's programs wrong; there the title's runs.
+//!
+//! The mesh programs written for the native version alone (`shaders/native`, form 83) stand beside the title's own, which have the usual form.
+//! `LARP_NATIVE_MESHES=0` asks for those, and so do the words above.
+//!
 //! From Tequila's `crates/larp-gpu/src/shader_replace.rs` (GPL-3.0-or-later).
 //!
 //! What they need is compiled before play like all else: the names of kept pipelines come from the programs' code, and what says that nothing is
@@ -12,7 +16,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::pack::{Pack, TITLES};
+use super::pack::{NATIVE, Pack, TITLES};
 
 /// They average the edge of the sun's shadow over two or four angles in each picture. The title takes one, and its edge flickers under a car that moves.
 const EDGES: [u64; 4] = [0x191e_caed_66ee_a3b1, 0x922e_1d0e_e1e1_9a85, SHADOW, 0xbe6c_e5d8_49d5_1127];
@@ -24,6 +28,8 @@ static SHADOW_FAILS: AtomicBool = AtomicBool::new(false);
 struct Asked {
     all: bool,
     some: Vec<u64>,
+    /// None of `shaders/native`.
+    meshes: bool,
 }
 
 fn hashes(list: &str, between: char) -> impl Iterator<Item = u64> + '_ {
@@ -47,7 +53,7 @@ impl Asked {
         }
         some.sort_unstable();
         some.dedup();
-        Asked { all: titles == "1" || off(&replace) && !is_folder(Path::new(&replace)), some }
+        Asked { all: titles == "1" || off(&replace) && !is_folder(Path::new(&replace)), some, meshes: off(&said("LARP_NATIVE_MESHES")) }
     }
 
     fn wants(&self, hash: u64) -> bool {
@@ -65,10 +71,16 @@ pub(super) fn wanted(hash: u64) -> bool {
     asked().wants(hash) || hash == SHADOW && SHADOW_FAILS.load(Relaxed)
 }
 
+/// Whether ours of `shaders/native` runs in the place of the title's own.
+pub(super) fn instead(hash: u64) -> bool {
+    !asked().meshes && !wanted(hash)
+}
+
 /// Another text for another choice; nothing for the usual one. (The card and its driver stand for the fault of theirs.)
 pub(super) fn named() -> String {
-    let Asked { all, some } = asked();
-    if *all { "titles".into() } else { some.iter().map(|hash| format!("{hash:016x}")).collect() }
+    let Asked { all, some, meshes } = asked();
+    let meshes = if *meshes { "meshes" } else { "" };
+    if *all { "titles".into() } else { some.iter().map(|hash| format!("{hash:016x}")).chain([meshes.to_owned()]).collect() }
 }
 
 /// For the log: how many of them run, once.
@@ -79,6 +91,11 @@ pub(super) fn says(pack: &Pack) {
         let without: Vec<_> = asked.some.iter().filter(|&hash| !there.iter().any(|(h, _)| h == hash)).map(|hash| format!("{hash:016x}")).collect();
         let without = if without.is_empty() { String::new() } else { format!("; the pack has none of the title's for {}", without.join(", ")) };
         tracing::info!("PC renderer: {} of the title's own programs run in the place of Tequila's{without}", there.len());
+    }
+    let native: Vec<_> = pack.of_form(NATIVE).map(|(hash, _)| hash).collect();
+    if !native.is_empty() {
+        let run = native.iter().filter(|&&hash| instead(hash)).count();
+        tracing::info!("PC renderer: {run} of {} mesh programs written for this version run in the place of the title's own", native.len());
     }
     if SHADOW_FAILS.load(Relaxed) && !asked.wants(SHADOW) {
         let which = if there.iter().any(|&(hash, _)| hash == SHADOW) { "the title's own runs" } else { "the pack has no other, and shadows may be wrong" };
@@ -122,7 +139,8 @@ mod tests {
         assert_eq!(of(&[("LARP_SHADER_REPLACE", "off")]), Asked::default(), "a folder of that name");
         assert!(of(&[("LARP_SHADER_REPLACE", "0")]).all && of(&[("LARP_SHADER_REPLACE", " OFF ")]).all && of(&[("LARP_PC_RENDER_TITLES", "1")]).all);
         let some = of(&[("LARP_SHADER_REPLACE_SKIP", " 0x00000000000000AB, ,not,191ecaed66eea3b1"), ("LARP_PC_RENDER_TITLES", "cd+0000000000000009")]);
-        assert_eq!(some, Asked { all: false, some: vec![9, 0xab, 0xcd, EDGES[0]] });
+        assert_eq!(some, Asked { some: vec![9, 0xab, 0xcd, EDGES[0]], ..Asked::default() });
+        assert!(of(&[("LARP_NATIVE_MESHES", "0")]).meshes && of(&[("LARP_NATIVE_MESHES", "off")]).meshes && !of(&[("LARP_NATIVE_MESHES", "1")]).meshes);
         assert!(some.wants(0xab) && !some.wants(0xac));
         let edges = of(&[("LARP_STEADY_SHADOW_EDGES", "0")]);
         assert!(!edges.all && EDGES.iter().all(|&hash| edges.wants(hash)));

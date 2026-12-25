@@ -156,7 +156,7 @@ pub(super) fn core_is(ngx: &Ngx, able: GetParams) {
 // ---- What a frame gives --------------------------------------------------------------------------------------------------------------------
 
 pub(super) struct Inputs {
-    copies: Arc<Copies>,
+    pub(super) copies: Arc<Copies>,
     said: Said,
 }
 

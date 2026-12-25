@@ -104,9 +104,14 @@ pub(super) fn says() -> bool {
 /// Whether the player's settings are such that it is worth it: Ray Reconstruction, and beside the next frame no more than pictures DLSS generates. (They
 /// are made on a queue of their own, behind the end.)
 pub(super) fn wanted() -> bool {
+    super::rr::on() && would_be() && !super::sides::before("overlap")
+}
+
+/// The same as far as the player's settings say: before the game runs nobody knows whether Ray Reconstruction is to be had.
+pub(super) fn would_be() -> bool {
     let (each, who) = super::generate::asked();
     let generates = each == 0 || who == super::generate::Generator::Dlss && with_generated() && super::screen::makes_beside();
-    allowed() && super::rr::on() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
+    allowed() && super::rr::asked() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
 }
 
 fn is_on(name: &str, by_itself: bool) -> bool {
@@ -119,10 +124,10 @@ fn with_generated() -> bool {
     *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_GENERATED", true))
 }
 
-/// `LARP_PC_RENDER_OVERLAP_NEURAL=1`: with neural rendering too.
+/// `LARP_PC_RENDER_OVERLAP_NEURAL=0`: not with neural rendering.
 fn with_neural() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_NEURAL", false))
+    *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_NEURAL", true))
 }
 
 /// Lists are to say what they touch.
@@ -345,6 +350,9 @@ pub(super) struct End {
     writes: HashSet<u32>,
     bytes_read: Vec<Bytes>,
     bytes_written: Vec<Bytes>,
+    /// Where the bytes of both, and those written, lie: by far most of what a list is at lies elsewhere, and is known to in no time.
+    at_all: Spans,
+    at_written: Spans,
     unsaid: bool,
     pub(super) traces: bool,
     /// It wrote data of the frame's own.
@@ -373,12 +381,32 @@ fn meet(a: Bytes, b: Bytes) -> bool {
     a[0] < b[1] && b[0] < a[1]
 }
 
+/// Stretches of the card's memory, from and to, in their order and apart from each other.
+#[derive(Default)]
+struct Spans(Vec<[u64; 2]>);
+
+impl Spans {
+    fn add(&mut self, [from, to, _]: Bytes) {
+        // (Those that it meets or touches become one with it.)
+        let first = self.0.partition_point(|s| s[1] < from);
+        let behind = first + self.0[first..].partition_point(|s| s[0] <= to);
+        let one = self.0[first..behind].iter().fold([from, to], |one, s| [one[0].min(s[0]), one[1].max(s[1])]);
+        self.0.splice(first..behind, [one]);
+    }
+
+    fn meet(&self, [from, to, _]: Bytes) -> bool {
+        self.0.get(self.0.partition_point(|s| s[1] <= from)).is_some_and(|s| s[0] < to)
+    }
+}
+
 impl End {
     pub(super) fn begin(&mut self) {
         self.reads.clear();
         self.writes.clear();
         self.bytes_read.clear();
         self.bytes_written.clear();
+        self.at_all.0.clear();
+        self.at_written.0.clear();
         self.copied.clear();
         self.since.clear();
         (self.unsaid, self.traces, self.wrote_own, self.heaps, self.hands_over) = (false, false, false, false, false);
@@ -440,6 +468,8 @@ impl End {
         self.writes.extend(&t.writes);
         self.bytes_read.extend(&t.bytes_read);
         self.bytes_written.extend(&t.bytes_written);
+        t.bytes_read.iter().chain(&t.bytes_written).for_each(|b| self.at_all.add(*b));
+        t.bytes_written.iter().for_each(|b| self.at_written.add(*b));
     }
 
     /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end.
@@ -506,12 +536,12 @@ impl End {
             }
         }
         whys.extend(t.reads.iter().filter(|(texture, _)| self.writes.contains(texture)).map(|&(texture, by)| Why::Reads { texture, by }));
-        for w in &t.bytes_written {
+        for w in t.bytes_written.iter().filter(|w| self.at_all.meet(**w)) {
             if let Some(met) = self.bytes_written.iter().chain(&self.bytes_read).find(|e| meet(**e, *w)) {
                 whys.push(Why::Bytes { at: met[0], len: met[1] - met[0], last: met[2], program: w[2], of: w[1] - w[0] });
             }
         }
-        for r in t.bytes_read.iter().filter(|r| r[1] - r[0] < WIDE) {
+        for r in t.bytes_read.iter().filter(|r| r[1] - r[0] < WIDE && self.at_written.meet(**r)) {
             if let Some(met) = self.bytes_written.iter().find(|e| meet(**e, *r)) {
                 whys.push(Why::Bytes { at: met[0], len: met[1] - met[0], last: met[2], program: r[2], of: r[1] - r[0] });
             }
@@ -726,6 +756,16 @@ impl Known {
         self.twins.is_empty()
     }
 
+    /// How many of a texture's planes anybody reads a copy of: Ray Reconstruction takes the depth and leaves the stencil.
+    fn planes(&self, tex: &Tex) -> u32 {
+        if self.is_for_rays(tex.id) && !super::sides::before("depth") { 1 } else { tex.planes }
+    }
+
+    /// Whether Ray Reconstruction alone reads the copy of this texture.
+    pub(super) fn is_for_rays(&self, texture: u32) -> bool {
+        self.readers.iter().filter(|r| r.0 == texture).all(|r| r.1 == RAYS)
+    }
+
     /// Those whose textures there are.
     pub(super) fn all(&self) -> Vec<(Arc<Tex>, Arc<Twin>)> {
         self.twins.values().filter_map(|t| Some((t.of.upgrade()?, t.clone()))).collect()
@@ -869,12 +909,12 @@ fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
     }
 }
 
-/// Copies a texture into its twin; both are at home.
-pub(super) fn copy(list: &ID3D12GraphicsCommandList7, tex: &Tex, twin: &ID3D12Resource) {
+/// Copies what is read of a texture into its twin; both are at home.
+pub(super) fn copy(list: &ID3D12GraphicsCommandList7, known: &Known, tex: &Tex, twin: &ID3D12Resource) {
     // SAFETY: a plain query.
     let desc = unsafe { twin.GetDesc() };
     let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    for part in 0..u32::from(desc.MipLevels) * layers * tex.planes {
+    for part in 0..u32::from(desc.MipLevels) * layers * known.planes(tex) {
         let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: it is there for the call; nobody counts it.
             pResource: unsafe { std::mem::transmute_copy(resource) },
@@ -978,6 +1018,29 @@ mod tests {
         assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
         end.begin();
         assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
+    }
+
+    /// The quick look says the same as one at each of them.
+    #[test]
+    fn stretches_are_met_where_one_of_them_is() {
+        let mut n = 7u64;
+        let mut next = |most: u64| {
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (n >> 33) % most
+        };
+        for _ in 0..200 {
+            let (mut spans, mut all) = (Spans::default(), Vec::new());
+            for _ in 0..next(12) {
+                let from = next(200);
+                all.push([from, from + 1 + next(20), 0]);
+                spans.add(all[all.len() - 1]);
+            }
+            assert!(spans.0.windows(2).all(|w| w[0][1] < w[1][0]), "{:?} of {all:?}", spans.0);
+            for from in 0..225 {
+                let one = [from, from + 1 + next(9), 0];
+                assert_eq!(spans.meet(one), all.iter().any(|a| meet(*a, one)), "{one:?} and {all:?}");
+            }
+        }
     }
 
     #[test]

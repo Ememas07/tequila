@@ -72,6 +72,11 @@ impl Program {
         [self.of.compute, self.of.vertex, self.of.pixel]
     }
 
+    /// Its mesh program's hash.
+    pub(super) fn mesh(&self) -> Option<u64> {
+        self.of.mesh
+    }
+
     /// Whether that is its pipeline as it is drawn as a rule.
     pub(super) fn is_usual(&self, made: &Made) -> bool {
         std::ptr::eq(&*self.whole, made)

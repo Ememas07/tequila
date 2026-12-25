@@ -120,6 +120,7 @@ pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
 pub(crate) mod space;
+mod sides;
 mod start;
 mod stock;
 pub(crate) mod submit;
@@ -171,6 +172,16 @@ pub(crate) use prepare::{ANEW, begins_again, set_threads as set_compile_threads}
 pub unsafe fn watch_scene_bars(base: usize) {
     // SAFETY: the caller's.
     unsafe { canvas::install(base) }
+}
+
+/// Whether the end of a frame runs beside the next one with the settings as they are now ([`overlap`]).
+pub(crate) fn ends_beside() -> bool {
+    overlap::wanted()
+}
+
+/// The same before the game runs, when nobody knows yet whether Ray Reconstruction is to be had.
+pub(crate) fn will_end_beside() -> bool {
+    overlap::would_be()
 }
 
 /// The names of the PC's graphics cards, in the order the setting `adapter` counts them: `#1` is the first.

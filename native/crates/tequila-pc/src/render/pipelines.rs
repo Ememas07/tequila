@@ -992,6 +992,8 @@ enum Pixel {
 struct Programs {
     first: Shader,
     pixel: Pixel,
+    /// Whether they are asked for as they run as a rule: only then may they be packed.
+    usual: bool,
 }
 
 /// By name, for a message.
@@ -1028,7 +1030,7 @@ impl Programs {
             None if quad => Pixel::MaskAlone,
             None => Pixel::None,
         };
-        Ok(Self { first: shader(stage, hash)?, pixel })
+        Ok(Self { first: shader(stage, hash)?, pixel, usual: p.form == 0 })
     }
 
     /// The code of the first program and of the pixel program, in forms that fit each other: with their 16-bit values packed if the card then holds
@@ -1037,7 +1039,7 @@ impl Programs {
         let (first, pixel) = self.unpacked(pack)?;
         let packed = || {
             let (Pixel::Of(of), Some(Taken::Of(pixel))) = (&self.pixel, &pixel) else { return None };
-            if self.first.stage != Stage::Mesh || !meshtrim::packs(&first, pixel) {
+            if !self.usual || self.first.stage != Stage::Mesh || !meshtrim::packs(&first, pixel) {
                 return None;
             }
             let (mesh, taken) = (pack.packed(self.first.hash, Stage::Mesh)?, pack.packed(of.hash, of.stage)?);

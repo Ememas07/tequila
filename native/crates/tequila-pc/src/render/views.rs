@@ -1290,6 +1290,18 @@ impl Views {
         })
     }
 
+    /// The texture itself, the words of its view, and which one of ours it is. (Nothing of a slot of the ring.)
+    pub(super) fn texture_shown(&self, slot: u32) -> Option<(ID3D12Resource, [u32; 10], Option<Arc<Tex>>)> {
+        if Self::of_ring(slot) {
+            return None;
+        }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        match shard.get(&slot)? {
+            Keep::Ours(t) => Some((t.resource.clone(), t.view(None, false)?.0, Some(t.clone()))),
+            Keep::File(t) => Some((t.resource().clone(), t.words, None)),
+        }
+    }
+
     /// The view at `record` as a program that moves 16-bit halves of it is shown it: a buffer view in a 16-bit float or signed format in
     /// the unsigned one of the same layout, in `slot` of the ring. `false`: it is no such view, its own slot serves.
     ///

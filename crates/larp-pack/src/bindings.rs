@@ -179,10 +179,21 @@ impl Declared {
         self.shape == Some(STRUCTURE)
     }
 
+    /// Whether `other` is among its registers, as the same kind of view.
+    pub(crate) fn has(&self, other: &Self) -> bool {
+        (self.kind, self.space, self.shape) == (other.kind, other.space, other.shape) && self.first <= other.first && other.last <= self.last
+    }
+
     /// Whether it is a view of `shape`, as the lists of a [`HostShader`] have it.
     fn is(&self, shape: u8) -> bool {
         let shape = u32::from(shape & 0x7f);
         matches!(self.kind, 4 | 7) == (shape == 11) && self.shape.is_none_or(|k| k == shape)
+    }
+}
+
+impl std::fmt::Display for Declared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "register {} of space {} as a resource of kind {}", self.first, self.space, self.kind)
     }
 }
 
