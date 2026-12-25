@@ -19,15 +19,23 @@
 //! The boost holds the memory's clock, and the core's only as far as there is
 //! something to do: the menu's 77 draws a frame keep it at 2,000 MHz, a black
 //! screen's three let it fall to 780. There the card is given something to do
-//! ([`Load`]): one group of threads that counts, on a compute queue of its own,
-//! which the title's work does not wait for.
+//! ([`Load`]): one group of threads that counts, on a compute queue of its own.
+//!
+//! That queue is not beside the title's: what the graphics queue is given waits
+//! until the count that runs is over. In Tequila one count takes 42 ms on a 4080
+//! and goes out with every black frame, so the frame after it stood for 39.5 ms
+//! wherever a scene was cut with an empty frame (38 of the 39 late frames of 13
+//! drives and play tests that had waited 36 to 43 ms for the card, 12-24). Here
+//! one takes little more than a millisecond, a thread of ours sends the next when
+//! it is over ([`Counts`]), and it stops as soon as the title draws again; and an
+//! empty frame between two shots is no black screen yet.
 //!
 //! Not for ever: whoever leaves the game in its menu has an idle card again
 //! after [`MOST`], and nothing counts for longer than [`MOST_DARK`].
 //! `LARP_CARD_AWAKE=0` turns all of it off, `boost` only the counting.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -50,10 +58,13 @@ const MOST: Duration = Duration::from_secs(180);
 const DARK: u64 = 30;
 /// How long one stretch is given something to do at most.
 const MOST_DARK: Duration = Duration::from_secs(60);
+/// ... and how long for one frame: whatever the title does then, it shows no pictures.
+const FRAME: Duration = Duration::from_millis(250);
 
 struct Watch {
-    /// The light frames in a row.
+    /// The light frames in a row, and those with nothing in them.
     light: u32,
+    dark: u32,
     /// When the light stretch began, and the heavy one after it.
     since: Option<Instant>,
     heavy: Option<Instant>,
@@ -62,12 +73,13 @@ struct Watch {
 
 impl Watch {
     const fn new() -> Self {
-        Self { light: 0, since: None, heavy: None, awake: false }
+        Self { light: 0, dark: 0, since: None, heavy: None, awake: false }
     }
 
     /// A frame of `draws` was presented at `now`: whether the card is to be
     /// kept awake from here on.
     fn frame(&mut self, draws: u64, now: Instant) -> bool {
+        self.dark = if draws < DARK { self.dark.saturating_add(1) } else { 0 };
         if draws < LIGHT {
             self.heavy = None;
             self.light = self.light.saturating_add(1);
@@ -82,18 +94,17 @@ impl Watch {
         self.awake
     }
 
-    /// Whether the frame of `draws` presented at `now` leaves an awake card
+    /// Whether the frames up to the one presented at `now` leave an awake card
     /// with nothing to do.
-    fn dark(&self, draws: u64, now: Instant) -> bool {
-        self.awake && draws < DARK && self.since.is_some_and(|since| now.duration_since(since) < MOST_DARK)
+    fn dark(&self, now: Instant) -> bool {
+        self.awake && self.dark >= BEGINS && self.since.is_some_and(|since| now.duration_since(since) < MOST_DARK)
     }
 }
 
-/// How often [`COUNTS`] goes round. The full dispatch took 42 ms here on a 4080, long enough to hold up
-/// a graphics fence for two menu frames even on a separate queue. Keep the boost and send shorter bursts
-/// until the first frame of the world. Later black screens keep their usual load.
-const ROUNDS: u32 = 4_000_000;
-const START_ROUNDS: u32 = ROUNDS / 16;
+/// How often [`COUNTS`] goes round: 1.3 ms on a 4080. The title's next frame waits for so much at the most.
+const ROUNDS: u32 = 125_000;
+/// Before the world is drawn a frame gets so many counts and no more: the title loads, and the card has some of that to do.
+const STARTING: u32 = 2;
 
 /// One group that only counts. Its sum goes to a buffer nobody reads, so that no compiler leaves it out.
 const COUNTS: &[u8] = include_bytes!("../../shaders/awake.dxil");
@@ -103,7 +114,6 @@ const COUNTS: &[u8] = include_bytes!("../../shaders/awake.dxil");
 struct Load {
     queue: ID3D12CommandQueue,
     list: ID3D12CommandList,
-    start: ID3D12CommandList,
     fence: ID3D12Fence,
     sent: u64,
     /// What the list needs as long as it is sent.
@@ -116,6 +126,10 @@ unsafe impl Send for Load {}
 
 impl Load {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        Self::of(device, ROUNDS)
+    }
+
+    fn of(device: &ID3D12Device, rounds: u32) -> windows::core::Result<Self> {
         // SAFETY: plain creation; the descriptions borrow what is alive here, and
         // the list's program, signature and buffer are kept beside it.
         unsafe {
@@ -150,19 +164,15 @@ impl Load {
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
-            let record = |rounds| -> windows::core::Result<ID3D12CommandList> {
-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
-                list.SetComputeRootSignature(&root);
-                list.SetComputeRoot32BitConstant(0, rounds, 0);
-                list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
-                list.Close()?;
-                list.cast()
-            };
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, &pso)?;
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRoot32BitConstant(0, rounds, 0);
+            list.SetComputeRootUnorderedAccessView(1, sums.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.Close()?;
             Ok(Self {
                 queue,
-                list: record(ROUNDS)?,
-                start: record(START_ROUNDS)?,
+                list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 sent: 0,
                 _kept: (allocator, root, pso, sums),
@@ -170,54 +180,109 @@ impl Load {
         }
     }
 
-    /// Sends it again unless the last one still runs: whether it was sent.
-    fn send(&mut self, starting: bool) -> windows::core::Result<bool> {
-        // SAFETY: a closed list whose last run the fence says is over, and objects
-        // that live as long as `self`.
+    /// Sends it, and waits until the card is through with it. `false`: the device is gone.
+    fn run(&mut self) -> windows::core::Result<bool> {
+        self.sent += 1;
+        // SAFETY: a closed list whose last run is over, and objects that live as long as `self`. (Without an event the call itself waits.)
         unsafe {
-            if self.fence.GetCompletedValue() < self.sent {
-                return Ok(false);
-            }
-            let list = if starting { &self.start } else { &self.list };
-            self.queue.ExecuteCommandLists(&[Some(list.clone())]);
-            self.sent += 1;
+            self.queue.ExecuteCommandLists(&[Some(self.list.clone())]);
             self.queue.Signal(&self.fence, self.sent)?;
+            self.fence.SetEventOnCompletion(self.sent, Default::default())?;
+            Ok(self.fence.GetCompletedValue() != u64::MAX)
         }
-        Ok(true)
+    }
+}
+
+/// What a frame wants of the card: it counts until then, as long as the title has not drawn more than `drawn`, and `counts` times at the most.
+#[derive(Clone, Copy)]
+struct Wish {
+    until: Instant,
+    drawn: u64,
+    counts: u32,
+}
+
+impl Wish {
+    fn holds(&self, now: Instant, drawn: u64) -> bool {
+        self.counts > 0 && now < self.until && drawn < self.drawn + DARK
+    }
+}
+
+/// The thread that lets the card count, and what for.
+#[derive(Default)]
+struct Counts {
+    wish: Mutex<Option<Wish>>,
+    more: Condvar,
+}
+
+impl Counts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Wish>> {
+        self.wish.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The title's next frame is to find the card at work (`None`: it has enough to do again).
+    fn wants(&self, wish: Option<Wish>) {
+        let was = std::mem::replace(&mut *self.lock(), wish);
+        if wish.is_some() {
+            if was.is_some_and(|w| w.counts > 0) {
+                BUSY.fetch_add(1, Relaxed);
+            }
+            self.more.notify_one();
+        }
+    }
+
+    /// Waits until there is something to count for and takes one count of it.
+    fn next(&self, drawn: impl Fn() -> u64) {
+        let mut wish = self.lock();
+        loop {
+            match &mut *wish {
+                Some(w) if w.holds(Instant::now(), drawn()) => {
+                    w.counts -= 1;
+                    return;
+                }
+                _ => *wish = None,
+            }
+            wish = self.more.wait(wish).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
 static SENT: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
-/// Before the world, how many counts went to the card and how often the last one was still running.
-pub(super) fn during_loading() -> (u64, u64) {
+/// How many counts went to the card, and how many frames came before those of the last one were through.
+pub(super) fn counted() -> (u64, u64) {
     (SENT.load(Relaxed), BUSY.load(Relaxed))
 }
 
-/// Gives the card something to do. Where it cannot be made or sent the first
-/// time says so and nothing is tried again.
-fn count() {
-    static LOAD: Mutex<Option<Option<Load>>> = Mutex::new(None);
-    let mut load = LOAD.lock().unwrap_or_else(PoisonError::into_inner);
-    let kept = load.get_or_insert_with(|| {
-        Load::new(&super::card::get()?.device)
-            .inspect_err(|e| tracing::warn!(error = %e, "the card is given nothing to do on black screens"))
-            .ok()
-    });
-    let starting = !super::frames::world_drawn();
-    if let Some(load) = kept {
-        match load.send(starting) {
-            Ok(sent) if starting => {
-                (if sent { &SENT } else { &BUSY }).fetch_add(1, Relaxed);
+/// Draws since the start, those of the frame at work too.
+fn drawn() -> u64 {
+    super::hooks::drawn().map_or(0, |[draws, ..]| draws)
+}
+
+/// The thread, begun when it is first wanted. (None: there is no card, or no thread.)
+fn counts() -> Option<&'static Counts> {
+    static COUNTS: OnceLock<Option<&'static Counts>> = OnceLock::new();
+    *COUNTS.get_or_init(|| {
+        let device = super::card::get()?.device.clone();
+        let of: &'static Counts = Box::leak(Box::default());
+        let work = move || {
+            let mut load = Load::new(&device)?;
+            loop {
+                of.next(drawn);
+                if !load.run()? {
+                    return Ok(());
+                }
+                SENT.fetch_add(1, Relaxed);
             }
-            Ok(_) => {}
-            Err(e) => {
+        };
+        let work = move || {
+            if let Err(e) = work() as windows::core::Result<()> {
                 tracing::warn!(error = %e, "the card is given nothing more to do on black screens");
-                *kept = None;
             }
-        }
-    }
+        };
+        std::thread::Builder::new().name("pc-awake".into()).spawn(work).ok()?;
+        Some(of)
+    })
 }
 
 /// `LARP_CARD_AWAKE`: whether the driver's boost is asked for, and whether the
@@ -226,7 +291,7 @@ fn parts() -> (bool, bool) {
     static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let (boost, load) = parse(&std::env::var("LARP_CARD_AWAKE").unwrap_or_default());
-        tracing::info!(boost, load, start_rounds = START_ROUNDS, "the card stays awake behind menus and black screens (LARP_CARD_AWAKE)");
+        tracing::info!(boost, load, rounds = ROUNDS, "the card stays awake behind menus and black screens (LARP_CARD_AWAKE)");
         (boost, load)
     })
 }
@@ -250,15 +315,21 @@ pub(super) fn frame(draws: u64) {
     let now = Instant::now();
     let (awake, dark) = {
         let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
-        (watch.frame(draws, now), watch.dark(draws, now))
+        (watch.frame(draws, now), watch.dark(now))
     };
     let rests = super::idle::resting();
     let (awake, dark) = (awake && !rests, dark && !rests);
     if boost {
         super::reflex::lift(awake);
     }
-    if load && dark {
-        count();
+    static COUNTING: AtomicBool = AtomicBool::new(false);
+    if load && (dark || COUNTING.load(Relaxed)) {
+        COUNTING.store(dark, Relaxed);
+        let counts_at_most = if super::frames::world_drawn() { u32::MAX } else { STARTING };
+        let wish = dark.then(|| Wish { until: now + FRAME, drawn: drawn(), counts: counts_at_most });
+        if let Some(of) = counts() {
+            of.wants(wish);
+        }
     }
 }
 
@@ -298,6 +369,40 @@ mod tests {
         }
     }
 
+    /// A scene of many cuts behind a black screen: the card is still kept awake, and an empty frame between two shots gives it nothing to do.
+    #[test]
+    fn an_empty_frame_while_the_card_is_awake_is_no_black_screen() {
+        let (mut w, mut at) = (Watch::new(), Instant::now());
+        assert!(play(&mut w, &mut at, 3, 1000) && w.dark(at));
+        for _ in 0..5 {
+            assert!(play(&mut w, &mut at, 9000, 700) && !w.dark(at));
+            assert!(play(&mut w, &mut at, 0, 30) && !w.dark(at));
+        }
+    }
+
+    /// A frame's wish ends with its time, with its counts, and as soon as the title draws.
+    #[test]
+    fn counts_end_when_the_title_draws() {
+        let now = Instant::now();
+        let w = Wish { until: now + FRAME, drawn: 500, counts: 2 };
+        assert!(w.holds(now, 500) && w.holds(now, 503));
+        assert!(!w.holds(now, 500 + DARK) && !w.holds(now + FRAME, 500) && !Wish { counts: 0, ..w }.holds(now, 500));
+        let c = Counts::default();
+        c.wants(Some(w));
+        c.next(|| 500);
+        assert_eq!(c.lock().map(|w| w.counts), Some(1));
+        // (One that waits is woken by the next frame, and looks at that one's wish.)
+        let drawn = AtomicU64::new(9000);
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| c.next(|| drawn.load(Relaxed)));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!waits.is_finished());
+            c.wants(Some(Wish { drawn: 9000, until: Instant::now() + Duration::from_secs(60), counts: 1 }));
+            waits.join().unwrap();
+        });
+        assert_eq!(c.lock().map(|w| w.counts), Some(0));
+    }
+
     #[test]
     fn a_game_left_in_its_menu_gets_an_idle_card_and_the_next_menu_an_awake_one() {
         let (mut w, mut at) = (Watch::new(), Instant::now());
@@ -312,13 +417,13 @@ mod tests {
     fn only_a_black_screen_is_given_something_to_do_and_not_for_ever() {
         let (mut w, mut at) = (Watch::new(), Instant::now());
         play(&mut w, &mut at, 6000, 1000);
-        assert!(!w.dark(6000, at));
+        assert!(!w.dark(at));
         play(&mut w, &mut at, 77, 1000);
-        assert!(!w.dark(77, at), "the menu has its own work");
+        assert!(!w.dark(at), "the menu has its own work");
         play(&mut w, &mut at, 3, 2000);
-        assert!(w.dark(3, at));
+        assert!(w.dark(at));
         play(&mut w, &mut at, 3, 60_000);
-        assert!(!w.dark(3, at) && w.awake);
+        assert!(!w.dark(at) && w.awake);
     }
 
     #[test]
@@ -328,27 +433,30 @@ mod tests {
         }
     }
 
-    /// Compare the two dispatches and a graphics copy alone. No speed assertion: queue scheduling depends on the driver.
+    /// How long a copy on the graphics queue waits for a count that has just begun, and how long that takes. (Four million rounds are Tequila's.)
     #[test]
-    #[ignore = "measures queue overlap on the PC's card"]
+    #[ignore = "measures how the queues share the PC's card"]
     fn graphics_beside_a_count() {
         let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
-        let mut load = Load::new(&gpu.device).unwrap();
         let buffer = super::super::testgpu::committed;
         let from = buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE);
         let to = buffer(&gpu.device, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE);
-        for rounds in [0, ROUNDS, START_ROUNDS, ROUNDS, START_ROUNDS, 0] {
-            let began = Instant::now();
-            if rounds != 0 {
-                assert!(load.send(rounds == START_ROUNDS).unwrap());
+        for rounds in [0, 4_000_000, ROUNDS, 4_000_000, ROUNDS, 0, ROUNDS] {
+            let mut load = Load::of(&gpu.device, rounds.max(1)).unwrap();
+            for _ in 0..3 {
+                load.run().unwrap();
             }
-            // SAFETY: separate buffers, alive through the graphics fence and the counter's own fence.
-            unsafe {
-                gpu.run(|list| list.CopyBufferRegion(&to, 0, &from, 0, 256));
+            std::thread::scope(|s| {
+                let began = Instant::now();
+                let load = &mut load;
+                let count = s.spawn(move || (rounds != 0).then(|| load.run().unwrap()).map(|_| began.elapsed()));
+                std::thread::sleep(Duration::from_micros(300));
+                let asked = began.elapsed();
+                // SAFETY: separate buffers, alive until the copy is over.
+                unsafe { gpu.run(|list| list.CopyBufferRegion(&to, 0, &from, 0, 256)) };
                 let copy = began.elapsed();
-                load.fence.SetEventOnCompletion(load.sent, Default::default()).unwrap();
-                println!("{rounds} rounds, graphics {copy:?}, both {:?}", began.elapsed());
-            }
+                println!("{rounds} rounds: a copy asked for at {asked:?} was over at {copy:?}, the count at {:?}", count.join().unwrap());
+            });
         }
     }
 
@@ -357,11 +465,10 @@ mod tests {
         let Some(device) = crate::d3d::tests::device() else { return };
         let mut load = Load::new(&device).unwrap();
         let began = Instant::now();
-        while began.elapsed() < Duration::from_millis(500) {
-            load.send(false).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
+        while began.elapsed() < Duration::from_millis(200) {
+            assert!(load.run().unwrap());
         }
-        println!("{} counts in half a second", load.sent);
+        println!("{} counts in {:?}", load.sent, began.elapsed());
         assert!(load.sent > 3);
     }
 }

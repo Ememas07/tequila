@@ -91,7 +91,9 @@ quarters of a frame between two ticks after a late one; off, as in Tequila. With
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 `cardawake.rs` (`LARP_CARD_AWAKE`) gives the card a little to do behind menus and black pictures, so that its clocks are up when the world is back. It stands
-back while `idle.rs` rests. `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
+back while `idle.rs` rests. What the card is given on a black screen goes there in pieces of 1.3 ms, one behind the other, from a thread of its own (`pc-awake`),
+which stops as soon as the engine draws again: the graphics queue waits until such a piece is over. In Tequila one takes 42 ms and goes out with every empty
+frame, the one between two shots too, and the frame behind it stood for 39.5 ms (`LARP_CARD_AWAKE=boost`: no pieces at all). `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
 engine's frames while another program is in front; both are off by themselves.
 
 ## Memory

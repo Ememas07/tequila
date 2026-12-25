@@ -157,7 +157,7 @@ pub(crate) fn loading(phase: &str) {
     use super::slow::{On, sums};
     let times = sums();
     let ms = |on: On| times[on as usize] / 1_000_000;
-    let (awake_sent, awake_busy) = super::cardawake::during_loading();
+    let (awake_sent, awake_busy) = super::cardawake::counted();
     // SAFETY: a question about this thread.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(thread, frame = now(), presented = so_far(), queue_ms = ms(On::Card), draw_wait_ms = ms(On::Programs),
