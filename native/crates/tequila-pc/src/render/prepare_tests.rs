@@ -232,7 +232,9 @@ fn who_goes_on_with_what_is_left() {
 #[test]
 fn what_is_left_goes_on_beside_the_game() {
     let Some(gpu) = Gpu::get() else { return };
-    let source = |n: u32| format!("[numthreads({n}, 2, 1)] void main() {{}}");
+    // (Others at each run: those the driver has had before are all made before anybody looks.)
+    let new = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u32;
+    let source = |n: u32| format!("groupshared uint g; [numthreads({n}, 2, 1)] void main(uint i : SV_GroupIndex) {{ uint was; InterlockedAdd(g, i ^ {new}u, was); }}");
     let Some(codes) = (1..=24).map(|n| program("cs_6_0", &source(n))).collect::<Option<Vec<_>>>() else { return };
     let programs: Vec<_> = codes.into_iter().zip(1u64..).map(|(code, hash)| (hash, 3, 0, Data::of(COMPUTE).written(), code)).collect();
     let pack = Arc::new(pack_of("the rest", &programs));
