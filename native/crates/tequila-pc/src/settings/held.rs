@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+mod tex_upgrades;
+
 /// What lets a value through, and when a value is held.
 struct Rule {
     key: &'static str,
@@ -84,14 +86,8 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
         // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
         return Some(0.0);
     }
-    if title_tex_upgrades_raised(
-        key,
-        chosen,
-        own,
-        switch("LARP_TITLE_TEX_UPGRADES", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1")),
-        crate::render::card_memory(),
-    ) {
-        return Some(TEX_UPGRADES_FLOOR);
+    if let Some(step) = tex_upgrades::floor(key, chosen, own) {
+        return Some(step);
     }
     // (The engine without its own anti-aliasing does not shake its camera, and an upscaler of ours needs that.)
     if key == "taa" && chosen == Some(0.0) && ours_makes_it_large() && !switch("LARP_ALLOW_TAA_OFF", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1")) {
@@ -106,17 +102,10 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     }
 }
 
-/// Raises the title's low texture upgrade cap (5/frame) on 12+ GiB cards when
-/// unset, unless the player asked for `LARP_TITLE_TEX_UPGRADES=1`.
-const TEX_UPGRADES_FLOOR: f64 = 20.0;
-const TEX_UPGRADES_MIN_VRAM: u64 = 12 << 30;
-
-fn title_tex_upgrades_raised(key: &str, chosen: Option<f64>, own: Option<f64>, keep_title: bool, dedicated: u64) -> bool {
-    key == "max_tex_upgrades_per_frame"
-        && !keep_title
-        && chosen.is_none()
-        && own.is_some_and(|v| v < TEX_UPGRADES_FLOOR)
-        && dedicated >= TEX_UPGRADES_MIN_VRAM
+/// Asked once a frame: whether the engine has to hear anew how many textures it may sharpen a frame, as the room on the card changed and the player
+/// says nothing about it. (Nobody holds the settings.)
+pub(super) fn tex_upgrades_turn() -> bool {
+    tex_upgrades::turns() && super::value_of(tex_upgrades::KEY).is_none()
 }
 
 /// Whether the title computes beside the graphics queue where the player says nothing, and the end of a frame does not run beside the next one
@@ -280,18 +269,6 @@ mod tests {
         assert_eq!([waits(false, false, true), waits(false, true, true)], [None; 2]);
         let whys = [waits(true, false, true), waits(true, true, true), waits(false, false, false)].map(|w| w.expect("it is held at off"));
         assert!(whys[0].contains("instead of eight") && whys[1].contains("asked for") && whys[2].contains("LARP_ASYNC_COMPUTE"));
-    }
-
-    #[test]
-    fn texture_upgrades_per_frame_rise_only_on_12gib_cards_when_unset() {
-        let raised = |chosen, own, keep, vram| title_tex_upgrades_raised("max_tex_upgrades_per_frame", chosen, own, keep, vram);
-        assert!(raised(None, Some(5.0), false, 12 << 30));
-        assert!(!raised(None, Some(20.0), false, 16 << 30));
-        assert!(!raised(Some(10.0), Some(5.0), false, 16 << 30));
-        assert!(!raised(None, Some(5.0), true, 16 << 30));
-        assert!(!raised(None, Some(5.0), false, 8 << 30));
-        assert!(!raised(None, None, false, 16 << 30));
-        assert!(!title_tex_upgrades_raised("lod_scale", None, Some(5.0), false, 16 << 30));
     }
 
     #[test]

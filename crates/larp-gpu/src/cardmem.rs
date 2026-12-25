@@ -1317,6 +1317,27 @@ pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
 }
 
+/// The card's room now, for a setting that grows with it (`larp_hle::settings`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardRoom {
+    /// What the process holds on the card ([`Figures::used`]).
+    pub used: u64,
+    /// What it may hold there ([`Figures::target`]).
+    pub target: u64,
+    /// The card is short now: the streaming pressure is up
+    /// ([`pressure_level`]), or it is recovering from a spill ([`recovering`]).
+    pub short: bool,
+}
+
+/// [`CardRoom`] now. `None` while the system reports no budget.
+pub fn card_room() -> Option<CardRoom> {
+    card_room_of(figures(), pressure_level(), recovering())
+}
+
+fn card_room_of(card: Option<Figures>, level: u32, recovering: bool) -> Option<CardRoom> {
+    pressure_figures(card).map(|f| CardRoom { used: f.used, target: f.target(), short: level != 0 || recovering })
+}
+
 /// Cards whose budget is at most this may let cold host pipelines go for
 /// what no pool names alone ([`cold_pipelines_wanted_for`]).
 const COLD_PIPELINES_CARD: u64 = 12 << 30;
@@ -2381,6 +2402,19 @@ mod tests {
             }
         }
         assert_eq!(copy_placement_cap(GIB, true, 0, None), GIB / 2);
+    }
+
+    #[test]
+    fn the_card_room_is_what_is_used_against_the_target_and_short_under_pressure() {
+        // A 12 GB card: DXGI gives it 11 GiB.
+        let card = Figures { budget: 11 * GIB, system: 11 * GIB, used: 7 * GIB };
+        let calm = CardRoom { used: 7 * GIB, target: 11 * GIB - 11 * GIB / 32, short: false };
+        assert_eq!(card_room_of(Some(card), 0, false), Some(calm));
+        assert_eq!(card_room_of(Some(card), 1, false), Some(CardRoom { short: true, ..calm }));
+        assert_eq!(card_room_of(Some(card), 0, true), Some(CardRoom { short: true, ..calm }));
+        // No figures, or no budget: nothing to grow with.
+        assert_eq!(card_room_of(None, 0, false), None);
+        assert_eq!(card_room_of(Some(Figures { budget: 0, ..card }), 0, false), None);
     }
 
     /// A 7.0 GB budget (an RTX 4060 with 3x frame generation).

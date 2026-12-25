@@ -1299,10 +1299,16 @@ impl Files {
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
+            let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
+    }
+
+    /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
+    pub(super) fn hurry(&self, handle: u64) -> super::files_card::Hurry<'_> {
+        self.card.hurry(handle)
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is.
@@ -1322,6 +1328,7 @@ impl Files {
     }
 
     pub(crate) fn frame(&self) {
+        self.card.begins();
         crate::system::pool_frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut gone = Vec::new();
@@ -1547,7 +1554,10 @@ impl Files {
 
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
-        self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        {
+            let _now = self.card.hurry(handle);
+            self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+        }
         let (tex, layout) = {
             let mut books = self.books();
             // (One with an object may be another by now: the title draws and copies into those.)

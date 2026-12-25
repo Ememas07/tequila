@@ -28,6 +28,7 @@
 
 mod file;
 mod menu;
+mod tex_upgrades;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -72,6 +73,16 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    /// Queues what runs already, for a value of ours that moved under it: false, and nothing queued,
+    /// when the player gave one.
+    fn asks_again(&mut self) -> bool {
+        if self.written().is_some() {
+            return false;
+        }
+        self.queued.get_or_insert(self.running);
+        true
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -1256,27 +1267,6 @@ fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, 
     key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
 }
 
-/// Raises the title's low texture upgrade cap (5/frame) on 12+ GiB cards when
-/// memory is calm, unless the player set it or asked for `LARP_TITLE_TEX_UPGRADES=1`.
-const TEX_UPGRADES_FLOOR: f64 = 20.0;
-const TEX_UPGRADES_MIN_VRAM: u64 = 12 << 30;
-
-fn title_tex_upgrades_raised(
-    key: &str,
-    written: Option<f64>,
-    title: Option<f64>,
-    keep_title: bool,
-    pressure: u32,
-    dedicated: u64,
-) -> bool {
-    key == "max_tex_upgrades_per_frame"
-        && !keep_title
-        && written.is_none()
-        && title.is_some_and(|t| t < TEX_UPGRADES_FLOOR)
-        && pressure == 0
-        && dedicated >= TEX_UPGRADES_MIN_VRAM
-}
-
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     if title_mip_bias_left_out(key, written, title, larp_gpu::dlss::leaves_out_mip_bias) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1285,26 +1275,8 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         });
         return Some(0.0);
     }
-    static KEEP_TITLE_TEX_UPGRADES: OnceLock<bool> = OnceLock::new();
-    let keep_title_tex = *KEEP_TITLE_TEX_UPGRADES
-        .get_or_init(|| std::env::var("LARP_TITLE_TEX_UPGRADES").is_ok_and(|v| v.trim() == "1"));
-    if title_tex_upgrades_raised(
-        key,
-        written,
-        title,
-        keep_title_tex,
-        larp_gpu::cardmem::pressure_level(),
-        larp_gpu::cardmem::dedicated_bytes(),
-    ) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!(
-                title,
-                raised = TEX_UPGRADES_FLOOR,
-                "settings: max_tex_upgrades_per_frame raised on 12+ GiB calm card (LARP_TITLE_TEX_UPGRADES=1 keeps the title's)"
-            );
-        });
-        return Some(TEX_UPGRADES_FLOOR);
+    if let Some(step) = tex_upgrades::floor(key, written, title) {
+        return Some(step);
     }
     if raw_reflections_held(key, crate::rrtitle::armed()) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1551,6 +1523,9 @@ pub unsafe fn applying(block: *mut u8) {
         } else {
             was
         };
+        // A step of ours found back is not the title's own cap: that one goes back in.
+        let own = o.title.filter(|_| tex_upgrades::ours(o.def.key, was, o.title));
+        let was = own.unwrap_or(was);
         let explicit = o.written();
         let update_title = first
             || o.title.is_none()
@@ -1560,7 +1535,7 @@ pub unsafe fn applying(block: *mut u8) {
         if update_title {
             o.title = Some(was);
         }
-        if let Some(v) = effective_block_value(o.def.key, explicit, o.title) {
+        if let Some(v) = effective_block_value(o.def.key, explicit, o.title).or(own) {
             // SAFETY: as above, and writable (the caller).
             unsafe { put(block, o.def.target, v) };
             if first {
@@ -1865,6 +1840,17 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Queues `key` to be given to the title again, a value of ours for it having moved. One the player
+/// gave stands, and a change already waiting carries the new value.
+fn give_again(key: &str) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter_mut().find(|o| o.def.key == key) else { return };
+    if o.asks_again() {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
 /// of its current block, unless the manager holds a pending or a
@@ -1891,6 +1877,9 @@ pub unsafe fn asking(manager: usize) {
     if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
+    }
+    if tex_upgrades::turns() {
+        give_again(tex_upgrades::KEY);
     }
     if !QUEUED.load(Ordering::Acquire) {
         return;
@@ -2638,18 +2627,20 @@ mod tests {
     }
 
     #[test]
-    fn texture_upgrades_per_frame_rise_only_on_calm_12gib_cards_when_unset() {
-        let raised = |written, title, keep, pressure, vram| {
-            title_tex_upgrades_raised("max_tex_upgrades_per_frame", written, title, keep, pressure, vram)
-        };
-        assert!(raised(None, Some(5.0), false, 0, 12 << 30));
-        assert!(!raised(None, Some(20.0), false, 0, 16 << 30));
-        assert!(!raised(Some(10.0), Some(5.0), false, 0, 16 << 30));
-        assert!(!raised(None, Some(5.0), true, 0, 16 << 30));
-        assert!(!raised(None, Some(5.0), false, 1, 16 << 30));
-        assert!(!raised(None, Some(5.0), false, 0, 8 << 30));
-        assert!(!raised(None, None, false, 0, 16 << 30));
-        assert!(!title_tex_upgrades_raised("lod_scale", None, Some(5.0), false, 0, 16 << 30));
+    fn tex_upgrades_are_given_again_only_when_unset() {
+        let def = SETTINGS.iter().find(|d| d.key == tex_upgrades::KEY).unwrap();
+        let ten = def.choices.iter().position(|choice| choice.value == 10.0);
+        let mut opt = Opt { def, wanted: None, running: None, queued: None, title: Some(5.0), env: None };
+        assert!(opt.asks_again());
+        assert_eq!(opt.queued, Some(None));
+        // A choice made in the menu and not handed over yet is kept.
+        opt.queued = Some(ten);
+        assert!(opt.asks_again());
+        assert_eq!(opt.queued, Some(ten));
+        // The player's own value stands: nothing is queued.
+        let mut opt = Opt { wanted: ten, running: ten, queued: None, ..opt };
+        assert!(!opt.asks_again());
+        assert_eq!(opt.queued, None);
     }
 
     #[test]

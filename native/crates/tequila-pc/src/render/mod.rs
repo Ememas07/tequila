@@ -242,6 +242,11 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
 }
 
+/// Whether the card's memory is short, or some of it was refused lately.
+pub(crate) fn card_memory_short() -> bool {
+    card::short()
+}
+
 /// The card's name.
 pub(crate) fn card_name() -> Option<String> {
     figures::card_name()

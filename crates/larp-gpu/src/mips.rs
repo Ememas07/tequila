@@ -242,6 +242,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -787,7 +788,7 @@ unsafe impl Send for Op {}
 struct PendingOps {
     ops: Vec<Op>,
     required: Vec<usize>,
-    /// Deferred ops in queue order, with the drains each has waited.
+    /// Deferred ops in queue order, with the frames each has waited.
     held: Vec<(Op, u32)>,
     /// G3 (VODKA v0.7.7 `c4a948a`): the loaded handles' exchanges by
     /// serial, in the same critical section as their `Shows`. The host
@@ -799,11 +800,36 @@ struct PendingOps {
     loaded: VecDeque<(u64, u64, Arc<Hosted>)>,
     /// The serial of the last loaded exchange queued.
     serial: u64,
+    /// The frame the drains count their uploads in, since when, and the
+    /// upload bytes they have sent in it ([`PendingOps::turn`]).
+    frame: u64,
+    since: Option<Instant>,
+    spent: u64,
 }
 
 impl PendingOps {
     const fn new() -> Self {
-        Self { ops: Vec::new(), required: Vec::new(), held: Vec::new(), loaded: VecDeque::new(), serial: 0 }
+        Self {
+            ops: Vec::new(),
+            required: Vec::new(),
+            held: Vec::new(),
+            loaded: VecDeque::new(),
+            serial: 0,
+            frame: 0,
+            since: None,
+            spent: 0,
+        }
+    }
+
+    /// Whether this drain is the first of a frame: its uploads are counted
+    /// anew. With no frame begun for [`PACE_FRAME_MOST`] (a load), that long
+    /// counts as one, so a held op still goes.
+    fn turn(&mut self, frame: u64, now: Instant) -> bool {
+        let same = self.frame == frame && self.since.is_some_and(|at| now.duration_since(at) < PACE_FRAME_MOST);
+        if !same {
+            (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+        }
+        !same
     }
 
     /// A loaded handle's exchange to `hosted`, queued with its `Shows` in
@@ -876,7 +902,7 @@ impl OpQueue {
         }
         let budget = budget();
         let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
-        let now = drain(&mut queued, budget);
+        let now = drain(&mut queued, budget, crate::frame::current(), Instant::now());
         self.taken.store(queued.taken_prefix(), Relaxed);
         // A paced upload still needs another drain even without new work.
         self.pending.store(!queued.held.is_empty(), Release);
@@ -906,8 +932,8 @@ fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) 
 /// every op at every drain, as before): a burst of streamed levels put all
 /// its uploads on one submission, a 6.5 ms stretch of copies on the graphics
 /// queue in one frame while driving. Past the budget of upload bytes a
-/// drain holds back whole groups of ops nothing can read yet, for a later
-/// drain, oldest first:
+/// frame (all its drains together) a drain holds back whole groups of ops
+/// nothing can read yet, for a later drain, oldest first:
 ///
 /// - ops are grouped by every texture they name (into or from) and every
 ///   handle they show: a group is held whole or sent whole, so no texture is
@@ -920,8 +946,9 @@ fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) 
 /// - a group goes at once if any texture it writes or shows has been
 ///   exposed (a registry entry, a slot or a resource object was made of it:
 ///   [`Hosted::exposed`]), has had a drain, or is a loaded handle's (its
-///   object and its read-backs take the handle's texture as it is), or if
-///   an op of it has waited [`PACE_MOST_DRAINS`] drains;
+///   object and its read-backs take the handle's texture as it is);
+/// - one group a frame may go past the budget: the oldest, if the frame has
+///   sent nothing else or an op of it has waited [`PACE_MOST_FRAMES`] frames;
 /// - a held exchange's texture waits behind the handle's entry in the
 ///   registry (`texevents::handle_shows`): the handle shows its last sent
 ///   texture, whole, until the drain that sends the held group. The storage
@@ -1017,24 +1044,30 @@ fn send_untiles(ops: &mut [Op]) {
     }
 }
 
-fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
+fn drain(queued: &mut PendingOps, budget: u64, frame: u64, at: Instant) -> Vec<Op> {
     let fresh = std::mem::take(&mut queued.ops);
-    if queued.held.is_empty() && (budget == 0 || fresh.iter().map(upload_bytes).sum::<u64>() <= budget) {
+    let turned = queued.turn(frame, at);
+    let bytes: u64 = if budget == 0 { 0 } else { fresh.iter().map(upload_bytes).sum() };
+    if queued.held.is_empty() && (budget == 0 || queued.spent + bytes <= budget) {
         queued.required.clear();
+        queued.spent += bytes;
         return fresh;
     }
     let prior = queued.held.len();
-    let ops: Vec<(Op, u32)> =
-        queued.held.drain(..).map(|(op, waited)| (op, waited + 1)).chain(fresh.into_iter().map(|op| (op, 0))).collect();
+    let held = queued.held.drain(..).map(|(op, waited)| (op, waited + u32::from(turned)));
+    let ops: Vec<(Op, u32)> = held.chain(fresh.into_iter().map(|op| (op, 0))).collect();
     let tight = ops.iter().any(|(op, _)| owns_gpu_scratch(op)) && crate::cardmem::tight_budget();
-    let mut paced: Vec<Paced> = ops.iter().map(|(op, waited)| Paced::of(op, *waited, tight)).collect();
+    // An op is late at a frame's first drain alone: one late group a frame.
+    let mut paced: Vec<Paced> =
+        ops.iter().map(|(op, waited)| Paced::of(op, if turned { *waited } else { 0 }, tight)).collect();
     // Only optional upgrades can have survived an earlier drain.
     queued.mark_required(&mut paced[prior..]);
-    let send = pace(&paced, budget);
+    let send = pace(&paced, budget, queued.spent);
     let mut now = Vec::with_capacity(ops.len());
     let (mut later_ops, mut later_bytes) = (0, 0);
     for ((op, waited), (go, p)) in ops.into_iter().zip(send.into_iter().zip(&paced)) {
         if go {
+            queued.spent += p.bytes;
             now.push(op);
         } else {
             later_ops += 1;
@@ -1047,18 +1080,23 @@ fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
     now
 }
 
-/// The upload bytes a drain sends before it holds ops back, by default.
+/// The upload bytes a frame's drains send before they hold ops back, by
+/// default. The title's `max_tex_upgrades_per_frame` counts textures, not
+/// bytes: 20 upgrades of 16 MiB leave over 7 frames.
 const PACE_BUDGET_MB: u64 = 48;
-/// The most drains an op is held back for.
-const PACE_MOST_DRAINS: u32 = 3;
+/// The frames an op is held back for before its group may go past the
+/// budget, one such group a frame.
+const PACE_MOST_FRAMES: u32 = 3;
+/// The longest a frame counts as one: a load may begin none.
+const PACE_FRAME_MOST: Duration = Duration::from_millis(250);
 
-/// [`take`]'s budget of upload bytes a drain; 0: no pacing.
+/// [`take`]'s budget of upload bytes a frame; 0: no pacing.
 fn pace_budget() -> u64 {
     static BUDGET: OnceLock<u64> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let asked = std::env::var("LARP_MIPS_FRAME_BUDGET_MB").ok();
         let mb = budget_mb(asked.as_deref());
-        tracing::info!(mb, "perf: mip handle uploads paced per drain (LARP_MIPS_FRAME_BUDGET_MB, 0: off)");
+        tracing::info!(mb, "perf: mip handle uploads paced per frame (LARP_MIPS_FRAME_BUDGET_MB, 0: off)");
         mb << 20
     })
 }
@@ -1091,14 +1129,15 @@ fn upload_bytes(op: &Op) -> u64 {
 }
 
 /// What pacing knows of an op: the textures it names (their addresses; 0:
-/// none), the handle it shows (0: none), its upload bytes, and whether it
-/// must go with this drain.
+/// none), the handle it shows (0: none), its upload bytes, whether it must
+/// go with this drain, and whether it has waited its most.
 #[derive(Clone, Copy, Debug, Default)]
 struct Paced {
     textures: [usize; 2],
     handle: u64,
     bytes: u64,
     must: bool,
+    late: bool,
 }
 
 impl Paced {
@@ -1111,24 +1150,26 @@ impl Paced {
             Op::Copy { from, into, .. } => ([key(into), key(from)], 0, must(into)),
             Op::Shows { handle, hosted } => ([key(hosted), 0], *handle, must(hosted)),
         };
-        let mut p = Paced { textures, handle, bytes: upload_bytes(op), must };
-        p.require_if_pinned(waited, tight, owns_gpu_scratch(op));
+        let mut p = Paced { textures, handle, bytes: upload_bytes(op), must, late: waited >= PACE_MOST_FRAMES };
+        p.require_if_pinned(tight, owns_gpu_scratch(op));
         p
     }
 
-    fn require_if_pinned(&mut self, waited: u32, tight: bool, gpu: bool) {
+    fn require_if_pinned(&mut self, tight: bool, gpu: bool) {
         // A held Prepared owns one of the small card's scratch arenas.
-        self.must |= waited >= PACE_MOST_DRAINS || (tight && gpu);
+        self.must |= tight && gpu;
     }
 }
 
-/// Which of `ops` (in queue order) go with this drain. Ops that name a
-/// texture or a handle in common are one group, sent or held whole. Groups
-/// that must go, go; then the others, oldest first, while the budget holds
-/// them (the oldest even past it when nothing else goes: progress, however
-/// large); a group with no upload bytes always goes. Within each part the queue's order stays.
-fn pace(ops: &[Paced], budget: u64) -> Vec<bool> {
-    if budget == 0 || ops.iter().map(|p| p.bytes).sum::<u64>() <= budget {
+/// Which of `ops` (in queue order) go with this drain, `spent` upload bytes
+/// of the frame's `budget` being gone already. Ops that name a texture or a
+/// handle in common are one group, sent or held whole. Groups that must go,
+/// go; then the others, oldest first, while the budget holds them (the oldest
+/// even past it when the frame has sent nothing else, or when it has waited
+/// its most: progress, however large); a group with no upload bytes always
+/// goes. Within each part the queue's order stays.
+fn pace(ops: &[Paced], budget: u64, spent: u64) -> Vec<bool> {
+    if budget == 0 || spent + ops.iter().map(|p| p.bytes).sum::<u64>() <= budget {
         return vec![true; ops.len()];
     }
     // Union-find over the ops; each group's root is its first op.
@@ -1155,13 +1196,15 @@ fn pace(ops: &[Paced], budget: u64) -> Vec<bool> {
     }
     let roots: Vec<usize> = (0..ops.len()).map(|i| root(&mut parent, i)).collect();
     let mut must = vec![false; ops.len()];
+    let mut late = vec![false; ops.len()];
     let mut bytes = vec![0u64; ops.len()];
     for (i, p) in ops.iter().enumerate() {
         must[roots[i]] |= p.must;
+        late[roots[i]] |= p.late;
         bytes[roots[i]] += p.bytes;
     }
     let mut go = vec![false; ops.len()];
-    let mut used: u64 = (0..ops.len()).filter(|&i| roots[i] == i && must[i]).map(|i| bytes[i]).sum();
+    let mut used: u64 = spent + (0..ops.len()).filter(|&i| roots[i] == i && must[i]).map(|i| bytes[i]).sum::<u64>();
     let mut any = false;
     for i in 0..ops.len() {
         if roots[i] != i {
@@ -1169,7 +1212,7 @@ fn pace(ops: &[Paced], budget: u64) -> Vec<bool> {
         }
         if must[i] || bytes[i] == 0 {
             go[i] = true;
-        } else if used + bytes[i] <= budget || (!any && used == 0) {
+        } else if used + bytes[i] <= budget || (!any && (used == 0 || late[i])) {
             go[i] = true;
             used += bytes[i];
             any = true;
@@ -5754,15 +5797,15 @@ mod pace_tests {
     const MB: u64 = 1 << 20;
 
     fn upload(texture: usize, bytes: u64) -> Paced {
-        Paced { textures: [texture, 0], handle: 0, bytes, must: false }
+        Paced { textures: [texture, 0], bytes, ..Paced::default() }
     }
 
     fn copy(from: usize, into: usize) -> Paced {
-        Paced { textures: [into, from], handle: 0, bytes: 0, must: false }
+        Paced { textures: [into, from], ..Paced::default() }
     }
 
     fn shows(handle: u64, texture: usize) -> Paced {
-        Paced { textures: [texture, 0], handle, bytes: 0, must: false }
+        Paced { textures: [texture, 0], handle, ..Paced::default() }
     }
 
     fn must(mut p: Paced) -> Paced {
@@ -5776,7 +5819,8 @@ mod pace_tests {
         let changes = [7, 8].map(|handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(0) });
         pending.extend(changes, false);
         assert_eq!(pending.required.capacity(), 0);
-        assert!(matches!(drain(&mut pending, 0).as_slice(), [Op::Shows { handle: 7, .. }, Op::Shows { handle: 8, .. }]));
+        let sent = drain(&mut pending, 0, 1, Instant::now());
+        assert!(matches!(sent.as_slice(), [Op::Shows { handle: 7, .. }, Op::Shows { handle: 8, .. }]));
         assert!(pending.held.is_empty());
     }
 
@@ -5826,17 +5870,64 @@ mod pace_tests {
     #[test]
     fn under_the_budget_or_off_everything_goes() {
         let ops = [upload(1, 10 * MB), shows(100, 1), upload(2, 10 * MB), shows(200, 2)];
-        assert_eq!(pace(&ops, 24 * MB), vec![true; 4]);
-        assert_eq!(pace(&ops, 0), vec![true; 4]);
+        assert_eq!(pace(&ops, 24 * MB, 0), vec![true; 4]);
+        assert_eq!(pace(&ops, 0, 0), vec![true; 4]);
         let big = [upload(1, 100 * MB), upload(2, 100 * MB)];
-        assert_eq!(pace(&big, 0), vec![true; 2], "a budget of 0 is the kill-switch");
+        assert_eq!(pace(&big, 0, 0), vec![true; 2], "a budget of 0 is the kill-switch");
+    }
+
+    /// `max_tex_upgrades_per_frame` counts textures, not bytes: 20 upgrades of
+    /// 16 MiB (BC7 4096x4096 top levels) still leave 48 MiB a frame, however
+    /// many times a frame drains.
+    #[test]
+    fn twenty_top_levels_leave_within_each_frames_budget() {
+        let mut waiting: Vec<usize> = (1..=20).collect();
+        let mut frames = Vec::new();
+        while !waiting.is_empty() {
+            let mut spent = 0;
+            for _ in 0..4 {
+                let ops: Vec<Paced> = waiting.iter().flat_map(|&t| [upload(t, 16 * MB), shows(t as u64, t)]).collect();
+                let go = pace(&ops, PACE_BUDGET_MB * MB, spent);
+                spent += ops.iter().zip(&go).filter(|(_, go)| **go).map(|(p, _)| p.bytes).sum::<u64>();
+                waiting = waiting.iter().zip(go.chunks(2)).filter(|(_, go)| !go[0]).map(|(&t, _)| t).collect();
+            }
+            frames.push(spent / MB);
+        }
+        assert_eq!(frames, [48, 48, 48, 48, 48, 48, 32]);
+    }
+
+    #[test]
+    fn a_spent_frame_sends_only_what_must_go_and_one_late_group() {
+        let late = |t: usize| Paced { late: true, ..upload(t, 16 * MB) };
+        let spent = 48 * MB;
+        assert_eq!(pace(&[upload(1, 16 * MB), must(upload(2, 16 * MB))], 48 * MB, spent), [false, true]);
+        assert_eq!(pace(&[upload(1, 16 * MB), late(2), late(3)], 48 * MB, spent), [false, true, false]);
+        // A frame that has sent nothing takes its oldest group, however large.
+        assert_eq!(pace(&[upload(1, 64 * MB), upload(2, 16 * MB)], 48 * MB, 0), [true, false]);
+        assert_eq!(pace(&[upload(1, 64 * MB), upload(2, 16 * MB)], 48 * MB, 16 * MB), [false, true]);
+    }
+
+    #[test]
+    fn a_frame_starts_a_new_budget_and_so_does_a_quarter_second_without_one() {
+        let mut pending = PendingOps::new();
+        let at = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(pending.turn(7, at));
+        pending.spent = 5;
+        assert!(!pending.turn(7, at + ms(100)));
+        assert_eq!(pending.spent, 5);
+        assert!(pending.turn(8, at + ms(101)));
+        assert_eq!(pending.spent, 0);
+        // A load begins no frame: its uploads still leave.
+        assert!(!pending.turn(8, at + ms(349)));
+        assert!(pending.turn(8, at + ms(351)));
     }
 
     #[test]
     fn an_upload_and_its_exchange_are_held_or_sent_together() {
         // Texture 1's two reads and its exchange, then texture 2's.
         let ops = [upload(1, 12 * MB), upload(2, 12 * MB), upload(1, 12 * MB), shows(100, 1), upload(2, 4 * MB), shows(200, 2)];
-        let go = pace(&ops, 24 * MB);
+        let go = pace(&ops, 24 * MB, 0);
         // The oldest group goes (24 MB), the next is held whole.
         assert_eq!(go, vec![true, false, true, true, false, false]);
     }
@@ -5845,7 +5936,7 @@ mod pace_tests {
     fn copies_join_their_source_and_destination() {
         // 2 is made from 1's levels: 1's upload may not be held behind 2's copy.
         let ops = [upload(1, 20 * MB), shows(100, 1), upload(3, 20 * MB), copy(1, 2), upload(2, 1 * MB), shows(100, 2)];
-        let go = pace(&ops, 24 * MB);
+        let go = pace(&ops, 24 * MB, 0);
         assert_eq!(go[0], go[3], "the copy's source goes with its writes");
         assert_eq!(go[3], go[4]);
         assert_eq!(go, vec![true, true, false, true, true, true]);
@@ -5855,7 +5946,7 @@ mod pace_tests {
     fn one_handles_exchanges_stay_in_order() {
         // Two textures for one handle: the handle joins them.
         let ops = [upload(1, 20 * MB), shows(7, 1), upload(2, 20 * MB), shows(7, 2), upload(3, 20 * MB), shows(8, 3)];
-        let go = pace(&ops, 24 * MB);
+        let go = pace(&ops, 24 * MB, 0);
         assert_eq!(go, vec![true, true, true, true, false, false]);
     }
 
@@ -5863,22 +5954,22 @@ mod pace_tests {
     fn groups_that_must_go_go_however_late_and_large() {
         let ops = [upload(1, 20 * MB), shows(1, 1), must(upload(2, 40 * MB)), must(shows(2, 2))];
         // The exposed texture's 40 MB fill the budget: the first group waits.
-        assert_eq!(pace(&ops, 24 * MB), vec![false, false, true, true]);
+        assert_eq!(pace(&ops, 24 * MB, 0), vec![false, false, true, true]);
         // An op that must go takes its whole group with it.
         let ops = [upload(1, 20 * MB), upload(3, 20 * MB), must(shows(1, 1))];
-        assert_eq!(pace(&ops, 24 * MB), vec![true, false, true]);
+        assert_eq!(pace(&ops, 24 * MB, 0), vec![true, false, true]);
     }
 
     #[test]
     fn the_oldest_group_always_goes_and_free_groups_are_never_held() {
         let ops = [upload(1, 100 * MB), shows(1, 1), upload(2, 1 * MB), copy(5, 6), shows(3, 6)];
-        assert_eq!(pace(&ops, 24 * MB), vec![true, true, false, true, true]);
+        assert_eq!(pace(&ops, 24 * MB, 0), vec![true, true, false, true, true]);
     }
 
     #[test]
     fn later_small_groups_fill_the_budget_left() {
         let ops = [upload(1, 20 * MB), upload(2, 20 * MB), upload(3, 4 * MB)];
-        assert_eq!(pace(&ops, 24 * MB), vec![true, false, true]);
+        assert_eq!(pace(&ops, 24 * MB, 0), vec![true, false, true]);
     }
 
     /// Whatever the queue, a texture's or a handle's ops are all sent or all
@@ -5906,7 +5997,7 @@ mod pace_tests {
                     p
                 })
                 .collect();
-            let go = pace(&ops, 24 * MB);
+            let go = pace(&ops, 24 * MB, 0);
             for (i, a) in ops.iter().enumerate() {
                 if a.must {
                     assert!(go[i]);
@@ -5948,7 +6039,7 @@ mod pace_tests {
         let mut ops = [upload(3, MB), upload(1, MB), upload(2, 64 * MB)];
         pending.mark_required(&mut ops[1..]);
         assert!(pending.required.is_empty());
-        assert_eq!(pace(&ops, 48 * MB), [false, false, true]);
+        assert_eq!(pace(&ops, 48 * MB, 0), [false, false, true]);
     }
 
     /// G3 (VODKA v0.7.7 `c4a948a`): a loaded exchange pacing held back
@@ -5977,9 +6068,9 @@ mod pace_tests {
     fn tight_budget_sends_every_scratch_owner_and_its_dependencies() {
         for (tight, gpu) in [(true, true), (true, false), (false, true)] {
             let mut ops = [upload(1, 48 * MB), upload(2, 32 * MB), copy(2, 3), shows(4, 3)];
-            ops[1].require_if_pinned(0, tight, gpu);
+            ops[1].require_if_pinned(tight, gpu);
             let pinned = tight && gpu;
-            assert_eq!(pace(&ops, 48 * MB), [!pinned, pinned, pinned, pinned]);
+            assert_eq!(pace(&ops, 48 * MB, 0), [!pinned, pinned, pinned, pinned]);
         }
     }
 
@@ -5991,7 +6082,10 @@ mod pace_tests {
         assert!(!p.must, "a texture nothing reads yet may wait");
         assert_eq!(p.handle, 0x10);
         assert_eq!(p.textures, [Arc::as_ptr(&hidden) as usize, 0]);
-        assert!(Paced::of(&op, PACE_MOST_DRAINS, false).must, "no op waits more than {PACE_MOST_DRAINS} drains");
+        assert!(
+            Paced::of(&op, PACE_MOST_FRAMES, false).late,
+            "an op that waited {PACE_MOST_FRAMES} frames may go past the budget"
+        );
         let copy = Op::Copy { from: hidden.clone(), into: Hosted::for_compaction_test(0), subresources: vec![(0, 0)] };
         assert!(!Paced::of(&copy, 0, false).must, "reading a sent texture does not pin the copy");
         hidden.set_sent(1);
