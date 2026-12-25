@@ -134,6 +134,8 @@ pub(super) struct Generated {
     behind: Vec<(By, u64)>,
     /// The frame's depth and movements for what is made beside the next one, which has its own copied in the meantime.
     inputs: Option<Arc<Copies>>,
+    /// The queue that gathered the last frame.
+    gathered: Option<By>,
     /// The last list of a frame that was shown as it is: neural rendering may have been in it.
     pub(super) plain: u64,
     /// There is no such queue.
@@ -337,6 +339,12 @@ impl State {
         if self.generated.pace.over() { self.put(One::Real) } else { Ok(()) }
     }
 
+    /// Whether what is made of the engine's frames for `request` is made beside the next one, as far as is known.
+    pub(super) fn makes_beside(&self, request: (u32, Generator)) -> bool {
+        let who = (request.0 > 0).then_some(request.1);
+        beside() && self.presents.is_some() && who != Some(Generator::Fsr) && !self.generated.no_queue
+    }
+
     /// Whether what `who` makes, and neural rendering, go to a queue of their own, which there is then.
     fn has_beside(&mut self, who: Option<Generator>) -> bool {
         // (AMD's library has its own way with queues.)
@@ -351,10 +359,11 @@ impl State {
     }
 
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
-    pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator)) -> Result<bool, String> {
+    /// `ended`: whose queue for the end of a frame has this one's, beside the next: it is taken if that is over here.
+    pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator), ended: &mut Option<&Submission>) -> Result<bool, String> {
         let each = self.each(request);
         if each == 0 {
-            return self.works_beside(of, plain);
+            return self.works_beside(of, plain, ended);
         }
         let now = Instant::now();
         let who = request.1;
@@ -382,8 +391,10 @@ impl State {
         let mut number = 0;
         if beside {
             let copies = self.kept(&inputs.copies)?;
-            number = self.gathers(of, &pictures, Some((&inputs.copies, &copies)), now)?;
+            number = self.gathers(of, &pictures, Some((&inputs.copies, &copies)), now, ended.take())?;
             inputs.copies = copies;
+        } else {
+            ended.take().inspect(|l| l.goes_on());
         }
         let (n, list) = self.opens(beside)?;
         let mut keeps = warp::Keeps::new();
@@ -479,7 +490,7 @@ impl State {
     }
 
     /// Without generated pictures: neural rendering alone is done beside the engine's next frame. `false`: it is done where the frame is shown.
-    fn works_beside(&mut self, of: &Engines, plain: bool) -> Result<bool, String> {
+    fn works_beside(&mut self, of: &Engines, plain: bool, ended: &mut Option<&Submission>) -> Result<bool, String> {
         // (Frame Warp has to turn the picture it makes, right before that is shown.)
         if plain || warp::wanted() || self.chain.as_ref().is_none_or(|c| c.intel.is_some()) {
             return Ok(false);
@@ -491,7 +502,7 @@ impl State {
         let now = Instant::now();
         let pictures = self.pictures(of, 0, true)?;
         let copies = self.kept(&frames)?;
-        let number = self.gathers(of, &pictures, Some((&frames, &copies)), now)?;
+        let number = self.gathers(of, &pictures, Some((&frames, &copies)), now, ended.take())?;
         let (n, list) = self.opens(true)?;
         let mut keeps = warp::Keeps::new();
         // SAFETY: an open list of ours; our pictures are at home, and all are kept with it.
@@ -520,8 +531,23 @@ impl State {
         Ok(copies)
     }
 
-    /// The engine's queue copies the frame into ours and is through with it. Its number for [`tickhold`].
-    fn gathers(&mut self, of: &Engines, into: &Arc<Pictures>, inputs: Option<(&Arc<Copies>, &Arc<Copies>)>, now: Instant) -> Result<u64, String> {
+    /// The engine's queue copies the frame into ours and is through with it, or that for the end of a frame, if it has `ended` there. Its number for
+    /// [`tickhold`].
+    fn gathers(
+        &mut self,
+        of: &Engines,
+        into: &Arc<Pictures>,
+        inputs: Option<(&Arc<Copies>, &Arc<Copies>)>,
+        now: Instant,
+        ended: Option<&Submission>,
+    ) -> Result<u64, String> {
+        let (queue, by) = match (&self.ends, ended) {
+            (Some(ends), Some(_)) => (ends.clone(), By::End),
+            _ => {
+                ended.inspect(|l| l.goes_on());
+                (self.queue.clone(), By::Engine)
+            }
+        };
         let (n, list) = self.opens(false)?;
         let copies: Vec<_> = std::iter::once((&of.picture.resource, &into.real)).chain(of.over.map(|o| &o.0.resource).zip(into.over.as_ref())).collect();
         // SAFETY: an open list of ours; the engine's pictures are at home, as are ours, and all are kept with it.
@@ -534,18 +560,27 @@ impl State {
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
         flight.keeps.push(Box::new((into.clone(), inputs.map(|(a, b)| (a.clone(), b.clone())))));
+        let reads: Vec<u32> = flight.pictures.iter().map(|t| t.id).collect();
         // (What the last frame was made of was read, and the window has shown what lay in these.)
-        self.air.after(&self.queue, By::Beside)?;
-        self.air.behind(&self.queue, By::Window, self.generated.read[self.generated.set])?;
-        self.air.fly(n, &self.queue, By::Engine)?;
-        Ok(tickhold::sent(&self.queue, now))
+        self.air.after(&queue, By::Beside)?;
+        self.air.behind(&queue, By::Window, self.generated.read[self.generated.set])?;
+        self.air.fly(n, &queue, by)?;
+        self.generated.gathered = Some(by);
+        Ok(match ended.filter(|_| by == By::End) {
+            Some(lists) => {
+                lists.is_over(&reads);
+                // (The engine's queue was through with this frame where the end of it began.)
+                tickhold::last()
+            }
+            None => tickhold::sent(&queue, now),
+        })
     }
 
-    /// The list at `n` goes behind what the engine's queue was given, and the window's next one behind it.
+    /// The list at `n` goes behind what was gathered, and the window's next one behind it.
     fn goes_beside(&mut self, n: usize, mut keeps: warp::Keeps) -> Result<(), String> {
         let (Some(queue), true) = (&self.beside, self.presents.is_some()) else { return Err("no queue beside the engine's".into()) };
         self.air.beside[n].keeps.append(&mut keeps);
-        self.air.after(queue, By::Engine)?;
+        self.air.after(queue, self.generated.gathered.unwrap_or(By::Engine))?;
         self.air.behind(queue, By::Window, self.generated.plain)?;
         self.air.fly(n, queue, By::Beside)?;
         self.generated.behind.push((By::Beside, self.air.last[By::Beside as usize]));
