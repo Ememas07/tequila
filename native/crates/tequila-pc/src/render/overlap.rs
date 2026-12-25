@@ -555,10 +555,11 @@ impl End {
     }
 }
 
-/// Whether what prepares Ray Reconstruction runs on its queue too, and not in front of the next frame. (`LARP_PC_RENDER_PREPARE_BESIDE=0`: it does not.)
+/// Whether what prepares Ray Reconstruction runs on its queue too, and not in front of the next frame. Only with
+/// `LARP_PC_RENDER_PREPARE_BESIDE=1`: taking turns within one run it gained nothing (-0.04 ms, give or take 0.03).
 pub(super) fn prepares() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_PREPARE_BESIDE").map_or(true, |v| v.trim() != "0")) && !super::sides::before("prepare")
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_PREPARE_BESIDE").is_ok_and(|v| v.trim() == "1")) && !super::sides::before("prepare")
 }
 
 /// What the last frame's end was at.

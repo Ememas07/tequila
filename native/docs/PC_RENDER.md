@@ -725,9 +725,9 @@ goes on with the next frame at once, which begins with culling and geometry. No 
 * **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
   else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
   The card's clock, read in such a list, stands in one of its own.
-* **What prepares the end.** Before Ray Reconstruction its colours and movements are cleaned, its guides made and the copies taken (0.4 ms). That runs in front of it on its
-  queue (`Order::Prepare`), so the next frame begins at once. It reads textures the next frame draws anew: a list that writes one of them waits
-  for this first part alone, which has a signal of its own. `LARP_PC_RENDER_PREPARE_BESIDE=0`: on the engine's queue, in front of the next frame.
+* **What prepares the end.** Before Ray Reconstruction its colours and movements are cleaned, its guides made and the copies taken (0.4 ms), on the engine's queue in front of
+  the next frame. With `LARP_PC_RENDER_PREPARE_BESIDE=1` it runs on Ray Reconstruction's queue (`Order::Prepare`), and a list that writes a texture it reads
+  waits for this first part alone. In turns within one run that gained nothing (-0.04 ms, give or take 0.03), so it is not the usual way.
 * **Rows for the title's processor.** What compute programs wrote for the processor is put aside on the card at once and brought over the bus by a list on a
   queue of its own (`Order::Carry`), since the bus takes longer than the card's memory. The frame's word waits for it, no other list does.
   `LARP_PC_RENDER_ROWS_CARRIED=0`: on the engine's queue.
@@ -1050,7 +1050,8 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
 | `LARP_PC_RENDER_OVERLAP_GENERATED=0`, `LARP_PC_RENDER_OVERLAP_NEURAL=0` | not with DLSS's generated pictures; not with neural rendering |
-| `LARP_PC_RENDER_PREPARE_BESIDE=0`, `LARP_PC_RENDER_ROWS_CARRIED=0` | what prepares Ray Reconstruction, and the rows for the title's processor, stay on the engine's queue |
+| `LARP_PC_RENDER_PREPARE_BESIDE=1` | what prepares Ray Reconstruction runs on its queue, not in front of the next frame |
+| `LARP_PC_RENDER_ROWS_CARRIED=0` | the rows for the title's processor go over the bus on the engine's queue |
 | `LARP_PC_RENDER_COMPUTE_FIRST=1` | the engine's four queues for computing come before its graphics queue. (With `async_compute_enabled` and an end beside the next frame it does not help) |
 | `LARP_PC_RENDER_SIDES=<name>[+<name>][,<frames>]` | the old and the new way of something take turns within one run, and the log says what a frame gains (`sides.rs`): `overlap`, `prepare`, `depth`, `rows` |
 | `LARP_PC_RENDER_RUNS_ON=0` | the engine begins a frame only when the card is done with all of the one before the last, its end too |
