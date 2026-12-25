@@ -102,7 +102,7 @@ const CAP_IMPAIRED: f32 = 0.90;
 pub const UNCAPPED_IMPAIRED: f32 = 45.0;
 /// The highest cap F10's `Frame-rate cap` offers (`larp_game` settings'
 /// `frame_rate` choices): at it, raising the cap is no advice.
-pub const HIGHEST_CAP: u32 = 60;
+pub const HIGHEST_CAP: u32 = 240;
 
 /// Columns of the alert banner and of the `always` limiter bar.
 pub(super) const ALERT_COLUMNS: u16 = 84;
@@ -2016,11 +2016,12 @@ mod tests {
         // Under the highest cap F10 offers, raising it helps; at it, not.
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.summary(), "FPS cap (30 FPS) - raise cap in F10");
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.tip(), Some("raise the cap in F10"));
-        for cap in [HIGHEST_CAP, 240] {
+        for cap in [HIGHEST_CAP, HIGHEST_CAP + 60] {
             let d = Diagnosis::FrameCap { cap };
             assert!(!d.summary().contains("raise") && !d.tip().unwrap().contains("raise"), "{}", d.summary());
         }
-        assert_eq!(Diagnosis::FrameCap { cap: 60 }.summary(), "Capped at 60 FPS (F10 -> Frame-rate cap)");
+        assert_eq!(Diagnosis::FrameCap { cap: 60 }.summary(), "FPS cap (60 FPS) - raise cap in F10");
+        assert_eq!(Diagnosis::FrameCap { cap: 240 }.summary(), "Capped at 240 FPS (F10 -> Frame-rate cap)");
         assert_eq!(
             Diagnosis::CpuBound { busy: 54.0, frame_generation: false }.summary(),
             "CPU (GPU 54% busy) - enable Frame Gen (lower graphics won't help)"

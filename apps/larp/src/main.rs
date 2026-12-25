@@ -538,7 +538,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            if execute {
+            let deferred_mods = if execute {
                 let run = native::Run {
                     game: &exe,
                     series_s: matches!(console, Console::SeriesS),
@@ -553,13 +553,14 @@ fn main() -> Result<()> {
                 // A title that relaunched itself: the old process must be gone first.
                 larp_hle::modules::lifecycle::wait_for_previous();
                 native::alone_with_the_saves(&exe)?;
-                // Mods load before the title is mapped and started, as LarpCity's do.
                 // Also covers unlisted resolutions with the ultrawide toggle off.
                 larp_ultrawide::defer_until_image_ready();
                 mods::start_ultrawide(exe.parent());
-                mods::load_mods();
-            }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+                mods::load_early()
+            } else {
+                mods::DeferredMods::default()
+            };
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, deferred_mods)
         }
         Command::PipelineList { out, from, game, against, carry } => {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)

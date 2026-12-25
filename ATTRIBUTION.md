@@ -22,7 +22,10 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **VI-Ultrawide** by **outcome**: ultrawide aspect-ratio support (see `licenses/VI-Ultrawide-CREDITS.txt`).
 - **LarpCity** (`gamingwithhomie69/larpcity`), **deebsy**, **SASKOMANDO** & **wh0am-i**: warm pipeline manifest foundation and mod loader support.
 - **PadLights** (`WaterFB/PadLights`): light colours of third-party RGB controllers, used with **WaterFB**'s permission and adapted by **Ememas07**.
-- **Ememas07**: DualSense light bar and audio port, DualSense speaker over Bluetooth, controller light settings, Photo Mode pictures, Discord Rich Presence.
+- **Ememas07**: DualSense light bar and audio port, DualSense speaker over Bluetooth, controller light settings, Photo Mode pictures, Discord Rich Presence, mod loading order.
+- **CubanLegend**: FPS caps above 60 without Frame Generation.
+- **moistman7**: ultrawide pause map.
+- **Katkat95**: shader progress speed and time left, launcher top bar, number fields and French texts.
 - **lobomfz** (`VIctory-xmem`): memory utilities.
 - **@ddxsuperman**: `LARP_HEAP_DIRECT` direct-heap path.
 - **tomk134**: experimental Reflex Frame Warp support.

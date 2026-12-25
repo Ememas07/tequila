@@ -10,6 +10,19 @@
 - **Ray Reconstruction runs beside the next frame** instead of holding it up: about 1.1 ms less per frame at 4K on an RTX 4080.
 - **Known limits:** played on one PC with an NVIDIA card only. AMD, Intel, RTX 50 and small cards are untested.
 
+## v0.6.1 (2026-12-25) — FPS caps above 60, mods, ultrawide map
+
+Hotfix. Your shaders are not rebuilt.
+
+### New
+- **FPS caps above 60 without Frame Generation** (by CubanLegend, after VODKA): 80, 100, 120, 144 and 240 in the launcher and in F10. The game itself used to stop at 60. How far it goes depends on your PC and on the scene: in the city the processor or the graphics card is often the limit before the cap is.
+- **Shader progress (by Katkat95):** the first start shows how many pipelines are made each second and about how long is left.
+
+### Fixed
+- **Mods (by Ememas07)** load once the game is mapped and ready, instead of before it.
+- **Ultrawide pause map (by moistman7):** the icons on the map keep their right shape instead of being stretched sideways.
+- **Launcher (by Katkat95):** the top bar no longer overlaps in narrow windows, number fields are wide enough for their numbers, and the French update texts are complete.
+
 ## v0.6.0 (2026-12-23) — Max Ray Tracing, smoother play, less input lag, DualSense
 
 **Your shaders are rebuilt once:** the shader translator changed. The first start takes longer, later starts are fast again.
