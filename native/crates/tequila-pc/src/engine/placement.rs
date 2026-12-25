@@ -374,11 +374,12 @@ pub(crate) fn first() {
     begins(unsafe { GetCurrentThread() }, None);
 }
 
+// What a thread had before it went [`behind`], while it is there.
+thread_local! { static BEFORE: Cell<usize> = const { Cell::new(0) } }
+
 /// Whether the calling thread's work can wait. While one plays it goes to the processors the game's threads leave free, and back for the rest: when a
 /// world is loaded everything waits for it.
 pub(crate) fn behind(can_wait: bool) {
-    // What it had before, while it is there.
-    thread_local! { static BEFORE: Cell<usize> = const { Cell::new(0) } }
     let Some(mask) = placement().behind else { return };
     let (before, there) = (BEFORE.get(), can_wait && super::jobs::plays());
     if there == (before != 0) {
@@ -388,6 +389,18 @@ pub(crate) fn behind(can_wait: bool) {
     let was = hold(unsafe { GetCurrentThread() }, if there { mask } else { before });
     if was != 0 {
         BEFORE.set(if there { was } else { 0 });
+    }
+}
+
+/// The processors the calling thread had before it went [`behind`]; 0: it is not there.
+pub(crate) fn before() -> usize {
+    BEFORE.get()
+}
+
+/// Another thread of ours is waited for now: back it goes to these ([`before`]). (It has to say itself that it is no longer [`behind`].)
+pub(crate) fn back(thread: HANDLE, before: usize) {
+    if before != 0 {
+        hold(thread, before);
     }
 }
 
