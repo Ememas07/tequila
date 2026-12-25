@@ -2,7 +2,15 @@ use super::foretell::build_target_view;
 use super::*;
 use crate::render::testgpu::{Gpu, committed};
 
-pub(super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
+/// So many degrees every picture is turned to the right, whatever the mouse does (0: as it does), for whoever tries the window with it.
+pub(in super::super) static TO_THE_RIGHT: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn told(view: &View) -> Option<Target> {
+    let right = f64::from(TO_THE_RIGHT.load(Relaxed)).to_radians();
+    (right != 0.0).then(|| Target { view: orbit_view(view, right, 0.0, 0.0), deep: false, before: 0 })
+}
+
+pub(in super::super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
     let base = View {
         to_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [pos[0], pos[1], pos[2], 1.0]],
         from_world: [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-pos[0], -pos[2], pos[1], 1.0]],

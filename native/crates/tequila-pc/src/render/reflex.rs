@@ -13,6 +13,12 @@
 //! presents, where more than one picture is generated to a frame, and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
+//! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
+//! frame generation goes by them. The pictures it makes it also shows, and paces them by the driver's sleep: that comes before every tick then, for one
+//! picture to a frame too, unless `LARP_SL_REFLEX_SLEEP` says `hold` or `0`. The driver itself is asked for nothing but what Streamline has no word for
+//! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
+//! there.
+//!
 //! Where the driver has them and generates nothing, `LARP_REFLEX_CPU_SLEEP` says whether it holds them while the processor is the limit
 //! ([`super::cpubound`]): `auto` (without it) not, `always`, `never` at any time.
 //!
@@ -94,6 +100,9 @@ const OWN: u8 = 4;
 const LIFTED: u8 = 8;
 /// The driver would hold them, but the processor is the limit.
 const PAUSED: u8 = 16;
+/// It goes through Streamline, and that makes pictures between the engine's.
+const STREAMLINE: u8 = 32;
+const GENERATES: u8 = 64;
 /// The driver has not been told anything yet.
 const NOTHING: u8 = u8::MAX;
 
@@ -136,10 +145,10 @@ fn held_by(value: &str) -> Holder {
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
-/// presents.
-fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool) -> bool {
+/// presents; `paced`: Streamline shows those pictures, each at its time, and goes by the driver's sleep (two who hold one tick were in each other's way).
+fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool, paced: bool) -> bool {
     let wanted = match holder {
-        Holder::Auto => each == 0 || each == 1 && useful,
+        Holder::Auto => each == 0 || each == 1 && useful && !paced,
         Holder::Hold => true,
         Holder::Driver | Holder::Nobody => false,
     };
@@ -259,16 +268,23 @@ fn meant() -> (u8, u32) {
     let dlss = each > 0 && asked.1 == super::generate::Generator::Dlss;
     let mode = effective(WANTED.load(Relaxed), intel, dlss);
     let least = least(mode != OFF, each, dlss);
+    let streamline = super::streamline::active();
+    let refresh = each == 0 && super::refresh::holds();
     let who = if mode == OFF {
         0
-    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), each == 0 && super::refresh::holds(), super::tickhold::given_up()) {
+    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), refresh, super::tickhold::given_up(), streamline && dlss) {
         OWN
     } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
         PAUSED
     } else {
         0
     };
-    (mode | who | if LIFT.load(Relaxed) { LIFTED } else { 0 }, least)
+    let through = match (streamline, dlss) {
+        (false, _) => 0,
+        (true, false) => STREAMLINE,
+        (true, true) => STREAMLINE | GENERATES,
+    };
+    (mode | who | through | if LIFT.load(Relaxed) { LIFTED } else { 0 }, least)
 }
 
 /// What the setting says: 0 off, 1 on, 2 on with the card at its highest clock; none: on. Any thread, any time: the engine's next thread that comes by
@@ -291,12 +307,48 @@ fn mode(value: Option<f64>) -> u8 {
     }
 }
 
-fn api() -> Option<&'static Api> {
+/// Who hears of the ticks and the frames.
+#[derive(Clone, Copy)]
+enum To {
+    Driver(&'static Api),
+    Streamline,
+}
+
+/// The same, once what is meant was given. None: the mode is off, or not there.
+fn api() -> Option<To> {
     let (wanted, least) = meant();
     if GIVEN.load(Acquire) != wanted || LEAST.load(Relaxed) != least {
         give(wanted, least);
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    told()
+}
+
+fn told() -> Option<To> {
+    match ACTIVE.load(Relaxed) {
+        false => None,
+        true if GIVEN.load(Relaxed) & STREAMLINE != 0 => Some(To::Streamline),
+        true => API.get()?.as_ref().ok().map(To::Driver),
+    }
+}
+
+/// The driver's mode as it is from here on.
+fn tell(api: &Api, low_latency: bool, boost: bool, least_us: u32) -> Result<(), i32> {
+    let mut mode = SleepMode { version: version::<SleepMode>(), low_latency: low_latency.into(), boost: boost.into(), least_us, markers: 1, least_queue_time: 0, rest: [0; 30] };
+    // SAFETY: the renderer's device, and a structure of the version it names.
+    let answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+    if answer == 0 { Ok(()) } else { Err(answer) }
+}
+
+/// What Streamline is told where the driver is to be in `wanted`: the mode (as [`super::streamline::reflex_mode_with_limit`] has them), and whether the
+/// driver has to hear the rest behind it, its low latency mode being off then.
+fn through_streamline(wanted: u8) -> (u32, bool) {
+    let has = |bit| wanted & bit != 0;
+    let (held, clocks) = (has(OWN | PAUSED), has(BOOST | LIFTED));
+    // (Its frame generation wants the mode on, whoever holds the ticks.)
+    match has(ON | BOOST) && (has(GENERATES) || !held) {
+        true => (1 + u32::from(clocks), held),
+        false => (0, clocks),
+    }
 }
 
 #[cold]
@@ -308,45 +360,49 @@ fn give(wanted: u8, least: u32) {
     }
     let on = wanted & (ON | BOOST) != OFF;
     let (own, lifted, paused) = (wanted & OWN != 0, wanted & LIFTED != 0, wanted & PAUSED != 0);
-    let api = if on || lifted { Some(API.get_or_init(load)) } else { API.get() };
-    let active = match api {
-        None => false,
-        Some(Err(why)) => {
-            if on {
-                tracing::info!("Reflex: not there: {why}");
-            }
-            false
+    let boost = wanted & BOOST != 0;
+    let taken = if wanted & STREAMLINE != 0 {
+        let (mode, behind) = through_streamline(wanted);
+        let taken = super::streamline::reflex_mode_with_limit(mode, least, wanted & GENERATES != 0);
+        if taken && behind && let Ok(api) = API.get_or_init(load) {
+            let _ = tell(api, false, boost || lifted, 0).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses what it hears behind Streamline: {answer}"));
         }
-        Some(Ok(api)) => {
-            let boost = wanted & BOOST != 0;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: (on && !own && !paused).into(),
-                // (The clocks do not ask for the low latency mode.)
-                boost: (boost || lifted).into(),
-                least_us: least,
-                markers: 1,
-                least_queue_time: 0,
-                rest: [0; 30],
-            };
-            // SAFETY: the renderer's device, and a structure of the version it names.
-            let answer = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
-            if answer != 0 {
-                tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}");
-            } else {
-                let holds = match (on, own, paused) {
-                    (false, ..) => "",
-                    (_, true, _) => "; we hold the ticks",
-                    (.., true) => "; nobody holds the ticks, the processor is the limit (LARP_REFLEX_CPU_SLEEP)",
-                    _ => "; the driver holds the ticks",
-                };
-                let clocks = if lifted { "; the card's clocks are kept up while next to nothing is drawn" } else { "" };
-                let limit = if least == 0 { String::new() } else { format!(", no frame shorter than {least} microseconds") };
-                tracing::info!("Reflex: low latency mode {}{holds}{limit}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
+        if !taken {
+            // (The next who comes by tells the driver.)
+            super::streamline::leave("it does not take Reflex's mode");
+        }
+        taken
+    } else {
+        // (The clocks do not ask for the low latency mode.)
+        match if on || lifted { Some(API.get_or_init(load)) } else { API.get() } {
+            None => false,
+            Some(Err(why)) => {
+                if on {
+                    tracing::info!("Reflex: not there: {why}");
+                }
+                false
             }
-            on && answer == 0
+            Some(Ok(api)) => tell(api, on && !own && !paused, boost || lifted, least).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}")).is_ok(),
         }
     };
+    if taken {
+        let holds = match (on, own, paused) {
+            (false, ..) => "",
+            (_, true, _) => "; we hold the ticks",
+            (.., true) => "; nobody holds the ticks, the processor is the limit (LARP_REFLEX_CPU_SLEEP)",
+            _ if holder() == Holder::Nobody => "; nobody holds the ticks (LARP_SL_REFLEX_SLEEP)",
+            _ => "; the driver holds the ticks",
+        };
+        let through = match wanted & (STREAMLINE | GENERATES) {
+            0 => "",
+            STREAMLINE => ", through Streamline",
+            _ => ", through Streamline, for the pictures it makes",
+        };
+        let clocks = if lifted { "; the card's clocks are kept up while next to nothing is drawn" } else { "" };
+        let limit = if least == 0 { String::new() } else { format!(", no frame shorter than {least} microseconds") };
+        tracing::info!("Reflex: low latency mode {}{through}{holds}{limit}{clocks}", if boost { "on, with boost" } else if on { "on" } else { "off" });
+    }
+    let active = on && taken;
     if GIVEN.load(Relaxed) & !PAUSED != wanted & !PAUSED {
         // What was reported in another mode does not count in this one.
         SINCE.store(LAST.load(Relaxed), Relaxed);
@@ -455,38 +511,48 @@ fn submitting() -> MutexGuard<'static, Submitting> {
 /// Since the last line: sleeps, their microseconds, the longest; presents with a tick's number, and with one of their own; calls refused.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
-    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, rest: [0; 8] };
-    // SAFETY: the renderer's device, and a structure of the version it names.
-    let answer = unsafe { (api.marker)(api.device as *mut c_void, &mut marker) };
-    COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
+fn mark(to: To, frame: u64, kind: Kind) {
+    let taken = match to {
+        To::Driver(api) => {
+            let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, rest: [0; 8] };
+            // SAFETY: the renderer's device, and a structure of the version it names.
+            unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
+        }
+        // (Its markers have the driver's numbers.)
+        To::Streamline => super::streamline::marker(kind as u32, frame),
+    };
+    COUNTS[5].fetch_add((!taken).into(), Relaxed);
 }
 
 fn tick_begins() {
-    let Some(api) = api() else { return };
+    let Some(to) = api() else { return };
     let given = GIVEN.load(Relaxed);
     let own = given & OWN != 0;
+    // (Before the sleep: Streamline's is that of the frame the tick makes.)
+    let frame = number();
     let mut slept = 0;
     if !own && given & PAUSED == 0 && holder() != Holder::Nobody {
         let began = Instant::now();
-        // SAFETY: the renderer's device.
-        let answer = unsafe { (api.sleep)(api.device as *mut c_void) };
+        let taken = match to {
+            // SAFETY: the renderer's device.
+            To::Driver(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            To::Streamline => super::streamline::reflex_sleep(frame),
+        };
         slept = began.elapsed().as_micros() as u64;
         COUNTS[0].fetch_add(1, Relaxed);
         COUNTS[1].fetch_add(slept, Relaxed);
         COUNTS[2].fetch_max(slept, Relaxed);
-        COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
+        COUNTS[5].fetch_add((!taken).into(), Relaxed);
     }
-    let frame = number();
     super::tickhold::tick(frame, own, slept);
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    mark(to, frame, Kind::SimulationStart);
 }
 
 fn tick_ends() {
     let frame = TICK.swap(0, Relaxed);
-    if let Some(api) = api().filter(|_| frame != 0 && ENDED.load(Relaxed) != frame) {
-        mark(api, frame, Kind::SimulationEnd);
+    if let Some(to) = api().filter(|_| frame != 0 && ENDED.load(Relaxed) != frame) {
+        mark(to, frame, Kind::SimulationEnd);
     }
 }
 
@@ -502,10 +568,10 @@ pub(super) fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && TURNED.swap(frame, Relaxed) != frame {
         BUILT.store(frame, Relaxed);
-        if let Some(api) = API.get().and_then(|api| api.as_ref().ok()).filter(|_| ACTIVE.load(Relaxed)) {
+        if let Some(to) = told() {
             if ends_built() {
                 ENDED.store(frame, Relaxed);
-                mark(api, frame, Kind::SimulationEnd);
+                mark(to, frame, Kind::SimulationEnd);
             }
             super::tickhold::built(frame);
         }
@@ -514,10 +580,10 @@ pub(super) fn frame_built() {
 
 /// The thread that feeds the card begins a frame.
 pub(super) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(to) = api() else { return };
     let frame = submitting().begin();
     FRAME.store(frame, Relaxed);
-    mark(api, frame, Kind::SubmitStart);
+    mark(to, frame, Kind::SubmitStart);
 }
 
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
@@ -529,25 +595,31 @@ pub(super) fn present_begin() -> u64 {
 
 /// All of a frame was sent, and its present comes later, perhaps by another thread: its number for [`present_start`] (0: the mode is off).
 pub(super) fn submitted() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let Some(to) = api() else { return 0 };
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
+    mark(to, frame, Kind::SubmitEnd);
     frame
 }
 
+/// The same where Streamline has the window: before the list is recorded that shows the frame, as that tells it of the frame, by this number.
+/// [`present_start`] and [`present_end`] have to get the same one.
+pub(super) fn present_prepare() -> u64 {
+    submitted()
+}
+
 pub(super) fn present_start(frame: u64) {
-    if let Some(api) = api().filter(|_| frame != 0) {
-        mark(api, frame, Kind::PresentStart);
+    if let Some(to) = api().filter(|_| frame != 0) {
+        mark(to, frame, Kind::PresentStart);
     }
 }
 
 /// The present took so many microseconds.
 pub(super) fn present_end(frame: u64, took: u64) {
-    if let Some(api) = api().filter(|_| frame != 0) {
-        mark(api, frame, Kind::PresentEnd);
-        look(api, frame, took);
+    if let Some(to) = api().filter(|_| frame != 0) {
+        mark(to, frame, Kind::PresentEnd);
+        look(frame, took);
     }
 }
 
@@ -563,12 +635,16 @@ fn looks(given: u8) -> bool {
     given != NOTHING && given & (ON | BOOST) != 0 && given & OWN == 0 && holder() != Holder::Nobody && sleeps() == Sleeps::Auto && super::generate::wanted().unwrap_or(0) == 0
 }
 
-fn look(api: &Api, frame: u64, took: u64) {
+fn look(frame: u64, took: u64) {
     /// What was slept for frames' turns up to the last one.
     static PACED: AtomicU64 = AtomicU64::new(0);
     let slept = super::pace::slept();
     let paced = slept.saturating_sub(PACED.swap(slept, Relaxed));
-    let (Some(ask), true) = (api.reports, looks(GIVEN.load(Relaxed))) else { return };
+    if !looks(GIVEN.load(Relaxed)) {
+        return;
+    }
+    // (The reports are the driver's, whoever gave it the markers.)
+    let Some((api, ask)) = API.get_or_init(load).as_ref().ok().and_then(|api| Some((api, api.reports?))) else { return };
     let load = cpubound::Load { present: took, paced };
     let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
     let epoch = EPOCH.load(Acquire);
@@ -648,8 +724,17 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// For whoever tries the window: a tick that builds a frame, up to where the card is fed with it.
+    pub(crate) fn a_frame() {
+        tick_begins();
+        frame_built();
+        tick_ends();
+        submitting().post(BUILT.swap(0, Relaxed));
+        submit_begin();
+    }
 
     #[test]
     fn dlss_generation_promotes_only_off_and_only_while_needed() {
@@ -667,12 +752,33 @@ mod tests {
 
     #[test]
     fn the_ticks_are_ours_but_where_something_else_holds_the_presents() {
-        let auto = |each, useful, refresh, given_up| own_hold(Holder::Auto, each, useful, refresh, given_up);
+        let auto = |each, useful, refresh, given_up| own_hold(Holder::Auto, each, useful, refresh, given_up, false);
         assert!(auto(0, false, false, false) && auto(1, true, false, false));
         // Lent to the driver for a moment; more pictures to a frame; a screen's refresh; it gave up.
         assert!(!auto(1, false, false, false) && !auto(3, true, false, false) && !auto(0, true, true, false) && !auto(0, true, false, true));
         assert_eq!(["", "1", "0", "hold", "what"].map(held_by), [Holder::Auto, Holder::Driver, Holder::Nobody, Holder::Hold, Holder::Auto]);
-        assert!(own_hold(Holder::Hold, 3, false, false, false) && !own_hold(Holder::Driver, 0, true, false, false));
+        assert!(own_hold(Holder::Hold, 3, false, false, false, false) && !own_hold(Holder::Driver, 0, true, false, false, false));
+    }
+
+    #[test]
+    fn the_ticks_of_what_streamline_shows_are_the_drivers() {
+        let of = |holder, each| own_hold(holder, each, true, false, false, true);
+        assert!((1..=3).all(|each| !of(Holder::Auto, each) && !of(Holder::Driver, each) && !of(Holder::Nobody, each) && of(Holder::Hold, each)));
+        // (Its sleep is left out by nobody then.)
+        assert!([Sleeps::Auto, Sleeps::Always, Sleeps::Never].into_iter().all(|s| !pauses(s, true, 1)));
+    }
+
+    #[test]
+    fn streamline_has_the_mode_on_while_it_makes_pictures_and_else_as_the_driver_is_to_have_it() {
+        let of = |wanted| through_streamline(wanted | STREAMLINE);
+        assert_eq!([of(OFF), of(ON), of(BOOST), of(ON | LIFTED)], [(0, false), (1, false), (2, false), (2, false)]);
+        // We hold the ticks, or nobody: the driver's mode is off, and the clocks alone it hears of itself.
+        assert_eq!([of(ON | OWN), of(ON | PAUSED), of(BOOST | OWN), of(OFF | LIFTED)], [(0, false), (0, false), (0, true), (0, true)]);
+        assert_eq!([of(ON | GENERATES), of(BOOST | GENERATES)], [(1, false), (2, false)]);
+        // (By `LARP_SL_REFLEX_SLEEP=hold`: it is on for Streamline, and the driver leaves the ticks to us.)
+        assert_eq!([of(ON | GENERATES | OWN), of(ON | GENERATES | OWN | LIFTED)], [(1, true), (2, true)]);
+        // All of it together is not what stands for nothing.
+        assert_ne!(ON | BOOST | OWN | LIFTED | PAUSED | STREAMLINE | GENERATES, NOTHING);
     }
 
     #[test]

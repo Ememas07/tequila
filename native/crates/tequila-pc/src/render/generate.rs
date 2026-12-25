@@ -5,7 +5,7 @@
 //! the picture itself, at the present (`screen_generated.rs`). The engine records the next frame while this one is still to be shown: what was
 //! gathered waits until the list it belongs to goes to the card ([`ran`]), which the thread that shows frames does. From Darner's `dlssfg.rs`
 //! (GPL-3.0-or-later). NVIDIA's ([`super::dlssg`]) and AMD's ([`super::fsrfg`]) make them for our window; Intel's shows them by itself
-//! ([`super::xefg`]).
+//! ([`super::xefg`]), as NVIDIA's does where its Streamline is there ([`super::streamline`]).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -234,7 +234,7 @@ pub(super) fn wanted_by((count, who): (u32, Generator)) -> Result<u32, String> {
         return Ok(0);
     }
     allowed(count, || match who {
-        Generator::Dlss => DLSS.offers().map(|most| most.min(REFUSED_ABOVE.load(Relaxed))),
+        Generator::Dlss => DLSS.offers().map(|most| super::streamline::most(most).min(REFUSED_ABOVE.load(Relaxed))),
         Generator::Fsr => FSR.offers(),
         Generator::Xess => super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err),
     })

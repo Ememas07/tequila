@@ -7,6 +7,9 @@
 //! buffers are needed again. `LARP_PRESENT_UNLOCKED=0`: it keeps the lock.
 //! A frame that has nothing to be made of (a menu, a film, a load), or nothing before it, is shown as if there were none of this.
 //!
+//! DLSS's come from NVIDIA's Streamline instead where the window's buffers are its own ([`super::through`]): nothing of this is at work then. AMD's are made
+//! and shown here all the same, on the engine's queue.
+//!
 //! **Beside the next frame.** Neural rendering and DLSS's pictures only compute, and take longer than much of a frame. On the engine's queue the
 //! engine's next frame would wait for them. So that queue only copies what they need (the picture, the interface, depth and movements) and goes on, and
 //! they are made on a queue for computing, while the card draws. They get the same and do the same in the same order: the pictures are the same. Two
@@ -254,7 +257,7 @@ unsafe fn copy(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID
 ///
 /// # Safety
 /// An open list; all live until it has run.
-unsafe fn copy_all(list: &ID3D12GraphicsCommandList7, copies: &[(&ID3D12Resource, &ID3D12Resource)]) {
+pub(super) unsafe fn copy_all(list: &ID3D12GraphicsCommandList7, copies: &[(&ID3D12Resource, &ID3D12Resource)]) {
     let into: Vec<_> = copies.iter().map(|&(_, to)| to).collect();
     // SAFETY: the caller's.
     unsafe {
@@ -293,8 +296,9 @@ impl State {
     fn each(&mut self, (count, who): (u32, Generator)) -> u32 {
         generate::sweep();
         let wanted = generate::wanted_by((count, who));
-        // (Intel's come from the window's own buffers: nothing of this is at work.)
-        let each = if who == Generator::Xess { 0 } else { wanted.clone().unwrap_or(0) };
+        // (Intel's come from the window's own buffers, and DLSS's where those are Streamline's: nothing of this is at work.)
+        let elsewhere = who == Generator::Xess || who == Generator::Dlss && self.chain.as_ref().is_some_and(|c| c.streamline.is_some());
+        let each = if elsewhere { 0 } else { wanted.clone().unwrap_or(0) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {
@@ -491,8 +495,9 @@ impl State {
 
     /// Without generated pictures: neural rendering alone is done beside the engine's next frame. `false`: it is done where the frame is shown.
     fn works_beside(&mut self, of: &Engines, plain: bool, ended: &mut Option<&Submission>) -> Result<bool, String> {
-        // (Frame Warp has to turn the picture it makes, right before that is shown.)
-        if plain || warp::wanted() || self.chain.as_ref().is_none_or(|c| c.intel.is_some()) {
+        // (Frame Warp has to turn the picture it makes, right before that is shown. Streamline's buffers belong to the engine's queue: no other goes on beside
+        // it, and what Streamline is told is recorded with the picture as it is shown.)
+        if plain || warp::wanted() || self.chain.as_ref().is_none_or(|c| c.intel.is_some() || c.streamline.is_some()) {
             return Ok(false);
         }
         let Some(frames) = super::super::neural::next() else { return Ok(false) };

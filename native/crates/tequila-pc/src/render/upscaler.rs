@@ -279,6 +279,8 @@ extern "system" fn resetting() {
 pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<(), String> {
     let mode = hooks.upscaler_mode.as_ref().ok_or("the engine: the choice of the upscaler is not in the table for this build")?;
     if !kept && let Some(card) = super::card::get() {
+        // (It sets NGX up, which goes by the first who does: it has to be before anybody else.)
+        super::streamline::init(&card.device);
         super::dlss::install(&card.device);
         super::fsr::install(&card.device);
     }

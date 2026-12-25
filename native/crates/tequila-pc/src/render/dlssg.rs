@@ -126,7 +126,7 @@ fn tells() -> [bool; 2] {
 
 /// Opt-in `LARP_FG_CAMERA=projection`: identity prev/curr clip matrices and
 /// origin/unit axes (looking down -Z, right-handed); default stays `real`.
-fn projection_camera() -> bool {
+pub(super) fn projection_camera() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         matches!(

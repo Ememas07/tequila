@@ -15,7 +15,8 @@
 //! * [`engine`]: what is read of the engine's state. [`recorder`]: draws, dispatches, clears, copies and queries, made of it; [`layouts`]: the
 //!   barriers between them. [`submit`]: the lists on the card's queues. [`present`]: the end of a frame. [`screen`]: the window.
 //! * [`neural`]: NVIDIA's neural rendering on the finished picture, under the interface.
-//! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames.
+//! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames. [`streamline`]: NVIDIA's
+//!   library that makes and shows them by itself, with Reflex.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`asked`]: what its processor can read of what the card wrote, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
@@ -123,6 +124,7 @@ pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
+mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;

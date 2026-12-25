@@ -186,7 +186,7 @@ enum Now {
     /// The last picture had nothing to be turned for.
     Ready,
     Turns,
-    /// Another generator than DLSS makes pictures, or the environment keeps it from those.
+    /// Another generator than DLSS makes pictures, or the environment keeps it from those, or there is black beside them.
     Aside,
     /// DLSS refused the field.
     FieldRefused,
@@ -339,6 +339,10 @@ pub(super) fn seen(view: Option<View>) -> ConsumedInput {
 
 /// Where the camera of a frame of this size looks by now; none: hardly anywhere else. `about_the_eye`: it does not move.
 fn foretold(view: &View, size: [u32; 2], taken: ConsumedInput, reset: bool, about_the_eye: bool) -> Option<Target> {
+    #[cfg(test)]
+    if let Some(to) = tests::told(view) {
+        return Some(to);
+    }
     let t = tuning();
     let fresh = reset
         || locked()
@@ -479,7 +483,7 @@ struct Made {
 #[derive(Clone)]
 pub(super) struct Field {
     pub(super) texture: ID3D12Resource,
-    size: [u32; 2],
+    pub(super) size: [u32; 2],
 }
 
 const EDGES: &[u8] = include_bytes!("../../shaders/warp_edges.dxil");
@@ -707,6 +711,13 @@ impl Warp {
         Some(field)
     }
 
+    /// DLSS's pictures are made of one that cannot be turned.
+    pub(super) fn aside() {
+        if wanted() {
+            note(Now::Aside);
+        }
+    }
+
     /// DLSS made nothing of a picture of this size with a field.
     pub(super) fn refuses(&mut self, size: [u32; 2]) {
         self.refused = Some(size);
@@ -900,4 +911,4 @@ fn give_up(why: &str) {
 
 #[cfg(test)]
 #[path = "warp_tests.rs"]
-mod tests;
+pub(super) mod tests;

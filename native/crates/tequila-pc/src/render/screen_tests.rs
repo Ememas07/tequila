@@ -762,6 +762,319 @@ fn xess_makes_pictures_between_those_of_a_window() {
     }
 }
 
+/// What this thread's windows are told.
+fn pumped() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    // SAFETY: a place for a message, which goes to where it belongs.
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// The one window that is shown, behind all others and never in front, made so large.
+fn behind([width, height]: [u32; 2]) -> Option<usize> {
+    static ONE: Mutex<Option<usize>> = Mutex::new(None);
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos};
+    // SAFETY: plain creations, with a class of the system's.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let make = || CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None).unwrap();
+        let window = *lock(&ONE).get_or_insert_with(|| make().0 as usize);
+        SetWindowPos(window as *mut _, HWND_BOTTOM, 0, 0, width as i32, height as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        Some(window)
+    }
+}
+
+/// The window that is in front of all others, as [`asks_us`] has it.
+static IN_FRONT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Has a library of this process (none: this program) ask [`IN_FRONT`] which window is in front, and not Windows: Streamline makes nothing for one that is
+/// not ("window not focused"), and nobody's desktop is to be taken for a test.
+fn asks_us(library: Option<&str>) {
+    use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleW, Memory::*};
+    extern "system" fn in_front() -> usize {
+        IN_FRONT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    let name: Option<Vec<u16>> = library.map(|name| name.encode_utf16().chain([0]).collect());
+    // SAFETY: the table of what a loaded library calls, as Windows has laid it out; an address is put in the place of another of the same signature.
+    unsafe {
+        let base = GetModuleHandleW(name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr())) as usize;
+        let word = |at: usize| ((base + at) as *const u32).read_unaligned() as usize;
+        let mut from = word(word(0x3c) + 24 + 112 + 8);
+        while word(from + 12) != 0 {
+            let (names, places) = (word(from), word(from + 16));
+            for i in (0..).map(|i| 8 * i).take_while(|i| word(names + i) != 0) {
+                let by_name = word(names + i + 4) == 0;
+                if by_name && std::ffi::CStr::from_ptr((base + word(names + i) + 2) as *const _) == c"GetForegroundWindow" {
+                    let (place, mut was) = ((base + places + i) as *mut usize, 0);
+                    assert!(VirtualProtect(place.cast(), 8, PAGE_READWRITE, &mut was) != 0);
+                    place.write(in_front as *const () as usize);
+                    VirtualProtect(place.cast(), 8, was, &mut was);
+                    return;
+                }
+            }
+            from += 20;
+        }
+    }
+    panic!("{library:?} does not ask for it");
+}
+
+/// The pixels the display has of a window, whatever lies over it, as red, green, blue.
+fn on_display(window: usize, [width, height]: [u32; 2]) -> Vec<[u8; 3]> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(window: *mut std::ffi::c_void, into: HDC, how: u32) -> i32;
+    }
+    // (What the card draws, too.)
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    // SAFETY: a picture of so many pixels of four bytes, read before it goes.
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut head: BITMAPINFO = std::mem::zeroed();
+        head.bmiHeader =
+            BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width as i32, biHeight: -(height as i32), biPlanes: 1, biBitCount: 32, ..head.bmiHeader };
+        let (dc, mut bits) = (CreateCompatibleDC(std::ptr::null_mut()), std::ptr::null_mut());
+        let picture = CreateDIBSection(dc, &head, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let before = SelectObject(dc, picture);
+        assert!(PrintWindow(window as *mut _, dc, PW_RENDERFULLCONTENT) != 0 && !bits.is_null());
+        GdiFlush();
+        let texels = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (width * height) as usize).iter().map(|&[b, g, r, _]| [r, g, b]).collect();
+        SelectObject(dc, before);
+        DeleteObject(picture);
+        DeleteDC(dc);
+        texels
+    }
+}
+
+/// NVIDIA's Streamline makes the window's buffers and shows pictures of its own between ours, with everything where it belongs: also with black beside the
+/// picture, with Frame Warp, in ten bits a colour, and after AMD's and Intel's had their turn. Only with `TEQUILA_STREAMLINE=1`, alone in its process (it
+/// stays), and `LARP_STREAMLINE_DIR` for the folder of its files; the others come if `LARP_FSR_PATH` and `LARP_XESS_PATH` say where theirs are.
+/// `TEQUILA_STREAMLINE_EACH`: so many to a frame, with `LARP_MFG_UNLOCKER` more than the card has by itself.
+#[test]
+fn streamline_makes_pictures_between_those_of_a_window() {
+    use super::super::fsrfg::tests::{fill, half};
+    use super::super::generate::{Copies, Generator, Inputs, tests::SAID_LARGE};
+    use super::super::warp::tests::{TO_THE_RIGHT, test_view};
+    use super::super::{dlss, fsr, nvidia_files, reflex, unlock, xefg};
+    use std::sync::atomic::Ordering::Relaxed;
+    if std::env::var("TEQUILA_STREAMLINE").map_or(true, |v| v != "1") {
+        return;
+    }
+    const SIZE: [u32; 2] = [1280, 720];
+    const WIDE: [u32; 2] = [1600, 720];
+    /// A white bar so wide goes as far to the right with each frame, from here on; after so many it begins anew.
+    const STEP: u32 = 80;
+    const FROM: u32 = 200;
+    const FRAMES: usize = 10;
+    /// The interface: a green patch over the way of the bar, in the upper part of the picture.
+    const PATCH: std::ops::Range<u32> = 880..960;
+    /// A frame of the engine's. (Slow, for each picture between two to be on the display for a while.)
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(40);
+    larp_core::logging::init();
+    unlock::before_the_device();
+    let gpu = Gpu::get().unwrap();
+    streamline::init(&gpu.device);
+    assert!(streamline::active(), "its line in the log says why");
+    [None, Some("sl.common.dll"), Some("sl.pcl.dll")].into_iter().for_each(asks_us);
+    println!("{:?}; {:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()), generate::offers());
+    let each = std::env::var("TEQUILA_STREAMLINE_EACH").ok().and_then(|n| n.parse().ok()).unwrap_or(1u32);
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let make = |object: usize, format, flags| textures.of(object, &[3, 0, 0, 0, SIZE[0], 0, SIZE[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+    let copy = |format| super::super::passes::texture(&gpu.device, SIZE, format).unwrap();
+    let inside = |n: usize, x: u32| (FROM + STEP * n as u32..FROM + STEP * (n as u32 + 1)).contains(&x);
+    let (eight, ten): ([usize; FRAMES], [usize; FRAMES]) = (std::array::from_fn(|n| 0x1000 + 0x100 * n), std::array::from_fn(|n| 0x2000 + 0x100 * n));
+    let over = 0x3000usize;
+    let mut held = vec![make(over, 28, 5)];
+    fill(&gpu, &held[0].resource, DXGI_FORMAT_R8G8B8A8_UNORM, |x, y| if PATCH.contains(&x) && (40..80).contains(&y) { 0xff00_ff00 } else { 0 });
+    let copies: Vec<Arc<Copies>> = (0..FRAMES)
+        .map(|n| {
+            for (object, format) in [(eight[n], 28), (ten[n], 24)] {
+                let scene = make(object, format, 5);
+                fill(&gpu, &scene.resource, shown_as(format).unwrap(), |x, _| if inside(n, x) { 0xffff_ffff } else { 0xc000_0000 });
+                held.push(scene);
+            }
+            let (depth, vectors) = (copy(DXGI_FORMAT_R32_FLOAT), copy(DXGI_FORMAT_R16G16_FLOAT));
+            fill(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, |x, _| if inside(n, x) { 0.5f32.to_bits() } else { 0.1f32.to_bits() });
+            fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, |x, _| if inside(n, x) { half(-(STEP as f32)) } else { 0 });
+            Arc::new(Copies::for_tests(depth, vectors))
+        })
+        .collect();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), behind, |_| Vec::new()).unwrap();
+    /// Frames shown one after the other, the last of them with the bar farthest to the right.
+    #[derive(Clone)]
+    struct Round {
+        what: &'static str,
+        ten: bool,
+        frames: usize,
+        /// Those with nothing to be made of, and those while the window is behind another.
+        empty: std::ops::Range<usize>,
+        away: std::ops::Range<usize>,
+        /// The window is wider than the picture.
+        wide: bool,
+        turned: bool,
+    }
+    /// What came of them.
+    #[derive(Debug)]
+    struct Came {
+        what: &'static str,
+        /// [`Through::told`], while the window is Streamline's.
+        told: Option<[u32; 4]>,
+        /// Pictures made by us, and by Intel's library.
+        ours: u64,
+        intels: Option<u64>,
+        /// So often the window had a picture of the engine's, and one between two of those.
+        own: u32,
+        between: u32,
+    }
+    let left = |r: &Round| if r.wide { (WIDE[0] - SIZE[0]) / 2 } else { 0 };
+    let (mut all, mut complaints) = (0u64, Vec::new());
+    let mut shows = |r: Round| {
+        let size = if r.wide { WIDE } else { SIZE };
+        let window = behind(size).unwrap();
+        lock(&screen.0).inside = Some(size);
+        // Where the bar is in what the window has; where the patch begins, how many pixels are of its colour, and from the first to the last of them.
+        let look = || {
+            let texels = on_display(window, size);
+            let row = |y: u32| &texels[(size[0] * y) as usize..(size[0] * (y + 1)) as usize];
+            let bar = row(360).iter().position(|c| c.iter().all(|&c| c > 128)).map_or(-1, |x| x as i32);
+            let green: Vec<u32> = (0..).zip(row(60)).filter(|(_, [r, g, b])| *g > 200 && *r < 60 && *b < 60).map(|(x, _)| x).collect();
+            (bar, green.first().zip(green.last()).map(|(first, last)| [*first, green.len() as u32, last + 1 - first]))
+        };
+        let seen = std::thread::scope(|threads| {
+            let mut looks = None;
+            for i in 0..r.frames {
+                all += 1;
+                reflex::tests::a_frame();
+                let n = (FRAMES - 1) - (r.frames - 1 - i) % FRAMES;
+                if generate::asked().0 > 0 && !r.empty.contains(&i) {
+                    let inputs = Inputs { copies: copies[n].clone(), moves: true, said: SAID_LARGE, view: Some(test_view([0.0; 3], 0.0, 0.0)), consumed: Default::default() };
+                    generate::recorded(1 << 42 | all, inputs);
+                    generate::ran(1 << 42 | all);
+                }
+                IN_FRONT.store(if r.away.contains(&i) { 1 } else { window }, Relaxed);
+                let planes = [plane(if r.ten { &ten[n] } else { &eight[n] }, 0), plane(&over, 0)];
+                // SAFETY: pictures of the test's, there for the call.
+                unsafe { screen.show(2, planes.as_ptr()) };
+                // (From here to the end the bar goes to the right all the time, also in the picture before this one.)
+                if i + FRAMES == r.frames + 2 {
+                    looks = Some(threads.spawn(move || {
+                        let until = Instant::now() + EVERY * FRAMES as u32;
+                        std::iter::from_fn(|| (Instant::now() < until).then(look)).collect::<Vec<_>>()
+                    }));
+                }
+                let next = Instant::now() + EVERY;
+                while Instant::now() < next {
+                    pumped();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let ends = Instant::now() + EVERY * 4;
+            while Instant::now() < ends {
+                pumped();
+            }
+            looks.map(|looks| looks.join().unwrap())
+        });
+        let mut s = lock(&screen.0);
+        let (whys, ours) = (format!("{:?}", s.whys), s.generated.made());
+        let c = s.chain.as_mut().unwrap();
+        let (told, intels) = (c.streamline.as_mut().map(Through::told), c.intel.as_ref().map(|i| i.proxy.made()));
+        drop(s);
+        // A bar turned one degree to the right is farther to the left, the more so the farther out it is.
+        let turned = |x: f64| if r.turned { x - 640.0 * (1.0 + ((x - 640.0) / 640.0).powi(2)) * 1f64.to_radians() } else { x };
+        let places: Vec<(f64, bool)> = (0..FRAMES as u32 - 1)
+            .flat_map(|n| (0..=each).map(move |k| (f64::from(FROM + STEP * n) + f64::from(STEP * k) / f64::from(each + 1), k == 0)))
+            .chain([(f64::from(FROM + STEP * (FRAMES as u32 - 1)), true)])
+            .map(|(x, own)| (turned(x) + f64::from(left(&r)), own))
+            .collect();
+        let mut came = Came { what: r.what, told, ours, intels, own: 0, between: 0 };
+        let last = look();
+        for &(bar, patch) in seen.iter().flatten().chain([&last]) {
+            let (off, own) = places.iter().map(|&(x, own)| ((f64::from(bar) - x).abs(), own)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            assert!(off <= 5.0, "{}: the bar is at {bar}, which is no place for it: {places:?}", r.what);
+            *(if own { &mut came.own } else { &mut came.between }) += 1;
+            // (In a picture between two its edges may be a little off where the bar goes by; dragged along it would be off by half a step.)
+            let by = if own { 1 } else { STEP / 10 };
+            let whole = patch.is_some_and(|[first, green, wide]| [(first, PATCH.start + left(&r)), (green, STEP), (wide, STEP)].iter().all(|(is, meant)| is.abs_diff(*meant) <= by));
+            // (What Intel's library makes of an interface is its own affair.)
+            assert!(whole || intels.is_some(), "{}: the patch with the bar at {bar}: {patch:?}", r.what);
+        }
+        let said = gpu.complaints();
+        println!("{came:?}; at the end the bar is at {}; {} complaints; not shown: {whys}", last.0, said.len());
+        assert!((f64::from(last.0) - places.last().unwrap().0).abs() <= 2.0, "{}: the engine's picture is the last", r.what);
+        assert_eq!(whys, "{}", "{}", r.what);
+        complaints.extend(said);
+        came
+    };
+    // `alone`: so many frames were shown alone; `plain`: so many had no others although they were to have some.
+    let right = |came: Came, alone: u32, plain: u32| {
+        let Came { what, told, between, .. } = came;
+        let [on, shown, by_itself, status] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
+        assert_eq!((status, by_itself), (0, alone), "{what}");
+        assert!(shown <= on * (each + 1) && shown >= (on - plain) * (each + 1) + plain, "{what}: {shown} to {on}");
+        assert!(between > 3, "{what}: they were not seen");
+    };
+    let one = Round { what: "", ten: false, frames: 30, empty: 0..0, away: 0..0, wide: false, turned: false };
+    generate::ask_generator(Some(1));
+    generate::ask(each);
+    assert_eq!(generate::wanted(), Ok(each));
+    // (With new buffers one is alone; behind a menu two more are.)
+    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), 13, 2);
+    right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), 1, 2);
+    right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), 1, 2);
+    right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), 1, 14);
+    warp::ask(true);
+    TO_THE_RIGHT.store(1, Relaxed);
+    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), 0, 2);
+    // (There it stands aside.)
+    right(shows(Round { what: "with both", wide: true, ..one.clone() }), 1, 2);
+    TO_THE_RIGHT.store(0, Relaxed);
+    warp::ask(false);
+    // Off for longer than anything of them is kept, and on again.
+    generate::ask(0);
+    let off = shows(Round { what: "off", frames: 40, ..one.clone() });
+    assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
+    generate::ask(each);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { 0 } else { 1 }, 2);
+    let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if named("LARP_FSR_PATH") {
+        fsr::install(&gpu.device);
+        generate::ask_generator(Some(2));
+        assert_eq!(generate::asked(), (each, Generator::Fsr));
+        let amds = shows(Round { what: "by AMD's library", ..one.clone() });
+        assert!(amds.ours > 20 && amds.between > 3 && amds.told.is_none_or(|[on, ..]| on == 0), "{amds:?}");
+    }
+    if named("LARP_XESS_PATH") {
+        generate::ask_generator(Some(3));
+        let intels = shows(Round { what: "by Intel's library", ..one.clone() });
+        assert!(intels.told.is_none() && intels.intels.is_some_and(|made| made > 20) && xefg::why_not().is_none(), "{intels:?}");
+    }
+    // (Another library's inputs are not this one's: the first has none.)
+    let changed = named("LARP_XESS_PATH") || named("LARP_FSR_PATH");
+    generate::ask_generator(Some(1));
+    let last = shows(Round { what: "after the others", ..one.clone() });
+    let alone = last.told.map_or(0, |[_, _, alone, _]| alone);
+    assert!(alone <= if changed { 3 } else { 0 }, "{last:?}");
+    right(last, alone, 2);
+    generate::ask(0);
+    shows(Round { what: "the end", frames: FRAMES, ..one });
+    generate::ask_generator(None);
+    drop(screen);
+    // (Our thread for generated pictures may have the last of it, for half a second.)
+    let until = Instant::now() + std::time::Duration::from_secs(5);
+    while streamline::has_window() && Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!streamline::has_window());
+    complaints.extend(gpu.complaints());
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
 #[test]
 fn a_photo_in_hdr_keeps_what_is_brighter_than_white() {
     // 100, 400 and 1000 nits, as the scale has them; white is 100.

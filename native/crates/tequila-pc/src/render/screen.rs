@@ -26,7 +26,7 @@ use super::overlap;
 use super::slow::{self, On};
 use super::submit::{Submission, lock};
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, vblanks, warp, xefg};
+use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, tickhold, vblanks, warp, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -35,6 +35,9 @@ use crate::title::get;
 #[path = "screen_generated.rs"]
 mod generated;
 use generated::{Engines, Generated};
+#[path = "screen_streamline.rs"]
+mod through;
+use through::{Record, Through, Turn};
 
 /// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
 fn buffers() -> u32 {
@@ -267,6 +270,16 @@ pub(super) fn makes_beside() -> bool {
     generated::beside()
 }
 
+/// In whose hands the window's buffers are: who has made them, and shows more than the pictures it is given.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hands {
+    Windows,
+    /// Intel's frame generation, for so many pictures to a frame.
+    Intels(u32),
+    /// NVIDIA's Streamline ([`through`]).
+    Streamlines,
+}
+
 /// The queue the window's buffers belong to.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Whose {
@@ -347,9 +360,16 @@ impl State {
         // ordinary generators must never both take the same frame.
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
-        // (What Intel's takes of a frame is recorded in the engine's queue, whose the buffers are then.)
-        let wanted = Whose::is_to_be((self.apart)() && !intel, request.0 > 0 || super::neural::asked());
-        let another = |c: &Chain| c.intel.is_some() != intel || intel && (c.size, c.format) != (size, shown);
+        let dlss = request.0 > 0 && request.1 == generate::Generator::Dlss;
+        let proxied = !intel && streamline::takes_window(dlss);
+        let hands = match (intel, proxied) {
+            (true, _) => Hands::Intels(request.0),
+            (_, true) => Hands::Streamlines,
+            _ => Hands::Windows,
+        };
+        // (What Intel's and Streamline take of a frame is recorded in the engine's queue, whose the buffers are then.)
+        let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
+        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && (c.size, c.format) == (size, shown));
         let mut ended = lists.filter(|l| l.at_the_end());
@@ -361,7 +381,7 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
-            if self.chain.take().is_some_and(|c| c.intel.is_some()) && !intel {
+            if self.chain.take().is_some_and(|c| c.intel.is_some() && !intel || c.streamline.is_some() && !proxied) {
                 generate::let_go();
             }
         }
@@ -374,9 +394,12 @@ impl State {
                 self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
                 self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
-                let made = match Chain::new(&self.device, queue, window, size, shown, intel.then_some(request.0)) {
+                let ordinary = || Chain::new(&self.device, queue, window, size, shown, Hands::Windows);
+                let made = match Chain::new(&self.device, queue, window, size, shown, hands) {
                     // (It said why; the window has ordinary ones then.)
-                    Err(_) if intel => Chain::new(&self.device, queue, window, size, shown, None),
+                    Err(_) if intel => ordinary(),
+                    // (Right behind the last ones there may be none for a moment, whoever asks: then the next present asks again.)
+                    Err(why) if proxied => ordinary().inspect(|_| streamline::leave(&format!("the window has no buffers of its ({why})"))),
                     made => made,
                 };
                 self.chain = Some(made?);
@@ -402,9 +425,14 @@ impl State {
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
+        if let Some(through) = chain.streamline.as_mut().filter(|t| t.is_news(dlss)) {
+            let _its = lock(&turn);
+            through.asked(dlss);
+        }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
-        let made = self.generates(&engines, self.shots.wants(frame), request, &mut ended)?;
+        let looked = self.shots.wants(frame);
+        let made = self.generates(&engines, looked, request, &mut ended)?;
         if made || self.whose == Whose::Own {
             // (Nothing was made of it beside the next frame.)
             ended.take().inspect(|l| l.goes_on());
@@ -426,6 +454,10 @@ impl State {
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
         let (buffer, view) = &chain.targets[turn];
+        let mut told = match &mut chain.streamline {
+            Some(through) if dlss => Some(through.begins(request, looked, chain.window)),
+            _ => None,
+        };
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
@@ -438,12 +470,16 @@ impl State {
                 None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), None, &mut flight.keeps),
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
-            let turned = if self.generated.on() || chain.intel.is_some() {
-                None
-            } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps)
-            };
             let white = chain.white();
+            let turned = match (&mut chain.streamline, &mut told) {
+                (Some(through), Some(told)) if told.tells() => {
+                    let picture = Part { texture, format: format_of_it, bright };
+                    let (device, pass, warp, keeps) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps);
+                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps })
+                }
+                _ if self.generated.on() || chain.intel.is_some() => None,
+                _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
+            };
             if let Some(Intel { proxy, bare }) = &mut chain.intel {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
                 let laid = Laid { under: Part { texture, format: format_of_it, bright }, over: None, white, shines: None };
@@ -517,22 +553,35 @@ impl State {
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
-        let marked = reflex::present_begin();
+        if let Some(through) = &mut chain.streamline {
+            through.asks(told.as_mut());
+        }
+        let marked = match &told {
+            // (Streamline was told of the frame by this number.)
+            Some(told) => {
+                reflex::present_start(told.number);
+                told.number
+            }
+            None => reflex::present_begin(),
+        };
         tickhold::presented(marked, number);
-        tickhold::synced_to(refresh::waited(chain.window));
+        let makes = told.as_ref().is_some_and(Turn::makes);
+        let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
+        tickhold::synced_to(if makes || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
-        let paced = self.generated.on() || chain.intel.is_some();
-        let out = chain.out();
-        let (done, more) = match &mut chain.intel {
+        let paced = self.generated.on() || chain.intel.is_some() || makes;
+        let (done, mut more) = match &mut chain.intel {
             Some(intel) => intel.proxy.presenting(|| out.present(paced)),
             None => (out.present(paced), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
         reflex::present_end(marked, took);
+        if let Some(through) = &mut chain.streamline {
+            more = through.presented(told, done.is_ok());
+        }
         done?;
-        (0..more).for_each(|_| frames::given(true));
-        frames::given(false);
+        frames::given_with(more);
         self.shown += 1;
         frames::shown();
         Ok(())
@@ -893,14 +942,19 @@ impl Air {
 // ---------------------------------------------------------------------------
 
 struct Chain {
+    /// The buffers, and their views. (They go before what made them does.)
+    targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
+    views: ID3D12DescriptorHeap,
+    /// The buffers are those of NVIDIA's Streamline.
+    streamline: Option<Through>,
     swap: IDXGISwapChain3,
+    /// How many buffers there are.
+    count: u32,
     window: usize,
     size: [u32; 2],
     format: DXGI_FORMAT,
     /// A present need not wait for the screen's refresh (one of variable refresh follows it).
     tears: bool,
-    views: ID3D12DescriptorHeap,
-    targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
     /// It shows HDR10.
     bright: bool,
     /// The buffers are those of Intel's frame generation. (The last to go: whoever has a buffer has to be done with it before.)
@@ -914,8 +968,9 @@ struct Intel {
 }
 
 impl Chain {
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, intel: Option<u32>) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
+        let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
@@ -928,43 +983,49 @@ impl Chain {
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
             };
             // (The buffers are named last, to go first if this comes to nothing.)
-            let (proxy, swap) = if let Some(many) = intel {
+            let (proxy, swap) = if let Hands::Intels(many) = hands {
                 let (swap, proxy) = xefg::Proxy::new(device, queue, hwnd, &desc, &factory, many)?;
                 (Some(proxy), swap)
             } else {
-                let swap = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
+                // (What the display can do was asked of Windows' own; Streamline's makes the buffers, with that one behind it.)
+                let its = if hands == Hands::Streamlines { Some(streamline::upgrade_factory(&factory).ok_or("Streamline takes no window")?) } else { None };
+                let maker: &IDXGIFactory2 = its.as_ref().unwrap_or(&factory);
+                let swap = maker.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
                 (None, swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?)
             };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers() + 1, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 1, ..Default::default() };
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
+            // (Behind those of the buffers: what the window shows without the interface.)
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * count as usize };
             let intel = match proxy {
                 None => None,
                 Some(proxy) => {
                     let texture = generate::texture(device, &generate::plain(size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))?;
-                    let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-                    let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * buffers() as usize };
                     device.CreateRenderTargetView(&texture, None, view);
                     Some(Intel { proxy, bare: (texture, view) })
                 }
             };
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), bright: false, intel }
+            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
+            Chain { targets: Vec::new(), views, streamline, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
         tracing::info!(
-            "PC renderer: the window shows {}x{} of format {}{}",
+            "PC renderer: the window shows {}x{} of format {}{}{}",
             size[0],
             size[1],
             format.0,
+            if chain.streamline.is_some() { format!(", through Streamline, in {count} buffers") } else { String::new() },
             if chain.out().past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
@@ -976,7 +1037,7 @@ impl Chain {
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
-            for i in 0..buffers() {
+            for i in 0..self.count {
                 let buffer: ID3D12Resource = self.swap.GetBuffer(i).map_err(err("a window's buffer"))?;
                 let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * i as usize };
                 let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
@@ -991,8 +1052,11 @@ impl Chain {
     /// The engine's picture has another size or format. (The card is through with every present.)
     fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
         self.targets.clear();
+        if let Some(through) = &mut self.streamline {
+            through.changes();
+        }
         // SAFETY: nobody has a buffer any more.
-        unsafe { self.swap.ResizeBuffers(buffers(), size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
+        unsafe { self.swap.ResizeBuffers(self.count, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
         (self.size, self.format) = (size, format);
         self.take(device)?;
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
@@ -1007,7 +1071,8 @@ impl Chain {
     /// What a present needs of all this. (Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so
     /// they wait for it, the newest first, as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not.)
     fn out(&self) -> Out {
-        Out { swap: self.swap.clone(), window: self.window, size: self.size, tears: self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) }
+        let tears = self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING"));
+        Out { swap: self.swap.clone(), window: self.window, size: self.size, tears, loose: false }
     }
 }
 
@@ -1017,6 +1082,8 @@ struct Out {
     window: usize,
     size: [u32; 2],
     tears: bool,
+    /// It waits for no refresh although V-Sync is asked for, and tears no picture ([`through::unsynced`]).
+    loose: bool,
 }
 
 impl Out {
@@ -1029,8 +1096,8 @@ impl Out {
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = refresh::interval();
-        let how = present_flags(interval, !even && self.past_refresh());
+        let interval = if self.loose { 0 } else { refresh::interval() };
+        let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
         let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
         let held = vblanks::held(self.window, alone);

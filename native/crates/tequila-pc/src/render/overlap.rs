@@ -130,10 +130,10 @@ fn with_neural() -> bool {
     *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_NEURAL", true))
 }
 
-/// Lists are to say what they touch.
+/// Lists are to say what they touch. (Where the window's buffers are Streamline's, which belong to the engine's queue, nothing runs beside it.)
 #[inline]
 pub(super) fn watches() -> bool {
-    wanted() && !super::listing::on()
+    wanted() && !super::streamline::has_window() && !super::listing::on()
 }
 
 /// A program is to read a copy that cannot be shown the way the texture is.

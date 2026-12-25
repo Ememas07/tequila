@@ -212,7 +212,7 @@ impl Given {
 }
 
 /// How far apart the window was given its pictures since the log last said so, in microseconds.
-static STEPS: Mutex<Steps> = Mutex::new(Steps { last: None, all: Vec::new(), made: true });
+static STEPS: Mutex<Steps> = Mutex::new(Steps::new());
 
 struct Steps {
     last: Option<Instant>,
@@ -223,6 +223,10 @@ struct Steps {
 
 impl Steps {
     const MOST: usize = 1 << 13;
+
+    const fn new() -> Steps {
+        Steps { last: None, all: Vec::new(), made: true }
+    }
 
     fn one(&mut self, now: Instant) {
         if let Some(last) = self.last.replace(now)
@@ -265,6 +269,20 @@ pub(super) fn given(generated: bool) {
     let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
     steps.one(now);
     steps.made = !generated;
+}
+
+/// The window was given one of the engine's and `count` generated ones before it, which whoever made them shows (Intel's library, NVIDIA's Streamline): when
+/// each comes is nothing we know, and the log does not say how far apart they are.
+pub(super) fn given_with(count: u32) {
+    if count == 0 {
+        return given(false);
+    }
+    (0..count).for_each(|_| tequila_overlay::generated_frame());
+    tequila_overlay::frame(DRAWN.load(Relaxed));
+    let now = Instant::now();
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    (0..=count).for_each(|i| given.one(now, i < count));
+    *STEPS.lock().unwrap_or_else(PoisonError::into_inner) = Steps::new();
 }
 
 /// The card has made the first of a frame's generated pictures, which the window got before it was made. (The others and the engine's own wait for it.)
@@ -505,7 +523,7 @@ mod tests {
     #[test]
     fn how_evenly_pictures_come_is_said_and_begins_anew() {
         let start = Instant::now();
-        let mut steps = Steps { last: None, all: Vec::new(), made: true };
+        let mut steps = Steps::new();
         assert_eq!(steps.said(), None);
         // Steps of 10 and 20 ms in turn, and one of 100.
         let mut at = start;
