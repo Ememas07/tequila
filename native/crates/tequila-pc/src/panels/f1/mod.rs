@@ -54,7 +54,7 @@ struct Opt {
 
 impl Opt {
     fn when(&self, _live: bool) -> When {
-        self.def.when
+        crate::settings::held_until_start(self.def.key).map_or(self.def.when, When::Start)
     }
 
     fn text(&self, pick: Pick) -> String {

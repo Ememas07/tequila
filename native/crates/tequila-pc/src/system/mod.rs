@@ -1,5 +1,6 @@
 //! The game's side of the system: what it asked of the console, asked of Windows (docs/PC_SYSTEM.md).
 mod absent;
+mod ahead;
 mod alone;
 pub mod census;
 mod bars;
@@ -18,10 +19,12 @@ mod network;
 mod opens;
 pub(crate) mod pieces;
 pub mod program;
+mod quiet;
 mod reads;
 mod saves;
 pub(crate) mod pool_size;
 mod services;
+mod shield;
 mod skip;
 mod store;
 mod streamed;
@@ -31,6 +34,7 @@ mod threads;
 mod title;
 pub(crate) mod trim;
 mod user;
+mod warm;
 pub(crate) mod window;
 
 use std::ffi::{CStr, c_char};
@@ -167,7 +171,9 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
     let card = crate::render::limit::of(crate::render::card_memory());
-    let asked = streamed::Asked { asked: game.stream_budget, target: game.stream_budget.or_else(|| small_card(card)), card, awaited: reads::into };
+    let given = crate::render::card_memory_used().map_or(0, |[_, room]| room);
+    let wine = crate::panels::f1::base::rig::on_wine() && crate::render::is_nvidia();
+    let asked = streamed::Asked { asked: game.stream_budget, target: game.stream_budget.or_else(|| small_card(card, given, wine)), card, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
@@ -208,9 +214,23 @@ pub(crate) fn pool_frame() {
     streamed::frame();
 }
 
-/// How much of the world the game should aim for with a card of so many bytes: for one with less than 10 GiB, a third of them.
-fn small_card(bytes: u64) -> Option<u64> {
-    (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+/// How much of the world the game should aim for with a card of `bytes`, of which Windows gives it `given` (0: it does not say): with 10 GiB and more what
+/// it aims for by itself; with less than 7 a third; between them three fifths, but no more than 4,000 MiB, no less than 2,880 or half of what is given,
+/// and never above two thirds of that. `wine`: a card of NVIDIA's under Wine, whose driver there ends the game when it maps too much: a third of any,
+/// 3,000 MiB at the most. (From Tequila's `crates/larp-gpu/src/pager.rs`, GPL-3.0-or-later.)
+fn small_card(bytes: u64, given: u64, wine: bool) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    let there = if given == 0 { bytes } else { given.min(bytes) };
+    let third = there / 3;
+    let target = match bytes >> 30 {
+        _ if bytes == 0 => return None,
+        _ if wine => third.min(3000 * MIB),
+        10.. => return None,
+        ..7 => third,
+        _ if given == 0 => third,
+        _ => (there * 3 / 5).min(4000 * MIB).max((2880 * MIB).min(given / 2)).min(given - given.div_ceil(3)),
+    };
+    Some(target & !0xFFFF)
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.
@@ -263,4 +283,28 @@ fn text(at: *const c_char) -> Option<String> {
 fn registration() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::small_card;
+
+    /// The figures of Tequila's own test for it (`crates/larp-gpu/src/pager.rs`).
+    #[test]
+    fn a_small_card_aims_for_less_of_the_world() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let some = |bytes: u64| Some(bytes & !0xFFFF);
+        assert_eq!([small_card(0, 8 * GIB, false), small_card(10 * GIB, 10 * GIB, false), small_card(16 * GIB, 4 * GIB, false)], [None; 3]);
+        assert_eq!([small_card(6 * GIB, 6 * GIB, false), small_card(6 * GIB, 4 * GIB, false)], [some(2 * GIB), some(4 * GIB / 3)]);
+        assert_eq!([small_card(8 * GIB, 8 * GIB, false), small_card(9 * GIB, 9 * GIB, false)], [some(4000 * MIB); 2]);
+        assert_eq!([small_card(8 * GIB, 6 * GIB, false), small_card(8 * GIB, 4 * GIB, false)], [some(6 * GIB * 3 / 5), some(4 * GIB * 3 / 5)]);
+        for given in (1..=8 * 4).map(|n| n * GIB / 4) {
+            let target = small_card(8 * GIB, given, false).unwrap();
+            assert!(target <= given - given / 3 && target >= (given / 3) & !0xFFFF, "{given:#x}: {target:#x}");
+        }
+        assert_eq!(small_card(8 * GIB, 0, false), some(8 * GIB / 3), "Windows does not say");
+        assert_eq!([small_card(12 * GIB, 10302 * MIB, true), small_card(24 * GIB, 22 * GIB, true)], [some(3000 * MIB); 2]);
+        assert_eq!(small_card(8 * GIB, 7 * GIB, true), some(7 * GIB / 3));
+    }
 }

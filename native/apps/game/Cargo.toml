@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
+larp-core.workspace = true
 tequila-pc.workspace = true
 mimalloc.workspace = true
 

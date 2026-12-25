@@ -15,7 +15,7 @@ mod shape;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
-pub(crate) use held::trees_mended;
+pub(crate) use held::{begins_async, trees_mended};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -73,7 +73,15 @@ impl Opt {
 
 /// Tequila's F10 special case: a frame reset does not rebuild all the lighting.
 pub(crate) fn when_of(def: &Setting) -> When {
-    if def.key == "global_illumination_quality" { When::Start("changing GI during play can cause moving lights") } else { def.when }
+    match def.key {
+        "global_illumination_quality" => When::Start("changing GI during play can cause moving lights"),
+        key => held_until_start(key).map_or(def.when, When::Start),
+    }
+}
+
+/// Why a change of a setting that counts at once otherwise waits for the next start in this run.
+pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
+    if key == "async_compute_enabled" { held::async_waits() } else { None }
 }
 
 struct State {
@@ -374,13 +382,13 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
-/// The card's device is gone, and this option, which is on, may be why: the next start turns it off. (The program ends now.)
+/// The card's device is gone, or a library crashed, and this option, which is on, may be why: the next start turns it off. (The program ends now.)
 pub(crate) fn off_after_loss(key: &str) {
     // (Whoever has the settings now may never give them back.)
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
     match std::fs::write(&path, key) {
-        Ok(()) => tracing::warn!("settings: the card was lost with {key} on: the next start turns it off"),
-        Err(e) => tracing::warn!("settings: the card was lost with {key} on, which the next start does not know: {e}"),
+        Ok(()) => tracing::warn!("settings: the run ends with {key} on, which may be why: the next start turns it off"),
+        Err(e) => tracing::warn!("settings: the run ends with {key} on, which the next start does not know: {e}"),
     }
 }
 
@@ -393,10 +401,10 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
     o.pick = choice(o.def, "off")?;
     o.running = o.pick;
-    let said = format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label);
+    let said = format!("{} is off: with it on the graphics card stopped, or its library crashed, in the last run. You can turn it on again here.", o.def.label);
     tracing::warn!("settings: {said}");
     // (Seen as soon as there is a picture: nobody looks into the log for a row that went off by itself.)
-    crate::panels::notice(format!("{} is off now", o.def.label), "The graphics card stopped with it on last time. F10 has the switch.");
+    crate::panels::notice(format!("{} is off now", o.def.label), "The last run ended because of it. F10 has the switch.");
     if let Err(e) = keep(path, o.def, "off") {
         tracing::warn!("settings: {} = off is not kept: {e}", o.def.key);
     }
@@ -497,6 +505,11 @@ pub fn screenshot_folder() -> &'static str {
         Some(2.0) => "captures",
         _ => "tequila",
     }
+}
+
+/// What the player chose for an option, if he did.
+fn value_of(key: &str) -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.value()
 }
 
 pub(crate) fn wanted(target: Target) -> Option<f64> {

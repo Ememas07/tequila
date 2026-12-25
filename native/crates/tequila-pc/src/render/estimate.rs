@@ -371,7 +371,8 @@ impl Recorder {
         None
     }
 
-    fn passes<'a>(&self) -> Option<&'a Passes> {
+    /// (All that the passes read and write is their own, or the engine's program was at it just before, in the same list. The mirror's light says so itself.)
+    fn passes<'a>(&mut self) -> Option<&'a Passes> {
         let r = self.shared();
         let make = || Passes::new(&r.device).inspect_err(|e| tracing::warn!("light estimate: none: {e}")).ok();
         r.estimate.passes.get_or_init(make).as_ref()
@@ -577,6 +578,9 @@ impl Recorder {
         if to.id == from.id || (to.title.width, to.title.height) != (from.title.width, from.title.height) || !flat(&to) || !flat(&from) {
             r.why("mirror light: the lit picture and the colours do not match");
             return false;
+        }
+        if let Some(touch) = self.touch() {
+            touch.ours = true;
         }
         let Some((p, pipeline)) = self.passes().and_then(|p| Some((p, p.mirror(&r.device, format)?))) else { return false };
         let slot = self.ring_slots(1);

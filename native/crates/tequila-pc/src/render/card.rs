@@ -370,6 +370,7 @@ pub(super) fn make() -> Result<(), String> {
             continue;
         }
         hear(&device);
+        super::ledger::start(&device);
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)

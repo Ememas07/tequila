@@ -48,6 +48,18 @@ const KEY_MARKERS: &[&str] = &[
     "mod loaded",
     "mod failed",
     "mod left to",
+    // The native version's.
+    "this version:",
+    "the PC: ",
+    "PC renderer: the card:",
+    "recording threads:",
+    "threads: the processors",
+    "upscaler: ",
+    "frame generation: ",
+    "HDR: ",
+    "Reflex: low latency",
+    "settings: ",
+    "the game begins",
 ];
 const REDACTED: &str = "<REDACTED>";
 const SECRET_WORDS: &[&str] = &[
@@ -641,10 +653,13 @@ mod tests {
         fs::write(folder.join("render.pack"), b"OF-THE-GAME\n").unwrap();
         fs::write(folder.join(native::MISSING_LIST), "0123456789abcdef pixel\n").unwrap();
         fs::write(logs.join("tequila-native.log"), "2026-12-24T01:00:00.000000Z  INFO x: everything is in place; the game begins\n2026-12-24T01:00:01.000000Z ERROR x: gone\n").unwrap();
+        // (A long session: what it began with is told all the same.)
+        let long: String = (0..400).map(|n| format!("2026-12-24T01:00:02.000000Z  INFO x: line {}\n", ["a", "b", "c", "d"][n % 4].repeat(n + 1))).collect();
+        fs::write(logs.join("tequila-native-again3.log"), format!("2026-12-24T01:00:00.000000Z  INFO x: the PC: of some kind\n{long}")).unwrap();
         fs::write(logs.join("tequila-native-again2.log"), "2026-12-24T01:00:00.000000Z  INFO x: a second time\n").unwrap();
         fs::write(logs.join("tequila-native-pipelines.log"), "2026-12-24T01:00:00.000000Z  INFO x: compiled 12\n").unwrap();
         let text = native_section(&config, &logs).unwrap();
-        for part in ["Pack made: yes", "0123456789abcdef pixel", "the game begins", "a second time", "compiled 12", "1x 2026-12-24T01:00:01.000000Z ERROR"] {
+        for part in ["the PC: of some kind", "Pack made: yes", "0123456789abcdef pixel", "the game begins", "a second time", "compiled 12", "1x 2026-12-24T01:00:01.000000Z ERROR"] {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(!text.contains("OF-THE-GAME"));

@@ -258,10 +258,11 @@ impl Recorder {
     }
 
     /// The card's address of bytes of the engine's (0: they are nowhere).
-    fn on_card(&self, address: u64, len: u64) -> u64 {
+    fn on_card(&mut self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
         self.reach("a ray structure's input", address, len);
+        self.reads_at(address, len);
         space.va(address)
     }
 
@@ -652,6 +653,7 @@ impl Recorder {
             for (at, object) in builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
+                self.answers_at(address, 8);
                 if let Some(p) = r.space.pointer(address) {
                     p.cast::<u64>().write_unaligned(0);
                 }
@@ -674,7 +676,8 @@ impl Recorder {
 pub(super) fn beside_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("1" | "on" | "true" | "yes"));
+        // (The tests are of builds that run there.)
+        let on = cfg!(test) || matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("1" | "on" | "true" | "yes"));
         tracing::info!("PC renderer: structures for rays are built {}", if on { "beside the graphics queue" } else { "in the engine's order" });
         on
     })

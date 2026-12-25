@@ -56,7 +56,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         }
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
-        plan.cbvs = b.cbvs.iter().map(|c| TableCbv { slot: c.slot, entry: c.entry, param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) }).collect();
+        plan.cbvs = b.cbvs.iter().map(|c| TableCbv { slot: c.slot, entry: c.entry, end: c.end, param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) }).collect();
         plan.root_cbvs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, &b.root_cbvs);
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {

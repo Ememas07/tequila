@@ -2,6 +2,13 @@
 //! GPU timestamps. Keep only the measurements the native renderer can supply.
 use crate::{Warp, WarpState, overlay::{Band, Panel}};
 
+/// What of the card's memory in use nobody has named: its part of the bar, of which `shown` is taken, and its bytes. None: nothing is named, or more
+/// than there is. (`known`: what is named, and what is free in heaps.)
+pub(crate) fn rest(known: [u64; 2], used: u64, budget: u64, shown: f32) -> Option<(f32, u64)> {
+    let all = known[0] + known[1];
+    (known[0] != 0 && all <= used + used / 8).then(|| ((usage(used, budget) - shown).max(0.0), used.saturating_sub(all)))
+}
+
 pub(crate) fn usage(used: u64, budget: u64) -> f32 {
     used as f32 / budget.max(used).max(1) as f32
 }

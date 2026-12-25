@@ -118,6 +118,37 @@ struct State {
 /// So many threads make things ahead while somebody plays.
 const AHEAD_BESIDE: usize = 6;
 
+/// How many threads the player wants to make pipelines, on a processor of so many (`LARP_PIPELINE_WORKERS`, or by its older names: low, medium, high,
+/// max or a number to 32). From Tequila's `crates/larp-gpu/src/pipeline/make.rs` (GPL-3.0-or-later).
+pub(super) fn threads_asked(processors: usize) -> Option<usize> {
+    let names = ["LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"];
+    threads_by(&names.iter().find_map(|name| std::env::var(name).ok())?, processors)
+}
+
+fn threads_by(value: &str, processors: usize) -> Option<usize> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "low" => Some((processors / 4).max(1)),
+        "medium" | "med" => Some((processors / 2).max(2)),
+        "high" => Some((processors * 3 / 4).clamp(2, 24)),
+        "max" | "full" => Some(processors.clamp(2, 32)),
+        n => n.parse().ok().map(|n: usize| n.clamp(1, 32)),
+    }
+}
+
+/// How many of those threads make things ahead, while somebody plays and else. One is always left for what a draw waits for.
+/// `LARP_IN_PLAY_WORKERS` or `LARP_IN_WORLD_PIPELINE_WORKERS`: so many while somebody plays.
+fn most_ahead(threads: usize, asked: Option<usize>) -> [usize; 2] {
+    match threads {
+        0..=2 => [asked.unwrap_or(usize::MAX), usize::MAX],
+        _ => [asked.unwrap_or((threads - 2).min(AHEAD_BESIDE)).min(threads - 1), threads - 1],
+    }
+}
+
+fn ahead_asked() -> Option<usize> {
+    let of = |name| std::env::var(name).ok()?.trim().parse::<usize>().ok().filter(|&n| n != 0);
+    of("LARP_IN_PLAY_WORKERS").or_else(|| of("LARP_IN_WORLD_PIPELINE_WORKERS"))
+}
+
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
 const NOW: u8 = 2;
@@ -403,7 +434,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
-            most_ahead: if threads > 2 { [(threads - 2).min(AHEAD_BESIDE), threads - 1] } else { [usize::MAX; 2] },
+            most_ahead: most_ahead(threads, ahead_asked()),
             hurries: AtomicBool::new(false),
             formats: Formats::of(device),
             all: Mutex::default(),
@@ -1313,6 +1344,15 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------
     // Without a card.
     // -------------------------------------------------------------------
+
+    #[test]
+    fn the_player_says_how_many_threads_make_them() {
+        assert_eq!(["low", "Medium", "high", "max", "3", "99", "0", "x"].map(|v| super::threads_by(v, 24)), [Some(6), Some(12), Some(18), Some(24), Some(3), Some(32), Some(1), None]);
+        assert_eq!(["low", "med", "high", "full"].map(|v| super::threads_by(v, 2)), [Some(1), Some(2), Some(2), Some(2)]);
+        // One stays for what a draw waits for.
+        assert_eq!([(18, None), (18, Some(3)), (4, Some(9)), (3, None)].map(|(all, asked)| super::most_ahead(all, asked)), [[6, 17], [3, 17], [3, 3], [1, 2]]);
+        assert_eq!([(1, None), (2, Some(1))].map(|(all, asked)| super::most_ahead(all, asked)), [[usize::MAX; 2], [1, usize::MAX]]);
+    }
 
     #[test]
     fn the_panel_counts_active_builds_once() {

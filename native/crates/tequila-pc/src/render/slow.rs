@@ -5,6 +5,7 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,10 +42,14 @@ pub(crate) enum On {
     Stood,
     /// The renderer's many lines for the log are put together.
     Report,
+    /// A texture of the engine's own (what it draws into, mostly) is made when it is first used.
+    Targets,
+    /// The engine's next picture waits until the thread that shows generated ones has let go of the window.
+    Window,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 15;
+pub(crate) const KINDS: usize = 17;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -62,6 +67,8 @@ const NAMES: [&str; KINDS] = [
     "compiling programs",
     "programs from disk that stood still",
     "lines for the log",
+    "making the engine's textures",
+    "waiting for the window",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -117,6 +124,88 @@ pub(super) fn is_over(began: Option<Instant>, says: impl FnOnce() -> String) {
     }
 }
 
+/// Since when some thread hands lists over, or sleeps until the card is so far: a word for each of them, nought where nobody does. (Milliseconds since
+/// the first one.)
+static HOLDS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+fn clock() -> u64 {
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    FIRST.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// One of them, until this goes. (There are never so many at once; one too many is not noted.)
+pub(super) struct Held(Option<usize>);
+
+impl Held {
+    pub(super) fn now() -> Held {
+        let now = clock();
+        Held(HOLDS.iter().position(|place| place.load(Relaxed) == 0 && place.compare_exchange(0, now, Relaxed, Relaxed).is_ok()))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(place) = self.0 {
+            HOLDS[place].store(0, Relaxed);
+        }
+    }
+}
+
+/// How long the card has held up the one that waits longest. (`LARP_PC_PAGING_HOLD=0`: nobody asks, and [`Paging`] does nothing.)
+pub(super) fn card_holds() -> Duration {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("LARP_PC_PAGING_HOLD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+        return Duration::ZERO;
+    }
+    let since = HOLDS.iter().map(|place| place.load(Relaxed)).filter(|&since| since != 0).min();
+    Duration::from_millis(since.map_or(0, |since| clock().saturating_sub(since)))
+}
+
+/// Where the card's memory is not enough, Windows moves some of it out and in, and that can take longer than the 30 seconds after which the engine
+/// ends itself. As long as it is the card a frame waits for, the engine is told that it gets on, but not for more than two minutes. (From Tequila's
+/// `crates/larp-gpu/src/stall.rs`, GPL-3.0-or-later, which has it from larp-more-better v0.6.3.)
+pub(super) struct Paging {
+    /// The frame it is at, and since when.
+    at: (u64, Instant),
+    said: bool,
+}
+
+impl Paging {
+    const AFTER: Duration = Duration::from_secs(2);
+    /// From then on memory of the card nobody has goes back.
+    const ROOM: Duration = Duration::from_secs(5);
+    const MOST: Duration = Duration::from_secs(120);
+
+    pub(super) fn new(now: Instant) -> Paging {
+        Paging { at: (0, now), said: false }
+    }
+
+    fn goes_on(&mut self, frame: u64, now: Instant) -> bool {
+        let new = frame != self.at.0;
+        if new {
+            (self.at, self.said) = ((frame, now), false);
+        }
+        new
+    }
+
+    /// Whether the engine is to be told so. `holds`: [`card_holds`].
+    pub(super) fn gets_on(&mut self, frame: u64, now: Instant, holds: Duration) -> bool {
+        if self.goes_on(frame, now) || frame == 0 || holds < Self::AFTER || now.saturating_duration_since(self.at.1) >= Self::MOST {
+            return false;
+        }
+        if !std::mem::replace(&mut self.said, true) {
+            tracing::warn!("PC renderer: the card has held frame {frame} up for {:.0} s; the engine is told to wait for it, two minutes at the most", holds.as_secs_f64());
+        }
+        true
+    }
+
+    /// Whether memory of the card goes back now: once for each time it holds a frame up for so long.
+    pub(super) fn room(&mut self, frame: u64, holds: Duration) -> bool {
+        self.goes_on(frame, Instant::now());
+        frame != 0 && holds >= Self::ROOM && !std::mem::replace(&mut self.said, true)
+    }
+}
+
 type Sums = [[u64; 2]; NAMES.len()];
 
 /// A frame that took long.
@@ -145,6 +234,15 @@ fn is_long(took: Duration, usual: Duration) -> bool {
     !usual.is_zero() && took > late(usual)
 }
 
+/// From how long on a long frame is told of at once: `LARP_HITCH_MS`, 0 for never.
+fn told_from(asked: Option<&str>) -> Option<Duration> {
+    match asked.and_then(|v| v.trim().parse().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(FELT),
+    }
+}
+
 impl Slow {
     /// A frame is over. If a player felt it: what it went to, in a line.
     pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
@@ -163,7 +261,9 @@ impl Slow {
             self.longest.insert(at, Long { number, took, over: SystemTime::now(), of });
             self.longest.truncate(TOLD);
         }
-        (took > FELT).then(|| went_to(number, took, usual, &longest, &of))
+        static TOLD_FROM: OnceLock<Option<Duration>> = OnceLock::new();
+        let from = *TOLD_FROM.get_or_init(|| told_from(std::env::var("LARP_HITCH_MS").ok().as_deref()));
+        from.is_some_and(|from| took > from).then(|| went_to(number, took, usual, &longest, &of))
     }
 
     /// The longest since the last call, one a line.
@@ -260,6 +360,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_player_says_from_when_on_a_frame_is_told_of() {
+        assert_eq!([None, Some("80"), Some("0"), Some("x")].map(told_from), [Some(FELT), Some(Duration::from_millis(80)), None, Some(FELT)]);
+    }
+
+    #[test]
     fn a_long_call_into_the_driver_is_told_of_once_somebody_asks() {
         let sum = || SPENT[On::Driver as usize].each_ref().map(|n| n.load(Relaxed));
         // How long, and how often.
@@ -275,6 +380,35 @@ mod tests {
         time_calls();
         let (timed, [time, times]) = after(2 * HELD);
         assert!(timed && times >= 1 && time >= 2 * HELD.as_nanos() as u64);
+    }
+
+    #[test]
+    fn a_card_that_moves_memory_has_two_minutes() {
+        let began = Instant::now();
+        let at = |s: u64| began + Duration::from_secs(s);
+        let s = Duration::from_secs;
+        let mut paging = Paging::new(began);
+        assert!(!paging.gets_on(0, at(9), s(9)), "before the first frame");
+        assert!(!paging.gets_on(1, at(10), s(9)), "a new frame");
+        assert!(!paging.gets_on(1, at(11), s(1)) && paging.gets_on(1, at(12), s(2)));
+        assert!(paging.gets_on(1, at(129), s(119)) && !paging.gets_on(1, at(130), s(120)));
+        assert!(!paging.gets_on(2, at(131), s(0)) && paging.gets_on(2, at(134), s(3)));
+        // (The engine stands still for another reason.)
+        assert!(!paging.gets_on(2, at(140), s(0)));
+        let mut paging = Paging::new(began);
+        assert!(!paging.room(1, s(4)) && paging.room(1, s(5)) && !paging.room(1, s(9)) && !paging.room(2, s(1)) && paging.room(2, s(6)));
+    }
+
+    #[test]
+    fn the_longest_wait_for_the_card_counts() {
+        let first = Held::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let second = Held::now();
+        assert!(card_holds() >= Duration::from_millis(25));
+        drop(first);
+        assert!(card_holds() < Duration::from_millis(25));
+        drop(second);
+        assert_eq!(card_holds(), Duration::ZERO);
     }
 
     #[test]

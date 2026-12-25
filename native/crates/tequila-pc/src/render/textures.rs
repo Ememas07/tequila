@@ -8,11 +8,11 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -22,6 +22,7 @@ use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, Name, Way, What};
+use super::slow::{self, On};
 use super::space::{Space, Wants};
 use crate::d3d::err;
 
@@ -30,6 +31,8 @@ pub(crate) const DEPTH: u32 = 2;
 pub(crate) const UNORDERED: u32 = 4;
 /// `D3D12_RESOURCE_FLAGS` the PC knows of the title's.
 const PC_FLAGS: u32 = 0xf;
+/// Making a texture that takes so long is told of: whoever records waits for it.
+const LONG: Duration = Duration::from_millis(5);
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
 /// Of so many MiB made or given up in one frame the log hears.
@@ -101,6 +104,10 @@ pub(crate) struct InPlace {
     stage: AtomicU8,
     /// Frames' ends at which the card still had memory of its own there.
     waited: AtomicU8,
+    /// The last frame it was brought in, and whether a list behind a word did ([`InPlace::again`]).
+    last: AtomicU64,
+    /// It was brought more than once in a frame, some time.
+    often: AtomicBool,
 }
 
 /// Queues, for [`InPlace::owed`].
@@ -150,6 +157,20 @@ impl InPlace {
             space.no_longer(self.rows.address, self.rows.bytes);
         }
         Ok(shown)
+    }
+
+    /// It is brought in `frame` (counted from 1), behind a word if that may be (`goes_late`). Whether it goes with its list instead, because it is one that
+    /// is written more than once in a frame; and whether something of this frame's may yet come behind this.
+    pub(super) fn again(&self, frame: u64, goes_late: bool) -> [bool; 2] {
+        let mut late = false;
+        let first = self.last.fetch_update(AcqRel, Acquire, |was| {
+            late = was == frame << 1 | 1;
+            (was >> 1 != frame).then_some(frame << 1 | u64::from(goes_late && !self.often.load(Relaxed)))
+        });
+        if first.is_err() {
+            self.often.store(true, Relaxed);
+        }
+        [self.often.load(Relaxed), first.is_err() && late]
     }
 
     pub(crate) fn given_up(&self) -> bool {
@@ -703,6 +724,8 @@ impl Textures {
             owed: AtomicU8::new(0),
             stage: AtomicU8::new(InPlace::NOT_YET),
             waited: AtomicU8::new(0),
+            last: AtomicU64::new(0),
+            often: AtomicBool::new(false),
         })
     }
 
@@ -729,7 +752,14 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        let began = Instant::now();
+        let made = self.make(shape);
+        let took = began.elapsed();
+        slow::spent(On::Targets, took);
+        if took >= LONG {
+            tracing::info!("PC renderer: {:.1} ms to make a texture of the engine's: {shape:?}", took.as_secs_f64() * 1000.0);
+        }
+        match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
@@ -862,6 +892,14 @@ impl Textures {
                 self.tell(&t, "copied again", p);
             }
             self.owed(&t, p);
+        }
+    }
+
+    /// What was brought of it last may be overtaken by what was brought before: unless it is written again, it goes there once more, when all of
+    /// this frame is through.
+    pub(super) fn once_more(&self, t: &Arc<Tex>) {
+        if let Some(p) = &t.in_place {
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed)));
         }
     }
 
@@ -1031,6 +1069,11 @@ impl Textures {
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+    }
+
+    /// The one with this number.
+    pub(super) fn numbered(&self, id: u32) -> Option<Arc<Tex>> {
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().find(|t| t.id == id).cloned()
     }
 
     /// The bytes of those that are there.

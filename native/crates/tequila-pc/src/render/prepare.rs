@@ -525,7 +525,10 @@ pub fn only_compiles() -> Option<usize> {
     }
     match threads.trim().parse().ok()? {
         0 => None,
-        1 => Some(as_many_as(std::thread::available_parallelism().map_or(4, |n| n.get()), super::limit::ordinary_left())),
+        1 => {
+            let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+            super::pipelines::threads_asked(processors).or_else(|| Some(as_many_as(processors, super::limit::ordinary_left())))
+        }
         n => Some(n),
     }
 }

@@ -16,6 +16,7 @@
 use std::any::Any;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -538,9 +539,26 @@ unsafe fn part(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID
     unsafe { list.CopyTextureRegion(&place(to), 0, 0, 0, &place(from), Some(&part)) };
 }
 
+/// Its programs, as a thread makes them.
+struct Programs {
+    own: Result<own::Programs, String>,
+    field: Result<Pass, String>,
+    edges: Option<Result<Pass, String>>,
+}
+
+#[derive(Default)]
+enum Ahead {
+    /// Nobody makes them yet.
+    #[default]
+    Nothing,
+    Soon(Receiver<Programs>),
+    There,
+}
+
 /// The present's.
 #[derive(Default)]
 pub(super) struct Warp {
+    ahead: Ahead,
     edges: Option<Pass>,
     fields: Option<Pass>,
     made: Option<Arc<Made>>,
@@ -559,6 +577,41 @@ pub(super) struct Warp {
 unsafe impl Send for Made {}
 
 impl Warp {
+    /// Whether its programs are there. A thread makes them as soon as it is wanted, and no picture is turned until then: the first that was, in the
+    /// middle of a drive, waited 70 to 110 ms for them. (`LARP_FRAME_WARP_AHEAD=0`: it does so.)
+    fn ready(&mut self, device: &ID3D12Device) -> bool {
+        if let Ahead::Nothing = self.ahead
+            && std::env::var("LARP_FRAME_WARP_AHEAD").is_ok_and(|v| v.trim() == "0")
+        {
+            self.ahead = Ahead::There;
+        }
+        if let Ahead::Nothing = self.ahead {
+            let (made, take) = sync_channel(1);
+            let device = device.clone();
+            let work = move || {
+                let field = Pass::new(&device, FIELD, FIELD_WORDS as u32, 1, 1);
+                let edges = nvidias().then(|| Pass::new(&device, EDGES, 8, 2, 2));
+                let _ = made.send(Programs { own: own::Programs::new(&device), field, edges });
+            };
+            // (Without a thread they are made when a picture needs them.)
+            let begun = std::thread::Builder::new().name("warp ahead".into()).spawn(work).is_ok();
+            self.ahead = if begun { Ahead::Soon(take) } else { Ahead::There };
+        }
+        if let Ahead::Soon(take) = &self.ahead {
+            match take.try_recv() {
+                Ok(all) => {
+                    // (What could not be made is tried again when a picture needs it, which says why.)
+                    self.own.has(all.own.ok());
+                    (self.fields, self.edges) = (all.field.ok(), all.edges.and_then(Result::ok));
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.ahead = Ahead::There;
+        }
+        true
+    }
+
     /// The picture the engine shows, turned: another one that is shown in its place, at home. None: it is shown as it is. `apart`: the interface is not in
     /// it. `keeps` stays until the list has run.
     #[allow(clippy::too_many_arguments)]
@@ -568,7 +621,8 @@ impl Warp {
             self.own.let_go();
             return None;
         }
-        let Some((inputs, view)) = generate::take().and_then(|i| i.view.map(|view| (i, view))) else {
+        let ready = self.ready(device);
+        let Some((inputs, view)) = generate::take().filter(|_| ready).and_then(|i| i.view.map(|view| (i, view))) else {
             pose().missed_present();
             note(Now::NoFrame);
             return None;
@@ -607,7 +661,7 @@ impl Warp {
         apart: bool,
         keeps: &mut Keeps,
     ) -> Option<Field> {
-        if !wanted() {
+        if !wanted() || !self.ready(device) {
             return None;
         }
         let t = tuning();

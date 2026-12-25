@@ -2,7 +2,9 @@
 //!
 //! The pictures are made of the engine's without the interface, which is copied beside it (the engine draws into its own again before the last of
 //! a frame's pictures is shown) and laid over each. The first is shown at once or a little later, the others and the engine's own, in that order, by a
-//! thread of ours ([`generate::Pace`]).
+//! thread of ours ([`generate::Pace`]). Now and then a present takes 20 to 40 ms, somewhere in the driver. So that thread lets go of the window's lock
+//! before it presents and has only the window's turn ([`State::turn`]): what the engine shows meanwhile is made, and waits only where the window's
+//! buffers are needed again. `LARP_PRESENT_UNLOCKED=0`: it keeps the lock.
 //! A frame that has nothing to be made of (a menu, a film, a load), or nothing before it, is shown as if there were none of this.
 //!
 //! **Beside the next frame.** Neural rendering and DLSS's pictures only compute, and take longer than much of a frame. On the engine's queue the
@@ -29,6 +31,12 @@ const AWAKE: Duration = Duration::from_micros(1200);
 pub(super) fn beside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_BESIDE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether the thread that shows pictures presents without the window's lock.
+fn unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PRESENT_UNLOCKED").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// A queue for that.
@@ -122,8 +130,12 @@ pub(super) struct Generated {
     set: usize,
     /// The window's last list that reads each of them.
     read: [u64; 2],
+    /// What the window's queue has to wait for before its next list. (Told to it right before that: a present may be on its way there now.)
+    behind: Vec<(By, u64)>,
     /// The frame's depth and movements for what is made beside the next one, which has its own copied in the meantime.
     inputs: Option<Arc<Copies>>,
+    /// The queue that gathered the last frame.
+    gathered: Option<By>,
     /// The last list of a frame that was shown as it is: neural rendering may have been in it.
     pub(super) plain: u64,
     /// There is no such queue.
@@ -188,16 +200,31 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                 }
                 _ => {
                     if let Some(one) = s.generated.pace.due(now) {
-                        match s.put(one) {
-                            Ok(()) if one == One::Generated(0) => {
-                                let n = s.air.n;
-                                s.generated.pace.sent(now, n);
-                            }
-                            Ok(()) => {}
-                            Err(why) => {
-                                s.generated.pace.over();
-                                note(&mut s.whys, format!("a generated frame: {why}"));
-                            }
+                        let began = Instant::now();
+                        let turn = s.turn.clone();
+                        let its = lock(&turn);
+                        let ready = s.draws(one);
+                        if ready.is_ok() && one == One::Generated(0) {
+                            let n = s.air.n;
+                            s.generated.pace.sent(now, n);
+                        }
+                        let kept = if unlocked() {
+                            drop(s);
+                            // (The engine's next picture may have waited for the window as long, and not for what comes now.)
+                            slow::spent(On::Screen, began.elapsed());
+                            None
+                        } else {
+                            Some(s)
+                        };
+                        let shown = ready.and_then(|ready| ready.map_or(Ok(()), Ready::goes));
+                        drop(its);
+                        if kept.is_some() {
+                            slow::spent(On::Screen, began.elapsed());
+                        }
+                        if let Err(why) = shown {
+                            let mut s = kept.unwrap_or_else(|| lock(&screen));
+                            s.generated.pace.over();
+                            note(&mut s.whys, format!("a generated frame: {why}"));
                         }
                     }
                     continue;
@@ -234,6 +261,30 @@ unsafe fn copy_all(list: &ID3D12GraphicsCommandList7, copies: &[(&ID3D12Resource
         generate::turn(list, &into, Lie::Home, Lie::CopiedInto);
         copies.iter().for_each(|(from, to)| copy(list, from, to));
         generate::turn(list, &into, Lie::CopiedInto, Lie::Home);
+    }
+}
+
+/// A picture that lies in the window's buffer and is presented next.
+struct Ready {
+    out: Out,
+    one: One,
+    /// There is nothing between this and the engine's last.
+    alone: bool,
+    /// Its number for Reflex and [`tickhold`].
+    marked: u64,
+}
+
+impl Ready {
+    /// The present itself. The window's turn is the caller's; its lock need not be.
+    fn goes(self) -> Result<(), String> {
+        let began = Instant::now();
+        let done = self.out.present(!self.alone);
+        let took = began.elapsed().as_micros() as u64;
+        tickhold::blocked(self.marked, took);
+        reflex::present_end(self.marked, took);
+        done?;
+        frames::given(self.one != One::Real);
+        Ok(())
     }
 }
 
@@ -288,6 +339,12 @@ impl State {
         if self.generated.pace.over() { self.put(One::Real) } else { Ok(()) }
     }
 
+    /// Whether what is made of the engine's frames for `request` is made beside the next one, as far as is known.
+    pub(super) fn makes_beside(&self, request: (u32, Generator)) -> bool {
+        let who = (request.0 > 0).then_some(request.1);
+        beside() && self.presents.is_some() && who != Some(Generator::Fsr) && !self.generated.no_queue
+    }
+
     /// Whether what `who` makes, and neural rendering, go to a queue of their own, which there is then.
     fn has_beside(&mut self, who: Option<Generator>) -> bool {
         // (AMD's library has its own way with queues.)
@@ -302,10 +359,11 @@ impl State {
     }
 
     /// Makes the pictures between the last frame and this one, and begins to show them. `false`: the frame is shown as it is. `plain`: it has to be.
-    pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator)) -> Result<bool, String> {
+    /// `ended`: whose queue for the end of a frame has this one's, beside the next: it is taken if that is over here.
+    pub(super) fn generates(&mut self, of: &Engines, plain: bool, request: (u32, Generator), ended: &mut Option<&Submission>) -> Result<bool, String> {
         let each = self.each(request);
         if each == 0 {
-            return self.works_beside(of, plain);
+            return self.works_beside(of, plain, ended);
         }
         let now = Instant::now();
         let who = request.1;
@@ -333,8 +391,10 @@ impl State {
         let mut number = 0;
         if beside {
             let copies = self.kept(&inputs.copies)?;
-            number = self.gathers(of, &pictures, Some((&inputs.copies, &copies)), now)?;
+            number = self.gathers(of, &pictures, Some((&inputs.copies, &copies)), now, ended.take())?;
             inputs.copies = copies;
+        } else {
+            ended.take().inspect(|l| l.goes_on());
         }
         let (n, list) = self.opens(beside)?;
         let mut keeps = warp::Keeps::new();
@@ -376,8 +436,9 @@ impl State {
             }
             self.air.after(&self.queue, By::Beside)?;
             self.air.fly(n, &self.queue, By::Engine)?;
-            if let Some(presents) = &self.presents {
-                self.air.after_engine(&self.queue, presents)?;
+            if self.presents.is_some() {
+                let n = self.air.signal(&self.queue, By::Engine)?;
+                self.generated.behind.push((By::Engine, n));
             }
             number = tickhold::sent(&self.queue, now);
         }
@@ -429,7 +490,7 @@ impl State {
     }
 
     /// Without generated pictures: neural rendering alone is done beside the engine's next frame. `false`: it is done where the frame is shown.
-    fn works_beside(&mut self, of: &Engines, plain: bool) -> Result<bool, String> {
+    fn works_beside(&mut self, of: &Engines, plain: bool, ended: &mut Option<&Submission>) -> Result<bool, String> {
         // (Frame Warp has to turn the picture it makes, right before that is shown.)
         if plain || warp::wanted() || self.chain.as_ref().is_none_or(|c| c.intel.is_some()) {
             return Ok(false);
@@ -441,7 +502,7 @@ impl State {
         let now = Instant::now();
         let pictures = self.pictures(of, 0, true)?;
         let copies = self.kept(&frames)?;
-        let number = self.gathers(of, &pictures, Some((&frames, &copies)), now)?;
+        let number = self.gathers(of, &pictures, Some((&frames, &copies)), now, ended.take())?;
         let (n, list) = self.opens(true)?;
         let mut keeps = warp::Keeps::new();
         // SAFETY: an open list of ours; our pictures are at home, and all are kept with it.
@@ -470,8 +531,23 @@ impl State {
         Ok(copies)
     }
 
-    /// The engine's queue copies the frame into ours and is through with it. Its number for [`tickhold`].
-    fn gathers(&mut self, of: &Engines, into: &Arc<Pictures>, inputs: Option<(&Arc<Copies>, &Arc<Copies>)>, now: Instant) -> Result<u64, String> {
+    /// The engine's queue copies the frame into ours and is through with it, or that for the end of a frame, if it has `ended` there. Its number for
+    /// [`tickhold`].
+    fn gathers(
+        &mut self,
+        of: &Engines,
+        into: &Arc<Pictures>,
+        inputs: Option<(&Arc<Copies>, &Arc<Copies>)>,
+        now: Instant,
+        ended: Option<&Submission>,
+    ) -> Result<u64, String> {
+        let (queue, by) = match (&self.ends, ended) {
+            (Some(ends), Some(_)) => (ends.clone(), By::End),
+            _ => {
+                ended.inspect(|l| l.goes_on());
+                (self.queue.clone(), By::Engine)
+            }
+        };
         let (n, list) = self.opens(false)?;
         let copies: Vec<_> = std::iter::once((&of.picture.resource, &into.real)).chain(of.over.map(|o| &o.0.resource).zip(into.over.as_ref())).collect();
         // SAFETY: an open list of ours; the engine's pictures are at home, as are ours, and all are kept with it.
@@ -484,21 +560,41 @@ impl State {
         let flight = &mut self.air.all[n];
         flight.pictures.extend(std::iter::once(of.picture).chain(of.over.map(|o| &o.0)).cloned());
         flight.keeps.push(Box::new((into.clone(), inputs.map(|(a, b)| (a.clone(), b.clone())))));
+        let reads: Vec<u32> = flight.pictures.iter().map(|t| t.id).collect();
         // (What the last frame was made of was read, and the window has shown what lay in these.)
-        self.air.after(&self.queue, By::Beside)?;
-        self.air.behind(&self.queue, By::Window, self.generated.read[self.generated.set])?;
-        self.air.fly(n, &self.queue, By::Engine)?;
-        Ok(tickhold::sent(&self.queue, now))
+        self.air.after(&queue, By::Beside)?;
+        self.air.behind(&queue, By::Window, self.generated.read[self.generated.set])?;
+        self.air.fly(n, &queue, by)?;
+        self.generated.gathered = Some(by);
+        Ok(match ended.filter(|_| by == By::End) {
+            Some(lists) => {
+                lists.is_over(&reads);
+                // (The engine's queue was through with this frame where the end of it began.)
+                tickhold::last()
+            }
+            None => tickhold::sent(&queue, now),
+        })
     }
 
-    /// The list at `n` goes behind what the engine's queue was given, and the window's next one behind it.
+    /// The list at `n` goes behind what was gathered, and the window's next one behind it.
     fn goes_beside(&mut self, n: usize, mut keeps: warp::Keeps) -> Result<(), String> {
-        let (Some(queue), Some(presents)) = (&self.beside, &self.presents) else { return Err("no queue beside the engine's".into()) };
+        let (Some(queue), true) = (&self.beside, self.presents.is_some()) else { return Err("no queue beside the engine's".into()) };
         self.air.beside[n].keeps.append(&mut keeps);
-        self.air.after(queue, By::Engine)?;
+        self.air.after(queue, self.generated.gathered.unwrap_or(By::Engine))?;
         self.air.behind(queue, By::Window, self.generated.plain)?;
         self.air.fly(n, queue, By::Beside)?;
-        self.air.after(presents, By::Beside)
+        self.generated.behind.push((By::Beside, self.air.last[By::Beside as usize]));
+        Ok(())
+    }
+
+    /// The window's queue goes on when what it shows next is made. The window's turn is the caller's.
+    pub(super) fn waits_for_what_it_shows(&mut self) -> Result<(), String> {
+        for (by, n) in std::mem::take(&mut self.generated.behind) {
+            if let Some(presents) = &self.presents {
+                self.air.behind(presents, by, n)?;
+            }
+        }
+        Ok(())
     }
 
     /// Neural rendering works on the frame's picture, and the frame lies in ours. What it made, if it did. `beside`: the picture lies in ours already, and
@@ -556,7 +652,15 @@ impl State {
 
     /// One of the frame's pictures goes into the window, with what lies over it.
     fn put(&mut self, one: One) -> Result<(), String> {
-        let Some(frame) = &self.generated.frame else { return Ok(()) };
+        let turn = self.turn.clone();
+        let _its = lock(&turn);
+        self.draws(one)?.map_or(Ok(()), Ready::goes)
+    }
+
+    /// The same up to the present. The window's turn is the caller's.
+    fn draws(&mut self, one: One) -> Result<Option<Ready>, String> {
+        self.waits_for_what_it_shows()?;
+        let Some(frame) = &self.generated.frame else { return Ok(None) };
         let chain = self.chain.as_ref().ok_or("there is no window")?;
         let pictures = &frame.pictures;
         let texture = match one {
@@ -601,19 +705,14 @@ impl State {
         // (The engine's own alone goes out as any frame without all this.)
         let alone = pictures.generated.is_empty();
         tickhold::synced_to(if alone { refresh::waited(chain.window) } else { None });
-        let began = Instant::now();
-        let done = chain.present(!alone);
-        let took = began.elapsed().as_micros() as u64;
-        tickhold::blocked(marked, took);
-        reflex::present_end(marked, took);
-        done?;
+        let out = chain.out();
+        // (Said now: when the present is over, the frame here may be the next.)
         if let Some(frame) = &mut self.generated.frame {
             frame.begun = true;
         }
         if one == One::Real {
-            self.generated.pace.ends(began);
+            self.generated.pace.ends(Instant::now());
         }
-        frames::given(one != One::Real);
-        Ok(())
+        Ok(Some(Ready { out, one, alone, marked }))
     }
 }

@@ -93,6 +93,8 @@ pub(super) struct Tequila {
     /// When the panels hear next how things stand, and when of the card's work.
     next: Option<Instant>,
     second: Option<Instant>,
+    /// Whether the card's work is known, for whoever sees it.
+    known: bool,
     starts: Starts,
     size: [u32; 2],
     laid: Vec<Laid>,
@@ -127,9 +129,13 @@ impl Tequila {
         stands.starting = self.starts.look(stands.pipelines[0], stands.pipelines[2], render::frames::world_drawn());
         advisor::note_frame_cap(render::frames::most());
         tequila_overlay::tell(stands);
-        if self.second.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+        // (Lists have no clock while nobody sees what it says. Asked for, the first answer takes a second.)
+        let seen = overlay::shows_busy();
+        if self.second.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1)) || seen && !self.known {
             self.second = Some(now);
-            tequila_overlay::second(render::card_busy());
+            let busy = if seen || render::card_busy_always() { render::card_busy() } else { None };
+            self.known = busy.is_some();
+            tequila_overlay::second(busy);
         }
     }
 

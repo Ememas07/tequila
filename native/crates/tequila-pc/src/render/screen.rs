@@ -22,10 +22,11 @@ use windows::core::{BOOL, Interface};
 
 use super::canvas::{self, Canvas};
 use super::laid::Wanted;
+use super::overlap;
 use super::slow::{self, On};
-use super::submit::lock;
+use super::submit::{Submission, lock};
 use super::textures::{Tex, Textures};
-use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, warp, xefg};
+use super::{frames, generate, hdr, pictures, reflex, refresh, tickhold, vblanks, warp, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -92,6 +93,9 @@ struct State {
     presents: Option<ID3D12CommandQueue>,
     /// Whether there should be one.
     apart: fn() -> bool,
+    /// Whose queue the window's buffers were made for, and the one for the end of a frame, where that is another.
+    whose: Whose,
+    ends: Option<ID3D12CommandQueue>,
     /// The one neural rendering and DLSS's generated pictures are made on while the engine draws its next frame ([`generated`]), once there is any.
     beside: Option<ID3D12CommandQueue>,
     textures: Arc<Textures>,
@@ -104,6 +108,9 @@ struct State {
     pass: Pass,
     air: Air,
     chain: Option<Chain>,
+    /// Whose turn it is with the window's buffers and its queue: from the choice of a buffer to the end of its present, which need not keep the rest
+    /// waiting ([`generated`]). Taken only by who has the lock of all this; let go without it.
+    turn: Arc<Mutex<()>>,
     generated: Generated,
     /// How large the window is inside.
     inside: Option<[u32; 2]>,
@@ -131,6 +138,8 @@ impl Screen {
             queue,
             presents: None,
             apart: presents_apart,
+            whose: Whose::Engines,
+            ends: None,
             beside: None,
             textures,
             shots,
@@ -140,6 +149,7 @@ impl Screen {
             pass: Pass::new(device)?,
             air: Air::new(device)?,
             chain: None,
+            turn: Arc::default(),
             generated: Generated::default(),
             inside: None,
             warp: warp::Warp::default(),
@@ -155,14 +165,26 @@ impl Screen {
     ///
     /// # Safety
     /// So many of them are at `first`, as the engine describes them. What draws them was given to the queue.
+    #[cfg(test)]
     pub(crate) unsafe fn show(&self, count: u32, first: *const Plane) {
+        // SAFETY: the caller's.
+        unsafe { self.show_behind(count, first, None) };
+    }
+
+    /// The same behind what `lists` gave the card's queues. (Its end may run beside the next frame: [`overlap`].)
+    ///
+    /// # Safety
+    /// As [`Self::show`].
+    pub(crate) unsafe fn show_behind(&self, count: u32, first: *const Plane, lists: Option<&Submission>) {
+        let asked = Instant::now();
         let mut s = lock(&self.0);
+        let began = Instant::now();
+        slow::spent(On::Window, began - asked);
         if s.lost || count == 0 || first.is_null() {
             return;
         }
-        let began = Instant::now();
         // SAFETY: the caller's.
-        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
+        let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, lists);
         s.has_pacer(&self.0);
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
@@ -181,7 +203,7 @@ impl Screen {
         let s = lock(&self.0);
         let chain = s.chain.as_ref().map_or("no window yet".into(), |c| {
             let white = if c.bright { format!(", in HDR with white at {} nits", c.white()) } else { String::new() };
-            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
+            format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" })
         });
         format!(
             "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}{}",
@@ -215,7 +237,7 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
 }
 
 /// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with neural rendering beside the
-/// engine's frame and on cards with less than 10 GB. (Not for Frame Warp alone: what it goes by is taken when its list is recorded, and the engine's
+/// engine's frame, where the end of a frame runs beside the next one, and on cards with less than 10 GB. (Not for Frame Warp alone: what it goes by is taken when its list is recorded, and the engine's
 /// queue, which else waits for the window's before each frame, stands still 0.2 ms less.)
 fn presents_apart() -> bool {
     static SAID: OnceLock<Option<bool>> = OnceLock::new();
@@ -225,12 +247,45 @@ fn presents_apart() -> bool {
     });
     // (Asked for, not made now: in films there may be none, and the window is not to change with each of them.)
     said.unwrap_or_else(|| {
-        super::generate::asked().0 > 0 || generated::beside() && super::neural::asked() || super::card::get().is_some_and(|c| c.memory < 10 << 30)
+        super::generate::asked().0 > 0
+            || generated::beside() && super::neural::asked()
+            || overlap::wanted()
+            || super::card::get().is_some_and(|c| c.memory < 10 << 30)
     })
 }
 
+/// Whether what is generated, and neural rendering, are made beside the engine's next frame.
+pub(super) fn makes_beside() -> bool {
+    generated::beside()
+}
+
+/// The queue the window's buffers belong to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Whose {
+    Engines,
+    /// The one for the end of a frame that runs beside the next one ([`overlap`]): the window's list is the last of it.
+    Ends,
+    /// One of its own. With pictures between the engine's: they are shown when their time has come, and the end of a frame is not to wait for that.
+    Own,
+}
+
+impl Whose {
+    /// `apart`: not the engine's. `more`: there is more to show than the engine's pictures.
+    fn is_to_be(apart: bool, more: bool) -> Whose {
+        match (apart, more) {
+            (false, _) => Whose::Engines,
+            (true, false) if overlap::wanted() => Whose::Ends,
+            _ => Whose::Own,
+        }
+    }
+}
+
 /// A queue for the window that goes before the engine's.
-fn quick(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+fn quick(device: &ID3D12Device, whose: Whose) -> Option<ID3D12CommandQueue> {
+    if whose == Whose::Ends && let Some(queue) = overlap::queue(device) {
+        tracing::info!("PC renderer: the window has a queue of its own, with the end of each frame");
+        return Some(queue);
+    }
     let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
     // SAFETY: a plain creation.
     let queue = unsafe { device.CreateCommandQueue(&desc) };
@@ -248,11 +303,12 @@ impl State {
     }
 
     fn settle(&mut self) -> Result<(), String> {
-        self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])
+        self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])
     }
 
-    fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
+    fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<(), String> {
         let frame = frames::so_far() + 1;
+        let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
@@ -284,11 +340,18 @@ impl State {
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         // (What Intel's takes of a frame is recorded in the engine's queue, whose the buffers are then.)
-        let wanted = (self.apart)() && !intel;
+        let wanted = Whose::is_to_be((self.apart)() && !intel, request.0 > 0 || super::neural::asked());
         let another = |c: &Chain| c.intel.is_some() != intel || intel && (c.size, c.format) != (size, shown);
-        if self.chain.as_ref().is_some_and(|c| wanted != self.presents.is_some() || another(c)) {
+        // The frame's end stays beside the next frame, unless the window changes.
+        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && (c.size, c.format) == (size, shown));
+        let mut ended = lists.filter(|l| l.at_the_end());
+        if !(as_ever && overlap::ready() && !intel) {
+            ended.take().inspect(|l| l.goes_on());
+        }
+        if self.chain.as_ref().is_some_and(|c| wanted != self.whose || another(c)) {
             // (Buffers stay with the queue they were made for.)
             self.catch_up()?;
+            let _its = lock(&turn);
             self.settle()?;
             if self.chain.take().is_some_and(|c| c.intel.is_some()) && !intel {
                 generate::let_go();
@@ -299,7 +362,9 @@ impl State {
             None => {
                 let window = (self.window)(meant).ok_or("there is no window")?;
                 window::shows(meant);
-                self.presents = if wanted { quick(&self.device) } else { None };
+                self.whose = wanted;
+                self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
+                self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
                 let made = match Chain::new(&self.device, queue, window, size, shown, intel.then_some(request.0)) {
                     // (It said why; the window has ordinary ones then.)
@@ -310,6 +375,11 @@ impl State {
                 window
             }
         };
+        overlap::is_ready(match self.whose {
+            Whose::Engines => false,
+            Whose::Ends => self.presents.is_some() && self.presents == overlap::queue(&self.device),
+            Whose::Own => self.ends.is_some() && self.makes_beside(request),
+        });
         if !window::lives(window) {
             self.lost = true;
             system::end("its window is gone");
@@ -319,18 +389,26 @@ impl State {
         self.catch_up()?;
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, shown) {
-            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
+            let _its = lock(&turn);
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
-        if self.generates(&engines, self.shots.wants(frame), request)? {
+        let made = self.generates(&engines, self.shots.wants(frame), request, &mut ended)?;
+        if made || self.whose == Whose::Own {
+            // (Nothing was made of it beside the next frame.)
+            ended.take().inspect(|l| l.goes_on());
+        }
+        if made {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             frames::shown();
             return Ok(());
         }
+        let _its = lock(&turn);
+        self.waits_for_what_it_shows()?;
         let whose = self.windows();
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         let n = self.air.open(&self.device)?;
@@ -402,12 +480,18 @@ impl State {
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
         let sent = Instant::now();
-        match &self.presents {
-            None => {
+        match (&self.presents, ended) {
+            (None, _) => {
                 self.air.after(&self.queue, By::Beside)?;
                 self.air.fly(n, &self.queue, By::Engine)?;
             }
-            Some(presents) => {
+            (Some(presents), Some(lists)) => {
+                let reads: Vec<u32> = flight.pictures.iter().map(|t| t.id).collect();
+                self.air.after(presents, By::Beside)?;
+                self.air.fly(n, presents, By::Window)?;
+                lists.is_over(&reads);
+            }
+            (Some(presents), None) => {
                 // The engine's picture is finished before this reads it, and what the engine draws next comes behind this. (Neural rendering goes from
                 // one queue to the other here, with what it knows of the frames before.)
                 self.air.after_engine(&self.queue, presents)?;
@@ -417,10 +501,11 @@ impl State {
             }
         }
         self.generated.plain = self.air.last[whose as usize];
-        let number = tickhold::sent(&self.queue, sent);
+        // (What may stand without work is the engine's queue: it is through with this frame where the end of it began.)
+        let number = if ended.is_some() { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
-            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
@@ -429,13 +514,10 @@ impl State {
         tickhold::synced_to(refresh::waited(chain.window));
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some();
-        let (done, more) = match chain.intel.take() {
-            Some(mut intel) => {
-                let done = intel.proxy.presenting(|| chain.present(paced));
-                chain.intel = Some(intel);
-                done
-            }
-            None => (chain.present(paced), 0),
+        let out = chain.out();
+        let (done, more) = match &mut chain.intel {
+            Some(intel) => intel.proxy.presenting(|| out.present(paced)),
+            None => (out.present(paced), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -643,6 +725,8 @@ enum By {
     Window,
     /// What is computed while the engine's draws the next frame.
     Beside,
+    /// The end of a frame, where that is not the window's.
+    End,
 }
 
 /// One list, and what it needs until it has run.
@@ -672,10 +756,10 @@ impl Flight {
 /// The present's lists.
 struct Air {
     /// Of each queue ([`By`]). The numbers rise over all of them.
-    fences: [ID3D12Fence; 3],
+    fences: [ID3D12Fence; 4],
     n: u64,
     /// The last number each was given.
-    last: [u64; 3],
+    last: [u64; 4],
     all: Vec<Flight>,
     /// Those that only compute.
     beside: Vec<Flight>,
@@ -685,7 +769,7 @@ impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
-        Ok(Air { fences: [fence()?, fence()?, fence()?], n: 0, last: [0; 3], all: Vec::new(), beside: Vec::new() })
+        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new() })
     }
 
     /// The last number one of the queues has come to.
@@ -736,8 +820,8 @@ impl Air {
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
     /// `queues`: as [`By`] has them.
-    fn settle(&mut self, queues: [Option<&ID3D12CommandQueue>; 3]) -> Result<(), String> {
-        for (queue, by) in queues.into_iter().zip([By::Engine, By::Window, By::Beside]) {
+    fn settle(&mut self, queues: [Option<&ID3D12CommandQueue>; 4]) -> Result<(), String> {
+        for (queue, by) in queues.into_iter().zip([By::Engine, By::Window, By::Beside, By::End]) {
             if let Some(queue) = queue {
                 let n = self.signal(queue, by)?;
                 self.wait(n, by)?;
@@ -753,7 +837,7 @@ impl Air {
 
     /// The same with one that only computes, if `beside`: its place among those.
     fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
-        let done = [By::Engine, By::Window, By::Beside].map(|by| self.done(by));
+        let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.done(by));
         let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
         let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
         let i = match oldest {
@@ -773,13 +857,20 @@ impl Air {
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
         }
+        super::work::window_begins(&f.list, Self::clock(i, beside), beside);
         Ok(i)
+    }
+
+    /// The number of a list for [`super::work`].
+    fn clock(i: usize, beside: bool) -> usize {
+        2 * i + usize::from(beside)
     }
 
     /// The list at `i` goes to the card, in the queue of `by` (one that only computes, if that is [`By::Beside`]).
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue, by: By) -> Result<(), String> {
         let f = if by == By::Beside { &mut self.beside[i] } else { &mut self.all[i] };
         (f.until, f.by) = (self.n + 1, by);
+        super::work::window_ends(&f.list, Self::clock(i, by == By::Beside));
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
@@ -866,7 +957,7 @@ impl Chain {
             size[0],
             size[1],
             format.0,
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.out().past_refresh() && refresh::interval() == 0 { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
@@ -905,11 +996,26 @@ impl Chain {
         if self.bright { hdr::white() } else { 0.0 }
     }
 
+    /// What a present needs of all this. (Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so
+    /// they wait for it, the newest first, as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not.)
+    fn out(&self) -> Out {
+        Out { swap: self.swap.clone(), window: self.window, size: self.size, tears: self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) }
+    }
+}
+
+/// The window's buffers as far as a present needs them. (To go before the window's turn does: nobody can make others while this has them.)
+struct Out {
+    swap: IDXGISwapChain3,
+    window: usize,
+    size: [u32; 2],
+    tears: bool,
+}
+
+impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
-    /// smaller. And Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so they wait for it, the
-    /// newest first (as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not).
+    /// smaller.
     fn past_refresh(&self) -> bool {
-        self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING")) && !window::larger_than_screen(self.size)
+        self.tears && !window::larger_than_screen(self.size)
     }
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
@@ -917,8 +1023,13 @@ impl Chain {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         let interval = refresh::interval();
         let how = present_flags(interval, !even && self.past_refresh());
+        // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
+        let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
+        let held = vblanks::held(self.window, alone);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
+        unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
+        vblanks::drain_window(&self.swap, held);
+        Ok(())
     }
 }
 
@@ -1184,6 +1295,7 @@ pub(super) struct Asked;
 
 impl Shots for Asked {
     fn wants(&self, frame: u64) -> bool {
+        super::capture::look(frame);
         pictures::wanted(frame)
     }
 

@@ -257,9 +257,36 @@ pub(super) fn shown() {
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        times_out(past.frames as usize);
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }
+}
+
+/// `LARP_FRAME_TIMES=<file>`: how long each frame took goes there, in microseconds and in their order, a line for the frames of some seconds, behind the
+/// time of day in milliseconds. (For benchmarks, as in Tequila's `crates/larp-gpu/src/host.rs`.)
+fn times_out(frames: usize) {
+    use std::io::Write;
+    static TO: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let path = std::env::var_os("LARP_FRAME_TIMES").filter(|p| !p.is_empty())?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+        file.inspect_err(|why| tracing::warn!("LARP_FRAME_TIMES: {} cannot be written: {why}", path.display())).ok().map(Mutex::new)
+    });
+    let Some(to) = to else { return };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |gone| gone.as_millis());
+    let mut times: Vec<u32> = SHOWN.back().take(frames).collect();
+    times.reverse();
+    if !times.is_empty() {
+        // (One write, so that a line is whole.)
+        let _ = to.lock().unwrap_or_else(PoisonError::into_inner).write_all(times_line(now, &times).as_bytes());
+    }
+}
+
+fn times_line(now: u128, times: &[u32]) -> String {
+    let mut line = now.to_string();
+    times.iter().for_each(|time| line.extend([" ", &time.to_string()]));
+    line + "\n"
 }
 
 fn ms(microseconds: u32) -> f32 {
@@ -396,6 +423,11 @@ mod tests {
         let said: Vec<_> = [5140, 5200, 5310].into_iter().chain((7..=100).map(|i| 5010 + i * 50)).filter_map(|ms| one(&mut rate, at(ms))).collect();
         assert_eq!(said, [("19.6 fps, 51.1 ms a frame, the longest 110.0 ms, 1 long".to_owned(), 98, 490)]);
         assert_eq!(one(&mut rate, at(17000)), Some(("0.1 fps, 6990.0 ms a frame, the longest 6990.0 ms, 1 long".to_owned(), 1, 5)));
+    }
+
+    #[test]
+    fn a_line_of_frame_times_begins_with_the_time_of_day() {
+        assert_eq!(times_line(1_766_000_000_123, &[16_667, 8_333]), "1766000000123 16667 8333\n");
     }
 
     #[test]

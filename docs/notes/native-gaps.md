@@ -1,7 +1,8 @@
 # What the native version lacks of the classic one
 
-State: Tequila v0.6.0 (`520ac57d`) with `native/` of the branch `native/features`, 24 December 2026. For the port, not for players. Read from the source
-of both; what was tried on a card is said in [What was tried](#what-was-tried). Nobody has seen any of it in the game yet.
+State: Tequila v0.6.0 (`520ac57d`) with `native/` of the branch `native/gaps`, 24 December 2026. For the port, not for players. Read from the source
+of both; what was tried on a card is said in [What was tried](#what-was-tried). The changelog line by line, with the reasons
+for what stays out: [PARITY_FIXES.md](../../native/docs/PARITY_FIXES.md).
 
 How it was made: every `LARP_*` and `TEQUILA_*` name in the sources of `crates/`, `apps/larp` and `launcher/src-tauri` was looked for in `native/crates`
 (1212 names in the classic version: 303 are read by both, 909 by the classic one alone; 245 are native's own). Then every row of
@@ -12,6 +13,7 @@ How it was made: every `LARP_*` and `TEQUILA_*` name in the sources of `crates/`
 | same | it has the same effect |
 | own way | the same end by other means, which that switch does not reach |
 | not needed | the cause does not exist natively, or the switch does nothing in the classic version either |
+| not taken | a trial that is off by default in the classic version |
 | **differs** | there, with another default or bound |
 | **missing** | not there |
 
@@ -21,29 +23,23 @@ Why something is not needed: **M** no console memory is emulated; **D** the engi
 
 ## What is left
 
-Nothing in this list is on by default in the classic version, but for the three that say so.
+The first one is on by default in the classic version.
 
 | What | Classic | Note |
 | --- | --- | --- |
-| HDR with its own grading | `LARP_RENODX=1`, 24 names | neither the launcher nor F10 offers it |
-| Hot functions of the engine written anew | `LARP_RECOMP=1` | trials |
-| Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: natively they are built in the engine's order |
-| mimalloc as the program's own allocator, in large pages where the account may (few may) | **on**, `LARP_LARGE_PAGES` | speed: native has Windows' allocator. Nobody measured whether it matters there |
-| Ways around faults of Wine and Proton | `LARP_WINE_NO_SPARSE`, `LARP_RTAS_COPY_BARRIER`, `LARP_VIEW_AGE`, **on there** | native was never tried there |
-| The driver as the frame limiter | `LARP_REFLEX_FRAME_LIMIT`, `LARP_SL_REFLEX_LIMIT` | |
-| Trials of the clock, of spinning and ranks, of five small engine changes; data other than textures kept unpacked | see below | off, some with a warning |
+| Structures for rays are built beside other work, on the compute queue | `LARP_T4_P78_BUILDS`, **on** | speed: natively they are built in the engine's order, unless `LARP_T4_P78_BUILDS=1` asks for it |
+| A way around a fault of NVIDIA's driver under Wine | `LARP_WINE_NO_SPARSE`, **on there** | cannot be had: the engine's memory is one tiled buffer natively. Native was never tried there |
+| Hot functions of the engine written anew; trials of the clock, of spinning and ranks; data other than textures kept unpacked | off | not taken; why is in PARITY_FIXES.md |
 
 What is there, but not the same by default:
 
 | What | Classic | Native |
 | --- | --- | --- |
-| Unpacked textures on the disk, `LARP_DSTORAGE_CACHE_GB` | 256 GB | 20 GB; the oldest go when it is full. The launcher's empty field says 256 for both |
-| Which ones go | the least recently used | the oldest |
 | The interface's own plane at 3840x2160, `LARP_UI_PLANE_4K` | off | on: generated pictures and Frame Warp need the picture without it |
-| Frame Warp where NVIDIA's `nvngx_latewarp.dll` is there | Tequila's own programs | NVIDIA's; `LARP_FRAME_WARP_BACKEND=native` for ours |
-| Reflex off with DLSS frame generation | On all the same, as Streamline asks for it | Off stays off |
-| `LARP_CORES=auto` on an AMD processor of two equal halves (6+6) | splits the threads | leaves them to Windows; `split` does it |
-| Free room on the disk, `LARP_KEEP_MIN_FREE_MB` | 4 GiB, or as asked | always 4 GiB |
+| The recording of the lighting cut in parts, `LARP_LIGHTING_SPLIT` | on | off: the longest job is first in line |
+| Rank of the mixer's threads, `LARP_AUDIO_MMCSS` | as others | "Pro Audio" |
+| Free room the unpacked textures leave on the disk, `LARP_KEEP_MIN_FREE_MB` | 4 GiB | 40 GiB |
+| A draw whose pipeline is not there, `LARP_PIPELINE_WAIT_MS` | effects are left out for a while | the draw waits: what is missing comes from the disk within milliseconds |
 
 ## settings.ini
 
@@ -70,8 +66,8 @@ settings: `larp-game` has a test that compares the two tables. Native has more b
 ## The launcher's options
 
 The whole table is in [native-launcher-options.md](native-launcher-options.md). Everything it offers has its effect natively, but for these, which belong
-to parts the native version does not have: `keptMipsMb`, `texturePolicy`, `quadPrewarm`, `rainBarriers`, `lazyPipelines`, `prepareMode`, `shaderReplace` (a
-folder of translated programs) and `asyncCompute` (the game's own row in F10 instead).
+to parts the native version does not have: `keptMipsMb`, `texturePolicy`, `quadPrewarm`, `rainBarriers`, `lazyPipelines`, `prepareMode` and `shaderReplace` (a
+folder of translated programs).
 
 ## Around the game
 
@@ -102,24 +98,27 @@ of cores, small cards.
 
 | Name | What it does | Native | | Checked in |
 | --- | --- | --- | --- | --- |
-| `LARP_RENODX`, `LARP_HDR_JOIN` and the 22 `LARP_HDR_*` of the grading | HDR10 with a grading of its own (tone curve, shadows, highlights, hue) | **missing** | off unless `LARP_RENODX=1`, and neither the launcher nor F10 offers it. HDR itself and its four rows are the same | `larp-gpu/tonemap.rs`, `render/hdr.rs` |
+| `LARP_RENODX`, `LARP_HDR_JOIN` and the 22 `LARP_HDR_*` of the grading | HDR10 with a grading of its own (tone curve, shadows, highlights, hue) | not needed | no effect in classic either: `hdr_join.rs` `HOST_WIRED` is false, and nothing hands the grading to a program. HDR itself and its four rows are the same | `larp-gpu/tonemap.rs`, `render/hdr.rs` |
 | `LARP_VIGNETTE_RUNTIME` | the darker edges can be switched in play | same | natively always (`vignette`, `dark_edges`: "now"; classic: next start) | `engine/effects.rs` |
-| `LARP_GI_ULTRA_RANGE` | how far Ultra global illumination reaches | **missing** | a number to try out; the three ranges themselves are there | `engine/small.rs` |
-| `LARP_STATIC_SAMPLER_BIAS` | sharper mips for the samplers inside the G-buffer programs | **missing** | unset by default | `larp-gpu/pipeline/samplers.rs` |
-| `LARP_SAMPLER_ONE_TAP`, `LARP_SHARPEN_RCAS_TILE`, `LARP_NR_ENCODE_ONE_TAP` | the same picture with fewer samples | **missing** | speed only; the first two are off by default | `larp-gpu/sampler.rs`, `sharpen.rs`, `dlss/nr.rs` |
+| `LARP_GI_ULTRA_RANGE` | how far Ultra global illumination reaches | not taken | a number to try out; the three ranges themselves are there | `engine/small.rs` |
+| `LARP_STATIC_SAMPLER_BIAS` | sharper mips for the samplers inside the G-buffer programs | not taken | unset by default | `larp-gpu/pipeline/samplers.rs` |
+| `LARP_SHARPEN_RCAS_TILE`, `LARP_NR_ENCODE_ONE_TAP` | the same picture with fewer samples | same | the first is off by default, the second on | `render/sharpen.rs`, `neural.rs` |
+| `LARP_SAMPLER_ONE_TAP` | a certain sampler reads one texel instead of an anisotropic mean | not taken | off by default "until its pictures are compared" | `larp-gpu/sampler.rs` |
 | `LARP_NR_ROOM_FIRST` | DLSS 5 stops first when a new size needs its memory | own way | the model goes when the card is over its room, comes back when there is enough | `render/neural.rs` |
 | `LARP_RR_WATER`, `LARP_RR_CAMERA`, `LARP_RR_GBUFFER`, `LARP_RR_HIT`, `LARP_RR_TRANSLATION`, `LARP_RR_CUT_GUIDES`, `LARP_RR_FOLD_CLEAN`, `LARP_RR_HIT_ONE`, `LARP_RR_HIT_SHARED` | leave one part of Ray Reconstruction's inputs out | own way | the inputs are made by native's own passes; single parts cannot be left out | `render/rr.rs`, `rr_hit.rs` |
 | `LARP_RR_RAW_SURFACES`, `LARP_RR_RAW_GLASS_ALBEDO`, `LARP_RR_RAW_FAULT`, `LARP_RR_RAW_STAMP_VERDICT`, `LARP_RR_RAW_STOCK_ONLY`, `LARP_RR_RAW_WORDS` | trials of "Max Ray Tracing" | own way | `beer_rr` itself is the same row | `render/raw.rs`, `raw_title.rs` |
-| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_HOLD_FRAMES`, `LARP_RR_PREWARM_SR`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same | `render/dlss.rs`, `rr.rs` |
-| `LARP_FRAME_WARP_BACKEND`, `_EDGE_PAD`, `_FG_FIELD`, `_INPUT_DELAY_MS`, `_ORBIT`, `_PITCH`, `_TRACE`, `_WITH_FG` | Frame Warp | same | with NVIDIA's file native uses NVIDIA's, classic its own; `LARP_FRAME_WARP_BACKEND=native` gives that here too | `render/warp.rs` |
+| `LARP_RR_HOLD_FRAMES`, `LARP_RR_PREWARM_SR`, `LARP_DLSS_KEEP_SR` | what stands in for a picture Ray Reconstruction has no inputs for | same | the last clean picture for up to eight, then DLSS alone | `render/dlss.rs`, `rr.rs` |
+| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same | `render/dlss.rs`, `rr.rs` |
+| `LARP_FRAME_WARP_BACKEND`, `_EDGE_PAD`, `_FG_FIELD`, `_INPUT_DELAY_MS`, `_ORBIT`, `_PITCH`, `_TRACE`, `_WITH_FG` | Frame Warp | same | the same programs by default | `render/warp.rs` |
 
 ### Pace, latency, generated pictures
 
 | Name | What it does | Native | | Checked in |
 | --- | --- | --- | --- | --- |
 | `LARP_XESS_FG` | how many pictures XeSS makes, from the launcher | same | by `frame_generator` and `frame_generation`, which the launcher takes it from | `settings/mod.rs`, `render/xefg.rs` |
-| `LARP_REFLEX_FRAME_LIMIT`, `LARP_SL_REFLEX_LIMIT` | the driver keeps the frame limit instead of the game | **missing** | both off by default | `larp-gpu/reflex.rs` |
-| `LARP_FRAME_CATCH_UP`, `LARP_SMOOTH_FRAME_PACING` | trials with the clock | **missing** | off by default, and its own comments advise against them. The clock itself is the same (`LARP_FLIP_REBASE`, `LARP_ADAPTIVE_SPIN`) | `larp-gpu/frame.rs`, `render/pace.rs` |
+| `LARP_REFLEX_FRAME_LIMIT`, `LARP_SL_REFLEX_LIMIT` | the driver keeps the frame limit instead of the game | same | both off by default | `render/reflex.rs` |
+| `LARP_SMOOTH_FRAME_PACING`, `LARP_VSYNC_HOLD` | the least time between two ticks; a picture for each second refresh and so on | same | the first is off by default. The clock itself is the same (`LARP_FLIP_REBASE`, `LARP_ADAPTIVE_SPIN`) | `render/pace.rs`, `vblanks.rs` |
+| `LARP_FRAME_CATCH_UP` | a trial with the clock | not taken | off by default, and its own comment advises against it | `larp-gpu/frame.rs` |
 | `LARP_MENU_FG_PAUSE`, `LARP_MENU_PAINT_OFF_PRESENT` | no generated pictures under Tequila's menu | not needed | the menu is laid over each picture, generated ones too | `render/screen_generated.rs` |
 | `LARP_FG_AHEAD`, `LARP_FG_ONLY_GENERATED`, `LARP_FG_PAIRS_IN_TURN`, `LARP_FG_SPIN_US`, `LARP_FG_HUDLESS_KEEP`, `LARP_HUDLESS_RING_GROWS`, `LARP_WARP_HUDLESS`, `LARP_SL_*` | how classic feeds Streamline | not needed | there is no Streamline: DLSS's generator is asked directly | `render/dlssg.rs` |
 
@@ -128,14 +127,15 @@ of cores, small cards.
 | Name | What it does | Native | | Checked in |
 | --- | --- | --- | --- | --- |
 | `LARP_ASYNC_COMPUTE`, `LARP_ONE_QUEUE` | the game's compute lists on a queue of their own (classic: on, one queue for all to look for faults) | own way | natively they always are where the engine puts them. The game's own `async_compute_enabled` decides whether it does, and is a row of the menu; it goes off with more than five recording threads, as in classic | `render/submit.rs`, `engine/order.rs` |
-| `LARP_RECOMP`, `LARP_RECOMP_*` (13), `LARP_ANIM_LPT_PRIO`, `LARP_STREAM_BIT_TEST_OR` | some hot functions of the engine written anew | **missing** | off by default, "surgical" trials; several of those functions (tables, constants, memory) are native's own anyway | `crates/larp-recomp` |
-| `LARP_FAST_SCAN_4D9D9F0`, `LARP_FAST_TANF`, `LARP_RT_COLLECTOR_PREFETCH`, `LARP_ADAPTIVE_MIP_LIMITS`, `LARP_WATER_DISTURBER_ORDER` | small changes of the engine to try | **missing** | all off by default, two of them "not bit-exact" | `apps/larp/title_opt.rs`, `run.rs`, `hooks.rs`, `larp-hle/water_order.rs` |
-| `LARP_WAIT_SPIN_US`, `LARP_CS_SPIN_FLOOR`, `LARP_RECORD_PRIORITY`, `LARP_RECORD_POOL_FALLBACK` | how long threads look before they sleep; ranks | **missing** | off by default. `LARP_CORES`, `LARP_TTAS_*`, `LARP_JOB_FUTEX`, `LARP_MAIN_PRIO` are the same | `larp-hle/modules/waits.rs`, `placement.rs` |
+| `LARP_RECOMP`, `LARP_RECOMP_*` (13), `LARP_ANIM_LPT_PRIO`, `LARP_STREAM_BIT_TEST_OR` | some hot functions of the engine written anew | not taken | off by default, "surgical" trials; several of those functions (tables, constants, memory) are native's own anyway | `crates/larp-recomp` |
+| `LARP_FAST_SCAN_4D9D9F0`, `LARP_FAST_TANF`, `LARP_RT_COLLECTOR_PREFETCH`, `LARP_ADAPTIVE_MIP_LIMITS`, `LARP_WATER_DISTURBER_ORDER` | small changes of the engine to try | not taken | all off by default, two of them "not bit-exact" | `apps/larp/title_opt.rs`, `run.rs`, `hooks.rs`, `larp-hle/water_order.rs` |
+| `LARP_WAIT_SPIN_US`, `LARP_CS_SPIN_FLOOR`, `LARP_RECORD_PRIORITY`, `LARP_RECORD_POOL_FALLBACK` | how long threads look before they sleep; ranks | not taken | off by default. `LARP_CORES`, `LARP_TTAS_*`, `LARP_JOB_FUTEX`, `LARP_MAIN_PRIO` are the same | `larp-hle/modules/waits.rs`, `placement.rs` |
 | `LARP_ALIAS_MAP_WHOLE` | the pool of the render targets is mapped at once, not page by page (1.4 to 2.6 s at a start) | not needed | M: a target is a texture of the card, nothing is mapped for it | `system/memory.rs` |
-| `LARP_LOCK_SHARD`, `LARP_OPT_FENCE_WAIT`, `LARP_HITCH_MS`, `LARP_SKIP_TITLE_CLWB` | locks, waits and a log of classic's own hooks | not needed | D, M; long frames are told of by `render/slow.rs` | `engine/tables.rs`, `render/submit.rs` |
+| `LARP_HITCH_MS` | from when on a long frame has a line in the log | same | | `render/slow.rs` |
+| `LARP_LOCK_SHARD`, `LARP_OPT_FENCE_WAIT`, `LARP_SKIP_TITLE_CLWB` | locks and waits of classic's own hooks | not needed | D, M | `engine/tables.rs`, `render/submit.rs` |
 | `LARP_PHASE_AWARE_SPIN`, `LARP_SYSDEP_RENDER_PARK` | how long a worker of the engine looks for work before it sleeps: longer in the first half of a frame | own way | one length for the whole frame, `LARP_PC_JOB_LOOK` | `apps/larp/thread_policy.rs`, `engine/jobs.rs` |
 | `LARP_SMT_POLICY` | background threads on the efficiency cores | own way | `LARP_CORES`, `LARP_BG_ECORES` | `engine/placement.rs` |
-| `LARP_LARGE_PAGES` | large pages for the program's own allocator, where Windows allows | **missing** | speed only. Classic turns it on by itself where the account has the right to lock pages, which few have | `larp-core/large_pages.rs` |
+| `LARP_LARGE_PAGES` | large pages for the program's own allocator, where Windows allows | the same | the allocator is mimalloc in both. On by itself where the account has the right to lock pages, which few have: never tried on a PC that has it | `larp-core/large_pages.rs` |
 | `LARP_GUEST_LARGE_PAGES`, `LARP_XMEM_LAZY_COMMIT` | the console's memory | not needed | M | `larp-hle/modules/xmem.rs` |
 | `LARP_VIEW_LIMIT`, `LARP_TITLE_SETTINGS` | a tool each | not needed | T | `apps/larp/main.rs` |
 | `LARP_NO_MODS` | no mods are loaded | same | read by the shared `larp-modman` | `crates/larp-modman` |
@@ -147,13 +147,15 @@ of cores, small cards.
 | --- | --- | --- | --- | --- |
 | `LARP_VRAM_TRIM`, `LARP_COPY_ADMIT_RESERVE_MB`, `LARP_FIRST_LOAD_HEADROOM_MB`, `LARP_SMALL_CARD_HEADROOM`, `LARP_ALIAS_SHARE`, `LARP_PLACE_MOVE` | what classic gives back when the card is full | own way | `LARP_CARD_BUDGET_MB` takes any number here too; what is given back is decided in `render/pool.rs`, `given_back.rs` | `larp-gpu/cardmem.rs` |
 | `LARP_KEPT_MIPS_MB`, `LARP_TEXTURE_POLICY`, `LARP_COMPACT_TEXTURES` and the others of `mips.rs` | classic's second place for texture levels | not needed | M: the engine's own streaming pool is as large as Tequila's (`LARP_STREAM_POOL_12G`, `_16G_CAP`) | `system/pool_size.rs`, `streamed.rs` |
-| `LARP_KEEP_MIN_FREE_MB` | how much of the disk stays free | **differs** | always 4 GiB, classic's default | `system/saves.rs` (`roomy`) |
+| `LARP_KEEP_MIN_FREE_MB` | how much of the disk stays free | **differs** | unset, the unpacked textures leave 40 GiB and not 4, on purpose; the pipelines leave 4 as in classic. What is asked for, from 2 GiB on, counts for both | `system/saves.rs` (`stays`), `store.rs` (`LEAVES`) |
 | `LARP_CACHE_MAX_GB` | a bound for shaders and pipelines on disk | not needed | no effect in classic either: `cache_space.rs` is called by nobody | `larp-gpu/cache_space.rs` |
-| `LARP_DSTORAGE_STORE_ZLIB`, `LARP_DSTORAGE_ZLIB_CAP_MB`, `LARP_DSTORAGE_CACHE_CHECK` | other data than textures kept unpacked | **missing** | off by default: writing it costs more time than unpacking it again | `larp-hle/modules/dstorage/store.rs`, `system/store.rs` |
-| `LARP_DSTORAGE_*` (the other 10), `LARP_INFLATE`, `LARP_INFLATE_*` | order, threads and trials of classic's DirectStorage | not needed | S: `system/reads.rs` has its own threads and ranks | `system/reads.rs`, `streams.rs` |
+| `LARP_DSTORAGE_STORE_ZLIB`, `LARP_DSTORAGE_ZLIB_CAP_MB`, `LARP_DSTORAGE_CACHE_CHECK` | other data than textures kept unpacked on the disk | not taken | off by default: writing it costs more time than unpacking it again | `larp-hle/modules/dstorage/store.rs`, `system/store.rs` |
+| `LARP_DSTORAGE_SHIELD`, `_PREFETCH`, `_BARRIER_PRIO`, `_LOW_IO_PRIO`, `LARP_INFLATE_CACHE_MB` | rank of what a frame waits for, reading ahead, order, data kept unpacked in memory | same | the last but one is off by default | `system/shield.rs`, `ahead.rs`, `reads.rs`, `quiet.rs`, `warm.rs` |
+| `LARP_DSTORAGE_*` (the others), `LARP_INFLATE`, `LARP_INFLATE_*` | threads and trials of classic's DirectStorage | not needed | S: `system/reads.rs` has its own threads | `system/reads.rs`, `streams.rs` |
 | `LARP_RESIDENCY_PRIORITY` | targets stay on the card first | same | always | `render/pool.rs` |
 | `LARP_DRIVER_CACHE_TRIM`, `_AFTER_STARTUP`, `_PRESSURE`, `_WARM` | memory of the driver's shader cache | own way | `forget` and `wake` | `render/driver.rs` |
-| `LARP_WINE_NO_SPARSE`, `LARP_RTAS_COPY_BARRIER`, `LARP_VIEW_AGE` | ways around faults under Wine and Proton | **missing** | native was never tried there; its renderer needs tiled resources | `larp-gpu/sparse.rs`, `vendor.rs` |
+| `LARP_RTAS_COPY_BARRIER`, `LARP_VIEW_AGE` | ways around faults under Wine and Proton | not needed | nobody asks for them in classic either | `larp-gpu/vendor.rs` |
+| `LARP_WINE_NO_SPARSE` | the same | cannot be had | native was never tried there; its renderer needs tiled resources | `larp-gpu/sparse.rs`, `vendor.rs` |
 | `LARP_RT` | `off`: rays find nothing | own way | `ray_tracing = off` (`LARP_RAY_TRACING`); the launcher always gives `hardware` | `render/light.rs` |
 | `LARP_DROP_UNBUILT_RT`, `LARP_RT_FULL_TLAS` | structures for rays that were never built, on Radeon | not needed | such a one is replaced by an empty one that is built | `render/rays.rs`, `structures.rs` |
 | `LARP_WARP` | the software card, for tests | not needed | T | `larp-gpu/pipeline/created.rs` |
@@ -163,6 +165,7 @@ of cores, small cards.
 | Name | What it does | Native | | Checked in |
 | --- | --- | --- | --- | --- |
 | `LARP_PIPELINE_RECOVERY`, `LARP_LAZY_PIPELINES`, `LARP_QUAD_PREWARM`, `LARP_WAIT_PIPELINES` and the others of `make.rs` | who compiles what, and when, while the game runs | not needed | P: all of it is made before play, and a draw waits for what is missing (shadows too: `LARP_SHADOW_WAIT`) | `render/pipelines.rs`, `prepare.rs` |
+| `LARP_PIPELINE_WORKERS`, `LARP_IN_PLAY_WORKERS` with their older names, `LARP_PIPELINE_BANNER` | with how many threads, and whether play says so | same | | `render/pipelines.rs`, `panels/building.rs` |
 | `LARP_MERGED_GROUPS`, `LARP_REPLACE_TSRV_BUNDLE` | which of our programs stand in for two of the game's | own way | settled when the pack is made; `LARP_SHADER_REPLACE=0` and `_SKIP` take ours out | `render/theirs.rs` |
 
 ### Sound and input
@@ -193,10 +196,10 @@ Not needed (**T**): what somebody looks for faults or measures with: tests, capt
 * `larp-gpu/abtest.rs`: AB ANY X Y
 * `larp-gpu/aftermath.rs`: AFTERMATH AFTERMATH_PATH
 * `larp-gpu/askwhy.rs`: ASK_WHY
-* `larp-gpu/capture.rs`: CAPTURE CAPTURE_FRAMES CAPTURE_FULLRES CAPTURE_SCENE CAPTURE_WORLD CAPTURE_WORLD_EVERY DUMP_DRAW_BYTES DUMP_TARGETS
+* `larp-gpu/capture.rs`: CAPTURE_SCENE DUMP_DRAW_BYTES DUMP_TARGETS (the other `CAPTURE` names work: `render/capture.rs`)
 * `larp-gpu/cardmem.rs`: TEST_DEDICATED_MB
 * `larp-gpu/cardmem/placeline.rs`: LOG_STREAM_PRESSURE
-* `larp-gpu/cardzones.rs`: CARD_TIMES CARD_TIMES_KINDS CARD_TIMES_SLOW SHADER_NAMES
+* `larp-gpu/cardzones.rs`: CARD_TIMES_KINDS CARD_TIMES_SLOW SHADER_NAMES
 * `larp-gpu/culltrace.rs`: CULL_TRACE
 * `larp-gpu/cutlog.rs`: CUT_LOG
 * `larp-gpu/descriptor/setnames.rs`: VIEW_SHAPES VIEW_SHAPES_FRAMES
@@ -206,7 +209,7 @@ Not needed (**T**): what somebody looks for faults or measures with: tests, capt
 * `larp-gpu/fence/waits.rs`: LOG_FENCE_WAITS
 * `larp-gpu/finals.rs`: STREAMED_FINAL_CHECK WCHEAP_FINAL_CHECK
 * `larp-gpu/heapfeed.rs`: HEAP_CHECK
-* `larp-gpu/host.rs`: ASYNC_METER CARD_CLOCK D3D12_GBV FRAME_BENCH FRAME_REPORTS FRAME_TIMES GPU_TIMING NAME_OBJECTS NOTE_BUFFERS
+* `larp-gpu/host.rs`: ASYNC_METER CARD_CLOCK D3D12_GBV FRAME_BENCH FRAME_REPORTS GPU_TIMING NAME_OBJECTS NOTE_BUFFERS
 * `larp-gpu/host/cardwait.rs`: CARD_WAIT CARD_WAIT_BOUND_S
 * `larp-gpu/host/slow_submit.rs`: SLOW_SUBMIT_MS
 * `larp-gpu/hostmem.rs`: MEM_LOG

@@ -6,7 +6,7 @@
 //! back behind it. From Darner's `ffx.rs` and `fsr.rs` (GPL-3.0-or-later).
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -175,6 +175,13 @@ pub(super) struct Library {
 }
 
 static FSR: OnceLock<Library> = OnceLock::new();
+/// The one that was made last.
+static MADE: Mutex<Option<String>> = Mutex::new(None);
+
+/// For the panels.
+pub(super) fn version() -> Option<String> {
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 /// It has an upscaler for this card. (It may have pictures between two and no upscaler.)
 static UPSCALES: AtomicBool = AtomicBool::new(false);
 
@@ -387,7 +394,9 @@ impl Context {
             return Err(format!("{:?} to {:?} is refused ({said})", engine.most, engine.output));
         }
         let mut context = Context(made);
-        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, provider(fsr, &mut context.0));
+        let version = provider(fsr, &mut context.0);
+        tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {version}", engine.most, engine.output, engine.flags);
+        *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(version);
         Ok(context)
     }
 

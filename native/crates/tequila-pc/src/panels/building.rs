@@ -90,14 +90,23 @@ fn page(says: Says) -> Page {
     page
 }
 
+/// Whether the player wants to see it. (`LARP_HIDE_PIPELINE_BANNER=1`, or `LARP_PIPELINE_BANNER`: off or 0, and startup, which is before play and
+/// [`waiting`]'s. The names are Tequila's, for the bar it draws over the picture.)
+fn wanted(hidden: Option<&str>, banner: Option<&str>) -> bool {
+    let is = |value: Option<&str>, names: &[&str]| value.is_some_and(|v| names.iter().any(|n| v.trim().eq_ignore_ascii_case(n)));
+    !is(hidden, &["1", "on", "true", "yes"]) && !is(banner, &["off", "0", "startup"])
+}
+
 /// Looks for ever, and shows and hides the window. `each` is asked at every look.
 pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
+    let of = |name| std::env::var(name).ok();
+    let wanted = wanted(of("LARP_HIDE_PIPELINE_BANNER").as_deref(), of("LARP_PIPELINE_BANNER").as_deref());
     let mut looks = Looks::default();
     let mut window: Option<HWND> = None;
     let mut painted = None;
     loop {
         std::thread::sleep(LOOK);
-        let says = looks.look(each()).filter(|_| in_front());
+        let says = looks.look(each()).filter(|_| wanted && in_front());
         if let (Some(says), None) = (says, window) {
             window = make();
             painted = None;
@@ -170,6 +179,12 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_hides_tequilas_bar_does_not_see_this_either() {
+        assert!(wanted(None, None) && wanted(Some("0"), Some("")) && wanted(None, Some("on")));
+        assert!(!wanted(Some("1"), None) && !wanted(None, Some("off")) && !wanted(None, Some(" Startup")) && !wanted(None, Some("0")));
+    }
 
     #[test]
     fn it_comes_when_the_picture_stands_and_goes_when_that_is_over() {

@@ -24,6 +24,7 @@ pub mod bindings;
 pub(crate) mod buffers;
 mod cached;
 pub(crate) mod canvas;
+mod capture;
 mod card;
 mod cardawake;
 pub(crate) mod clock;
@@ -78,12 +79,14 @@ pub(crate) mod labels;
 pub(crate) mod laid;
 pub(crate) mod light;
 mod layouts;
+mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
 pub(crate) mod mapper;
 mod meshtrim;
 mod met;
 mod objects;
+mod overlap;
 mod on256;
 pub(crate) mod idle;
 mod pace;
@@ -96,6 +99,7 @@ mod looks;
 mod screen;
 pub(crate) mod sharpen;
 mod sheet;
+mod shelf;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;
@@ -132,6 +136,7 @@ mod trial;
 mod turns;
 mod unlock;
 pub(crate) mod views;
+mod vblanks;
 mod waits;
 pub(crate) mod warp;
 mod work;
@@ -176,6 +181,11 @@ pub fn cards() -> Vec<String> {
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
 pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
+}
+
+/// The run ends with a crash at `place` (a library and a place in it).
+pub(crate) fn crashed(place: &str) {
+    neural::crashed(place);
 }
 
 /// How many of the engine's pipelines are asked for and not made yet.
@@ -229,9 +239,16 @@ pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
 }
 
-/// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).
+/// How busy the card is, in percent, by the time of our own lists ([`work`]): nothing in the first second somebody asks. (NVIDIA's driver is asked only
+/// where there is no such clock, or somebody wants that.)
 pub(crate) fn card_busy() -> Option<f32> {
-    work::busier(driver_profile::busy(), work::share())
+    let own = work::share();
+    if work::by_driver() || work::has_none() { work::busier(driver_profile::busy(), own) } else { own }
+}
+
+/// Whether [`card_busy`] is to be asked although nobody sees the answer: as it was before, to compare.
+pub(crate) fn card_busy_always() -> bool {
+    work::by_driver()
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

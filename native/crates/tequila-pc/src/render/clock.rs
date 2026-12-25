@@ -116,6 +116,21 @@ fn beside(mut spans: Vec<Span>) -> ([u64; CARDS], u64) {
     (busy, both)
 }
 
+/// How often no queue had anything to do for at least so long, and how long in all: then the card waited for the processor, or did what has no clock. (Sorts them.)
+fn idle(spans: &mut [Span], least: u64) -> (u64, u64) {
+    spans.sort_unstable_by_key(|s| s.from);
+    let (mut until, mut times, mut ticks) = (spans.first().map_or(0, |s| s.from), 0, 0);
+    for s in spans {
+        let gap = s.from.saturating_sub(until);
+        if gap >= least.max(1) {
+            times += 1;
+            ticks += gap;
+        }
+        until = until.max(s.to);
+    }
+    (times, ticks)
+}
+
 #[derive(Default, Clone, Copy)]
 struct Queue {
     first: u64,
@@ -269,6 +284,9 @@ impl Clock {
             }
             text.push(';');
         }
+        // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
+        let (times, ticks) = idle(&mut s.spans, self.rate as u64);
+        text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
         let (busy, both) = beside(std::mem::take(&mut s.spans));
         if busy[1..].iter().any(|&b| b != 0) {
             let each: Vec<String> = busy.iter().map(|&b| format!("{:.2}", ms(b))).collect();
@@ -285,10 +303,12 @@ unsafe impl Sync for Clock {}
 
 static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
 
-/// 0: no clock is wanted.
+/// 0: no clock is wanted. (`LARP_CARD_TIMES=1` is Tequila's name for the first report.)
 pub(crate) fn wanted() -> u32 {
     static WANTED: OnceLock<u32> = OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var("LARP_PC_RENDER_TIMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    let says = |name| std::env::var(name).ok();
+    let any = |v: String| u32::from(!matches!(v.trim(), "" | "0"));
+    *WANTED.get_or_init(|| says("LARP_PC_RENDER_TIMES").and_then(|v| v.trim().parse().ok()).or_else(|| says("LARP_CARD_TIMES").map(any)).unwrap_or(0))
 }
 
 /// `LARP_PC_RENDER_TIMELINE=<folder>`: see the module.
@@ -334,8 +354,18 @@ mod tests {
     fn work_beside_other_work_is_told_from_work_alone() {
         let span = |queue, from, to| Span { from, to, queue };
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
-        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0], 70 + 10 + 20));
+        assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
+    }
+
+    #[test]
+    fn the_card_waits_only_where_no_queue_works() {
+        let span = |queue, from, to| Span { from, to, queue };
+        // (Another queue fills the first gap; the next is 50 long; the last one is too short to count.)
+        let mut spans = [span(0, 1000, 1100), span(0, 1200, 1300), span(1, 1050, 1250), span(2, 1350, 1400), span(0, 1409, 1500)];
+        assert_eq!(idle(&mut spans, 10), (1, 50));
+        assert_eq!(idle(&mut spans, 9), (2, 59));
+        assert_eq!(idle(&mut [], 9), (0, 0));
     }
 
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
@@ -350,7 +380,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

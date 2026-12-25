@@ -248,7 +248,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "原生模式會將遊戲作為由你自己的遊戲副本產生的 Windows 程式執行，首次啟動需要幾分鐘。經典模式執行主機版。原生版無法啟動時會改用經典版。",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "原生：由你自己的遊戲副本產生的 Windows 程式。經典：主機版。",
   "No effect with the native engine.": "對原生引擎無效。",
-  "With the native engine only the worker count applies.": "使用原生引擎時僅工作執行緒數生效。",
   "For the classic engine. The native one prepares itself before play.": "用於經典引擎。原生引擎會在遊戲前自行準備。",
   "Native version": "原生版",
   "Files missing": "缺少檔案",

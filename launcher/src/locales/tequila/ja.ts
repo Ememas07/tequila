@@ -251,7 +251,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "ネイティブは、お手持ちのゲームから作成したWindowsプログラムとして実行します。初回起動には数分かかります。クラシックは家庭用ゲーム機版を実行します。ネイティブが起動できない場合はクラシックで起動します。",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "ネイティブ: お手持ちのゲームから作成したWindowsプログラム。クラシック: 家庭用ゲーム機版。",
   "No effect with the native engine.": "ネイティブエンジンでは効果がありません。",
-  "With the native engine only the worker count applies.": "ネイティブエンジンではワーカー数のみ適用されます。",
   "For the classic engine. The native one prepares itself before play.": "クラシックエンジン用です。ネイティブはプレイ前に自動で準備します。",
   "Native version": "ネイティブ版",
   "Files missing": "ファイル不足",

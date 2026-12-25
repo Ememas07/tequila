@@ -18,6 +18,10 @@ Launcher: Play page, or Settings > Game & Paths, **Game engine**: Native or Clas
 - About 7.5 GB free on the disk Tequila is on and as much on the disk of the cache folder, or
   about 11 GB if that is one disk. Most of it stays free: the made files take about 1.3 GB, the
   pipelines come on top. Later starts want about 5 GB free on Tequila's disk.
+- While you play, unpacked textures are kept in the cache folder so that they load faster the next
+  time, as in the classic version: up to 256 GB. It stops growing when the disk has less
+  than 40 GB free. Set
+  **DirectStorage Cache Cap** in the launcher to allow less, or 0 for none.
 
 ## The first start
 

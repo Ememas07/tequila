@@ -248,7 +248,6 @@ export default {
   "Native runs the game as a Windows program made from your own copy; its first start takes several minutes. Classic runs the console version. If the native one cannot start, the classic one does.": "네이티브는 보유한 게임 사본으로 만든 Windows 프로그램으로 게임을 실행하며, 첫 실행에 몇 분이 걸립니다. 클래식은 콘솔 버전을 실행합니다. 네이티브를 시작할 수 없으면 클래식이 시작됩니다.",
   "Native: a Windows program made from your own copy of the game. Classic: the console version.": "네이티브: 보유한 게임 사본으로 만든 Windows 프로그램. 클래식: 콘솔 버전.",
   "No effect with the native engine.": "네이티브 엔진에서는 효과가 없습니다.",
-  "With the native engine only the worker count applies.": "네이티브 엔진에서는 작업자 수만 적용됩니다.",
   "For the classic engine. The native one prepares itself before play.": "클래식 엔진용입니다. 네이티브는 플레이 전에 스스로 준비합니다.",
   "Native version": "네이티브 버전",
   "Files missing": "파일 누락",
