@@ -30,7 +30,7 @@ use super::fast::Map;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{Bound, Range, Tracker};
+use super::layouts::{self, Bound, Range, Tracker, Writes};
 use super::listing;
 use super::overlap::{self, By, Touch};
 use super::pipelines::{Made, Rectangles};
@@ -1311,6 +1311,7 @@ impl Recorder {
             }
             self.put(at::WORKED, 1u8);
             self.barriers();
+            self.tracker.others();
             let r = self.shared();
             let list = self.list();
             let Some(made) = self.graphics_program(bits) else {
@@ -1506,6 +1507,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            self.writes_depth(pipe, groups, indirect.is_none());
             self.tracker.emit_said(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
@@ -1568,6 +1570,33 @@ impl Recorder {
                 self.follow_raw(pipe, indirect);
             }
         }
+    }
+
+    /// What the dispatch that comes does to depth textures, if it is known better than the title's barriers say it ([`layouts::known`]).
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], in front of it.
+    #[inline]
+    unsafe fn writes_depth(&mut self, pipe: Pipe, groups: [u32; 3], counted: bool) {
+        self.tracker.others();
+        let Some((entries, texels)) = self.hashes()[0].and_then(layouts::known) else { return };
+        if !layouts::knows() {
+            return;
+        }
+        let mut found: Vec<(Arc<Tex>, [Writes; 2])> = Vec::with_capacity(entries.len());
+        for &entry in entries {
+            // SAFETY: the caller's.
+            let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
+            let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
+            let at = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {
+                found.push((tex, Default::default()));
+                found.len() - 1
+            });
+            found[at].1[part.plane as usize] = if all { Writes::All } else { Writes::Some };
+        }
+        found.iter().for_each(|(tex, does)| self.tracker.does(tex, *does));
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
