@@ -751,6 +751,16 @@ impl Known {
         self.twins.is_empty()
     }
 
+    /// How many of a texture's planes anybody reads a copy of: Ray Reconstruction takes the depth and leaves the stencil.
+    fn planes(&self, tex: &Tex) -> u32 {
+        if self.is_for_rays(tex.id) { 1 } else { tex.planes }
+    }
+
+    /// Whether Ray Reconstruction alone reads the copy of this texture.
+    pub(super) fn is_for_rays(&self, texture: u32) -> bool {
+        self.readers.iter().filter(|r| r.0 == texture).all(|r| r.1 == RAYS)
+    }
+
     /// Those whose textures there are.
     pub(super) fn all(&self) -> Vec<(Arc<Tex>, Arc<Twin>)> {
         self.twins.values().filter_map(|t| Some((t.of.upgrade()?, t.clone()))).collect()
@@ -894,12 +904,12 @@ fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
     }
 }
 
-/// Copies a texture into its twin; both are at home.
-pub(super) fn copy(list: &ID3D12GraphicsCommandList7, tex: &Tex, twin: &ID3D12Resource) {
+/// Copies what is read of a texture into its twin; both are at home.
+pub(super) fn copy(list: &ID3D12GraphicsCommandList7, known: &Known, tex: &Tex, twin: &ID3D12Resource) {
     // SAFETY: a plain query.
     let desc = unsafe { twin.GetDesc() };
     let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    for part in 0..u32::from(desc.MipLevels) * layers * tex.planes {
+    for part in 0..u32::from(desc.MipLevels) * layers * known.planes(tex) {
         let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: it is there for the call; nobody counts it.
             pResource: unsafe { std::mem::transmute_copy(resource) },
