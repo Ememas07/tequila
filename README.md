@@ -88,7 +88,7 @@ Tequila can also run the game as a Windows program of its own, made on your PC f
 - **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
 - **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
 - **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
-- **Not there yet:** FSR Frame Generation, DLSS INT8 for RTX 20/30 and the MFG Unlocker. The launcher says so at every option that does nothing with the native version.
+- **Options without effect there:** Kept mips, Texture streaming policy, LOD fade variants, Rain streak barrier fix, Shader Preparation and Lazy Pipeline Compilation belong to parts only the classic version has. The launcher says so at each of them.
 - **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
 
 The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).

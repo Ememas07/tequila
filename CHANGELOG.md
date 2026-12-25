@@ -1,5 +1,15 @@
 # Changelog — Tequila
 
+## Unreleased — the native version (optional, a preview)
+
+**The classic version stays the default.** Launcher → Play → Game engine → Native turns the new one on. When it cannot start, the classic one does and says why.
+
+- **The game as a Windows program of its own,** made on your PC from your own copy of the game, with a Direct3D 12 renderer, input, sound and system parts of its own. It comes from Hustler by CoinTosser, Darner by TrustNo1 and LarpSandwich Native by MochaMishu (see ATTRIBUTION.md).
+- **Still Tequila:** the same `settings.ini`, key bindings, saves, mods folders, F9, F10 and F11 panels, presets, upscalers, Ray Reconstruction, Max Ray Tracing, neural rendering, frame generation, Reflex and Frame Warp, and Tequila's hand-written shaders.
+- **The first start prepares the game once:** its shaders are converted (about 10 minutes on a fast processor), then the graphics driver compiles them (a few minutes up to half an hour).
+- **Ray Reconstruction runs beside the next frame** instead of holding it up: about 1.1 ms less per frame at 4K on an RTX 4080.
+- **Known limits:** played on one PC with an NVIDIA card only. AMD, Intel, RTX 50 and small cards are untested.
+
 ## v0.6.0 (2026-12-23) — Max Ray Tracing, smoother play, less input lag, DualSense
 
 **Your shaders are rebuilt once:** the shader translator changed. The first start takes longer, later starts are fast again.

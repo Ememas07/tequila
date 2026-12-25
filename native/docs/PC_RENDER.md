@@ -1180,7 +1180,7 @@ shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of bo
 ## Not done yet
 
 * What else Ray Reconstruction could be told: water, glass, how mirrored things move, colours before what is seen through.
-* HDR, Reflex, the hold of the tick, the interface's own picture at 4K and the window's own queue are there, but only their parts are tested: nobody has yet seen
-  the game run with them.
+* HDR, Reflex with boost, Frame Warp and the interface's own picture at 4K have been played with on one PC (RTX 4080). The generators of FSR and XeSS, 3x and 4x of
+  DLSS and every rule for other cards were only tried by the tests, in windows of their own.
 * Its programs are made on a thread of their own as soon as it is wanted, and nothing is turned until they are there: the first picture that was, in the middle
   of a drive, waited 70 to 110 ms for them. `LARP_FRAME_WARP_AHEAD=0`: that one makes them.
