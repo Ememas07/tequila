@@ -180,7 +180,7 @@ pub(crate) fn ends_beside() -> bool {
 
 /// The same before the game runs, when nobody knows yet whether Ray Reconstruction is to be had.
 pub(crate) fn will_end_beside() -> bool {
-    overlap::allowed() && rr::asked() && !neural::asked() && generate::asked().0 == 0
+    overlap::would_be()
 }
 
 /// The names of the PC's graphics cards, in the order the setting `adapter` counts them: `#1` is the first.

@@ -104,9 +104,14 @@ pub(super) fn says() -> bool {
 /// Whether the player's settings are such that it is worth it: Ray Reconstruction, and beside the next frame no more than pictures DLSS generates. (They
 /// are made on a queue of their own, behind the end.)
 pub(super) fn wanted() -> bool {
+    super::rr::on() && would_be()
+}
+
+/// The same as far as the player's settings say: before the game runs nobody knows whether Ray Reconstruction is to be had.
+pub(super) fn would_be() -> bool {
     let (each, who) = super::generate::asked();
     let generates = each == 0 || who == super::generate::Generator::Dlss && with_generated() && super::screen::makes_beside();
-    allowed() && super::rr::on() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
+    allowed() && super::rr::asked() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
 }
 
 fn is_on(name: &str, by_itself: bool) -> bool {
