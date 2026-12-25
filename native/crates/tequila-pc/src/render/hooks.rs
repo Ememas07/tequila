@@ -565,8 +565,10 @@ extern "system" fn frame_done() -> u64 {
 /// watched the memory; here it sleeps.
 extern "system" fn queue_awaited(fence: usize, word: u64, _how: u64) {
     listening("a wait for a queue", |s| {
+        // (The end of a frame may run beside the next: then who lets the card fall two frames behind need not wait for it.)
+        let begins = super::overlap::live() && engine::called_from(s.base) == engine::rva::FRAMES_BEHIND;
         // SAFETY: the queue's fence, which the engine has from its device.
-        if !unsafe { objects::wait(fence, word & (1 << 56) - 1) } {
+        if !unsafe { objects::wait(fence, word & (1 << 56) - 1, begins) } {
             s.r.why("a wait for a queue whose fence is none of ours");
         }
     });
@@ -665,6 +667,13 @@ extern "system" fn frames_laid_out() -> u64 {
         match unsafe { engine::more_frames(s.base, MORE) } {
             Ok(()) => s.pool.larger.store(true, Relaxed),
             Err(why) => s.r.why(&why),
+        }
+        if super::overlap::runs_on() {
+            // SAFETY: as above; the engine lays the heaps out when it has the block for them.
+            match unsafe { engine::three_turns(s.base) } {
+                Ok(()) => super::overlap::has_three_turns(),
+                Err(why) => s.r.why(&why),
+            }
         }
     });
     original!(O_FRAMES_LAID_OUT, fn() -> u64,)

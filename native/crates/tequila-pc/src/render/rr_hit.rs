@@ -119,7 +119,7 @@ impl Recorder {
                 }
                 return r.why("Ray Reconstruction: how far mirrored light went is not where it was looked for");
             };
-            let done = self.aside(std::slice::from_ref(from), |list| copy(list, &from.resource, &ours, size));
+            let done = self.aside_at(std::slice::from_ref(from), &[], |list| copy(list, &from.resource, &ours, size));
             if let Some(kept) = held(&KEPT).as_mut().filter(|k| k.texture == ours) {
                 kept.of = done.then_some((depth.id, now));
             }

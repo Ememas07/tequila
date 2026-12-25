@@ -92,7 +92,7 @@ pub(super) fn notes(ends: u64, nth: u64, end: bool, touch: Option<&Touch>) {
 }
 
 /// `LARP_PC_RENDER_OVERLAP=0`: the engine's queue does it all.
-fn allowed() -> bool {
+pub(super) fn allowed() -> bool {
     !matches!(asked(), "0" | "off" | "false" | "no")
 }
 
@@ -101,9 +101,28 @@ pub(super) fn says() -> bool {
     asked().starts_with("says") || asked().contains([':', '/', '\\'])
 }
 
-/// Whether the player's settings are such that it is worth it: Ray Reconstruction, and nothing that is made beside the next frame already.
+/// Whether the player's settings are such that it is worth it: Ray Reconstruction, and beside the next frame no more than pictures DLSS generates. (They
+/// are made on a queue of their own, behind the end.)
 pub(super) fn wanted() -> bool {
-    allowed() && super::rr::on() && !super::neural::asked() && super::generate::asked().0 == 0
+    let (each, who) = super::generate::asked();
+    let generates = each == 0 || who == super::generate::Generator::Dlss && with_generated() && super::screen::makes_beside();
+    allowed() && super::rr::on() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
+}
+
+fn is_on(name: &str, by_itself: bool) -> bool {
+    std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()).map_or(by_itself, |v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_PC_RENDER_OVERLAP_GENERATED=0`: not with generated pictures.
+fn with_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_GENERATED", true))
+}
+
+/// `LARP_PC_RENDER_OVERLAP_NEURAL=1`: with neural rendering too.
+fn with_neural() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_NEURAL", false))
 }
 
 /// Lists are to say what they touch.
@@ -121,6 +140,12 @@ pub(super) fn cannot_show(texture: u32, program: u64, words: &str) {
     if said.len() < 64 && said.insert((texture, program)) {
         tracing::info!("PC renderer: texture {texture} has a copy that {program:016x} cannot be shown: {words}");
     }
+}
+
+/// `LARP_PC_RENDER_RUNS_ON=0`: the engine's thread that begins a frame waits for the end of the one before the last too.
+pub(super) fn runs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_RUNS_ON").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 /// The last frame's end ran beside this one: programs may read copies.
@@ -226,28 +251,65 @@ pub(crate) struct Touch {
     pub(super) copied: Vec<Arc<Twin>>,
     /// It writes the light's measure ([`Light`]).
     pub(super) later: Option<Later>,
-    /// All it does is to copy textures to where the title's processor reads them: [`End::leaves_alone`].
-    pub(super) rows: bool,
+    /// A program was at some bytes; and the card writes what its clock says or what was asked of it: the place in the frame counts.
+    pub(super) programs: bool,
+    pub(super) asks: bool,
+    /// It wrote data of the frame's own ([`FRAMES`]), or copied from there.
+    pub(super) wrote_own: bool,
+    pub(super) copied_own: bool,
+    /// It is at the engine's frame heaps, which have fewer turns than there are frames on their way ([`End::is_apart`]).
+    pub(super) heaps: bool,
+    pub(super) heaps_by: (u64, u64, u64),
 }
 
 /// Where the engine's block for its frames' data lies on the card, and how long it is. What a frame has there is its own: the engine gives a place to
 /// another frame when the card is through with the first.
-static FRAMES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (In front, up to the third of these, are its pages. Up to the fourth come frame heaps with one or two turns.)
+static FRAMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static THREE_TURNS: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn frames_data(va: u64, len: u64) {
-    FRAMES[0].store(va, Relaxed);
-    FRAMES[1].store(len, Relaxed);
+/// The frame heaps the processor reads too have three turns each ([`super::engine::three_turns`]). It is said before the block is there.
+pub(super) fn has_three_turns() {
+    THREE_TURNS.store(true, Relaxed);
+}
+
+/// `pages`: the bytes of its pages. `read`: how much lies before the heaps the processor reads too.
+pub(super) fn frames_data(va: u64, len: u64, pages: u64, read: u64) {
+    let few = if THREE_TURNS.load(Relaxed) { read } else { len };
+    for (one, now) in FRAMES.iter().zip([va, len, pages, few]) {
+        one.store(now, Relaxed);
+    }
 }
 
 impl Touch {
     pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
-        if va != 0 && len != 0 && va.wrapping_sub(FRAMES[0].load(Relaxed)) >= FRAMES[1].load(Relaxed) {
+        let place = va.wrapping_sub(FRAMES[0].load(Relaxed));
+        let own = place < FRAMES[1].load(Relaxed);
+        if own && (FRAMES[2].load(Relaxed)..FRAMES[3].load(Relaxed)).contains(&place) {
+            self.heaps = true;
+            self.heaps_by = (self.program, place, len);
+        }
+        self.programs |= self.program != 0;
+        self.wrote_own |= own && written;
+        self.copied_own |= own && !written && self.program == 0;
+        if va != 0 && len != 0 && !own {
             let all = if written { &mut self.bytes_written } else { &mut self.bytes_read };
             // (Draws in a row use the same ones.)
             if all.last() != Some(&[va, va + len, self.program]) {
                 all.push([va, va + len, self.program]);
             }
         }
+    }
+
+    /// No program and no work of our own was in it so far.
+    fn is_plain(&self) -> bool {
+        !self.programs && !self.ours && !self.looks_up && self.writes.is_empty() && self.instead.is_empty() && self.later.is_none() && self.reads.iter().all(|r| r.1 == By::Copy)
+    }
+
+    /// There are only copies in it, or only the card's clock (`asks`) and the like: the other of the two is to go into another list, for one that does
+    /// nothing but copy may run in front of the end of a frame ([`End::leaves_alone`]).
+    pub(super) fn is_all(&self, asks: bool) -> bool {
+        self.is_plain() && if asks { self.asks } else { !self.asks && !(self.reads.is_empty() && self.bytes_read.is_empty()) }
     }
 
     pub(super) fn reads(&mut self, texture: u32, by: By) {
@@ -285,6 +347,11 @@ pub(super) struct End {
     bytes_written: Vec<Bytes>,
     unsaid: bool,
     pub(super) traces: bool,
+    /// It wrote data of the frame's own.
+    wrote_own: bool,
+    /// Something in it is at the engine's frame heaps, or hands the processor an answer.
+    heaps: bool,
+    hands_over: bool,
     /// Copies that were made for it, by their places in memory.
     copied: HashSet<usize>,
     /// What was written since it was over.
@@ -314,7 +381,7 @@ impl End {
         self.bytes_written.clear();
         self.copied.clear();
         self.since.clear();
-        (self.unsaid, self.traces) = (false, false);
+        (self.unsaid, self.traces, self.wrote_own, self.heaps, self.hands_over) = (false, false, false, false, false);
     }
 
     pub(super) fn copied(&mut self, twins: &[Arc<Twin>]) {
@@ -359,14 +426,47 @@ impl End {
                 of.push(by);
             }
         }
+        self.wrote_own |= t.wrote_own;
+        self.heaps |= t.heaps;
+        self.hands_over |= t.asks || t.bytes_written.iter().any(|b| b[2] == 0);
+        if says() && (t.heaps || t.asks || t.bytes_written.iter().any(|b| b[2] == 0)) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Relaxed);
+            if n < 60 || n % 1000 < 8 {
+                let written: Vec<_> = t.bytes_written.iter().filter(|b| b[2] == 0).map(|b| format!("{:x}+{:x}", b[0], b[1] - b[0])).collect();
+                tracing::info!("PC renderer: at the end of a frame: the next but one waits for a list: heaps {:x?}, the clock {}, written {written:?}", t.heaps_by, t.asks);
+            }
+        }
         self.writes.extend(&t.writes);
         self.bytes_read.extend(&t.bytes_read);
         self.bytes_written.extend(&t.bytes_written);
     }
 
-    /// The end neither reads nor writes what this list reads: it can go in front of the end.
+    /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end.
     pub(super) fn leaves_alone(&self, touch: &Touch) -> bool {
-        !self.unsaid && touch.reads.iter().all(|(t, _)| !self.writes.contains(t) && !self.reads.contains_key(t))
+        self.keeps_behind(touch).is_none()
+    }
+
+    /// Why that list has to stay behind the end.
+    fn keeps_behind(&self, touch: &Touch) -> Option<&'static str> {
+        let apart = |t: &u32| !self.writes.contains(t) && !self.reads.contains_key(t);
+        // (A clock that is read behind the end stands for the whole frame, one in front of it for as much: the next one begins there.)
+        let copies = !(touch.reads.is_empty() && touch.bytes_read.is_empty());
+        let whys = [
+            (!touch.is_plain(), "it does not only copy"),
+            (touch.asks && copies, "the card's clock is in it"),
+            (!touch.asks && !copies, "it does not say what it is for"),
+            (self.wrote_own && touch.copied_own, "it copies the frame's own data"),
+            (!touch.reads.iter().all(|r| apart(&r.0)), "the end was at a texture it copies"),
+        ];
+        let why = whys.iter().find(|w| w.0).map(|w| w.1).or_else(|| (!self.meets(Some(touch)).is_empty()).then_some("the end was at bytes of it"));
+        if why.is_some() && says() && touch.bytes_read.iter().any(|b| b[2] == 0) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 60 {
+                tracing::info!("PC renderer: at the end of a frame: copies of {:x?} and {:x?} to {:x?} stay behind it: {why:?}", touch.reads, touch.bytes_read, touch.bytes_written);
+            }
+        }
+        why
     }
 
     /// The frame's end is over: what it was at is known to those who record the next ([`at_an_end`]).
@@ -381,6 +481,14 @@ impl End {
 
     pub(super) fn is_unsaid(&self) -> bool {
         self.unsaid
+    }
+
+    /// Whether the engine may begin the next frame but one while this end still runs. On the console it waits until the card is done with all of the
+    /// frame before the last, for of some memory there are only two: the first and the last of its frame heaps, and what it reads of the card's answers.
+    /// So those must be no concern of the end's. Its pages for constants each say themselves when the card is done with them, all else there is three
+    /// times or for longer, and by then the end is over: the next one waits for it.
+    pub(super) fn is_apart(&self) -> bool {
+        !self.unsaid && !self.heaps && !self.hands_over
     }
 
     /// All that stands between the end and a list that would run beside it.
@@ -870,6 +978,72 @@ mod tests {
         assert_eq!(end.meets(Some(&Touch::default())), [Why::Unsaid]);
         end.begin();
         assert_eq!(end.meets(Some(&touch(&[], &[6, 414], &[], &[]))), []);
+    }
+
+    #[test]
+    fn only_copies_of_what_the_end_leaves_alone_go_ahead_of_it() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(6, View(0x53bf))], &[414], &[[0x1000, 0x1100, 8]], &[[0x2000, 0x2010, 9]])));
+        let copy = |from: u64, to: u64, len: u64| {
+            let mut t = Touch::default();
+            t.bytes(from, len, false);
+            t.bytes(to, len, true);
+            t
+        };
+        assert!(end.leaves_alone(&copy(0x8000, 0x9000, 0x800)));
+        assert!(end.leaves_alone(&copy(0x1000, 0x9000, 0x100)), "both read it");
+        assert!(!end.leaves_alone(&copy(0x2000, 0x9000, 0x100)) && !end.leaves_alone(&copy(0x8000, 0x1000, 0x100)));
+        let mut asks = copy(0x8000, 0x9000, 0x100);
+        assert!(asks.is_all(false) && !asks.is_all(true));
+        asks.asks = true;
+        assert!(!end.leaves_alone(&asks) && asks.is_all(true) && !asks.is_all(false), "the card's clock");
+        let mut clock = Touch { asks: true, ..Default::default() };
+        clock.bytes(0x9000, 8, true);
+        assert!(end.leaves_alone(&clock), "by itself it may");
+        assert!(end.leaves_alone(&touch(&[(7, By::Copy)], &[], &[], &[])));
+        for (texture, by) in [(6, By::Copy), (414, By::Copy), (7, View(1))] {
+            assert!(!end.leaves_alone(&touch(&[(texture, by)], &[], &[], &[])), "{texture}");
+        }
+        assert!(!end.leaves_alone(&Touch::default()), "nobody knows what it is for");
+        let mut program = Touch { program: 5, ..Default::default() };
+        program.bytes(0x8000, 16, false);
+        assert!(!end.leaves_alone(&program));
+        end.add(None);
+        assert!(!end.leaves_alone(&copy(0x8000, 0x9000, 0x800)));
+    }
+
+    #[test]
+    fn an_end_is_apart_from_who_begins_a_frame_unless_he_could_get_in_its_way() {
+        // (Pages, and the frame heaps behind them.)
+        frames_data(0x10_0000, 0x3000, 0x1000, 0x2000);
+        let of = |bytes: &[(u64, bool, u64)], asks: bool| {
+            let mut t = Touch { asks, ..Default::default() };
+            for &(va, written, program) in bytes {
+                t.program = program;
+                t.bytes(va, 0x10, written);
+            }
+            let mut end = End::default();
+            end.begin();
+            end.add(Some(&t));
+            let is = end.is_apart();
+            end.begin();
+            assert!(end.is_apart(), "the next one begins anew");
+            is
+        };
+        assert!(of(&[(0x10_0000, false, 5), (0x10_0ff0, false, 5), (0x20_0000, false, 5), (0x20_0000, true, 5)], false));
+        assert!(!of(&[(0x10_1000, false, 5)], false), "a frame heap");
+        assert!(!of(&[(0x10_2000, false, 5)], false), "one the processor reads too");
+        has_three_turns();
+        frames_data(0x10_0000, 0x3000, 0x1000, 0x2000);
+        assert!(!of(&[(0x10_1fff, false, 5)], false));
+        assert!(of(&[(0x10_2000, false, 5)], false), "of which there are three");
+        THREE_TURNS.store(false, Relaxed);
+        assert!(!of(&[(0x20_0000, true, 0)], false), "a copy, perhaps for the processor");
+        assert!(!of(&[], true), "the card's clock");
+        let mut end = End::default();
+        end.add(None);
+        assert!(!end.is_apart());
+        frames_data(0, 0, 0, 0);
     }
 
     #[test]

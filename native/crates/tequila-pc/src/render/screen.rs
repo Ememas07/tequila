@@ -93,6 +93,9 @@ struct State {
     presents: Option<ID3D12CommandQueue>,
     /// Whether there should be one.
     apart: fn() -> bool,
+    /// Whose queue the window's buffers were made for, and the one for the end of a frame, where that is another.
+    whose: Whose,
+    ends: Option<ID3D12CommandQueue>,
     /// The one neural rendering and DLSS's generated pictures are made on while the engine draws its next frame ([`generated`]), once there is any.
     beside: Option<ID3D12CommandQueue>,
     textures: Arc<Textures>,
@@ -135,6 +138,8 @@ impl Screen {
             queue,
             presents: None,
             apart: presents_apart,
+            whose: Whose::Engines,
+            ends: None,
             beside: None,
             textures,
             shots,
@@ -249,9 +254,35 @@ fn presents_apart() -> bool {
     })
 }
 
+/// Whether what is generated, and neural rendering, are made beside the engine's next frame.
+pub(super) fn makes_beside() -> bool {
+    generated::beside()
+}
+
+/// The queue the window's buffers belong to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Whose {
+    Engines,
+    /// The one for the end of a frame that runs beside the next one ([`overlap`]): the window's list is the last of it.
+    Ends,
+    /// One of its own. With pictures between the engine's: they are shown when their time has come, and the end of a frame is not to wait for that.
+    Own,
+}
+
+impl Whose {
+    /// `apart`: not the engine's. `more`: there is more to show than the engine's pictures.
+    fn is_to_be(apart: bool, more: bool) -> Whose {
+        match (apart, more) {
+            (false, _) => Whose::Engines,
+            (true, false) if overlap::wanted() => Whose::Ends,
+            _ => Whose::Own,
+        }
+    }
+}
+
 /// A queue for the window that goes before the engine's.
-fn quick(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
-    if let Some(queue) = overlap::queue(device) {
+fn quick(device: &ID3D12Device, whose: Whose) -> Option<ID3D12CommandQueue> {
+    if whose == Whose::Ends && let Some(queue) = overlap::queue(device) {
         tracing::info!("PC renderer: the window has a queue of its own, with the end of each frame");
         return Some(queue);
     }
@@ -272,7 +303,7 @@ impl State {
     }
 
     fn settle(&mut self) -> Result<(), String> {
-        self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])
+        self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])
     }
 
     fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<(), String> {
@@ -309,18 +340,15 @@ impl State {
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         // (What Intel's takes of a frame is recorded in the engine's queue, whose the buffers are then.)
-        let wanted = (self.apart)() && !intel;
+        let wanted = Whose::is_to_be((self.apart)() && !intel, request.0 > 0 || super::neural::asked());
         let another = |c: &Chain| c.intel.is_some() != intel || intel && (c.size, c.format) != (size, shown);
-        // The frame's end is on the window's queue already, unless something else is to be done with it first or the window changes.
-        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.presents.is_some() && !another(c) && (c.size, c.format) == (size, shown));
-        let ended = lists.filter(|l| l.at_the_end());
-        let ended = if as_ever && overlap::ready() && request.0 == 0 && !intel && !super::neural::asked() {
-            ended
-        } else {
-            ended.inspect(|l| l.goes_on());
-            None
-        };
-        if self.chain.as_ref().is_some_and(|c| wanted != self.presents.is_some() || another(c)) {
+        // The frame's end stays beside the next frame, unless the window changes.
+        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && (c.size, c.format) == (size, shown));
+        let mut ended = lists.filter(|l| l.at_the_end());
+        if !(as_ever && overlap::ready() && !intel) {
+            ended.take().inspect(|l| l.goes_on());
+        }
+        if self.chain.as_ref().is_some_and(|c| wanted != self.whose || another(c)) {
             // (Buffers stay with the queue they were made for.)
             self.catch_up()?;
             let _its = lock(&turn);
@@ -334,7 +362,9 @@ impl State {
             None => {
                 let window = (self.window)(meant).ok_or("there is no window")?;
                 window::shows(meant);
-                self.presents = if wanted { quick(&self.device) } else { None };
+                self.whose = wanted;
+                self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
+                self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
                 let made = match Chain::new(&self.device, queue, window, size, shown, intel.then_some(request.0)) {
                     // (It said why; the window has ordinary ones then.)
@@ -345,7 +375,11 @@ impl State {
                 window
             }
         };
-        overlap::is_ready(self.presents.is_some() && self.presents == overlap::queue(&self.device));
+        overlap::is_ready(match self.whose {
+            Whose::Engines => false,
+            Whose::Ends => self.presents.is_some() && self.presents == overlap::queue(&self.device),
+            Whose::Own => self.ends.is_some() && self.makes_beside(request),
+        });
         if !window::lives(window) {
             self.lost = true;
             system::end("its window is gone");
@@ -356,13 +390,18 @@ impl State {
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, shown) {
             let _its = lock(&turn);
-            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             window::shows(meant);
             chain.change(&self.device, size, shown)?;
         }
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
-        if self.generates(&engines, self.shots.wants(frame), request)? {
+        let made = self.generates(&engines, self.shots.wants(frame), request, &mut ended)?;
+        if made || self.whose == Whose::Own {
+            // (Nothing was made of it beside the next frame.)
+            ended.take().inspect(|l| l.goes_on());
+        }
+        if made {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             frames::shown();
@@ -466,7 +505,7 @@ impl State {
         let number = if ended.is_some() { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
-            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref()])?;
+            self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             let shot = Shot { size, format: shown, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white() };
             self.shots.take(frame, shot);
         }
@@ -686,6 +725,8 @@ enum By {
     Window,
     /// What is computed while the engine's draws the next frame.
     Beside,
+    /// The end of a frame, where that is not the window's.
+    End,
 }
 
 /// One list, and what it needs until it has run.
@@ -715,10 +756,10 @@ impl Flight {
 /// The present's lists.
 struct Air {
     /// Of each queue ([`By`]). The numbers rise over all of them.
-    fences: [ID3D12Fence; 3],
+    fences: [ID3D12Fence; 4],
     n: u64,
     /// The last number each was given.
-    last: [u64; 3],
+    last: [u64; 4],
     all: Vec<Flight>,
     /// Those that only compute.
     beside: Vec<Flight>,
@@ -728,7 +769,7 @@ impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"));
-        Ok(Air { fences: [fence()?, fence()?, fence()?], n: 0, last: [0; 3], all: Vec::new(), beside: Vec::new() })
+        Ok(Air { fences: [fence()?, fence()?, fence()?, fence()?], n: 0, last: [0; 4], all: Vec::new(), beside: Vec::new() })
     }
 
     /// The last number one of the queues has come to.
@@ -779,8 +820,8 @@ impl Air {
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
     /// `queues`: as [`By`] has them.
-    fn settle(&mut self, queues: [Option<&ID3D12CommandQueue>; 3]) -> Result<(), String> {
-        for (queue, by) in queues.into_iter().zip([By::Engine, By::Window, By::Beside]) {
+    fn settle(&mut self, queues: [Option<&ID3D12CommandQueue>; 4]) -> Result<(), String> {
+        for (queue, by) in queues.into_iter().zip([By::Engine, By::Window, By::Beside, By::End]) {
             if let Some(queue) = queue {
                 let n = self.signal(queue, by)?;
                 self.wait(n, by)?;
@@ -796,7 +837,7 @@ impl Air {
 
     /// The same with one that only computes, if `beside`: its place among those.
     fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
-        let done = [By::Engine, By::Window, By::Beside].map(|by| self.done(by));
+        let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.done(by));
         let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
         let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
         let i = match oldest {

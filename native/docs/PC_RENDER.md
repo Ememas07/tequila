@@ -720,14 +720,25 @@ goes on with the next frame at once, which begins with culling and geometry. No 
   frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
   brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
   than that of the lights, where it was one frame newer. It moves slowly, and where the picture changes at once there is no end beside the next frame.
-* **Rows for the title's processor.** The last thing in a frame are copies of textures to where the processor reads them. Those the end has nothing to do with
-  run in front of it, on the engine's queue.
+* **Copies for the title's processor.** The last thing in a frame are copies of textures and buffers to where the processor reads them. A list that does nothing
+  else, of things the end was not at, runs in front of the end, on the engine's queue: the next frame may write them early on.
+  The card's clock, read in such a list, stands in one of its own.
 * **Words.** A word the end writes is said by the end's queue; if the next frame says it again, by the same queue, behind both.
-* **When not.** With neural rendering or generated pictures, which are beside the next frame already; while the renderer takes pictures of its lists; when the window changes; in the first
+* **The next frame but one.** The engine's thread for the frames waits until the card is done with the one before the last (`+0x2474740`), and then has little more than
+  half a frame's time to get the first lists out. If it waits for the end too, they come too late, and the card runs dry for 1.3 to 2.4 ms in each frame. So it goes
+  on when all but the end is through (`Word::wait_soon`), if the end is no concern of the frame that begins (`End::is_apart`). What the engine writes anew
+  for each frame it has three times, or keeps by the card's own word, but for one frame heap (18 MiB) that had two turns. It gets a third where
+  the engine reads how many there are (`engine::three_turns`). An end that is at one of the other two heaps with fewer, or that
+  hands the processor an answer (the card's clock, a copy), is waited for as before, and so is a frame without an end. `LARP_PC_RENDER_RUNS_ON=0`: always.
+* **With generated pictures** the window keeps a queue for itself, since each of them is shown when its time has come, and the end of a frame is not to wait for
+  that. Then the last thing in the end is the copy of what DLSS works on (`State::gathers`), and the queue beside the engine's waits for that one.
+  `LARP_PC_RENDER_OVERLAP_GENERATED=0`: no end beside the next frame then.
+* **When not.** With neural rendering, which fills the time beside the next frame by itself (`LARP_PC_RENDER_OVERLAP_NEURAL=1`: all the same), and with AMD's
+  or Intel's generated pictures, which are made on the engine's queue; while the renderer takes pictures of its lists; when the window changes; in the first
   eight pictures of Ray Reconstruction. Then the engine's queue waits for the end and goes on as before.
 
 The log says how many ends ran beside the next frame, how often a list had to wait and for what. `LARP_PC_RENDER_OVERLAP=0`: all on the engine's queue; `says`: the log has
-every reason to wait there is, with the list it is in.
+every reason to wait there is, with the list it is in; a folder's path: the same, and a file for each hundredth such frame with what its lists touch.
 
 `canvas.rs` says where the picture lies in them. If the window has another shape there is black beside it (`stretch`: it is stretched instead). If
 the engine draws a larger picture than the window is for (`supersampling`), a pixel is the mean of what is under it, as light. Beside an interface that
@@ -974,6 +985,8 @@ every place in the code that has memory now, the largest first, with who called 
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
+| `LARP_PC_RENDER_OVERLAP_GENERATED=0`, `LARP_PC_RENDER_OVERLAP_NEURAL=1` | not with DLSS's generated pictures; with neural rendering too |
+| `LARP_PC_RENDER_RUNS_ON=0` | the engine begins a frame only when the card is done with all of the one before the last, its end too |
 | `LARP_PC_RENDER_BESIDE=0` | neural rendering and generated pictures are made on the engine's queue, not beside the next frame |
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |

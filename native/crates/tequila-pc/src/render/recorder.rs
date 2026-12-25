@@ -917,8 +917,9 @@ impl Recorder {
 
     /// The same where the engine only goes on with another list of the same segment: that one runs right behind this one.
     pub(crate) fn split(&mut self) {
-        // (Lists that are written down are whole by themselves.)
-        self.close(lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
+        // (Lists that are written down are whole by themselves; so are those that may go in front of others.)
+        let alone = overlap::live() && self.is_all(false);
+        self.close(!alone && lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
     }
 
     fn close(&mut self, split: bool) {
@@ -1012,6 +1013,22 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // (Which of them it writes nobody says.)
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(textures, None, f) }
+    }
+
+    /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
+    /// last frame need not be over for it ([`overlap`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), f) }
+    }
+
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1020,10 +1037,10 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         if let Some(touch) = self.touch() {
-            touch.ours = true;
-            // (Which of them it writes nobody says.)
-            textures.iter().for_each(|t| touch.reads(t.id, By::Ours));
-            touch.writes.extend(textures.iter().map(|t| t.id));
+            touch.ours = says.is_none();
+            let (reads, writes) = says.unwrap_or((textures, textures));
+            reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
+            touch.writes.extend(writes.iter().map(|t| t.id));
         }
         let list = self.list();
         self.tracker.emit(&list);
@@ -1607,12 +1624,31 @@ impl Recorder {
         }
     }
 
-    /// The same of bytes it writes.
-    pub(super) fn writes_at(&mut self, address: u64, len: u64) {
+    /// The card writes there what was asked of it: what its clock says, answers to queries, how large structures are.
+    pub(super) fn answers_at(&mut self, address: u64, len: u64) {
         let va = self.r.space.va(address);
         if let Some(touch) = self.touch().filter(|_| address != 0) {
+            touch.asks = true;
             touch.bytes(va, len, true);
         }
+    }
+
+    /// The open list only has the card's clock and the like (`asks`), or only copies.
+    fn is_all(&self, asks: bool) -> bool {
+        self.open.as_ref().and_then(|o| o.touch.as_deref()).is_some_and(|t| t.is_all(asks))
+    }
+
+    /// While the end of a frame runs beside the next one copies and the card's clock (`asks`) do not come into one list, and one of copies goes on from
+    /// no other: [`overlap::Touch::is_all`].
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn begin_apart(&mut self, asks: bool) -> bool {
+        if overlap::live() && (self.is_all(!asks) || !asks && self.open.is_none() && self.tracker.carried()) {
+            self.end();
+        }
+        // SAFETY: the caller's.
+        unsafe { self.begin() }
     }
 
     /// Sees to it that memory stands behind bytes named by an address alone.

@@ -90,6 +90,8 @@ pub(crate) struct Word {
     value: AtomicU64,
     /// Events that somebody wants to be set, and from what value on.
     events: Mutex<Vec<(u64, usize)>>,
+    /// What it will be when the end of a frame that runs beside the next one is over too ([`Self::wait_soon`]).
+    soon: AtomicU64,
 }
 
 impl Word {
@@ -103,40 +105,68 @@ impl Word {
 
     pub(crate) fn reached(&self, value: u64) {
         self.value.store(value, Release);
+        self.soon(value);
         // Threads sleep on the word until it changes ([`Word::wait`]): Windows tells them, not the store.
         // SAFETY: an address is all this is: nothing is read there.
         unsafe { WakeByAddressAll(self.value.as_ptr().cast()) };
         lock(&self.events).retain(|&(from, event)| from > value || !set(event));
     }
 
-    /// The calling thread sleeps until the word is at least `value`, compared as the engine does it: 56 bits, which may begin anew.
+    /// All of the queue's that `value` stands behind is through but the end of a frame.
+    fn soon(&self, value: u64) {
+        // (Only the thread that follows the queues says so, and who sets a fence nobody waits for that way.)
+        if !Self::there(self.soon.load(Relaxed), value) {
+            self.soon.store(value, Release);
+            // SAFETY: as in [`Self::reached`].
+            unsafe { WakeByAddressAll(self.soon.as_ptr().cast()) };
+        }
+    }
+
+    /// Whether `now` is at least `value`, as the engine compares it: 56 bits, which may begin anew.
+    fn there(now: u64, value: u64) -> bool {
+        now.wrapping_sub(value) & 1 << 55 == 0
+    }
+
+    /// The calling thread sleeps until the word is at least `value` ([`Self::there`]).
     pub(crate) fn wait(&self, value: u64) {
-        let there = |now: u64| now.wrapping_sub(value) & 1 << 55 == 0;
+        self.waits(&self.value, value);
+    }
+
+    /// The same for the thread that begins a frame and lets the card fall so far behind: what is left of the end of a frame is not waited for, if it
+    /// is nothing that the frame about to begin could get in the way of ([`overlap::End::is_apart`]).
+    pub(crate) fn wait_soon(&self, value: u64) {
+        self.waits(&self.soon, value);
+    }
+
+    fn waits(&self, word: &AtomicU64, value: u64) {
+        let there = |now: u64| Self::there(now, value);
         let over = |how: usize| {
             WAITS[how].fetch_add(1, Relaxed);
         };
-        if there(self.now()) {
+        if there(word.load(Acquire)) {
             return over(0);
         }
         // (Going to sleep and being woken takes longer than what is left of many of these waits.)
         for _ in 0..64 {
             std::hint::spin_loop();
-            if there(self.now()) {
+            if there(word.load(Acquire)) {
                 return over(1);
             }
         }
         let since = Instant::now();
         let mut late = false;
+        labels::sleeps(self.address(), value);
         let _held = slow::Held::now();
         loop {
-            let now = self.now();
+            let now = word.load(Acquire);
             if there(now) {
                 break;
             }
             // SAFETY: the word, and what it was, for as long as the call takes. (It comes back at once if that is not what is there any more.)
-            late = unsafe { WaitOnAddress(self.value.as_ptr().cast(), (&raw const now).cast(), 8, Some(ASLEEP)) }.is_err();
+            late = unsafe { WaitOnAddress(word.as_ptr().cast(), (&raw const now).cast(), 8, Some(ASLEEP)) }.is_err();
         }
         SLEPT.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+        labels::wakes(self.address(), value);
         slow::spent(On::Card, since.elapsed());
         over(if late { 3 } else { 2 });
     }
@@ -200,6 +230,9 @@ struct End {
     /// Its queue's last signal, and the one behind the last end that is over (0: there was none).
     signalled: u64,
     n: u64,
+    /// That was the end of the frame that was shown last. (Not every frame has one. Of what the frames write in turn there are three: who begins one
+    /// wants the end of the third before it to be over, and only an end is behind the end before it.)
+    of_last: bool,
     /// The queues that wait for that one already, or need not.
     waited: [bool; CARDS],
     /// Words it writes: the card's fences for them must not fall.
@@ -223,6 +256,8 @@ struct Landing {
     beside: u64,
     /// And that for the end of a frame: what of it was in this batch, or is told of before.
     last: u64,
+    /// Whether who begins a frame can go on without that ([`Word::wait_soon`]).
+    soon: bool,
 }
 
 /// One of the card's queues.
@@ -256,6 +291,8 @@ pub(crate) struct Counts {
     /// The longest time from a list's beginning until the card was through with it, in microseconds, since the last line. (What lists use is given
     /// back some frames after its last use: they have to be through by then.)
     longest: AtomicU64,
+    /// Words that were as good as said while the end of a frame still ran ([`Word::wait_soon`]).
+    soon: AtomicU64,
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
     waited: AtomicU64,
@@ -307,6 +344,7 @@ impl Submission {
         };
         let dispatch_type = dispatch_type(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
         tracing::info!("dispatch queues: async compute {}", if dispatch_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "on" } else { "off" });
+        // (None goes first: the end of a frame beside the next one is over no sooner for it.)
         let compute = || {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: dispatch_type, ..Default::default() };
             // SAFETY: a plain creation.
@@ -381,7 +419,7 @@ impl Submission {
                                     continue;
                                 }
                             }
-                            if which == 0 && g.end && open.behind == 0 && open.leads.is_none() && self.goes_ahead(&mut g, &open) {
+                            if which == 0 && g.end && self.goes_ahead(&mut g, &open) {
                                 self.runs_ahead(&mut g, open, list);
                                 continue;
                             }
@@ -502,7 +540,7 @@ impl Submission {
         b.group.push(Some(list));
         self.flush(BESIDE, &mut b);
         self.counts.ran[BESIDE].fetch_add(1, Relaxed);
-        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0 });
+        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
         // SAFETY: as above.
         let _ = unsafe { card.queue.Signal(&card.done, n) };
         g.beside = n;
@@ -564,7 +602,7 @@ impl Submission {
         a.group.push(Some(list));
         self.flush(ALONE, &mut a);
         self.counts.ran[ALONE].fetch_add(1, Relaxed);
-        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0 });
+        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
         // SAFETY: as above.
         unsafe {
             let _ = card.queue.Signal(&card.done, n);
@@ -572,13 +610,21 @@ impl Submission {
         }
     }
 
-    /// The list only brings the title's processor textures that the end of the frame has nothing to do with.
+    /// The list only copies what the end of the frame has nothing to do with.
     fn goes_ahead(&self, g: &mut Going, open: &Open) -> bool {
-        g.led.is_none() && open.touch.as_deref().is_some_and(|t| t.rows && lock(&self.end).of.leaves_alone(t))
+        // (One of several that go on from each other has their textures as the one before left them.)
+        let alone = g.led.is_none() && open.behind == 0 && open.leads.is_none();
+        if !alone && overlap::says() && open.touch.as_deref().is_some_and(|t| t.is_all(false)) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::info!("PC renderer: at the end of a frame: a list of copies goes on from list {}, or another from it ({}, {:?})", open.behind, open.leads.is_some(), g.led.as_ref().map(|l| l.0));
+            }
+        }
+        alone && !open.traces && open.touch.as_deref().is_some_and(|t| lock(&self.end).of.leaves_alone(t))
     }
 
-    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write these textures early on. The end's queue tells the
-    /// processor of both.
+    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write that early on. The end's queue tells the processor
+    /// of both.
     fn runs_ahead(&self, g: &mut Going, open: Open, list: ID3D12CommandList) {
         self.flush(0, g);
         let card = &self.cards[0];
@@ -596,7 +642,7 @@ impl Submission {
         }
         self.counts.ran[0].fetch_add(1, Relaxed);
         self.counts.calls[0].fetch_add(1, Relaxed);
-        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0 });
+        lock(&card.landing).push_back(Landing { n, ran: vec![(open.number, open.marks)], notes: Vec::new(), word: None, beside: 0, last: 0, soon: false });
     }
 
     /// The list writes the light's measure: at the end of a frame into our own memory, if it can be ([`overlap::Light`]).
@@ -727,6 +773,7 @@ impl Submission {
         end.of.tells();
         reads.iter().for_each(|&t| end.of.read(t));
         end.n = self.signals_last(end);
+        end.of_last = true;
         end.waited = std::array::from_fn(|which| which == LAST);
         end.nth = 0;
         g.end = false;
@@ -742,6 +789,7 @@ impl Submission {
         }
         let end = &mut *lock(&self.end);
         if !std::mem::take(&mut end.began) {
+            end.of_last = false;
             self.settles(&mut g, end);
         }
         if end.n != 0 && self.ahead(end) == 0 {
@@ -755,6 +803,7 @@ impl Submission {
         self.flush(0, g);
         let end = &mut *lock(&self.end);
         end.n = self.signals_last(end);
+        end.of_last = false;
         // (The others may still meet it.)
         end.waited = std::array::from_fn(|which| which == LAST || which == 0);
         // SAFETY: a fence that lives as long as `self`; its signal is on its queue already.
@@ -842,9 +891,9 @@ impl Submission {
         self.flush(which, &mut g);
         // (What the engine's queue was given of a batch that ends behind the frame's end was told of there: [`Self::alone`].)
         let of_end = which == 0 && g.end;
-        let last = {
+        let (last, soon) = {
             let end = &mut *lock(&self.end);
-            if of_end { self.signals_last(end) } else { self.ahead(end) }
+            if of_end { (self.signals_last(end), false) } else { (self.ahead(end), overlap::runs_on() && end.of_last && end.of.is_apart()) }
         };
         if which == 0 && !of_end {
             super::tickhold::sent(&card.queue, at);
@@ -854,7 +903,7 @@ impl Submission {
         labels::went("ends", which, word.address(), value);
         let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
         // (Nobody waits for this on the card: its queues wait for each other by the words of lists alone, and the processor is told in `land`.)
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: Some((word.clone(), value)), beside: g.beside, last });
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: Some((word.clone(), value)), beside: g.beside, last, soon: soon && which == 0 && last != 0 });
         self.counts.signals.fetch_add(1, Relaxed);
         if !of_end {
             // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
@@ -876,6 +925,16 @@ impl Submission {
         self.signals.look();
         let (beside, last) = (done[BESIDE], done[LAST]);
         for (which, (card, &done)) in self.cards.iter().zip(&done).enumerate() {
+            if which == 0 {
+                for l in lock(&card.landing).iter_mut().take_while(|l| l.n <= done && l.beside <= beside).filter(|l| l.soon) {
+                    l.soon = false;
+                    if let Some((word, value)) = &l.word {
+                        labels::went("soon", 0, word.address(), *value);
+                        self.counts.soon.fetch_add(1, Relaxed);
+                        word.soon(*value);
+                    }
+                }
+            }
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
@@ -1031,7 +1090,7 @@ impl Submission {
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
-             (over at once + soon + woken + not woken), {:.0} ms asleep in all",
+             (over at once + soon + woken + not woken), {:.0} ms asleep in all; {} times all but the end of a frame was through first",
             all(&c.ran),
             all(&c.calls),
             n(&c.joined),
@@ -1052,6 +1111,7 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
+            n(&c.soon),
         )
     }
 }
