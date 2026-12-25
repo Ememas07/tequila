@@ -769,9 +769,21 @@ pub const SETTINGS: &[Setting] = &[
         about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
-        // every apply.
+        // every apply. Above 60 nothing else asks for a slower clock here:
+        // the renderer's own limiter holds the rate (tequila-pc
+        // render/frames.rs).
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -1767,6 +1779,16 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn the_frame_rate_cap_offers_the_rates_the_launcher_does() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let rates: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(rates, [20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 144.0, 240.0]);
+        for c in def.choices {
+            assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
+        }
     }
 
     #[test]
