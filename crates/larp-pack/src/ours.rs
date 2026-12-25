@@ -39,7 +39,7 @@ pub(crate) struct Native {
     binds: &'static str,
     code: &'static [u8],
     /// The version that hands its 16-bit values on two to a dword.
-    packed: Option<&'static [u8]>,
+    packed: &'static [u8],
 }
 
 /// A digest of a program's binding data, for the source of one of ours that stands in it.
@@ -54,9 +54,9 @@ pub(crate) fn native(hash: u64, stage: HwStage) -> Option<&'static Native> {
 }
 
 impl Native {
-    /// Its code for the place of `translation`, the packed form or the usual one, which has these `bindings`. `Ok(None)`: it has no packed version.
-    pub(crate) fn code_for(&self, translation: &[u8], bindings: &[u8], packed: bool) -> Result<Option<&'static [u8]>, String> {
-        let Some(code) = (if packed { self.packed } else { Some(self.code) }) else { return Ok(None) };
+    /// Its code for the place of `translation`, the packed form or the usual one, which has these `bindings`.
+    pub(crate) fn code_for(&self, translation: &[u8], bindings: &[u8], packed: bool) -> Result<&'static [u8], String> {
+        let code = if packed { self.packed } else { self.code };
         let there = binds(bindings);
         if there != self.binds {
             return Err(format!("it was written for bindings {}, and the translation has {there}", self.binds));
@@ -70,7 +70,7 @@ impl Native {
         match bindings::declared(code)?.iter().find(|own| !title.iter().any(|t| t.has(own))) {
             Some(own) => Err(format!("it binds {own}, which the translation does not")),
             None if !waves(code) => Err("it wants wider waves than the card has".to_owned()),
-            None => Ok(Some(code)),
+            None => Ok(code),
         }
     }
 }
@@ -128,7 +128,7 @@ pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
         part(*hash, code);
     }
     for o in NATIVE {
-        [o.stage.as_bytes(), o.binds.as_bytes(), o.code, o.packed.unwrap_or_default()].into_iter().for_each(|b| part(o.hash, b));
+        [o.stage.as_bytes(), o.binds.as_bytes(), o.code, o.packed].into_iter().for_each(|b| part(o.hash, b));
     }
     all.into_iter().map(|(hash, digest)| (hash, *digest.finalize().as_bytes())).collect()
 }
@@ -446,15 +446,14 @@ mod tests {
     fn ours_in_the_terms_of_a_translation_is_refused_where_they_differ() {
         for o in NATIVE {
             let values = |code| interface(code).unwrap().into_iter().map(|v| v.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>();
-            assert!(values(o.code).len() > 1 && o.packed.is_none_or(|packed| values(packed) == values(o.code)), "{:016x}", o.hash);
+            assert!(values(o.code).len() > 1 && values(o.packed) == values(o.code), "{:016x}", o.hash);
         }
-        let o = NATIVE.iter().find(|o| o.packed.is_some()).unwrap();
-        let (binds, packed) = (String::leak(super::binds(b"what it binds")), o.packed.unwrap());
+        let o = &NATIVE[0];
+        let (binds, packed) = (String::leak(super::binds(b"what it binds")), o.packed);
         let own = Native { binds, ..*o };
         let why = |translation: &[u8], bindings: &[u8], packed| own.code_for(translation, bindings, packed).unwrap_err();
-        assert_eq!(own.code_for(o.code, b"what it binds", false), Ok(Some(o.code)));
-        assert_eq!(own.code_for(packed, b"what it binds", true), Ok(Some(packed)));
-        assert_eq!(Native { packed: None, ..own }.code_for(packed, b"what it binds", true), Ok(None));
+        assert_eq!(own.code_for(o.code, b"what it binds", false), Ok(o.code));
+        assert_eq!(own.code_for(packed, b"what it binds", true), Ok(packed));
         assert!(why(o.code, b"something else", false).contains("the translation has"));
         assert!(why(packed, b"what it binds", false).contains("it hands on") && why(o.code, b"what it binds", true).contains("it hands on"));
         // The first thing the translation binds is another register now.

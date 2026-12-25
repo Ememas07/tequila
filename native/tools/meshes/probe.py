@@ -3,6 +3,7 @@ constant b9 on) 16 bytes of counts, 128 vertices of 28 words, 128 triangles of 4
 import re,sys
 VS=28*4; GS=16+128*VS+128*16
 def probe(t):
+    global VS,GS
     m=re.search(r'^!dx\.resources = !\{!(\d+)\}',t,re.M); rid=m[1]
     r=re.search(r'^!%s = !\{(.*)\}$'%rid,t,re.M)[1].split(', ')
     sig={}
@@ -14,7 +15,7 @@ def probe(t):
         q=re.search(r'^%s = !\{(.*)\}$'%x,t,re.M)[1]
         q=re.match(r'i32 (\d+), !"([^"]*)", i8 (\d+), i8 (\d+), !(\d+), i8 (\d+), i32 (\d+), i8 (\d+)',q)
         sig[int(q[1])]=at; elems.append((q[2],int(q[1]),int(q[8]),at)); at+=int(q[7])*int(q[8])
-    assert at<=28,at
+    VS=(28 if at<=28 else 56 if at<=56 else 72)*4; GS=16+128*VS+128*16; assert at<=72,at
     ids=[int(x) for x in re.findall(r'^!(\d+) = ',t,re.M)]; n=max(ids)+1
     t=re.sub(r'^!%s = !\{.*\}$'%rid,'!%s = !{%s}'%(rid,', '.join([r[0],'!%d'%n]+r[2:])) if r[1]=='null' else 'X',t,flags=re.M)
     t+='\n!%d = !{!%d}\n!%d = !{i32 0, %%struct.RWByteAddressBufferP* undef, !"", i32 9, i32 0, i32 1, i32 11, i1 false, i1 false, i1 false, null}\n'%(n,n+1,n+1)

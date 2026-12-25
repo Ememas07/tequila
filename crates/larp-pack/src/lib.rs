@@ -327,15 +327,13 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
 fn beside(own: &ours::Native, out: &mut Vec<Result<Made, Missing>>) {
     let translation = |form: u8| out.iter().flatten().find(|m| m.form == form && !m.ours);
     let Some(usual) = translation(USUAL) else { return };
-    let made = |of: &Made, form: u8| -> Result<Option<Made>, String> {
+    let made = |of: &Made, form: u8| {
         let code = own.code_for(&of.code, &usual.bindings, form == NATIVE_PACKED)?;
-        Ok(code.map(|code| Made { hash: own.hash, stage: of.stage, bindings: usual.bindings.clone(), code: code.to_vec(), ours: true, form, note: None }))
+        Ok(Made { hash: own.hash, stage: of.stage, bindings: usual.bindings.clone(), code: code.to_vec(), ours: true, form, note: None })
     };
-    let mut both = vec![made(usual, NATIVE)];
-    // (Without its own packed version it would leave its place to the translation's without a word.)
-    both.extend(translation(PACKED).map(|of| made(of, NATIVE_PACKED).and_then(|m| m.map(Some).ok_or_else(|| "it has no packed version".to_owned()))));
-    match both.into_iter().collect::<Result<Vec<_>, _>>() {
-        Ok(both) => out.extend(both.into_iter().flatten().map(Ok)),
+    let both = [Some(made(usual, NATIVE)), translation(PACKED).map(|of| made(of, NATIVE_PACKED))];
+    match both.into_iter().flatten().collect::<Result<Vec<_>, String>>() {
+        Ok(both) => out.extend(both.into_iter().map(Ok)),
         Err(why) => out.iter_mut().flatten().filter(|m| m.form == USUAL).for_each(|m| m.note = Some(format!("ours is not taken: {why}"))),
     }
 }

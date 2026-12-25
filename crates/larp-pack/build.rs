@@ -73,9 +73,7 @@ fn main() {
     jobs.extend(packed.iter().map(|(name, from)| (out.join(format!("{name}.packed.dxil")), &**name, &**from, "PACKED_HALVES=1")));
     for (name, from) in &native {
         jobs.push((out.join(format!("{name}.native.dxil")), name, from, ""));
-        if halves(from) {
-            jobs.push((out.join(format!("{name}.native-packed.dxil")), name, from, "PACKED_HALVES=1"));
-        }
+        jobs.push((out.join(format!("{name}.native-packed.dxil")), name, from, "PACKED_HALVES=1"));
     }
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
@@ -141,8 +139,7 @@ fn main() {
         let (hash, stage) = name.split_once('.').expect("two parts");
         let text = std::fs::read_to_string(from).expect("a source");
         let binds = text.lines().find_map(|l| l.strip_prefix("// BINDS: ")).map(str::trim).unwrap_or_else(|| panic!("{name}.hlsl: no line `// BINDS: <digest>`"));
-        let packed = if halves(from) { format!("Some(include_bytes!({:?}))", out.join(format!("{name}.native-packed.dxil"))) } else { "None".to_owned() };
-        list += &format!("Native {{ hash: 0x{hash}, stage: {stage:?}, binds: {binds:?}, code: include_bytes!({:?}), packed: {packed} }},\n", out.join(format!("{name}.native.dxil")));
+        list += &format!("Native {{ hash: 0x{hash}, stage: {stage:?}, binds: {binds:?}, code: include_bytes!({:?}), packed: include_bytes!({:?}) }},\n", out.join(format!("{name}.native.dxil")), out.join(format!("{name}.native-packed.dxil")));
     }
     list += "];\n";
     std::fs::write(out.join("ours.rs"), list).expect("the list of our programs");

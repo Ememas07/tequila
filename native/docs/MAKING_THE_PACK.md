@@ -71,8 +71,8 @@ the root signature and all, and hand on the same values. So nothing but the code
   takes ours only if that is what the translation has; if what is handed on (names, kinds, columns, how each is weighed, the most vertices and triangles) is
   the same; and if ours binds no register the translation does not. If not, it says why ("ours is not taken: ..", with the digest there is now) and
   the translation runs.
-* Form 84 is the source built with `PACKED_HALVES`, for a program that has form 3. One that has form 3 and no such version is not taken at all, or the
-  translation would run in its place without a word.
+* Form 84 is the source built with `PACKED_HALVES` (`HALF3`, `HALF4` and `halves` of `words.hlsli`), for a program that has form 3. If either is refused
+  neither is taken, or the translation would run in the other's place without a word.
 * For NVIDIA alone, where they were measured.
 * `make-pack .. --only <hash>,<hash>` makes a pack of a few programs in seconds, to see whether one is taken. (The pixel program has to be with it, or
   there is no packed pair.)
