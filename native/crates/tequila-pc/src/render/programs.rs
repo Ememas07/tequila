@@ -304,7 +304,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {}",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -322,6 +322,7 @@ impl Programs {
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),
+            s.raised,
             super::meshtrim::line(),
         )
     }

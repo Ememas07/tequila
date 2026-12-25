@@ -54,6 +54,7 @@ const WAIT: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(1);
 
 /// Where this renderer finds its things.
+#[derive(Clone)]
 pub struct Places {
     /// The pack with the PC programs ([`super::pack`]). Beside it, with the ending `pipelines`, lies the list of the engine's pipelines.
     pub programs: PathBuf,
@@ -102,7 +103,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
-    let prepared = prepare::before_play(&device, places);
+    let came = prepare::before_play(&device, places);
+    let prepared = came == prepare::Came::Whole;
     let checked = Instant::now();
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let opened = Instant::now();
@@ -239,7 +241,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-alive".into(), Box::new(turns))?;
     }
     {
-        let (r, own) = (r.clone(), prepare::own_list(places));
+        let (r, own, places) = (r.clone(), prepare::own_list(places), places.clone());
         let ahead = move || {
             let began = Instant::now();
             let compute = if prepared { 0 } else { r.programs.at_once(&prepare::alone(&pack)) };
@@ -262,6 +264,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let new = descriptions.iter().find(|l| l.path == own).and_then(|l| l.get().ok()).map_or(0, |all| r.programs.keep(all));
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            }
+            drop(descriptions);
+            if prepare::has_rest(came) {
+                prepare::beside_play(&device, &places, &pack, &r.programs.pipelines, before);
             }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;

@@ -12,10 +12,10 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | there | native has it, by code of its own or taken over | 119 |
 | same code | both run or compile the same source | 61 |
 | now there | it was missing or less when this list was begun, and is there now | 29 |
-| own way | the player gets the same end by another way | 18 |
+| own way | the player gets the same end by another way | 17 |
 | not needed | the cause does not exist natively, or it has no effect in classic v0.6.0 either; the row says which | 61 |
 | differs | on purpose; the row says why | 1 |
-| open | not decided | 1 |
+| open | not decided, or built and not measured yet | 2 |
 
 ## v0.6.0
 
@@ -298,7 +298,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 384 | GPU detile, direct writes, manifest, DXIL shedding | not needed | `render/files_card.rs`, `files_tiles.rs`, `prepare.rs`, `compiled.rs` do these steps their own way. |
 | 385a | Zoom/ADS stutter: mips, residency, slabs | own way | `render/files.rs` `Store` and its own thread; classic pieces repair its own memory. |
 | 385b, 408c | Inflate cache | now there | `system/warm.rs`: the same sizes by memory, `LARP_INFLATE_CACHE_MB`. |
-| 386a | Menu usable during compile | own way | A window with a bar and "Play now" (`apps/larp/src/native/window.rs`); what is left is made while one plays and after. |
+| 386a | Menu usable during compile | open | A window with a bar and "Play now" (`panels/waiting.rs`). What is left then is made when a draw wants it, or at the next start. Classic goes on with it in play on two threads; here that is built (`render/prepare.rs` `beside_play`) but off until its cost is measured: `LARP_PC_RENDER_REST=2`. |
 | 386b | 16 px alignment | there | `render/upscaler.rs` `drawn` equals `dlss.rs`, incl. 4096 cap and Series S. |
 | 387a | Retired volumetric shader | same code | `larp-pack/build.rs` includes `retired_shaders.rs` |
 | 387b | Faster prepare-shaders | not needed | Native makes a pack. |
