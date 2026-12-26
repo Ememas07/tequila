@@ -1,0 +1,36 @@
+name: PR branches (temporary)
+on:
+  push:
+    branches: [ci-tmp-run]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [ci-tmp-pr65, ci-tmp-pr67, ci-tmp-pr73]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}' }
+      - working-directory: native
+        run: cargo test --locked -p tequila-pc --lib
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: ci-tmp-pr90 }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - shell: pwsh
+        working-directory: launcher
+        run: |
+          pnpm install --frozen-lockfile --config.strict-dep-builds=false
+          if ($LASTEXITCODE -ne 0) { throw 'install' }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { throw 'build' }
+      - working-directory: launcher/src-tauri
+        run: cargo test --locked

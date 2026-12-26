@@ -3,7 +3,7 @@ name: Check
 # Tests for dev, so that a release tag is only put on a commit that passed. Only the fork uses this.
 on:
   push:
-    branches: [dev]
+    branches: [dev, ci-tmp-run]
   workflow_dispatch:
 
 concurrency:
