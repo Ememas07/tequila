@@ -5,7 +5,7 @@
 **Your shaders are kept:** nothing is rebuilt when you come from 0.6.0 or 0.7.0.
 
 ### Fixed
-- **Native version: picture turning white** with a huge glare on some cards. The game's automatic exposure could fill its measurement while that was still being reset; it now waits, as the classic version already did.
+- **Native version: the automatic exposure waits for its measurement to be reset**, as the classic version already did. This may help with the white glare some players get in Series S mode, but that is not confirmed.
 - **The native version's files now come with the update.** The updater of 0.6.0 left the `native` folder out, and the launcher then said **Files missing**. `tequila.exe` now carries every file the native version needs, its Direct3D 12 component included, and puts them in place when you turn it on.
 - **The native version showed "v0.6.0"** in the performance overlay and in the F1 menu. It was only the label.
 - **Native version: the Ray Reconstruction preset (D, E, F) is now saved** and used again at the next start. The PS5 Pro and Series S/X presets put it back to Auto.
