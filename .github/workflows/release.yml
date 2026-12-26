@@ -10,12 +10,67 @@ on:
         description: 'Release tag to publish (defaults to ref name)'
         required: false
         type: string
+      lto:
+        description: 'LTO mode override (auto: thin if tag contains -marc, else fat)'
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - thin
+          - fat
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      build_id: ${{ steps.meta.outputs.build_id }}
+      lto: ${{ steps.meta.outputs.lto }}
+    steps:
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_LTO: ${{ inputs.lto }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v ]]; then
+            echo "Release tag must start with 'v' (got '$tag')." >&2
+            exit 1
+          fi
+
+          short_sha="${COMMIT_SHA:0:12}"
+          build_id="${short_sha}-$(date -u +%Y%m%d%H%M%S)"
+
+          if [[ "$INPUT_LTO" == "thin" || "$INPUT_LTO" == "fat" ]]; then
+            lto="$INPUT_LTO"
+          elif [[ "$tag" == *-marc* ]]; then
+            lto="thin"
+          else
+            lto="fat"
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "build_id=$build_id"
+            echo "lto=$lto"
+          } >> "$GITHUB_OUTPUT"
+          echo "Prepared tag=$tag build_id=$build_id lto=$lto"
+
+  build-native:
+    needs: prepare
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -26,22 +81,219 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Rust cache (native)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target/native"
+          cache-on-failure: true
+          save-if: "true"
+
+      - name: Build native library and tool
+        shell: pwsh
+        env:
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          LTO: ${{ needs.prepare.outputs.lto }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Find-Dxc {
+            if ($env:DXC) {
+              $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
+              return $command.Source
+            }
+
+            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            foreach ($root in @($kits, 'C:\VulkanSDK')) {
+              $relativeDxc = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
+              $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+                Sort-Object { [version]$_.Name } -Descending
+              foreach ($version in $versions) {
+                $candidate = Join-Path $version.FullName $relativeDxc
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+              }
+            }
+
+            $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($command) { return $command.Source }
+            throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
+          }
+
+          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
+          $targetTriple = 'x86_64-pc-windows-msvc'
+          $nativeTargetDir = Join-Path $repo 'target\native'
+          $nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
+          $dxc = Find-Dxc
+          & $dxc -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+
+          $user = [Environment]::GetFolderPath('UserProfile')
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+          $remap = @(
+            "--remap-path-prefix=$user=~",
+            "--remap-path-prefix=$repo=tequila",
+            "--remap-path-prefix=$rustup=rustup",
+            "--remap-path-prefix=$cargo=cargo"
+          )
+
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          $env:DXC = $dxc
+          $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=x86-64-v3') + $remap) -join [string][char]0x1F
+          $env:CC_SHELL_ESCAPED_FLAGS = '1'
+          $env:CFLAGS = "'/d1trimfile:$repo\'"
+          $env:CARGO_TARGET_DIR = $nativeTargetDir
+          $env:CARGO_PROFILE_RELEASE_LTO = $LTO
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($LTO -eq 'fat') { '1' } else { '16' }
+          $env:TEQUILA_BUILD_ID = $BUILD_ID
+
+          Push-Location -LiteralPath (Join-Path $repo 'native')
+          try {
+            $ErrorActionPreference = 'Continue'
+            cargo build --release --locked -p tequila-game --lib --target $targetTriple
+            if ($LASTEXITCODE -ne 0) { throw "Native lib build failed with exit code $LASTEXITCODE." }
+            cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple
+            if ($LASTEXITCODE -ne 0) { throw "Native bin build failed with exit code $LASTEXITCODE." }
+          } finally {
+            Pop-Location
+          }
+
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('tequila_native.dll', 'tequila-native.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
+              throw "The native build made no $name in '$nativeOutput'."
+            }
+          }
+
+      - name: Upload native binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-bin
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            target/native/x86_64-pc-windows-msvc/release/tequila_native.dll
+            target/native/x86_64-pc-windows-msvc/release/tequila-native.exe
+
+  build-launcher:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: launcher/package-lock.json
+          cache: pnpm
+          cache-dependency-path: launcher/pnpm-lock.yaml
 
-      - name: Rust cache
+      - name: Rust cache (launcher)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            native -> target/native
-            launcher/src-tauri -> target/launcher
+          workspaces: "launcher/src-tauri -> target/launcher"
+          cache-on-failure: true
+          save-if: "true"
+
+      - name: Build launcher web UI
+        shell: pwsh
+        working-directory: launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          pnpm install --frozen-lockfile --config.strict-dep-builds=false
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed with exit code $LASTEXITCODE." }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm run build failed with exit code $LASTEXITCODE." }
+
+      - name: Build launcher executable
+        shell: pwsh
+        env:
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
+          $launcherTargetDir = Join-Path $repo 'target\launcher'
+
+          $user = [Environment]::GetFolderPath('UserProfile')
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+          $remap = @(
+            "--remap-path-prefix=$user=~",
+            "--remap-path-prefix=$repo=tequila",
+            "--remap-path-prefix=$rustup=rustup",
+            "--remap-path-prefix=$cargo=cargo"
+          )
+
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          $env:CARGO_ENCODED_RUSTFLAGS = $remap -join [string][char]0x1F
+          $env:CARGO_TARGET_DIR = $launcherTargetDir
+          $env:TEQUILA_BUILD_ID = $BUILD_ID
+
+          Push-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
+          try {
+            $ErrorActionPreference = 'Continue'
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "Launcher build failed with exit code $LASTEXITCODE." }
+          } finally {
+            Pop-Location
+          }
+
+          $ErrorActionPreference = 'Stop'
+          $launcherExe = Join-Path $launcherTargetDir 'release\tequila-launcher.exe'
+          if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
+            throw "Missing launcher executable at '$launcherExe'."
+          }
+
+      - name: Upload launcher binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-bin
+          if-no-files-found: error
+          retention-days: 1
+          path: target/launcher/release/tequila-launcher.exe
+
+  build-classic:
+    needs: [prepare, build-native]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache (classic)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: true
+          save-if: "true"
+
+      - name: Cache DirectX 12 Agility SDK 1.620.2
+        id: agility-cache
+        uses: actions/cache@v4
+        with:
+          path: D3D12
+          key: agility-sdk-1.620.2
 
       - name: Download DirectX 12 Agility SDK 1.620.2
+        if: steps.agility-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -57,19 +309,149 @@ jobs:
             throw "Unexpected D3D12Core.dll SHA256: $hash"
           }
 
-      - name: Build portable Windows x64 release
+      - name: Download native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-bin
+          path: target/native/x86_64-pc-windows-msvc/release
+
+      - name: Build classic tequila.exe
+        shell: pwsh
+        env:
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          LTO: ${{ needs.prepare.outputs.lto }}
+          TEQUILA_NATIVE_LIST: ${{ env.TEQUILA_NATIVE_LIST }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Find-Dxc {
+            if ($env:DXC) {
+              $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
+              return $command.Source
+            }
+
+            $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            foreach ($root in @($kits, 'C:\VulkanSDK')) {
+              $relativeDxc = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
+              $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+                Sort-Object { [version]$_.Name } -Descending
+              foreach ($version in $versions) {
+                $candidate = Join-Path $version.FullName $relativeDxc
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+              }
+            }
+
+            $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($command) { return $command.Source }
+            throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
+          }
+
+          $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
+          $targetTriple = 'x86_64-pc-windows-msvc'
+          $targetDir = Join-Path $repo 'target'
+          $nativeOutput = Join-Path $targetDir "native\$targetTriple\release"
+          $d3d12Core = Join-Path $repo 'D3D12\D3D12Core.dll'
+          $dxc = Find-Dxc
+          & $dxc -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+
+          $user = [Environment]::GetFolderPath('UserProfile')
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+          $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+          $remap = @(
+            "--remap-path-prefix=$user=~",
+            "--remap-path-prefix=$repo=tequila",
+            "--remap-path-prefix=$rustup=rustup",
+            "--remap-path-prefix=$cargo=cargo"
+          )
+
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          $env:TEQUILA_NATIVE_DIR = $nativeOutput
+          $env:TEQUILA_NATIVE_D3D12 = $d3d12Core
+          $env:DXC = $dxc
+          $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=x86-64-v3') + $remap) -join [string][char]0x1F
+          $env:CC_SHELL_ESCAPED_FLAGS = '1'
+          $env:CFLAGS = "'/d1trimfile:$repo\'"
+          $env:CARGO_TARGET_DIR = $targetDir
+          $env:CARGO_PROFILE_RELEASE_LTO = $LTO
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($LTO -eq 'fat') { '1' } else { '16' }
+          $env:TEQUILA_BUILD_ID = $BUILD_ID
+
+          $ErrorActionPreference = 'Continue'
+          cargo build --release --locked -p larp --features native-pack --target $targetTriple
+          if ($LASTEXITCODE -ne 0) { throw "Classic build failed with exit code $LASTEXITCODE." }
+
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $targetDir "$targetTriple\release\tequila.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Missing classic executable at '$exe'."
+          }
+
+      - name: Upload classic binaries, shaders, and Agility SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: classic-bin
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            target/x86_64-pc-windows-msvc/release/tequila.exe
+            target/shader-replace
+            D3D12
+
+  package-and-release:
+    needs: [prepare, build-native, build-classic, build-launcher]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-bin
+          path: target/native/x86_64-pc-windows-msvc/release
+
+      - name: Download launcher binary
+        uses: actions/download-artifact@v4
+        with:
+          name: launcher-bin
+          path: target/launcher/release
+
+      - name: Download classic binaries, shaders, and Agility SDK
+        uses: actions/download-artifact@v4
+        with:
+          name: classic-bin
+          path: .
+
+      - name: Refresh shader output timestamps
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty -SkipInstaller
+          $now = [DateTime]::UtcNow
+          Get-ChildItem -LiteralPath 'target\shader-replace' -Recurse -File | ForEach-Object {
+            $_.LastWriteTimeUtc = $now
+          }
+
+      - name: Package portable Windows x64 release
+        shell: pwsh
+        env:
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty -SkipBuild -SkipInstaller -BuildId $env:BUILD_ID
 
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ('${{ inputs.tag }}') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $tag = $env:RELEASE_TAG
           if (-not ($tag -match '^v')) {
             throw "Release tag must start with 'v' (got '$tag')."
           }

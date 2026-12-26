@@ -1959,13 +1959,61 @@ pub fn reset_defaults() -> Result<PathBuf, String> {
     change(|_, _, _| Ok(DEFAULT_BINDINGS_INI.to_owned()))
 }
 
-/// The cursor is hidden: mouse and keyboard on, no panel of ours open, not unlocked
-/// via F6, and the cursor held at the window's centre for the look.
+/// Whether an external input mod (e.g. `TrueKey.dll`) relies on Tequila to
+/// manage cursor clip/hide because it did not replace `GAME_INPUT_SLOT`.
+fn external_input_mod_needs_cursor_lock() -> bool {
+    crate::external_input_mod() && !crate::gameinput_shim::external_gameinput_hooked()
+}
+
+fn should_handle_f6(external_gi_hooked: bool) -> bool {
+    !external_gi_hooked
+}
+
+fn should_lock_external_cursor(
+    needs_lock: bool,
+    unlocked: bool,
+    held_out: bool,
+    in_world: bool,
+    foreground: bool,
+) -> bool {
+    needs_lock && !unlocked && !held_out && in_world && foreground
+}
+
+fn in_world_gameplay() -> bool {
+    crate::mouselook::ui_mode() == UiMode::None && crate::mouselook::menu_or_paused().is_none()
+}
+
+/// Updates cursor clip/capture for external input mods that do not hook
+/// `GAME_INPUT_SLOT` when `mnk::sample` is inactive (e.g. `LARP_MNK=0`).
+pub(crate) fn update_external_cursor_lock(window: Option<HWND>) {
+    if !external_input_mod_needs_cursor_lock() {
+        return;
+    }
+    let Some(hwnd) = window else {
+        crate::mouselook::set_captured(std::ptr::null_mut(), false);
+        return;
+    };
+    let lock = should_lock_external_cursor(
+        true,
+        user_unlocked(),
+        crate::held_out(),
+        in_world_gameplay(),
+        true,
+    );
+    crate::mouselook::set_captured(hwnd, lock);
+}
+
+/// The cursor is hidden: mouse and keyboard on (or external input mod needing
+/// cursor lock), no panel of ours open, not unlocked via F6, and the cursor
+/// held at the window's centre for the look.
 fn hides_cursor() -> bool {
-    enabled()
-        && !crate::held_out()
-        && !USER_UNLOCKED.load(Relaxed)
-        && (crate::mouselook::captured() || mouse().centered)
+    if crate::held_out() || USER_UNLOCKED.load(Relaxed) {
+        return false;
+    }
+    if external_input_mod_needs_cursor_lock() && in_world_gameplay() {
+        return true;
+    }
+    enabled() && (crate::mouselook::captured() || mouse().centered)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2643,7 +2691,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // virtual right stick that holds its exact angle steady when you stop moving.
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
-    crate::mouselook::set_captured(hwnd, native_eligible);
+    let ext_lock = should_lock_external_cursor(
+        external_input_mod_needs_cursor_lock(),
+        unlocked,
+        crate::held_out(),
+        in_world,
+        true,
+    );
+    crate::mouselook::set_captured(hwnd, native_eligible || ext_lock);
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -3053,6 +3108,9 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         crate::menumouse::cancel();
+        if external_input_mod_needs_cursor_lock() {
+            crate::mouselook::set_captured(hwnd, false);
+        }
     } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
         // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
         if lparam == wm::HTCLIENT as isize
@@ -3067,7 +3125,53 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         }
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
     }
+    if message == wm::WM_KEYDOWN
+        && wparam == 0x75 /* VK_F6 */
+        && (lparam & (1 << 30)) == 0
+        && !crate::held_out()
+        && should_handle_f6(crate::gameinput_shim::external_gameinput_hooked())
+    {
+        let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+        if unlocked {
+            crate::mouselook::set_captured(hwnd, false);
+            // Show the arrow immediately without waiting for the next WM_SETCURSOR.
+            // SAFETY: plain Win32 call on the window's thread; a system cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        } else {
+            // SAFETY: plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            // SAFETY: plain Win32 query on the window's thread.
+            if unsafe { wm::GetForegroundWindow() } == hwnd && in_world_gameplay() {
+                crate::mouselook::set_captured(hwnd, true);
+            }
+        }
+        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
+        crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
+    }
     if !enabled() {
+        if message == wm::WM_SETCURSOR
+            && (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+            && external_input_mod_needs_cursor_lock()
+        {
+            // SAFETY: plain Win32 query on the window's thread.
+            let foreground = unsafe { wm::GetForegroundWindow() } == hwnd;
+            let lock = should_lock_external_cursor(
+                true,
+                user_unlocked(),
+                crate::held_out(),
+                in_world_gameplay(),
+                foreground,
+            );
+            crate::mouselook::set_captured(hwnd, lock);
+            if lock {
+                // SAFETY: plain Win32 call on the window's thread.
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            } else {
+                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            }
+            return Some(1);
+        }
         return None;
     }
     if focus_click(message, wparam, lparam) {
@@ -3114,17 +3218,6 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                         crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
-                    }
-                    0x75 /* VK_F6 */ => {
-                        let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                        if unlocked {
-                            crate::mouselook::set_captured(hwnd, false);
-                            // Show the arrow immediately without waiting for the next WM_SETCURSOR.
-                            // SAFETY: plain Win32 call on the window's thread; a system cursor.
-                            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
-                        }
-                        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
-                        crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
                     }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
@@ -3193,6 +3286,21 @@ mod tests {
     #[test]
     fn keys_push_the_sticks_half_in_menus() {
         assert_eq!([None, Some(""), Some("1"), Some("9"), Some("0")].map(menu_push), [1.0, 1.0, 1.0, 1.0, 0.1]);
+    }
+
+    #[test]
+    fn external_cursor_lock_and_f6_decisions() {
+        // F6 toggles unless an external mod replaced GAME_INPUT_SLOT.
+        assert!(should_handle_f6(false));
+        assert!(!should_handle_f6(true));
+
+        // External cursor lock requires all five conditions.
+        assert!(should_lock_external_cursor(true, false, false, true, true));
+        assert!(!should_lock_external_cursor(false, false, false, true, true));
+        assert!(!should_lock_external_cursor(true, true, false, true, true));
+        assert!(!should_lock_external_cursor(true, false, true, true, true));
+        assert!(!should_lock_external_cursor(true, false, false, false, true));
+        assert!(!should_lock_external_cursor(true, false, false, true, false));
     }
 
     #[test]

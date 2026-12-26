@@ -430,6 +430,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
     "LARP_RT",
+    "LARP_RR_FORCE",
+    "LARP_FORCE_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
@@ -655,6 +657,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_RT", "hardware")
         .env("LARP_MIP_BIAS", launch.mip_bias_value());
+    if launch.rr_force {
+        child.env("LARP_RR_FORCE", "1");
+    }
     // Off is not "0": the native engine leaves out what a Resolution the game does not list (3440x1440) needs then, which
     // the classic one has whatever this says.
     if launch.ultrawide {
@@ -2373,6 +2378,7 @@ mod tests {
         launch.rain_barriers = Some("off".into());
         launch.dstorage_cache_gb = Some(4);
         launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
+        launch.rr_force = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2380,7 +2386,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
@@ -2447,5 +2453,37 @@ mod tests {
 
         config.launch.ds_speaker = true;
         assert_eq!(speaker_env(&config).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn rr_force_sets_env_only_when_enabled_and_manages_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_RR_FORCE"));
+        assert!(is_managed_larp_env("LARP_FORCE_RT"));
+        let rr_force_env = |cfg: &Config| {
+            let child = prepare_command(cfg, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("LARP_RR_FORCE"))
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+        assert!(!config.launch.rr_force);
+        assert_eq!(rr_force_env(&config), None);
+        config.launch.rr_force = true;
+        assert_eq!(rr_force_env(&config).as_deref(), Some("1"));
     }
 }

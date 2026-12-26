@@ -144,6 +144,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'rrForce',
+    label: 'Force Ray Reconstruction & Max RT',
+    description: 'Force Ray Reconstruction & Max Ray Tracing on <10 GB GPUs (sets LARP_RR_FORCE=1; may cause VRAM spill)',
+    control: 'toggle',
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'Built-in MFG-Unlocker',
     description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
@@ -623,6 +629,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
+  'rrForce',
   'neural_rendering',
   'neural_rendering_scale',
   'dlssInt8',

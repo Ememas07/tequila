@@ -54,6 +54,7 @@ export interface LaunchOptions {
   dlssPreset: string
   dlssInt8: string
   rt: string
+  rrForce: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string

@@ -615,13 +615,13 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default, at the next start.
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
-    // Its model (`LARP_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
+    // Its model (`LARP_DLSS_RR_PRESET` or `LARP_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
     // current driver; E on one older than 580), or the transformer presets D and E.
     Start {
         key: "rr_preset",
         store: Store::Menu,
         values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
-        first: Some("LARP_RR_PRESET"),
+        first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
         key: "weather",
@@ -825,7 +825,13 @@ pub(super) fn fixed(i: usize) -> bool {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         // Set by the user, or because of the Controls choice (a DualSense picked
         // fixes its pads and prompts), not from the menu's own row.
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && (!by_menu(var) || follows_var(var)),
+        Some(var) => {
+            let primary = std::env::var_os(var).is_some_and(|v| !v.is_empty()) && (!by_menu(var) || follows_var(var));
+            let alias = var == "LARP_DLSS_RR_PRESET"
+                && std::env::var_os("LARP_RR_PRESET").is_some_and(|v| !v.is_empty())
+                && (!by_menu("LARP_RR_PRESET") || follows_var("LARP_RR_PRESET"));
+            primary || alias
+        }
         None => false,
     }
 }
@@ -839,7 +845,12 @@ pub(super) fn shown(s: &State, i: usize) -> usize {
     let kept = super::picture::current(s, i);
     let o = &STARTS[i];
     let var = o.first.filter(|first| !first.starts_with("--") && !ours::is(o.key));
-    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(var).ok());
+    let value = var.filter(|_| fixed(i)).and_then(|var| {
+        std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| (var == "LARP_DLSS_RR_PRESET").then(|| std::env::var("LARP_RR_PRESET").ok()).flatten())
+    });
     shown_of(o, value.as_deref(), kept)
 }
 
@@ -880,7 +891,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     match var {
         "LARP_DLSS_PRESET" => Some(crate::panels::f1::base::gpu::dlss::preset_label(v).to_ascii_lowercase()),
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
-        "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
+        "LARP_DLSS_RR_PRESET" | "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
             0 => Some(String::new()),
             4 => Some("d".to_owned()),
             5 => Some("e".to_owned()),

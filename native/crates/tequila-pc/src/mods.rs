@@ -397,6 +397,20 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn is_external_input_mod_name(name: &str) -> bool {
+    tequila_input::EXTERNAL_INPUT_MODS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn notify_external_input_mod(path: &Path) {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_external_input_mod_name(name)
+    {
+        tequila_input::note_external_input_mod(name);
+    }
+}
+
 /// Loads the mods of `folders` (each one's load order and its `.dll` and
 /// `.asi` files, the folders in search order) with `load`, within a folder in
 /// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
@@ -626,6 +640,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     load_from(&dirs, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            notify_external_input_mod(path);
         }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
@@ -949,6 +964,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x1234_5000);
         head[0x100..0x104].copy_from_slice(b"NOPE");
         assert!(super::patch_pe_header_bytes(&mut head, 1, 2).is_err());
+    }
+
+    #[test]
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
     }
 
     #[test]

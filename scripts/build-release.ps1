@@ -25,6 +25,9 @@ A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/
 "tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
 them compiled before play; without it only those that need no list, and the first session stutters. It
 holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
+.PARAMETER BuildId
+Explicit build ID (<commit12>-<yyyyMMddHHmmss>) to stamp in build mode or require in -SkipBuild mode.
+When omitted, build mode generates a fresh UTC timestamp and -SkipBuild accepts any ID matching HEAD.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -41,6 +44,7 @@ param(
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [string]$BuildId = '',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -238,6 +242,10 @@ $nativeFiles = [ordered]@{
     'native/D3D12/D3D12Core.dll' = $D3D12Core
 }
 
+if ($BuildId -and ($BuildId -notmatch '^[0-9a-f]{12}-[0-9]{14}$' -or -not $BuildId.StartsWith($commit.Substring(0, 12) + '-'))) {
+    throw "BuildId '$BuildId' must match '$($commit.Substring(0, 12))-<yyyyMMddHHmmss>'."
+}
+
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe) + @($nativeFiles.Values)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -248,9 +256,12 @@ if ($SkipBuild) {
     if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
+    if ($BuildId -and $ids[0] -ne $BuildId) {
+        throw "'$exe' has build ID $($ids[0]), expected $BuildId. Refusing to package a stale or foreign build."
+    }
     $buildId = $ids[0]
 } else {
-    $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    $buildId = if ($BuildId) { $BuildId } else { $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }

@@ -1425,6 +1425,10 @@ fn paint_simple_alert(c: &mut Canvas, r: Rect, s: f32, lim: &LimiterInfo, theme:
     );
 }
 
+fn cpu_display_pct(snap: &PerfSnapshot) -> Option<f32> {
+    snap.cpu_pc_pct.or(snap.cpu_game_pct)
+}
+
 fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
     let pct = |v: Option<f32>| match v.filter(|v| v.is_finite()) {
@@ -1440,7 +1444,7 @@ fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
     };
     let rows: [(&str, (Option<f32>, DrawText)); 4] = [
         ("GPU", pct(snap.gpu_busy_pct)),
-        ("CPU", pct(snap.cpu_game_pct)),
+        ("CPU", pct(cpu_display_pct(snap))),
         ("Busiest thread", pct(snap.cpu_busiest_pct)),
         ("RAM", ram),
     ];
@@ -2729,5 +2733,19 @@ mod tests {
         assert_eq!(pace.sample(10, 1000, t0 + std::time::Duration::from_millis(6000)), None);
         // Completed hides ETA.
         assert_eq!(pace.sample(1000, 1000, t0 + std::time::Duration::from_millis(7000)), None);
+    }
+
+    #[test]
+    fn cpu_row_prefers_whole_pc_pct_and_falls_back_to_game_pct() {
+        let mut snap = sample_snapshot(HudMode::Full);
+        assert_eq!(snap.cpu_pc_pct, Some(46.0));
+        assert_eq!(snap.cpu_game_pct, Some(34.0));
+        assert_eq!(cpu_display_pct(&snap), Some(46.0));
+
+        snap.cpu_pc_pct = None;
+        assert_eq!(cpu_display_pct(&snap), Some(34.0));
+
+        snap.cpu_game_pct = None;
+        assert_eq!(cpu_display_pct(&snap), None);
     }
 }

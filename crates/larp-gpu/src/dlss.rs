@@ -982,14 +982,51 @@ fn preset_name(preset: u32) -> String {
 
 /// The preset of the Super Resolution feature made last (0: none yet).
 static SR_PRESET: AtomicU32 = AtomicU32::new(0);
+/// The preset of the feature evaluated last — SR or Ray Reconstruction (0: none yet).
+static ACTIVE_PRESET: AtomicU32 = AtomicU32::new(0);
+
+fn resolve_active_preset(active: u32, sr: u32, configured: u32) -> u32 {
+    if active != 0 {
+        active
+    } else if sr != 0 {
+        sr
+    } else {
+        configured
+    }
+}
 
 pub(crate) fn active_preset() -> Option<String> {
     NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| {
-        preset_name(match SR_PRESET.load(Relaxed) {
-            0 => ngx.preset,
-            made => made,
-        })
+        preset_name(resolve_active_preset(ACTIVE_PRESET.load(Relaxed), SR_PRESET.load(Relaxed), ngx.preset))
     })
+}
+
+pub(crate) fn log_state(reason: &str) {
+    let rt_mode = std::env::var("LARP_RT").unwrap_or_else(|_| "unset".to_owned());
+    let rr_asked = crate::rr::asked();
+    let rr_available = rr_available();
+    let rr_vram_deferred = crate::rr::is_vram_deferred();
+    let rr_forced = crate::rr::forced();
+    let sr_preset = NGX.get().map_or_else(|| preset_name(preset()), |ngx| preset_name(ngx.preset));
+    let rr_preset = preset_name(crate::rr::preset());
+    let active_preset = preset_name(resolve_active_preset(
+        ACTIVE_PRESET.load(Relaxed),
+        SR_PRESET.load(Relaxed),
+        NGX.get().map_or(0, |ngx| ngx.preset),
+    ));
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rt_mode = %rt_mode,
+        rr_asked,
+        rr_available,
+        rr_vram_deferred,
+        rr_forced,
+        sr_preset = %sr_preset,
+        rr_preset = %rr_preset,
+        active_preset = %active_preset,
+        "dlss/rr state"
+    );
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -1140,6 +1177,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_available,
     });
+    log_state("init");
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
@@ -1175,6 +1213,8 @@ struct Feature {
     auto_exposure: bool,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
+    /// Preset accepted when this feature was created (SR or RR).
+    preset: u32,
     last_evaluated: AtomicU64,
     idle_release: AtomicBool,
 }
@@ -2028,6 +2068,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: preset_val,
         last_evaluated: AtomicU64::new(0),
         idle_release: AtomicBool::new(false),
     })
@@ -3342,6 +3383,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                         })
                     };
+                    let eval_preset = feature.preset;
                     state.after_foreign(list);
                     hold_feature_on_list(list, feature);
                     evaluated_reset = result.map_err(|code| {
@@ -3349,6 +3391,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         crate::rr::eval_failed(code)
                     }).ok();
                     if evaluated_reset.is_some() {
+                        if eval_preset != 0 {
+                            let prev = ACTIVE_PRESET.swap(eval_preset, Relaxed);
+                            if prev != eval_preset {
+                                log_state("eval_switch");
+                            }
+                        }
                         *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
                             dispatch,
                             last_rr_present: crate::queue::presented(),
@@ -3496,10 +3544,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
                 })
             };
+            let eval_preset = feature.preset;
             state.after_foreign(list);
             hold_feature_on_list(list, feature);
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
+                if eval_preset != 0 {
+                    let prev = ACTIVE_PRESET.swap(eval_preset, Relaxed);
+                    if prev != eval_preset {
+                        log_state("eval_switch");
+                    }
+                }
                 *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 crate::raw_shadows::took(false);
                 crate::rr::took(false);
@@ -4157,6 +4212,7 @@ mod tests {
             quality: 2,
             auto_exposure: false,
             packed: None,
+            preset: 0,
             last_evaluated: super::AtomicU64::new(0),
             idle_release: super::AtomicBool::new(false),
         }
@@ -4559,6 +4615,15 @@ mod tests {
         assert_eq!(sr_presets(PRESET_M, true), vec![PRESET_M]);
         assert_eq!(sr_presets(PRESET_K, true), vec![PRESET_K]);
         assert_eq!(sr_presets(6, false), vec![6]);
+    }
+
+    #[test]
+    fn active_preset_prefers_last_evaluated_over_sr_preset() {
+        use super::{PRESET_K, PRESET_M, RR_PRESET_E, RR_PRESET_F, preset_name, resolve_active_preset};
+        assert_eq!(preset_name(resolve_active_preset(RR_PRESET_E, PRESET_M, PRESET_K)), "E");
+        assert_eq!(preset_name(resolve_active_preset(RR_PRESET_F, PRESET_M, PRESET_K)), "F");
+        assert_eq!(preset_name(resolve_active_preset(0, PRESET_M, PRESET_K)), "M");
+        assert_eq!(preset_name(resolve_active_preset(0, 0, PRESET_K)), "K");
     }
 
     #[test]

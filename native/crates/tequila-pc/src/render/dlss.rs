@@ -6,7 +6,7 @@
 //! driver and is called through its exports (`nvsdk_ngx.h`); nothing of it is in this program. From Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -145,16 +145,24 @@ fn cores() -> Vec<String> {
 
 /// Gets the driver's part ready. `models`: folders with `nvngx_dlss.dll`. An error says why DLSS is not to be had.
 pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     // SAFETY: texts with an end; the driver's own library.
     let found = cores().into_iter().find_map(|path| {
         let library = unsafe { LoadLibraryExW(wide(&path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         (!library.is_null()).then_some((library, path))
     });
     let (library, path) = found.ok_or("the driver has no part for it")?;
+    let (get_proc_address, routed_hooked) = super::streamline::proc_address_fn();
+    if super::unlock::loaded() {
+        match routed_hooked {
+            Some(true) => tracing::info!("DLSS: resolving _nvngx.dll exports through main executable's hooked GetProcAddress IAT"),
+            Some(false) => tracing::info!("DLSS: resolving _nvngx.dll exports through main executable's GetProcAddress IAT (unhooked)"),
+            None => tracing::info!("DLSS: main executable GetProcAddress IAT not found; using direct GetProcAddress for _nvngx.dll"),
+        }
+    }
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
+        unsafe { get_proc_address(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
     let (init, able, ngx) = unsafe {
@@ -205,6 +213,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     rr::offered(rays[0] == Some(1), &format!("another driver wanted: {:?}, the library's answer: {:x?}", rays[1], rays[2]));
     let _ = NGX.set(ngx);
     super::generate::offered(generates);
+    log_state("init");
     Ok(path)
 }
 
@@ -250,6 +259,8 @@ struct Feature {
     model: Option<u32>,
     /// The preset actually accepted, including any fallback.
     accepted: u32,
+    /// Whether this feature is Ray Reconstruction (`true`) or Super Resolution (`false`).
+    rays: bool,
     /// What the library was told for a part of the output's size ([`quality`]).
     quality: i32,
 }
@@ -510,6 +521,7 @@ fn asked_model() -> Option<u32> {
 }
 
 static LAST_MODEL: AtomicU32 = AtomicU32::new(0);
+static LAST_WAS_RAYS: AtomicBool = AtomicBool::new(false);
 
 /// The preset of the last successful evaluation, SR or Ray Reconstruction.
 pub(super) fn model_letter() -> Option<String> {
@@ -517,9 +529,47 @@ pub(super) fn model_letter() -> Option<String> {
     (1..=26).contains(&model).then(|| char::from(b'A' + model as u8 - 1).to_string())
 }
 
+/// Whether the last successful evaluation ran Ray Reconstruction (`true`) or SR (`false`).
+pub(super) fn last_was_rays() -> bool {
+    LAST_WAS_RAYS.load(Relaxed)
+}
+
+/// Logs the current DLSS / Ray Reconstruction state and active presets.
+pub(crate) fn log_state(reason: &str) {
+    let rr_asked = rr::asked();
+    let rr_offered = rr::is_offered();
+    let rr_on = rr::on();
+    let rr_no_room = rr::is_no_room();
+    let rr_forced = rr::forced();
+    let sr_asked_preset = asked_model().map_or_else(|| "auto".to_owned(), letter);
+    let rr_asked_preset = match rr::model() {
+        0 => "auto".to_owned(),
+        m => letter(m),
+    };
+    let active_preset = model_letter().unwrap_or_else(|| "none".to_owned());
+    let active_rr = last_was_rays();
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rr_asked,
+        rr_offered,
+        rr_on,
+        rr_no_room,
+        rr_forced,
+        sr_asked_preset = %sr_asked_preset,
+        rr_asked_preset = %rr_asked_preset,
+        active_preset = %active_preset,
+        active_rr,
+        "dlss/rr state"
+    );
+}
+
 /// The model the player wants, by the library's number.
 pub(crate) fn ask_model(model: Option<u32>) {
-    MODEL.store(model.map_or(u64::MAX, u64::from), Relaxed);
+    let next = model.map_or(u64::MAX, u64::from);
+    if MODEL.swap(next, Relaxed) != next {
+        log_state("dlss_ask_model");
+    }
 }
 
 /// Whether a card of this name reckons model M without numbers of eight bits: RTX 20 and 30, and the workstation cards of their time.
@@ -663,7 +713,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, quality })
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, rays, quality })
 }
 
 /// A model for people.
@@ -788,6 +838,13 @@ fn plain_ones() -> (u32, bool) {
 const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
+/// Shorter debounce when card memory is short, avoiding instant teardown on transient flips.
+const UNWANTED_SHORT: u32 = 30;
+
+fn should_release_rr(unwanted: u32, short: bool) -> bool {
+    let unwanted_limit = if short { UNWANTED_SHORT } else { UNWANTED };
+    unwanted >= unwanted_limit
+}
 
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
 fn rays_guides(
@@ -855,7 +912,11 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     if !well(said) {
         return Err(format!("the library refuses a picture ({said:#x})"));
     }
-    LAST_MODEL.store(f.accepted, Relaxed);
+    let prev_model = LAST_MODEL.swap(f.accepted, Relaxed);
+    let prev_rays = LAST_WAS_RAYS.swap(f.rays, Relaxed);
+    if (prev_model, prev_rays) != (f.accepted, f.rays) {
+        log_state("eval_switch");
+    }
     Ok(())
 }
 
@@ -959,8 +1020,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    let rr_release_now = asked.rays.is_some() && !rr::on() && super::card::short();
-    if rr_release_now || asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    if should_release_rr(asked.unwanted, super::card::short()) || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
@@ -1369,6 +1429,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rr_release_debounces_under_short_memory() {
+        assert!(!should_release_rr(1, true));
+        assert!(!should_release_rr(UNWANTED_SHORT - 1, true));
+        assert!(should_release_rr(UNWANTED_SHORT, true));
+        assert!(!should_release_rr(UNWANTED_SHORT, false));
+        assert!(!should_release_rr(UNWANTED - 1, false));
+        assert!(should_release_rr(UNWANTED, false));
     }
 
     #[test]

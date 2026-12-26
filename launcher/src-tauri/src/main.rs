@@ -581,14 +581,64 @@ async fn auto_import_shaders(
 ) -> Reply<migrate::AutoShaderImportReport> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let install_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_owned));
-        Ok(migrate::auto_import_compatible_shaders(
+        let Ok(_operation) = state.operations.try_lock() else {
+            migrate::log_auto_shader(
+                &state.base,
+                "skipped: another launcher operation is in progress",
+            );
+            return Ok(migrate::AutoShaderImportReport::skipped());
+        };
+        if state.runner.busy() {
+            migrate::log_auto_shader(&state.base, "skipped: launcher runner is busy");
+            return Ok(migrate::AutoShaderImportReport::skipped());
+        }
+        if native::running() {
+            migrate::log_auto_shader(&state.base, "skipped: native game process is running");
+            return Ok(migrate::AutoShaderImportReport::skipped());
+        }
+        let install_dir = config
+            .paths
+            .larp_exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_owned)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_owned))
+            });
+        let dst_label = install_dir
+            .as_deref()
+            .unwrap_or(&state.base)
+            .display()
+            .to_string();
+        let report = migrate::auto_import_compatible_shaders(
             &state.base,
             install_dir.as_deref(),
             &config,
-        ))
+        );
+        if report.imported {
+            let mb = report.bytes_copied as f64 / (1024.0 * 1024.0);
+            migrate::log_auto_shader(
+                &state.base,
+                &format!(
+                    "imported {} files ({mb:.1} MB) from {} to {} ({})",
+                    report.files_copied,
+                    report
+                        .source
+                        .as_deref()
+                        .map_or_else(|| "unknown".to_owned(), |p| p.display().to_string()),
+                    dst_label,
+                    report.summary
+                ),
+            );
+        } else {
+            migrate::log_auto_shader(
+                &state.base,
+                &format!("no compatible shaders imported into {dst_label}"),
+            );
+        }
+        Ok(report)
     })
     .await
     .map_err(|error| error.to_string())?

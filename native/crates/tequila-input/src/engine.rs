@@ -7,13 +7,150 @@
 //!
 //! What they answer was read as the frame began ([`crate::frame`]): the keyboard is the first thing the engine asks for in a frame.
 
+#[cfg(test)]
+use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+use crate::gameinput_shim::{self, GAMEPAD_KIND, GameInputGamepadState, GameInputKeyState, KEYBOARD_KIND, S_OK};
 use crate::keys::Keys;
 use crate::pad;
 use crate::{feedback, frame, rumble, vibration};
+
+/// IAT slot for `gameinput.dll` ordinal `#1` (`GameInputCreate`).
+const GAME_INPUT_SLOT: usize = 0x679_3f10;
+
+/// Cached external `IGameInput*` returned by a mod-replaced `GameInputCreate`.
+static EXT_GI_LOCK: Mutex<()> = Mutex::new(());
+static EXT_GI_FN: AtomicUsize = AtomicUsize::new(0);
+static EXT_GI_OBJ: AtomicUsize = AtomicUsize::new(0);
+
+/// Reads the current function pointer in `base + GAME_INPUT_SLOT`, if mapped.
+pub(crate) fn game_input_slot_fn() -> Option<usize> {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let addr = base.checked_add(GAME_INPUT_SLOT)?;
+    #[cfg(test)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: plain query on a candidate address inside `BASE`.
+        if unsafe { VirtualQuery(addr as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+            || info.State != MEM_COMMIT
+        {
+            return None;
+        }
+    }
+    // SAFETY: `GAME_INPUT_SLOT` is inside the mapped title image.
+    Some(unsafe { (addr as *const usize).read() })
+}
+
+/// Returns the mod-provided `IGameInput*` if an external mod replaced
+/// `GAME_INPUT_SLOT` with something other than [`gameinput_shim::game_input_create`].
+fn external_gameinput() -> Option<usize> {
+    let slot_fn = game_input_slot_fn()?;
+    if !gameinput_shim::is_external_hook_fn(slot_fn) {
+        return None;
+    }
+    if EXT_GI_FN.load(Relaxed) == slot_fn {
+        let obj = EXT_GI_OBJ.load(Relaxed);
+        return (obj != 0).then_some(obj);
+    }
+    let _guard = EXT_GI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if EXT_GI_FN.load(Relaxed) == slot_fn {
+        let obj = EXT_GI_OBJ.load(Relaxed);
+        return (obj != 0).then_some(obj);
+    }
+    type CreateFn = unsafe extern "system" fn(*mut usize) -> i32;
+    let mut obj = 0usize;
+    // SAFETY: `slot_fn` is the replacement `GameInputCreate` placed in the IAT slot.
+    let hr = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let create: CreateFn = std::mem::transmute(slot_fn);
+        create(&mut obj)
+    }))
+    .unwrap_or(-1);
+    EXT_GI_OBJ.store(if hr == S_OK { obj } else { 0 }, Relaxed);
+    EXT_GI_FN.store(slot_fn, Relaxed);
+    tracing::info!("input: bridging external GameInputCreate hook at {:#x}", slot_fn);
+    (hr == S_OK && obj != 0).then_some(obj)
+}
+
+unsafe fn ext_current_reading(mod_gi: usize, kind: u32) -> Option<usize> {
+    type GetCurrent = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
+    // SAFETY: valid `IGameInput*` returned by the hooked `GameInputCreate`; `GetCurrentReading` is slot `+0x20`.
+    unsafe {
+        let vtbl = *(mod_gi as *const *const usize);
+        if vtbl.is_null() {
+            return None;
+        }
+        let get_current: GetCurrent = std::mem::transmute(*vtbl.add(0x20 / 8));
+        let mut reading = 0usize;
+        if get_current(mod_gi, kind, 0, &mut reading) == S_OK && reading != 0 {
+            Some(reading)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn ext_release_reading(reading: usize) {
+    type Release = unsafe extern "system" fn(usize) -> u32;
+    // SAFETY: `IUnknown::Release` is slot `+0x10`.
+    unsafe {
+        let vtbl = *(reading as *const *const usize);
+        if !vtbl.is_null() {
+            let release: Release = std::mem::transmute(*vtbl.add(0x10 / 8));
+            let _ = release(reading);
+        }
+    }
+}
+
+unsafe fn read_external_keys(mod_gi: usize) -> Option<Keys> {
+    type GetKeyCount = unsafe extern "system" fn(usize) -> u32;
+    type GetKeyState = unsafe extern "system" fn(usize, u32, *mut GameInputKeyState) -> u32;
+    let reading = unsafe { ext_current_reading(mod_gi, KEYBOARD_KIND) }?;
+    let keys = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let vtbl = *(reading as *const *const usize);
+        if vtbl.is_null() {
+            return None;
+        }
+        let get_count: GetKeyCount = std::mem::transmute(*vtbl.add(0x70 / 8));
+        let get_state: GetKeyState = std::mem::transmute(*vtbl.add(0x78 / 8));
+        let count = get_count(reading).min(256);
+        let mut buf = vec![GameInputKeyState::default(); count as usize];
+        let got = if count > 0 { get_state(reading, count, buf.as_mut_ptr()) } else { 0 };
+        let mut out = Keys::default();
+        for key in &buf[..got.min(count) as usize] {
+            out.insert(key.virtual_key);
+        }
+        Some(out)
+    }))
+    .ok()
+    .flatten();
+    unsafe { ext_release_reading(reading) };
+    keys
+}
+
+unsafe fn read_external_pad(mod_gi: usize) -> Option<pad::PadState> {
+    type GetGamepadState = unsafe extern "system" fn(usize, *mut GameInputGamepadState) -> bool;
+    let reading = unsafe { ext_current_reading(mod_gi, GAMEPAD_KIND) }?;
+    let pad = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let vtbl = *(reading as *const *const usize);
+        if vtbl.is_null() {
+            return None;
+        }
+        let get_pad: GetGamepadState = std::mem::transmute(*vtbl.add(0xb0 / 8));
+        let mut state = GameInputGamepadState::default();
+        get_pad(reading, &mut state).then(|| gameinput_shim::gameinput_to_pad(&state))
+    }))
+    .ok()
+    .flatten();
+    unsafe { ext_release_reading(reading) };
+    pad
+}
 
 /// Where the program is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -246,7 +383,9 @@ unsafe extern "system" fn update_pad(pad: Object) {
         }
 
         if there {
-            let read = frame::shown().pad;
+            let read = external_gameinput()
+                .and_then(|mod_gi| read_external_pad(mod_gi))
+                .unwrap_or_else(|| frame::shown().pad);
             for (number, button) in BUTTONS {
                 PAD_SET_BUTTON.get()(pad, number, read.buttons & button);
             }
@@ -324,6 +463,9 @@ unsafe extern "system" fn read_keyboards() {
         frame::nothing()
     });
     // SAFETY: on the engine's thread for the keyboard.
+    let keys = external_gameinput()
+        .and_then(|mod_gi| unsafe { read_external_keys(mod_gi) })
+        .unwrap_or(keys);
     unsafe { put_keys(keys) }
 }
 

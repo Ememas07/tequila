@@ -1,5 +1,25 @@
 # Changelog — Tequila
 
+## v0.7.2-marc.4 (2026-12-26) — Streamline/NGX/NVAPI IAT routing, ReBAR diagnostics, F9 CPU %, DLSS/RR sync, input mod compat & CI speedup
+
+> Pre-release community build (`0.7.2-marc.4` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc.3`).
+> **Check for Updates** supports both Marc's fork (`Ememas07/tequila`) and official `recompdev/tequila`, with **official releases always taking priority**.
+
+### Fixed
+- **Streamline / MFG Unlocker with forced DLSS presets (#74)**: routes `_nvngx.dll` (`render/dlss.rs`) and `nvapi64.dll` (`render/driver_profile.rs`) export resolution through the main executable's hooked `GetProcAddress` IAT slot alongside `sl.interposer.dll` (`render/streamline.rs`), and skips calling `slDLSSGGetState` at init before swapchain creation when MFG Unlocker is loaded (unless `LARP_MFG_STREAMLINE_MOST=1`). Note: NVIDIA App DRS overrides (e.g. Frame Generation Preset C) still act inside `nvngx_dlssg.dll` / `MFGUnlocker.dll` and should be re-tested on RTX 40 hardware.
+- **Native ReBAR-off performance & diagnostics (#67)**: keeps NVAPI CVV enabled by default with opt-in `LARP_PC_RENDER_SHARED=1`, tracks `USING_SHARED` via `cvv::heap_with_locality()`, appends ` (ReBAR OFF / L0)` to the F9 card label when falling back to system memory, and logs prominent ReBAR-off warnings.
+- **Water contact lag / VRAM heap thrashing (#73)**: raises `spare_limit(true)` from `2` to `4` heaps (16 MiB), adds `LOW_SHORT` (8 MiB) + `low_limit(short)` so prefetch and idle trimming stop oscillating under VRAM pressure, adds a 2s/60-frame cooldown in `heaps_go()`, and debounces unwanted RR feature teardown (`UNWANTED_SHORT = 30`).
+- **Native pipeline worker regression**: restores `AHEAD_BESIDE = 4` in `render/pipelines.rs`.
+- **F9 CPU % telemetry (#85)**: dynamically loads `pdh.dll` for `\Processor Information(_Total)\% Processor Utility` so CPU % matches Task Manager on boosted CPUs, and updates the F9 `CPU` row to prefer `cpu_pc_pct.or(cpu_game_pct)`.
+- **DLSS / Ray Reconstruction preset sync & logging (#88)**: tracks `ACTIVE_PRESET` (Classic) and `LAST_WAS_RAYS` (Native), supports `LARP_FORCE_RT` alongside `LARP_RR_FORCE` plus `LARP_RR_PRESET` fallback, adds structured `dlss_state` logging on init/toggle, and adds the launcher **Force RR / Max RT** toggle (`rrForce`) with a 10 GiB VRAM floor.
+- **Input mod compatibility & cursor lock (#89)**: restores Classic `EARLY_PROXIES` load order and `mnk::refused()` raw-key passthrough for `jf-pc-native-controls`, adds a Native `GameInputCreate` COM shim (`gameinput_shim.rs`), detects external input mods (`TrueKey`/`TrueKeys`, `native_input.dll`) case-insensitively, and fixes cursor lock/unlock and `F6` hotkey handling.
+
+### Launcher
+- **Auto-migrate compatible Tequila native shaders (#90)**: expands portable installation discovery, adds locking and atomic `.part` copies with compatibility metadata checks, logs outcomes via `log_auto_shader()`, and re-triggers on startup, `larpExe` changes, and switching to Native without overwriting higher-priority notices.
+
+### CI
+- **Parallelized Windows release workflow**: splits `.github/workflows/release.yml` into 5 jobs (`prepare` → `build-native` + `build-launcher` → `build-classic` → `package-and-release`) with concurrency cancellation, `lto=auto`, Agility SDK + pnpm caching, and `cache-on-failure: true` / `save-if: "true"`.
+
 ## v0.7.2-marc.3 (2026-12-26) — MFG Unlocker Native fix
 
 > Pre-release community build (`0.7.2-marc.3` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc.2`).

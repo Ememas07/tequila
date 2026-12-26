@@ -496,7 +496,7 @@ fn support_error(result: i32) -> String {
     format!("slIsFeatureSupported says {result}: {advice}")
 }
 
-type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
+pub(super) type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
 
 /// Returns the end RVA across all PE sections in `head`, or `None` if headers
 /// are malformed or truncated. Keeps `.pcdata` import tables reachable even if
@@ -630,7 +630,7 @@ unsafe fn find_iat_import(base: usize, max_size: usize, symbol: &str) -> Option<
 /// MFG Unlocker that patch the main exe's `GetProcAddress` slot intercept
 /// `tequila_native.dll`'s Streamline export lookups (`slInit`,
 /// `slGetFeatureFunction`, `slSetTagForFrame`, etc.).
-fn main_exe_get_proc_address() -> Option<(GetProcAddressFn, bool)> {
+pub(super) fn main_exe_get_proc_address() -> Option<(GetProcAddressFn, bool)> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: handle of the process's own main executable; not freed.
@@ -666,8 +666,20 @@ fn main_exe_get_proc_address() -> Option<(GetProcAddressFn, bool)> {
     Some((func, target != direct))
 }
 
+/// Returns the main executable's `GetProcAddress` IAT slot when available (so
+/// mods like MFG Unlocker that hook it intercept Streamline, NGX, and NVAPI
+/// export lookups from `tequila_native.dll`), falling back to direct
+/// `GetProcAddress`.
+pub(super) fn proc_address_fn() -> (GetProcAddressFn, Option<bool>) {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    match main_exe_get_proc_address() {
+        Some((func, hooked)) => (func, Some(hooked)),
+        None => (GetProcAddress as GetProcAddressFn, None),
+    }
+}
+
 fn load(device: &ID3D12Device) -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let own = folder()?;
     let library = own.join(LIBRARY);
     if !super::nvidia_files::signed(&library) {
@@ -684,10 +696,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     if module.is_null() {
         return Err(format!("{}: {}", library.display(), std::io::Error::last_os_error()));
     }
-    let (get_proc_address, routed_hooked) = match main_exe_get_proc_address() {
-        Some((func, hooked)) => (func, Some(hooked)),
-        None => (GetProcAddress as GetProcAddressFn, None),
-    };
+    let (get_proc_address, routed_hooked) = proc_address_fn();
     if super::unlock::loaded() {
         match routed_hooked {
             Some(true) => tracing::info!("Streamline: resolving exports through main executable's hooked GetProcAddress IAT"),
@@ -1110,8 +1119,15 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
     if !active() {
         return ngx;
     }
-    // (It is asked here for how many it makes, which counts from then on.)
-    dlssg_state();
+    // Skip querying `slDLSSGGetState` at init before the swapchain exists when
+    // MFG Unlocker is loaded (matching Classic): calling it early triggers
+    // Streamline's unsynchronized warning and latches the DLSS-G wrapper before
+    // `slUpgradeInterface`.
+    let held = std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref().map(str::trim) == Some("1");
+    if !(super::unlock::loaded() && !held) {
+        // (It is asked here for how many it makes, which counts from then on.)
+        dlssg_state();
+    }
     Ok(most(ngx.unwrap_or(1)))
 }
 
