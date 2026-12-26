@@ -231,12 +231,6 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             continue;
         };
-        if until_the_end(o.def) {
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::info!("settings: {at}: {} is chosen in the menu for as long as the game runs, not in this file; it does not count", e.key);
-            }
-            continue;
-        }
         // (As in Tequila: the size is given at the start, not in this file.)
         if o.def.at_launch() {
             if !e.value.eq_ignore_ascii_case("default") {
@@ -260,9 +254,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     opts
 }
 
-/// Chosen for as long as the game runs, as in Tequila: the launcher's presets put the graphics back to what they are by themselves and do not know this
-/// one, so in the file it would outlast them.
-fn until_the_end(of: &Setting) -> bool {
+/// Not in a new file, which has the same options as Tequila's own: it stands there from the first choice in the menu on. (The launcher's presets take it
+/// out again: `NATIVE_QUALITY` in its settings.rs.)
+fn once_chosen(of: &Setting) -> bool {
     of.target == Target::RrPreset
 }
 
@@ -304,9 +298,6 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 /// Writes what is chosen for one option into the file. One after the other, and each what is chosen by then: of two changes in quick succession the last
 /// one stands there.
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
-    if until_the_end(of) {
-        return Ok(());
-    }
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
     let kept = keep(path, of, pick.map_or("default", |i| of.choices[i].text));
@@ -1321,7 +1312,7 @@ mod tests {
             let mut all = opts(&text);
             for (key, value) in preset {
                 let o = opt(&mut all, key);
-                assert!(!idle(o.def) && !o.def.at_launch() && !until_the_end(o.def), "{name}: {key} does nothing here");
+                assert!(!idle(o.def) && !o.def.at_launch(), "{name}: {key} does nothing here");
                 let wants = o.def.choices.iter().find(|c| c.text == value).map(|c| c.value);
                 assert_eq!(wants.is_none(), value == "default", "{name}: {key} has no {value}");
                 assert_eq!(o.value(), wants, "{name}: {key} = {value}");
@@ -1340,12 +1331,20 @@ mod tests {
         }
     }
 
-    /// The model of Ray Reconstruction is the menu's alone.
+    /// The model of Ray Reconstruction is still the chosen one at the next start.
     #[test]
-    fn what_is_chosen_until_the_end_is_not_in_the_file() {
-        assert_eq!(opt(&mut opts("rr_preset = f\n"), "rr_preset").value(), None);
+    fn the_model_of_ray_reconstruction_is_kept() {
+        let folder = std::env::temp_dir().join(format!("tequila-rr-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
         assert!(!file::default_text().contains("rr_preset"));
-        assert_eq!(keep_chosen(Path::new("Z:/nowhere/settings.ini"), setting("rr_preset")), Ok(()));
+        for (text, value) in [("f", Some(6.0)), ("d", Some(4.0)), ("auto", Some(0.0)), ("default", None)] {
+            keep(&path, setting("rr_preset"), text).unwrap();
+            let file = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(file.matches("rr_preset").count(), 1, "{text}");
+            assert_eq!(opt(&mut opts(&file), "rr_preset").value(), value, "{text}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Every option Tequila's own file has stands in a new one, in the same section and order, and nothing of the size.
@@ -1354,7 +1353,7 @@ mod tests {
         let text = file::default_text();
         let file = file::File::parse(&text);
         let keys: Vec<_> = file.entries().map(|e| (e.key, e.value)).collect();
-        let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch() && !until_the_end(s)).map(|s| (s.key, "default"));
+        let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch() && !once_chosen(s)).map(|s| (s.key, "default"));
         assert_eq!(keys, of(larp_game::settings::Page::Picture).chain(of(larp_game::settings::Page::Untested)).collect::<Vec<_>>());
         assert!(opts(&text).iter().all(|o| o.value().is_none()));
     }

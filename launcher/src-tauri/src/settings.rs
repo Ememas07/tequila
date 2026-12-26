@@ -385,6 +385,23 @@ const PICTURE_QUALITY: &[&str] = &[
     "taa",
 ];
 
+/// Graphics options of the native version alone: they are in the player's file once chosen in
+/// its menu, and no preset names them.
+const NATIVE_QUALITY: &[&str] = &["rr_preset"];
+
+/// `text` without the lines of [`NATIVE_QUALITY`] (their comments stay), so that a preset
+/// puts these back to the title's own too.
+fn without_native_quality(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter_map(|line| {
+            if !entry(line).is_some_and(|(key, _)| NATIVE_QUALITY.contains(&key)) {
+                return Some(line.to_owned());
+            }
+            comment_only(line)
+        })
+        .collect()
+}
+
 /// Saves the current settings.ini to settings-old.ini, then sets the graphics options: each
 /// one the preset does not name goes back to the title's own, so none stays from another
 /// preset or card. Every other line of the file is the player's and is kept.
@@ -398,7 +415,7 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
         .collect();
     values.extend(ps5_pro_values_for(gpu));
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()) || !own.contains_key(key));
-    save_with_backup(data_dir, &values)
+    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
@@ -418,13 +435,17 @@ pub fn valid_choice(key: &str, value: &str) -> bool {
 /// Saves the current settings.ini to settings-old.ini, then applies `changes`
 /// like [`save`] (other lines of the file are kept).
 pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
+    backup_and_write(data_dir, |text| rewrite(text, changes))
+}
+
+fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
     let current = path(data_dir);
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
-    let after = rewrite(&String::from_utf8_lossy(&before), changes)?;
+    let after = new(&String::from_utf8_lossy(&before))?;
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
@@ -466,7 +487,8 @@ fn console_values(console: &str) -> Values {
 
 pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
     ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
-    save_with_backup(data_dir, &console_values(console))
+    let values = console_values(console);
+    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
 }
 
 /// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
@@ -931,6 +953,30 @@ mod tests {
         assert_eq!(fs::read(path(dir)).unwrap(), original.as_bytes());
         assert!(!backup.exists());
         assert!(!has_settings_backup(dir).unwrap());
+    }
+
+    #[test]
+    fn presets_put_the_native_rr_model_back_and_restore_brings_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let own = "[picture]\r\nrr_preset = f ; sharper\r\nhdr = on\r\n";
+        for console in [None, Some("series-s"), Some("series-x")] {
+            fs::write(&file, own).unwrap();
+            match console {
+                Some(console) => apply_console_preset(dir.path(), console),
+                None => apply_ps5_pro_preset_for(dir.path(), None),
+            }
+            .unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("rr_preset"), "{console:?}: {text}");
+            assert!(text.contains("; sharper\r\n") && text.contains("hdr = on\r\n"), "{console:?}: {text}");
+            restore_settings_backup(dir.path()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), own);
+        }
+        // Any other change leaves it alone.
+        save(dir.path(), &Values::from([("hdr".into(), "off".into())])).unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains("rr_preset = f ; sharper\r\n"));
     }
 
     #[test]
