@@ -33,14 +33,18 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// The player wants it, or not any more.
 pub(crate) fn ask(on: bool) {
-    ASKED.store(on, Relaxed);
+    if ASKED.swap(on, Relaxed) != on {
+        super::dlss::log_state("rr_ask");
+    }
 }
 
 static MODEL: AtomicU32 = AtomicU32::new(0);
 
 /// The model the player wants, by the library's number (0: its own choice).
 pub(crate) fn ask_model(model: u32) {
-    MODEL.store(model, Relaxed);
+    if MODEL.swap(model, Relaxed) != model {
+        super::dlss::log_state("rr_ask_model");
+    }
 }
 
 pub(super) fn model() -> u32 {
@@ -55,6 +59,14 @@ pub(super) fn offered(there: bool, why: &str) {
     } else {
         tracing::info!("Ray Reconstruction: not to be had ({why})");
     }
+}
+
+pub(super) fn is_offered() -> bool {
+    THERE.load(Relaxed)
+}
+
+pub(super) fn is_no_room() -> bool {
+    NO_ROOM.load(Relaxed)
 }
 
 /// The player wants it, whether or not it is to be had.
@@ -75,6 +87,24 @@ const NEEDS_CARD: u64 = 19 << 29;
 /// So long after that was so last it stays away: it is not to come and go.
 const STAYS_AWAY_MS: u64 = 15_000;
 
+fn is_truthy_env(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
+    rr_force.is_some_and(is_truthy_env) || force_rt.is_some_and(is_truthy_env)
+}
+
+/// Whether `LARP_RR_FORCE` (or alias `LARP_FORCE_RT`) keeps Ray Reconstruction on even on small cards.
+pub(super) fn forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let rr = std::env::var("LARP_RR_FORCE").ok();
+        let rt = std::env::var("LARP_FORCE_RT").ok();
+        forced_from(rr.as_deref(), rt.as_deref())
+    })
+}
+
 /// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
 fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
     if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
@@ -83,13 +113,12 @@ fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
 /// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
 pub(super) fn has_room(room: u64, short: bool) {
-    static FORCED: OnceLock<bool> = OnceLock::new();
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     if !ASKED.load(Relaxed) || !THERE.load(Relaxed) || room == 0 {
         return;
     }
-    if *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))) {
+    if forced() {
         return;
     }
     let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;
@@ -102,12 +131,18 @@ pub(super) fn has_room(room: u64, short: bool) {
     LAST.store(last, Relaxed);
     NO_ROOM.store(is, Relaxed);
     match (was, is) {
-        (false, true) => tracing::info!(
-            "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
-            room >> 20,
-            if generates { "pictures are generated" } else { "memory is short" }
-        ),
-        (true, false) => tracing::info!("Ray Reconstruction: there has been room for it for {} s: it is back", STAYS_AWAY_MS / 1000),
+        (false, true) => {
+            tracing::info!(
+                "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
+                room >> 20,
+                if generates { "pictures are generated" } else { "memory is short" }
+            );
+            super::dlss::log_state("rr_no_room");
+        }
+        (true, false) => {
+            tracing::info!("Ray Reconstruction: there has been room for it for {} s: it is back", STAYS_AWAY_MS / 1000);
+            super::dlss::log_state("rr_room_ok");
+        }
         _ => {}
     }
 }
@@ -595,3 +630,20 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
 #[cfg(test)]
 #[path = "rr_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod force_tests {
+    use super::forced_from;
+
+    #[test]
+    fn forced_accepts_larp_rr_force_and_larp_force_rt_aliases() {
+        assert!(!forced_from(None, None));
+        assert!(!forced_from(Some("0"), Some("false")));
+        assert!(!forced_from(Some("off"), Some("no")));
+        for truthy in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(forced_from(Some(truthy), None), "LARP_RR_FORCE={truthy:?}");
+            assert!(forced_from(None, Some(truthy)), "LARP_FORCE_RT={truthy:?}");
+        }
+        assert!(forced_from(Some("0"), Some("1")));
+    }
+}

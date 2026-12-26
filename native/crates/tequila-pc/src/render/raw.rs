@@ -128,11 +128,13 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         Ok(()) => {
             ARMED.store(true, Relaxed);
             tracing::info!("Max Ray Tracing: the engine is changed for it: Ray Reconstruction gets every ray of what is mirrored as it came");
+            super::dlss::log_state("raw_install");
             Ok(())
         }
         Err(Refused::AsItWas(why)) => {
             REFUSED.store(true, Relaxed);
             tracing::warn!("Max Ray Tracing: not in this run, Ray Reconstruction works as without it: {why}");
+            super::dlss::log_state("raw_install");
             Ok(())
         }
         Err(Refused::InPart(why)) => Err(format!("Max Ray Tracing left the engine changed in part: {why}")),

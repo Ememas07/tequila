@@ -206,8 +206,14 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
 }
 
 fn environment(of: &Setting) -> Option<f64> {
-    let name = of.env?;
-    let text = std::env::var(name).ok()?;
+    let (name, text) = match of.env {
+        Some(name) => match std::env::var(name).ok() {
+            Some(text) => (name, text),
+            None if of.target == Target::RrPreset => ("LARP_RR_PRESET", std::env::var("LARP_RR_PRESET").ok()?),
+            None => return None,
+        },
+        None => return None,
+    };
     let value = meant(of, &text);
     if value.is_none() {
         tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);
@@ -630,9 +636,15 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     if !o.select(pick) {
+        if matches!(def.target, Target::RayReconstruction | Target::RrPreset | Target::DlssPreset | Target::BeerRr) {
+            crate::render::dlss::log_state("toggle");
+        }
         return Ok((s.path.clone(), def));
     }
     tell(o);
+    if matches!(def.target, Target::RayReconstruction | Target::RrPreset | Target::DlssPreset | Target::BeerRr) {
+        crate::render::dlss::log_state("toggle");
+    }
     if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);

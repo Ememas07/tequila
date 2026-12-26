@@ -217,9 +217,11 @@ const VENDOR_NVIDIA: u32 = 0x10de;
 const VENDOR_AMD: u32 = 0x1002;
 const VENDOR_INTEL: u32 = 0x8086;
 /// Minimum dedicated VRAM before the PS5 Pro preset enables DLSS Ray Reconstruction
-/// automatically (~11 GiB floor to cover 12 GB-class cards with WDDM/GiB rounding
-/// while keeping 8–10 GB cards protected from NGX RR weight + guide VRAM pressure).
-const RR_PRESET_MIN_VRAM_BYTES: u64 = 11 * 1024 * 1024 * 1024;
+/// automatically (10 GiB floor, aligned with the runtime 9.5 GiB `NEEDS_CARD` guard).
+const RR_PRESET_MIN_VRAM_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Minimum dedicated VRAM before defaulting to Series X (~11 GiB floor covering
+/// 12 GB-class cards with WDDM/GiB rounding; 8–10 GB cards start on Series S).
+const SERIES_X_MIN_VRAM_BYTES: u64 = 11 * 1024 * 1024 * 1024;
 
 // Match the host's DXGI order where available. Legacy enumeration is in
 // display order, so a laptop's display adapter can precede the discrete GPU.
@@ -492,11 +494,10 @@ pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
 }
 
 /// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
-/// 12 GB-class cards (the same ~11 GiB floor as Ray Reconstruction in the PS5 Pro
-/// preset). Smaller ones start on Series S, whose texture pool (3977 MiB instead
-/// of 6236) leaves an 8-10 GB card room for the rest.
+/// 12 GB-class cards (~11 GiB floor). Smaller ones start on Series S, whose texture
+/// pool (3977 MiB instead of 6236) leaves an 8-10 GB card room for the rest.
 pub fn series_x_for_vram(vram_bytes: u64) -> bool {
-    vram_bytes >= RR_PRESET_MIN_VRAM_BYTES
+    vram_bytes >= SERIES_X_MIN_VRAM_BYTES
 }
 
 /// The dedicated memory of the card the presets go by; 0 when unknown.
@@ -761,8 +762,8 @@ mod tests {
         );
         for (vendor_id, vram_bytes, backend, rr, streaming) in [
             (VENDOR_NVIDIA, 0, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, 10 << 30, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, (11 << 30) - 1, "dlss", "off", "medium"),
+            (VENDOR_NVIDIA, (10 << 30) - 1, "dlss", "off", "medium"),
+            (VENDOR_NVIDIA, 10 << 30, "dlss", "on", "medium"),
             (VENDOR_NVIDIA, 11 << 30, "dlss", "on", "medium"),
             (VENDOR_NVIDIA, 12 << 30, "dlss", "on", "medium"),
             (VENDOR_INTEL, (14 << 30) - 1, "xess", "off", "medium"),

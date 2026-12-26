@@ -76,9 +76,12 @@ pub fn ask(on: Option<bool>) {
         Some(false) => 1,
         Some(true) => 2,
     };
-    ASKED_OVERRIDE.store(code, Relaxed);
+    let prev = ASKED_OVERRIDE.swap(code, Relaxed);
     if !asked() {
         release_guides();
+    }
+    if prev != code {
+        crate::dlss::log_state("rr_ask");
     }
 }
 
@@ -112,11 +115,27 @@ static VRAM_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 static VRAM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static VRAM_HELD_MS: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_RR_FORCE=1`: keep Ray Reconstruction on small cards under frame
+fn is_truthy_env(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
+    rr_force.is_some_and(is_truthy_env) || force_rt.is_some_and(is_truthy_env)
+}
+
+/// `LARP_RR_FORCE=1` (or alias `LARP_FORCE_RT=1`): keep Ray Reconstruction on small cards under frame
 /// generation or recovery.
-fn forced() -> bool {
+pub(crate) fn forced() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    *FORCE.get_or_init(|| env_flag("LARP_RR_FORCE").unwrap_or(false))
+    *FORCE.get_or_init(|| {
+        let rr = std::env::var("LARP_RR_FORCE").ok();
+        let rt = std::env::var("LARP_FORCE_RT").ok();
+        forced_from(rr.as_deref(), rt.as_deref())
+    })
+}
+
+pub(crate) fn is_vram_deferred() -> bool {
+    VRAM_DEFERRED.load(Relaxed)
 }
 
 /// Whether a card with this budget defers Ray Reconstruction now. A zero
@@ -172,6 +191,7 @@ fn vram_deferred() -> bool {
         } else {
             tracing::info!("rr: VRAM pressure eased for {} s; Ray Reconstruction resumes", RR_DEFER_HOLD_MS / 1000);
         }
+        crate::dlss::log_state(if now { "rr_vram_deferred" } else { "rr_vram_resumed" });
     }
     now
 }
@@ -964,6 +984,18 @@ fn gather_guides(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_accepts_larp_rr_force_and_larp_force_rt_aliases() {
+        assert!(!forced_from(None, None));
+        assert!(!forced_from(Some("0"), Some("false")));
+        assert!(!forced_from(Some("off"), Some("no")));
+        for truthy in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(forced_from(Some(truthy), None), "LARP_RR_FORCE={truthy:?}");
+            assert!(forced_from(None, Some(truthy)), "LARP_FORCE_RT={truthy:?}");
+        }
+        assert!(forced_from(Some("0"), Some("1")));
+    }
 
     #[test]
     fn vram_guard_defers_only_small_cards_under_fg_or_recovery() {

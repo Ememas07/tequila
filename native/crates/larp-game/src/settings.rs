@@ -1307,13 +1307,14 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
+        // `tequila-pc/src/settings/mod.rs` falls back to `LARP_RR_PRESET` when unset.
         env: Some("LARP_DLSS_RR_PRESET"),
     },
     Setting {
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model",
-        about: "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
+        about: "The model DLSS works with. Default: M (RTX 20/30: K).",
         target: Target::DlssPreset,
         choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0)],
         when: When::Now,
