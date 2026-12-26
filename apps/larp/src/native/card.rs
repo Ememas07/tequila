@@ -151,9 +151,14 @@ fn advice(lacks: &[&str], vendor: u32) -> &'static str {
     if lacks == [IN_PLACE] && vendor == NVIDIA { "; if it is on, NVAPI CPU-Visible VRAM (`nvapi_cvv = on` in settings.ini) gets it from NVIDIA's driver" } else { "" }
 }
 
+fn shared_fallback_allowed(env_val: Option<&str>) -> bool {
+    !env_val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// The first card that can do all of it, in the order the native program looks at them.
 fn find() -> Result<String, String> {
     let mut refused = Vec::new();
+    let shared_ok = shared_fallback_allowed(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref());
     // SAFETY: plain creations and queries.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("Windows lists no graphics cards: {e}"))?;
@@ -170,7 +175,7 @@ fn find() -> Result<String, String> {
                 refused.push(format!("{name} makes no Direct3D 12 device"));
                 continue;
             };
-            let asks = said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1");
+            let asks = shared_ok || (said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1"));
             let lacks = Can::of(&device, asks).lacks();
             if lacks.is_empty() {
                 let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
@@ -194,6 +199,16 @@ mod tests {
         assert!(enough.lacks().is_empty());
         assert_eq!(Can { rays: 10, ..enough }.lacks(), ["ray tracing 1.1"]);
         assert_eq!(Can { model: 0x65, in_place: false, ..enough }.lacks().len(), 2);
+    }
+
+    #[test]
+    fn shared_fallback_defaults_on_and_opts_out() {
+        assert!(shared_fallback_allowed(None));
+        assert!(shared_fallback_allowed(Some("")));
+        assert!(shared_fallback_allowed(Some("1")));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!shared_fallback_allowed(Some(off)), "expected off for {off:?}");
+        }
     }
 
     #[test]

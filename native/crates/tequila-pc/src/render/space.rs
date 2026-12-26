@@ -1523,7 +1523,9 @@ impl Space {
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
                 heap.ok_or("no heap")?
             };
-            if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
+            if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0
+                && (properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD || cvv::on_card(&self.device))
+            {
                 card::stays(&self.device, &heap, false);
             }
             self.device
