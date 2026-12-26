@@ -96,6 +96,9 @@ import type {
   VodkaImportOptions,
   VodkaImportReport as BaseImportReport,
   VodkaProfilePreview,
+  TequilaImportOptions,
+  TequilaImportReport as BaseTequilaImportReport,
+  TequilaInstallPreview,
   SupportBundle,
 } from './types'
 import './theme.css'
@@ -106,6 +109,7 @@ import './tequila-ui.css'
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
 type VodkaImportReport = Omit<BaseImportReport, 'config'> & { config: Config }
+type TequilaImportReport = Omit<BaseTequilaImportReport, 'config'> & { config: Config }
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
@@ -2931,6 +2935,17 @@ function drawSettingsTabContent(): void {
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
+                <span class="setting-label">Import from Previous TEQUILA</span>
+              </div>
+              <p class="setting-desc">Copy saves, mods, VISE plugins, settings, <code>bindings.ini</code>, and game paths/options from another TEQUILA folder (copy-only, automatic backup, keeps core runtimes &amp; theme).</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm primary" data-action="open-tequila-migrate">${icons.download}<span>Import from TEQUILA</span></button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
                 <span class="setting-label">Migrate from VODKA</span>
               </div>
               <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; launcher theme).</p>
@@ -4400,6 +4415,44 @@ let vodkaOptionsInit = false
 let vodkaImporting = false
 let vodkaReport: VodkaImportReport | null = null
 let vodkaError: string | null = null
+let tequilaPreview: TequilaInstallPreview | null = null
+let tequilaCustomDir: string | null = null
+let tequilaOptions: TequilaImportOptions = {
+  saves: true,
+  mods: true,
+  settings: true,
+  bindings: true,
+  launcherOptions: true,
+  shaders: true,
+}
+let tequilaOptionsInit = false
+let tequilaImporting = false
+let tequilaReport: TequilaImportReport | null = null
+let tequilaError: string | null = null
+
+async function refreshTequilaPreview(): Promise<void> {
+  try {
+    const preview = await invoke<TequilaInstallPreview>('inspect_tequila_install', {
+      dataDir: config.paths.dataDir,
+      cacheDir: config.paths.cacheDir || null,
+      customDir: tequilaCustomDir,
+    })
+    tequilaPreview = preview
+    if (!tequilaOptionsInit || tequilaCustomDir !== null) {
+      tequilaOptions = {
+        saves: !preview.sameDataDir && preview.saveFiles > 0,
+        mods: !preview.sameInstallDir && preview.modFiles > 0,
+        settings: !preview.sameDataDir && preview.settingsFiles > 0,
+        bindings: !preview.sameDataDir && preview.hasBindingsIni,
+        launcherOptions: !preview.sameDataDir && preview.hasLauncherConfig,
+        shaders: preview.hasCompatibleShaders,
+      }
+      tequilaOptionsInit = true
+    }
+  } catch (error) {
+    tequilaError = String(error)
+  }
+}
 
 async function refreshVodkaPreview(): Promise<void> {
   try {
@@ -4448,6 +4501,7 @@ async function refreshSetup(): Promise<void> {
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
         : Promise.resolve([] as SaveSource[]),
       invoke<NativeState>('native_state', { config }).catch(() => undefined),
+      refreshTequilaPreview(),
       refreshVodkaPreview(),
     ])
     setupChecks = checks
@@ -4622,6 +4676,172 @@ function renderSaves(): string {
     <section class="card" aria-label="LarpCity saves">${rows}</section>`
 }
 
+function renderTequilaMigration(): string {
+  const p = tequilaPreview
+  const hasAny = Boolean(p?.found)
+  const savesAvail = Boolean(p && !p.sameDataDir && p.saveFiles > 0)
+  const modsAvail = Boolean(p && !p.sameInstallDir && p.modFiles > 0)
+  const settingsAvail = Boolean(p && !p.sameDataDir && p.settingsFiles > 0)
+  const bindingsAvail = Boolean(p && !p.sameDataDir && p.hasBindingsIni)
+  const configAvail = Boolean(p && !p.sameDataDir && p.hasLauncherConfig)
+  const shadersAvail = Boolean(p && p.hasCompatibleShaders)
+
+  const canImport =
+    hasAny &&
+    !tequilaImporting &&
+    !setupBusy &&
+    ((tequilaOptions.saves && savesAvail) ||
+      (tequilaOptions.mods && modsAvail) ||
+      (tequilaOptions.settings && settingsAvail) ||
+      (tequilaOptions.bindings && bindingsAvail) ||
+      (tequilaOptions.launcherOptions && configAvail) ||
+      (tequilaOptions.shaders && shadersAvail))
+
+  const savesMeta = !p
+    ? 'Scanning…'
+    : savesAvail
+      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} · ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
+      : p.sameDataDir
+        ? 'Same profile folder'
+        : 'No save files detected'
+  const modsMeta = !p
+    ? 'Scanning…'
+    : modsAvail
+      ? `${p.modFiles} file${p.modFiles === 1 ? '' : 's'} (${formatBytes(p.modBytes)}) · mods, native/mods & VISE proxies`
+      : p.sameInstallDir
+        ? 'Same install folder'
+        : 'No mods or VISE plugins detected'
+  const settingsMeta = !p
+    ? 'Scanning…'
+    : settingsAvail
+      ? `${p.settingsFiles} settings file${p.settingsFiles === 1 ? '' : 's'} (.ini / .json)`
+      : p.sameDataDir
+        ? 'Same profile folder'
+        : 'No settings files detected'
+  const bindingsMeta = !p
+    ? 'Scanning…'
+    : bindingsAvail
+      ? 'bindings.ini detected'
+      : p.sameDataDir
+        ? 'Same profile folder'
+        : 'No custom bindings.ini detected'
+  const launchMeta = !p
+    ? 'Scanning…'
+    : configAvail
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps core binaries & theme`
+      : p.sameDataDir
+        ? 'Same profile folder'
+        : 'No launcher-config.json detected'
+  const shadersMeta = !p
+    ? 'Scanning…'
+    : shadersAvail
+      ? `${p.shaderSummary} (${p.shaderFiles} files)`
+      : 'No compatible compiled shaders detected'
+
+  const statusPill = !p
+    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
+    : p.sameDataDir && p.sameInstallDir
+      ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same installation</span></span>`
+      : p.found
+        ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'TEQUILA detected' : 'Folder ready'}</span></span>`
+        : `<span class="readiness-pill"><span class="dot hollow"></span><span>Pick previous folder</span></span>`
+
+  const sourceLine = p?.sourceDir
+    ? esc(p.sourceDir)
+    : 'Pick your previous TEQUILA install folder (or %APPDATA%\\app.tequila.launcher) to import.'
+
+  const bodyHtml = !p
+    ? `<div class="empty-state">Looking for a previous TEQUILA profile…</div>`
+    : p.sameDataDir && p.sameInstallDir
+      ? `<div class="empty-state">The selected folder is already this TEQUILA installation. Pick your older TEQUILA folder instead.</div>`
+      : !p.found
+        ? `<div class="empty-state">No previous TEQUILA data found at <code>${esc(p.sourceDir || 'default profile')}</code>. Use <strong>Pick TEQUILA folder</strong> to select your older TEQUILA folder manually.</div>`
+        : `
+          <div class="vodka-opt-grid">
+            <label class="vodka-opt-tile${savesAvail ? '' : ' is-disabled'}${tequilaOptions.saves && savesAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="saves"${tequilaOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Saves</span>
+                <span class="vodka-opt-meta">${esc(savesMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${modsAvail ? '' : ' is-disabled'}${tequilaOptions.mods && modsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="mods"${tequilaOptions.mods && modsAvail ? ' checked' : ''}${modsAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Mods &amp; VISE Plugins</span>
+                <span class="vodka-opt-meta">${esc(modsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${settingsAvail ? '' : ' is-disabled'}${tequilaOptions.settings && settingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="settings"${tequilaOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Graphics &amp; Game Settings</span>
+                <span class="vodka-opt-meta">${esc(settingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${bindingsAvail ? '' : ' is-disabled'}${tequilaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="bindings"${tequilaOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Controls / Keybinds</span>
+                <span class="vodka-opt-meta">${esc(bindingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${configAvail ? '' : ' is-disabled'}${tequilaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="launcherOptions"${tequilaOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
+                <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${shadersAvail ? '' : ' is-disabled'}${tequilaOptions.shaders && shadersAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="shaders"${tequilaOptions.shaders && shadersAvail ? ' checked' : ''}${shadersAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Compatible Compiled Shaders</span>
+                <span class="vodka-opt-meta">${esc(shadersMeta)}</span>
+              </span>
+            </label>
+          </div>
+          <div class="vodka-migrate-footer">
+            <div class="vodka-safety-pill">
+              <span class="dot ok"></span>
+              <span>Copy-only · Previous TEQUILA files are never modified · Automatic backup created before writing</span>
+            </div>
+            <button type="button" class="btn primary" data-action="tequila-import"${canImport ? '' : ' disabled'}>
+              ${tequilaImporting ? icons.refresh : icons.download}
+              <span>${tequilaImporting ? 'Importing…' : 'Import Selected from TEQUILA'}</span>
+            </button>
+          </div>`
+
+  const feedbackHtml = tequilaError
+    ? `<div class="vodka-report-banner is-error"><strong>Import failed:</strong> ${esc(tequilaError)}</div>`
+    : tequilaReport
+      ? `<div class="vodka-report-banner is-ok">
+          <strong>Imported ${tequilaReport.filesCopied} file${tequilaReport.filesCopied === 1 ? '' : 's'} from previous TEQUILA</strong>
+          <span>${esc(tequilaReport.importedSections.join(' · '))}</span>
+          <small>Backup saved to: <code>${esc(tequilaReport.backupPath)}</code></small>
+        </div>`
+      : ''
+
+  return `
+    <section class="runtimes-header-bar" id="tequila-migrate-section">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">Import from Previous TEQUILA</span>
+          ${statusPill}
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${sourceLine}</span></div>
+      </div>
+      <div class="runtimes-top-actions">
+        <button type="button" class="btn sm" data-action="tequila-rescan"${tequilaImporting ? ' disabled' : ''}>${icons.refresh}<span>Rescan</span></button>
+        <button type="button" class="btn sm" data-action="tequila-browse"${tequilaImporting ? ' disabled' : ''}>${icons.folder}<span>Pick TEQUILA folder</span></button>
+      </div>
+    </section>
+    <section class="card vodka-migrate-card" aria-label="Import from Previous TEQUILA">
+      ${bodyHtml}
+      ${feedbackHtml}
+    </section>`
+}
+
 function renderVodkaMigration(): string {
   const p = vodkaPreview
   const hasAny = Boolean(p?.found)
@@ -4779,6 +4999,7 @@ function renderSetup(): string {
       </section>
       <section class="card" aria-label="PC checks">${list}</section>
       ${renderNative()}
+      ${renderTequilaMigration()}
       ${renderVodkaMigration()}
       ${renderSaves()}
     </div>`
@@ -5114,6 +5335,57 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
           setupBusy = null
           renderPane()
         }
+      }
+      break
+    }
+    case 'open-tequila-migrate':
+      selectTab('Setup')
+      window.setTimeout(() => {
+        el('tequila-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }, 60)
+      break
+    case 'tequila-rescan':
+      tequilaError = null
+      tequilaReport = null
+      await refreshTequilaPreview()
+      if (tab === 'Setup') renderPane()
+      break
+    case 'tequila-browse': {
+      const chosen = await open({ title: 'Select your previous TEQUILA folder (install folder or %APPDATA%\\app.tequila.launcher)', directory: true, multiple: false })
+      if (typeof chosen === 'string') {
+        tequilaCustomDir = chosen
+        tequilaError = null
+        tequilaReport = null
+        await refreshTequilaPreview()
+        if (tab === 'Setup') renderPane()
+      }
+      break
+    }
+    case 'tequila-import': {
+      if (!tequilaPreview?.found || tequilaImporting) break
+      tequilaImporting = true
+      tequilaError = null
+      tequilaReport = null
+      renderPane()
+      try {
+        const report = await invoke<TequilaImportReport>('import_from_tequila', {
+          config,
+          sourceDir: tequilaPreview.sourceDir,
+          options: tequilaOptions,
+        })
+        config = report.config
+        tequilaReport = report
+        await Promise.all([refreshSettings(), refreshBindings(), refreshReady(), refreshMods()])
+        updateChrome()
+        setNotice(
+          `Imported from previous TEQUILA (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
+        )
+      } catch (error) {
+        tequilaError = String(error)
+        setNotice(error, true)
+      } finally {
+        tequilaImporting = false
+        if (tab === 'Setup') renderPane()
       }
       break
     }
@@ -5476,6 +5748,10 @@ function wireEvents(): void {
         dc[key] = (target as HTMLInputElement).checked
       }
       void saveConfig('Discord RPC').catch(err => setNotice(String(err), true))
+    } else if (target.dataset.tequilaOpt) {
+      const key = target.dataset.tequilaOpt as keyof TequilaImportOptions
+      tequilaOptions = { ...tequilaOptions, [key]: (target as HTMLInputElement).checked }
+      if (tab === 'Setup') renderPane()
     } else if (target.dataset.vodkaOpt) {
       const key = target.dataset.vodkaOpt as keyof VodkaImportOptions
       vodkaOptions = { ...vodkaOptions, [key]: (target as HTMLInputElement).checked }
