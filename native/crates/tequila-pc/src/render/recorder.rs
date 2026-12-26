@@ -99,6 +99,19 @@ fn lean() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_LEAN_LISTS").as_deref() != Ok("0"))
 }
 
+/// Adds up how many pixels are how bright, for the exposure.
+const EXPOSURE_SUMS: u64 = 0x214c_ae4f_6e1e_f745;
+
+/// Whether that is this program. The one in front of it (`d511f57ab09c0a90`) empties the histogram, and the engine says no wait between them: a card that
+/// runs both at once empties it behind the sums, and with nothing in it the exposure rises to its end. The picture is white then, behind an interface as
+/// ever (0.7.0, on an RTX 3070). As in Tequila (`EXPOSURE_HISTOGRAM_SUMS` in `crates/larp-gpu/src/draw.rs`, after larp-more-better v0.6.1); the switch is
+/// the same (`LARP_EXPOSURE_UAV_BARRIER=0`: as the engine has it).
+pub(super) fn sums_exposure(program: Option<u64>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    program == Some(EXPOSURE_SUMS)
+        && *ON.get_or_init(|| !std::env::var("LARP_EXPOSURE_UAV_BARRIER").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
+}
+
 /// What the engine says of textures' states and of memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Said {
@@ -1508,6 +1521,9 @@ impl Recorder {
                 return;
             }
             self.writes_depth(pipe, groups, indirect.is_none());
+            if sums_exposure(self.hashes()[0]) {
+                self.wait(Wait::SUMS);
+            }
             self.tracker.emit_said(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {

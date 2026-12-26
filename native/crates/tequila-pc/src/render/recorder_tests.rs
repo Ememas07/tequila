@@ -1688,3 +1688,14 @@ fn constants_are_copied_longer_where_a_program_reads_past_them() {
     assert_eq!([padded(256, 260), padded(16, 16), padded(16, 256), padded(32, 0x1_0000)], [512, 0, 256, 0x1_0000]);
     assert_eq!([padded(260, 260), padded(32, 0x1_0010), padded(0, 100), padded(300, 0)], [0; 4]);
 }
+
+/// Only the sums of the exposure wait for the dispatch that empties their histogram, neither that one nor the ones around them.
+#[test]
+fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
+    assert!(sums_exposure(Some(0x214c_ae4f_6e1e_f745)));
+    for other in [None, Some(0), Some(0xd511_f57a_b09c_0a90), Some(0x5e43_6c09_d90e_d218)] {
+        assert!(!sums_exposure(other));
+    }
+    let said = Wait::of(Wait::SUMS.sync, Wait::SUMS.access);
+    assert_eq!(said, Some(Wait::SUMS), "Direct3D takes it as it is");
+}

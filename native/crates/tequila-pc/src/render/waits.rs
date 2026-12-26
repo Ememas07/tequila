@@ -89,6 +89,9 @@ impl Wait {
     /// For the distant windows' lights, whose own barriers do not suffice: the dispatch in front of them wrote which are drawn, and what of them.
     pub(crate) const WINDOWS: Wait = Wait { sync: [COMPUTE, INDIRECT | SHADING], access: [WRITTEN, NUMBERS | READ] };
 
+    /// For the sums of the exposure's histogram ([`super::recorder::sums_exposure`]): the dispatch in front of them empties it.
+    pub(crate) const SUMS: Wait = Wait { sync: [COMPUTE; 2], access: [WRITTEN, WRITTEN | READ] };
+
     /// Behind a copy, for whatever comes.
     pub(crate) const COPIED: Wait = Wait { sync: [COPY, ALL], access: [COPIES, COMMON] };
 
