@@ -1323,15 +1323,18 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
+/// `LARP_MNK=0`, the launcher's switch "Keyboard and mouse": the game is played with a controller only. Then not even the few keys that
+/// stand in for a pad reach it. (Our own menus hear the keys as before.)
+pub(crate) fn refused() -> bool {
+    static REFUSED: OnceLock<bool> = OnceLock::new();
+    *REFUSED.get_or_init(|| std::env::var("LARP_MNK").is_ok_and(|v| flag(&v) == Some(false)))
+}
+
 fn store() -> Option<&'static LiveStore> {
     static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            if std::env::var("LARP_MNK")
-                .ok()
-                .and_then(|v| flag(&v))
-                == Some(false)
-            {
+            if refused() {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }

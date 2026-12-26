@@ -169,6 +169,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'keyboardMouse',
+    label: 'Keyboard and mouse',
+    description: 'Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.',
+    control: 'toggle',
+  },
+  {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
     description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
@@ -529,6 +535,7 @@ export const graphicsTabFields: string[] = [
   'beer_rr',
   'display_mode',
   'hdr',
+  'aspectRatio',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -539,6 +546,42 @@ export const graphicsTabFields: string[] = [
   'perfOverlay',
   'hidePipelineBanner',
 ]
+
+// The Aspect ratio choice is adapted from VODKA (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
+// it only picks a Resolution, which is all that is saved, so it is the same in both engines.
+export const aspectRatios = ['16:9', '16:10', '21:9', '32:9', '3:2', '4:3'] as const
+export type Aspect = (typeof aspectRatios)[number]
+
+const sides = (size: string): [number, number] => size.split('x').map(Number) as [number, number]
+
+/** The shape of a size, within 3 %. */
+export function resolutionAspect(size: string): Aspect | undefined {
+  const [width, height] = sides(size)
+  if (!width || !height) return undefined
+  return aspectRatios.find(ratio => {
+    const [x, y] = ratio.split(':').map(Number)
+    const a = width * y
+    const b = height * x
+    return Math.max(a, b) * 100 <= Math.min(a, b) * 103
+  })
+}
+
+/** The Resolution a shape stands for: the one chosen if it has that shape, else the largest that fits the screen. */
+export function resolutionForAspect(
+  aspect: string,
+  current: string,
+  sizes: readonly string[],
+  display?: { displayWidth?: number | null; displayHeight?: number | null },
+): string {
+  if (aspect === 'default') return 'default'
+  if (resolutionAspect(current) === aspect) return current
+  const group = sizes.filter(size => resolutionAspect(size) === aspect)
+  const fits = group.find(size => {
+    const [width, height] = sides(size)
+    return width <= (display?.displayWidth || 2560) && height <= (display?.displayHeight || 1440)
+  })
+  return fits ?? group.at(-1) ?? current
+}
 
 /** DualSense options shown on the Controls page. */
 export const dualsenseFields: string[] = [

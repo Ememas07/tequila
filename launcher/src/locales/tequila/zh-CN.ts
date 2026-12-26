@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "基准测试拒绝了此配置：请在控制台中查看需要更改的内容",
   "Hide Pipeline Banner": "隐藏管线进度条",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "隐藏屏幕顶部的 \"Compiling pipelines\" 进度条。管线仍会在后台生成。",
+  "Keyboard and mouse": "键盘和鼠标",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "关闭后仅用手柄游玩。从下次启动起，游戏将忽略键盘和鼠标，光标可供其他应用使用。",
+  "Aspect ratio": "宽高比",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "画面的形状。将分辨率设为该比例下适合屏幕的最大尺寸。要在窗口中使用超宽屏，还需将窗口模式设为窗口化。",
 } satisfies Record<string, string>

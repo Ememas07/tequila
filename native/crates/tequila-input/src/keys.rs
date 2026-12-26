@@ -235,6 +235,9 @@ pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
     if !crate::ways::on("game_keyboard") {
         held = held.and(MOUSE);
     }
+    if crate::mnk::refused() {
+        held = Keys::default();
+    }
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
@@ -340,6 +343,18 @@ mod tests {
 
     fn keys(vks: &[u8]) -> Keys {
         vks.iter().copied().collect()
+    }
+
+    #[test]
+    fn no_key_reaches_the_game_with_keyboard_and_mouse_off() {
+        const THIS: &str = concat!(module_path!(), "::no_key_reaches_the_game_with_keyboard_and_mouse_off");
+        for switch in ["0", "1"] {
+            if crate::alone(THIS, &[("LARP_MNK", &switch)]) {
+                let on = std::env::var("LARP_MNK").is_ok_and(|v| v == "1");
+                assert_eq!(frame(keys(&[b'W', 0x01]), ALL).is_empty(), !on);
+                return;
+            }
+        }
     }
 
     /// Frames every `step` ms from `from`, nothing being down: which of them show W.

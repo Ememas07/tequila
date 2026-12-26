@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "Бенчмарк отклонил эту конфигурацию: что изменить, указано в консоли",
   "Hide Pipeline Banner": "Скрыть полосу конвейеров",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "Скрывает полосу \"Compiling pipelines\" вверху экрана. Конвейеры по-прежнему создаются в фоне.",
+  "Keyboard and mouse": "Клавиатура и мышь",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Отключите, чтобы играть только с геймпадом. Со следующего запуска игра не реагирует на клавиатуру и мышь, а курсор свободен для других программ.",
+  "Aspect ratio": "Соотношение сторон",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Форма изображения. Выбирает наибольшее разрешение этой формы, которое помещается на экране. Для ultrawide в окне включите также оконный режим.",
 } satisfies Record<string, string>

@@ -12,6 +12,9 @@
 - **DualSense: the phone and menu sounds play on your main output again** (#44, by SPIN0ZAi). They went to the controller's speaker by default. **DualSense Speaker** in Controls sends them there again; it is off once for everybody.
 
 ### Launcher
+- **Keyboard and mouse**, in Settings → Controls: turn it off to play with a controller only. From the next start the game ignores both, and the cursor stays free for other apps.
+- **Aspect ratio**, in Settings → Graphics (after VODKA): 16:9, 16:10, 21:9, 32:9, 3:2 or 4:3. It sets Resolution to the largest size of that shape that fits your screen. With **Window mode** on Windowed you get an ultrawide window on a 16:9 screen.
+- **14 more resolutions**, 1920x800, 2560x1080, 3840x1600 and 5120x1440 among them, grouped by shape in the list.
 - **Hide Pipeline Banner** (#4), in Settings → Graphics: hides the "Compiling pipelines" bar. The pipelines are still made in the background.
 - **When the native version does not start, the launcher says why** next to "playing the classic one", instead of leaving the reason in `tequila.log`.
 - **PC Setup** no longer reports files as missing when Tequila makes them itself at the first start.

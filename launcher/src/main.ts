@@ -16,6 +16,7 @@ import {
   advancedOverrideFields,
   autoCenterOptions,
   friendlyDescriptions,
+  aspectRatios,
   gameTabLaunchFields,
   dualsenseFields,
   gameTabPathKeys,
@@ -29,6 +30,8 @@ import {
   postfxFields,
   worldFields,
   promptStyleOptions,
+  resolutionAspect,
+  resolutionForAspect,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
@@ -1186,19 +1189,52 @@ function formatSliderReadout(
 }
 
 function renderResolutionSelectHtml(id: string): string {
-  const resDef = definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
-  const opts: [string, string][] = [
-    ['default', 'Auto (Desktop)'],
-    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
-  ]
   return `
     <div class="select-wrap">
       <select id="${id}" class="select-native" data-option="resolution">
-        ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+        <option value="default"${current === 'default' ? ' selected' : ''}>Auto (Desktop)</option>
+        ${resolutionOptionsHtml(resolutionChoices(), current)}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+}
+
+/** Sizes under their shape, that of the chosen one first. */
+function resolutionOptionsHtml(choices: readonly string[], current: string): string {
+  const option = (size: string) => `<option value="${esc(size)}"${current === size ? ' selected' : ''}>${esc(formatChoiceLabel(size))}</option>`
+  const chosen = resolutionAspect(current)
+  const order = chosen ? [chosen, ...aspectRatios.filter(a => a !== chosen)] : aspectRatios
+  return order
+    .map(aspect => ({ aspect, sizes: choices.filter(size => resolutionAspect(size) === aspect) }))
+    .filter(group => group.sizes.length)
+    .map(group => `<optgroup label="${group.aspect}">${group.sizes.map(option).join('')}</optgroup>`)
+    .join('')
+}
+
+function resolutionChoices(): readonly string[] {
+  return definitions.get('resolution')?.choices ?? ['1920x1080', '1280x720']
+}
+
+/** Picks a Resolution by its shape; only the Resolution is saved. */
+function renderAspectRatioRow(): string {
+  const current = resolutionAspect(config.launch.resolution) ?? 'default'
+  return `
+    <div class="setting-row" data-row-key="aspectRatio">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="option-aspectRatio">Aspect ratio</label>
+        </div>
+        <p class="setting-desc">Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.</p>
+      </div>
+      <div class="setting-control-cell wide">
+        <div class="select-wrap">
+          <select id="option-aspectRatio" class="select-native" data-option="aspectRatio">
+            ${['default', ...aspectRatios].map(a => `<option value="${a}"${current === a ? ' selected' : ''}>${a === 'default' ? 'Auto' : a}</option>`).join('')}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+      </div>
     </div>`
 }
 
@@ -1770,10 +1806,11 @@ function renderTitleSettingRow(def: Definition): string {
       ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
+    const option = ([v, l]: [string, string]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" ${attr}${dim.disabled ? ' disabled' : ''}>
-          ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${isRes ? option(opts[0]) + resolutionOptionsHtml(def.choices, current) : opts.map(option).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -1982,6 +2019,7 @@ function renderPathSettingRow(key: keyof Paths): string {
 }
 
 function renderFieldByKey(key: string): string {
+  if (key === 'aspectRatio') return renderAspectRatioRow()
   const def = definitions.get(key)
   if (def) return renderTitleSettingRow(def)
   const lf = launchFields.find(f => f.key === key)
@@ -2571,6 +2609,11 @@ function renderKeybindsTab(): string {
         <span class="callout-icon">${icons.info}</span>
         <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the game's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
+    </div>
+
+    <div class="adv-section">
+      <h3 class="adv-section-title">General</h3>
+      <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
     </div>
 
     <div class="adv-section">
@@ -4057,8 +4100,12 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'engine') void refreshMfgStatus()
 }
 
-function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
+function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
   if (!target.reportValidity()) return
+  if (key === 'aspectRatio') {
+    setLaunchOptionValue('resolution', resolutionForAspect(target.value, config.launch.resolution, resolutionChoices(), hardware))
+    return
+  }
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
   if (key === 'mipBias') {
@@ -5365,7 +5412,7 @@ function wireEvents(): void {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
-      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (target.dataset.discord) {
       const key = target.dataset.discord as keyof DiscordRpcConfig
       const dc = getDiscordConfig()

@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "O benchmark recusou esta configuração: veja no console o que mudar",
   "Hide Pipeline Banner": "Ocultar a barra de pipelines",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "Oculta a barra \"Compiling pipelines\" no topo da tela. Os pipelines continuam sendo criados em segundo plano.",
+  "Keyboard and mouse": "Teclado e mouse",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Desative para jogar só com o controle. A partir do próximo início, o jogo ignora o teclado e o mouse, e o cursor fica livre para outros aplicativos.",
+  "Aspect ratio": "Proporção da tela",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Formato da imagem. Define a resolução como o maior tamanho desse formato que cabe na sua tela. Para ultrawide em janela, coloque também o jogo em modo janela.",
 } satisfies Record<string, string>

@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "Benchmark bu yapılandırmayı reddetti: neyin değiştirileceği için konsola bakın",
   "Hide Pipeline Banner": "Pipeline çubuğunu gizle",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "Ekranın üstündeki \"Compiling pipelines\" çubuğunu gizler. Pipeline'lar arka planda oluşturulmaya devam eder.",
+  "Keyboard and mouse": "Klavye ve fare",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "Yalnızca oyun koluyla oynamak için kapatın. Bir sonraki başlatmadan itibaren oyun klavyeyi ve fareyi yok sayar, imleç diğer uygulamalar için serbest kalır.",
+  "Aspect ratio": "En boy oranı",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "Görüntünün şekli. Çözünürlüğü, ekranınıza sığan bu şekildeki en büyük boyuta ayarlar. Pencerede ultra geniş için pencere modunu da seçin.",
 } satisfies Record<string, string>

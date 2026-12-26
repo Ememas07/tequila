@@ -60,6 +60,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
+  keyboardMouse: boolean
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
@@ -173,6 +174,8 @@ export interface SupportBundle {
 }
 
 export interface Hardware {
+  displayWidth: number | null
+  displayHeight: number | null
   gpu: string | null
   vramBytes: number | null
   vramBudgetBytes: number | null

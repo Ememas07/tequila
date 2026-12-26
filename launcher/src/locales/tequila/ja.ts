@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "この構成ではベンチマークを実行できません。変更点はコンソールで確認してください",
   "Hide Pipeline Banner": "パイプラインのバーを隠す",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "画面上部の \"Compiling pipelines\" バーを隠します。パイプラインの作成はバックグラウンドで続きます。",
+  "Keyboard and mouse": "キーボードとマウス",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "コントローラーだけで遊ぶ場合はオフにします。次回の起動からゲームはキーボードとマウスを無視し、カーソルは他のアプリで自由に使えます。",
+  "Aspect ratio": "アスペクト比",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "画面の縦横比。その比率で画面に収まる最大の解像度を選びます。ウィンドウでウルトラワイドにするには、ウィンドウモードもウィンドウ表示にしてください。",
 } satisfies Record<string, string>

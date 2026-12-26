@@ -19,7 +19,9 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | --- | --- | --- | --- |
 | Game engine | `LARP_ENGINE` | read by `tequila.exe`, not by the game | without it `engine` in the native menu's `menu_style.ini` counts; the launcher always sets it |
 | Console Profile | `--console` | yes, `LARP_CONSOLE` | |
-| Resolution | `LARP_RESOLUTION` | yes | |
+| Resolution | `LARP_RESOLUTION` | yes | the same 25 sizes in both; a size the game does not list is fitted by both |
+| Aspect ratio | none | yes | the launcher only picks a Resolution by it. Not the F1 menu's `aspect_ratio` |
+| Keyboard and mouse | `LARP_MNK=0`, unset for on | yes, the same | off: no key, button or movement reaches the game and the cursor is not held. `bindings.ini` keeps its own `Enabled` |
 | Skip Intro Movies | `-skipToIIS` | yes, `LARP_SKIP_INTRO=on` | left unset where native's own menu says `all` |
 | Stream Budget | `--stream-budget` | yes, `LARP_STREAM_BUDGET_MB` | |
 | Card VRAM Budget | `--card-budget` | yes, any number (`LARP_CARD_BUDGET_MB`) | |

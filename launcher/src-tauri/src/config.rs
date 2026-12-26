@@ -95,6 +95,8 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     /// Hides the "Compiling pipelines" bar of the game (`LARP_HIDE_PIPELINE_BANNER`).
     pub hide_pipeline_banner: bool,
+    /// Off leaves the game to controllers alone and the cursor free (`LARP_MNK=0`).
+    pub keyboard_mouse: bool,
     pub ultrawide: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
@@ -220,6 +222,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
+            keyboard_mouse: true,
             ultrawide: false,
             allow_tearing: true,
             vsync: false,

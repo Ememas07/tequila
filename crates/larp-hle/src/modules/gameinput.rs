@@ -2598,6 +2598,7 @@ impl State {
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
         let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
+        let keys = if mnk::refused() { Vec::new() } else { keys };
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
@@ -3613,6 +3614,32 @@ pub(super) fn extended_scan_code(vk: u8, raw_scan: u32) -> u32 {
     } else {
         raw_scan
     }
+}
+
+/// `LARP_MNK=0`: neither the keyboard nor the keys that stand in for a pad reach the title.
+#[test]
+fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
+    // The switch is read once: a child of its own.
+    const CHILD: &str = "LARP_TEST_MNK_OFF";
+    if std::env::var(CHILD).is_err() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_MNK", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let w = || vec![KeyState { virtual_key: b'W', ..Default::default() }];
+    assert_ne!(fallback(&w()), PadState::default());
+    let hub = Hub::new(Box::new(host::Host::default()));
+    let mut state = hub.state();
+    state.poll(&hub.devices, PadState::default(), w());
+    let last = |slot: usize| state.slots[slot].history.back().map(|r| &r.value);
+    assert!(matches!(last(PAD), Some(Value::Pad(p)) if *p == PadState::default()));
+    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if k.is_empty()));
 }
 
 #[cfg(test)]

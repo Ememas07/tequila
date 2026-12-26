@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "벤치마크가 이 구성을 거부했습니다. 변경할 내용은 콘솔에서 확인하세요",
   "Hide Pipeline Banner": "파이프라인 표시줄 숨기기",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "화면 위쪽의 \"Compiling pipelines\" 표시줄을 숨깁니다. 파이프라인은 백그라운드에서 계속 만들어집니다.",
+  "Keyboard and mouse": "키보드 및 마우스",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "컨트롤러로만 플레이하려면 끄세요. 다음 시작부터 게임이 키보드와 마우스를 무시하고, 커서는 다른 앱에서 자유롭게 쓸 수 있습니다.",
+  "Aspect ratio": "화면 비율",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "화면의 모양입니다. 해상도를 그 비율로 화면에 맞는 가장 큰 크기로 설정합니다. 창에서 울트라와이드로 하려면 창 모드도 켜세요.",
 } satisfies Record<string, string>

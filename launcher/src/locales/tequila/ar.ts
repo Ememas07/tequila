@@ -322,4 +322,8 @@ export default {
   "The benchmark refused this setup: see the Console for what to change": "رفض اختبار الأداء هذا الإعداد: راجع وحدة التحكم لمعرفة ما يجب تغييره",
   "Hide Pipeline Banner": "إخفاء شريط الـ pipelines",
   "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "يخفي شريط \"Compiling pipelines\" أعلى الشاشة. يستمر إنشاء الـ pipelines في الخلفية.",
+  "Keyboard and mouse": "لوحة المفاتيح والفأرة",
+  "Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.": "أوقف هذا الخيار للعب بوحدة التحكم فقط. بدءًا من التشغيل التالي تتجاهل اللعبة لوحة المفاتيح والفأرة، ويبقى المؤشر حرًا للتطبيقات الأخرى.",
+  "Aspect ratio": "نسبة العرض إلى الارتفاع",
+  "Shape of the picture. Sets Resolution to the largest size of that shape that fits your screen. For ultrawide in a window, also set Window mode to Windowed.": "شكل الصورة. يضبط الدقة على أكبر حجم بهذا الشكل يناسب شاشتك. للعرض الفائق داخل نافذة، اضبط أيضًا وضع النافذة على وضع النافذة.",
 } satisfies Record<string, string>
