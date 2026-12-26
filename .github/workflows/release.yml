@@ -146,9 +146,10 @@ jobs:
           $env:CC_SHELL_ESCAPED_FLAGS = '1'
           $env:CFLAGS = "'/d1trimfile:$repo\'"
           $env:CARGO_TARGET_DIR = $nativeTargetDir
-          $env:CARGO_PROFILE_RELEASE_LTO = $LTO
-          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($LTO -eq 'fat') { '1' } else { '16' }
-          $env:TEQUILA_BUILD_ID = $BUILD_ID
+          $env:CARGO_PROFILE_RELEASE_LTO = $env:LTO
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($env:LTO -eq 'fat') { '1' } else { '16' }
+          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
+          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
 
           Push-Location -LiteralPath (Join-Path $repo 'native')
           try {
@@ -239,7 +240,8 @@ jobs:
           Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
           $env:CARGO_ENCODED_RUSTFLAGS = $remap -join [string][char]0x1F
           $env:CARGO_TARGET_DIR = $launcherTargetDir
-          $env:TEQUILA_BUILD_ID = $BUILD_ID
+          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
+          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
 
           Push-Location -LiteralPath (Join-Path $repo 'launcher\src-tauri')
           try {
@@ -375,9 +377,10 @@ jobs:
           $env:CC_SHELL_ESCAPED_FLAGS = '1'
           $env:CFLAGS = "'/d1trimfile:$repo\'"
           $env:CARGO_TARGET_DIR = $targetDir
-          $env:CARGO_PROFILE_RELEASE_LTO = $LTO
-          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($LTO -eq 'fat') { '1' } else { '16' }
-          $env:TEQUILA_BUILD_ID = $BUILD_ID
+          $env:CARGO_PROFILE_RELEASE_LTO = $env:LTO
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($env:LTO -eq 'fat') { '1' } else { '16' }
+          $env:TEQUILA_BUILD_ID = $env:BUILD_ID
+          if (-not $env:TEQUILA_BUILD_ID) { throw 'BUILD_ID env var is empty.' }
 
           $ErrorActionPreference = 'Continue'
           cargo build --release --locked -p larp --features native-pack --target $targetTriple
