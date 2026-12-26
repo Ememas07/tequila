@@ -350,3 +350,39 @@ export interface VodkaImportReport {
   importedSections: string[]
   config: Config
 }
+
+export interface TequilaImportOptions {
+  saves: boolean
+  mods: boolean
+  settings: boolean
+  bindings: boolean
+  launcherOptions: boolean
+}
+
+export interface TequilaInstallPreview {
+  found: boolean
+  autoDetected: boolean
+  sourceDir: string
+  installDir: string | null
+  dataDir: string
+  sameDataDir: boolean
+  sameInstallDir: boolean
+  saveSlots: number
+  saveFiles: number
+  saveBytes: number
+  modFiles: number
+  modBytes: number
+  settingsFiles: number
+  hasBindingsIni: boolean
+  bindingsPath: string | null
+  hasLauncherConfig: boolean
+  detectedGameDir: string | null
+  detectedOptionsSummary: string
+}
+
+export interface TequilaImportReport {
+  filesCopied: number
+  backupPath: string
+  importedSections: string[]
+  config: Config
+}

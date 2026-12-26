@@ -539,6 +539,550 @@ pub fn import_from_vodka(
     })
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TequilaImportOptions {
+    pub saves: bool,
+    pub mods: bool,
+    pub settings: bool,
+    pub bindings: bool,
+    pub launcher_options: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TequilaInstallPreview {
+    pub found: bool,
+    pub auto_detected: bool,
+    pub source_dir: PathBuf,
+    pub install_dir: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub same_data_dir: bool,
+    pub same_install_dir: bool,
+    pub save_slots: usize,
+    pub save_files: usize,
+    pub save_bytes: u64,
+    pub mod_files: usize,
+    pub mod_bytes: u64,
+    pub settings_files: usize,
+    pub has_bindings_ini: bool,
+    pub bindings_path: Option<PathBuf>,
+    pub has_launcher_config: bool,
+    pub detected_game_dir: Option<String>,
+    pub detected_options_summary: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TequilaImportReport {
+    pub files_copied: u64,
+    pub backup_path: PathBuf,
+    pub imported_sections: Vec<String>,
+    pub config: Config,
+}
+
+/// Drop-in mod / VISE / plugin host files at a TEQUILA install root that are safe to copy.
+/// Core executables and runtimes (`tequila.exe`, `tequila-launcher.exe`, `native/`, `D3D12/`, etc.) are never touched.
+const TEQUILA_ROOT_MOD_FILES: &[&str] = &[
+    "xinput1_4.dll",
+    "vise_core.dll",
+    "ViceHook.dll",
+    "winmm.dll",
+    "dinput8.dll",
+    "version.dll",
+    "vise.ini",
+    "ViceHook.ini",
+    "PadLights.ini",
+];
+
+const TEQUILA_ROOT_MOD_DIRS: &[&str] = &["plugins", "scripts", "packages", "profiles", "ultrawide"];
+
+/// Default previous `%APPDATA%\app.tequila.launcher` profile if present and distinct from `current_base`.
+pub fn default_tequila_dir(current_base: &Path, _current_install: Option<&Path>) -> Option<PathBuf> {
+    let appdata = env::var_os("APPDATA").map(PathBuf::from)?;
+    let candidate = appdata.join("app.tequila.launcher");
+    if candidate.is_dir() && canonical_or_owned(&candidate) != canonical_or_owned(current_base) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn is_tequila_install_root(dir: &Path) -> bool {
+    dir.join("tequila.exe").is_file()
+        || dir.join("tequila-launcher.exe").is_file()
+        || dir.join("mods").is_dir()
+        || dir.join("tequila-portable.txt").is_file()
+}
+
+fn resolve_tequila_layout(input: &Path) -> (PathBuf, Option<PathBuf>, PathBuf, Option<Config>) {
+    let cfg_path = input.join("launcher-config.json");
+    let loaded_cfg = fs::read(&cfg_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok());
+
+    let is_install = is_tequila_install_root(input);
+    let install_dir = if is_install {
+        Some(input.to_owned())
+    } else {
+        loaded_cfg
+            .as_ref()
+            .and_then(|c| c.paths.larp_exe.parent())
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .map(Path::to_owned)
+    };
+
+    let data_dir = if let Some(ref cfg) = loaded_cfg
+        && !cfg.paths.data_dir.as_os_str().is_empty()
+        && cfg.paths.data_dir.is_dir()
+    {
+        cfg.paths.data_dir.clone()
+    } else if input.join("data").is_dir() {
+        input.join("data")
+    } else if is_install
+        && !input.join("tequila-portable.txt").is_file()
+        && let Some(appdata_data) = env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("app.tequila.launcher").join("data"))
+            .filter(|p| p.is_dir())
+    {
+        appdata_data
+    } else if input.join(DEFAULT_TITLE).is_dir() {
+        input.to_owned()
+    } else {
+        input.join("data")
+    };
+
+    (input.to_owned(), install_dir, data_dir, loaded_cfg)
+}
+
+fn is_settings_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ini") || e.eq_ignore_ascii_case("json"))
+}
+
+fn count_tequila_mods(install_dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for dir in [install_dir.join("mods"), install_dir.join("native").join("mods")] {
+        if dir.is_dir() {
+            let (_, f, b) = count_tree_stats(&dir);
+            files += f;
+            bytes += b;
+        }
+    }
+    for name in TEQUILA_ROOT_MOD_FILES {
+        let path = install_dir.join(name);
+        if path.is_file() {
+            files += 1;
+            bytes += path.metadata().map_or(0, |m| m.len());
+        }
+    }
+    for name in TEQUILA_ROOT_MOD_DIRS {
+        let dir = install_dir.join(name);
+        if dir.is_dir() {
+            let (_, f, b) = count_tree_stats(&dir);
+            files += f;
+            bytes += b;
+        }
+    }
+    (files, bytes)
+}
+
+/// Inspects a previous TEQUILA install or profile folder (read-only).
+pub fn inspect_tequila_install(
+    tequila_base: &Path,
+    tequila_data_dir: &Path,
+    tequila_install_dir: Option<&Path>,
+    custom_dir: Option<&Path>,
+) -> TequilaInstallPreview {
+    let auto_detected = custom_dir.is_none();
+    let candidate = custom_dir
+        .map(Path::to_owned)
+        .or_else(|| default_tequila_dir(tequila_base, tequila_install_dir))
+        .unwrap_or_default();
+
+    if candidate.as_os_str().is_empty() || !candidate.is_dir() {
+        return TequilaInstallPreview {
+            found: false,
+            auto_detected,
+            source_dir: candidate,
+            install_dir: None,
+            data_dir: PathBuf::new(),
+            same_data_dir: false,
+            same_install_dir: false,
+            save_slots: 0,
+            save_files: 0,
+            save_bytes: 0,
+            mod_files: 0,
+            mod_bytes: 0,
+            settings_files: 0,
+            has_bindings_ini: false,
+            bindings_path: None,
+            has_launcher_config: false,
+            detected_game_dir: None,
+            detected_options_summary: String::new(),
+        };
+    }
+
+    let (source_dir, install_dir, data_dir, teq_cfg) = resolve_tequila_layout(&candidate);
+    let teq_base_c = canonical_or_owned(tequila_base);
+    let teq_data_c = canonical_or_owned(tequila_data_dir);
+    let src_c = canonical_or_owned(&source_dir);
+    let data_c = canonical_or_owned(&data_dir);
+    let same_data_dir = src_c == teq_base_c || data_c == teq_data_c;
+    let same_install_dir = match (&install_dir, tequila_install_dir) {
+        (Some(src_inst), Some(dst_inst)) => canonical_or_owned(src_inst) == canonical_or_owned(dst_inst),
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+
+    let mut save_slots = 0usize;
+    let mut save_files = 0usize;
+    let mut save_bytes = 0u64;
+    let mut settings_files = 0usize;
+
+    if data_dir.is_dir() {
+        for title in title_dirs(&data_dir) {
+            let tdir = data_dir.join(&title);
+            for sub in ["saves", "storage"] {
+                let sub_path = tdir.join(sub);
+                if sub_path.is_dir() {
+                    let (s, f, b) = count_tree_stats(&sub_path);
+                    save_slots += s;
+                    save_files += f;
+                    save_bytes += b;
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&tdir) {
+                for entry in entries.flatten() {
+                    if is_settings_file(&entry.path()) {
+                        settings_files += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let (mod_files, mod_bytes) = match install_dir.as_deref() {
+        Some(dir) if !same_install_dir => count_tequila_mods(dir),
+        _ => (0, 0),
+    };
+
+    let bindings_path = locate_bindings_ini(&source_dir, &data_dir, teq_cfg.as_ref());
+    let has_bindings_ini = bindings_path.is_some();
+    let has_launcher_config = teq_cfg.is_some();
+    let detected_game_dir = teq_cfg
+        .as_ref()
+        .filter(|c| !c.paths.game_dir.as_os_str().is_empty())
+        .map(|c| c.paths.game_dir.to_string_lossy().into_owned());
+    let detected_options_summary = teq_cfg
+        .as_ref()
+        .map(summarize_launch_options)
+        .unwrap_or_default();
+
+    let found = (!same_data_dir
+        && (save_files > 0 || settings_files > 0 || has_bindings_ini || has_launcher_config))
+        || (!same_install_dir && mod_files > 0);
+
+    TequilaInstallPreview {
+        found,
+        auto_detected,
+        source_dir,
+        install_dir,
+        data_dir,
+        same_data_dir,
+        same_install_dir,
+        save_slots,
+        save_files,
+        save_bytes,
+        mod_files,
+        mod_bytes,
+        settings_files,
+        has_bindings_ini,
+        bindings_path,
+        has_launcher_config,
+        detected_game_dir,
+        detected_options_summary,
+    }
+}
+
+fn backup_tequila_for_tequila_import(
+    tequila_base: &Path,
+    dst_install: Option<&Path>,
+    current_config: &Config,
+    backup_mods: bool,
+) -> Result<PathBuf> {
+    let stamp = timestamp_slug();
+    let mut backup_dir = tequila_base.join(format!("backup-before-tequila-import-{stamp}"));
+    let mut n = 1u32;
+    while backup_dir.exists() {
+        backup_dir = tequila_base.join(format!("backup-before-tequila-import-{stamp}-{n}"));
+        n += 1;
+    }
+    fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("Creating backup folder {}", backup_dir.display()))?;
+
+    let cfg_file = tequila_base.join("launcher-config.json");
+    if cfg_file.is_file() {
+        fs::copy(&cfg_file, backup_dir.join("launcher-config.json"))?;
+    }
+
+    let existing_bindings = bindings::resolve_path(
+        &current_config.paths.bindings,
+        &current_config.paths.game_dir,
+        tequila_base,
+    );
+    if existing_bindings.is_file() {
+        fs::copy(&existing_bindings, backup_dir.join("bindings.ini"))?;
+    }
+
+    let teq_data = if current_config.paths.data_dir.as_os_str().is_empty() {
+        tequila_base.join("data")
+    } else {
+        current_config.paths.data_dir.clone()
+    };
+    if teq_data.is_dir() {
+        for title in title_dirs(&teq_data) {
+            let src_title = teq_data.join(&title);
+            let dst_title = backup_dir.join("data").join(&title);
+            if let Ok(entries) = fs::read_dir(&src_title) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_settings_file(&path) {
+                        fs::create_dir_all(&dst_title)?;
+                        fs::copy(&path, dst_title.join(entry.file_name()))?;
+                    }
+                }
+            }
+            for sub in ["saves", "storage"] {
+                let sub_dir = src_title.join(sub);
+                if sub_dir.is_dir() {
+                    let _ = copy_tree_clean(&sub_dir, &dst_title.join(sub))?;
+                }
+            }
+        }
+    }
+
+    if backup_mods
+        && let Some(install) = dst_install
+        && install.join("mods").is_dir()
+    {
+        let _ = copy_tree_clean(&install.join("mods"), &backup_dir.join("mods"))?;
+    }
+
+    Ok(backup_dir)
+}
+
+/// Selectively imports data from a previous TEQUILA install or profile into the current one.
+///
+/// Guarantees:
+/// - **Copy-only**: never writes to, renames, or deletes any file in `source_dir`.
+/// - **Automatic backup**: backs up existing files to
+///   `<tequila_base>/backup-before-tequila-import-<timestamp>` before writing.
+/// - **Core runtimes & identity preserved**: never copies `tequila.exe`, `tequila-launcher.exe`,
+///   `native/`, `D3D12/`, `shader-replace/`, or `SDL3.dll`, and preserves current `larpExe`,
+///   `dataDir`, `cacheDir`, `shaderReplace`, and `theme`.
+pub fn import_from_tequila(
+    tequila_base: &Path,
+    tequila_install_dir: Option<&Path>,
+    mut current_config: Config,
+    source_dir: &Path,
+    options: &TequilaImportOptions,
+) -> Result<TequilaImportReport> {
+    let wants_data = options.saves || options.settings || options.bindings || options.launcher_options;
+    ensure!(
+        wants_data || options.mods,
+        "Select at least one item to import from TEQUILA"
+    );
+    ensure!(
+        source_dir.is_dir(),
+        "TEQUILA folder does not exist: {}",
+        source_dir.display()
+    );
+
+    let teq_data_dir = if current_config.paths.data_dir.as_os_str().is_empty() {
+        tequila_base.join("data")
+    } else {
+        current_config.paths.data_dir.clone()
+    };
+
+    let (resolved_root, src_install_dir, src_data_dir, src_cfg) = resolve_tequila_layout(source_dir);
+    let teq_base_c = canonical_or_owned(tequila_base);
+    let teq_data_c = canonical_or_owned(&teq_data_dir);
+    let src_root_c = canonical_or_owned(&resolved_root);
+    let src_data_c = canonical_or_owned(&src_data_dir);
+    let same_data_dir = src_root_c == teq_base_c || src_data_c == teq_data_c;
+
+    let dst_install_dir = tequila_install_dir
+        .map(Path::to_owned)
+        .or_else(|| {
+            current_config
+                .paths
+                .larp_exe
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                .map(Path::to_owned)
+        })
+        .unwrap_or_else(|| tequila_base.to_owned());
+
+    let same_install_dir = src_install_dir
+        .as_deref()
+        .is_some_and(|src| canonical_or_owned(src) == canonical_or_owned(&dst_install_dir));
+
+    if same_data_dir && wants_data && !options.mods {
+        bail!("The selected folder is already this TEQUILA installation's own profile folder");
+    }
+    if same_install_dir && options.mods && (!wants_data || same_data_dir) {
+        bail!("The selected folder is already this TEQUILA installation's own folder");
+    }
+
+    let backup_path = backup_tequila_for_tequila_import(
+        tequila_base,
+        Some(&dst_install_dir),
+        &current_config,
+        options.mods,
+    )?;
+
+    let mut files_copied = 0u64;
+    let mut imported_sections = Vec::new();
+    let titles = if src_data_dir.is_dir() {
+        title_dirs(&src_data_dir)
+    } else {
+        Vec::new()
+    };
+
+    // 1. Game saves (`saves/` + `storage/`)
+    if options.saves && !same_data_dir {
+        let mut save_copied = 0u64;
+        for title in &titles {
+            let src_title = src_data_dir.join(title);
+            let dst_title = teq_data_dir.join(title);
+            for sub in ["saves", "storage"] {
+                let src_sub = src_title.join(sub);
+                if src_sub.is_dir() {
+                    save_copied += copy_tree_clean(&src_sub, &dst_title.join(sub))?;
+                }
+            }
+        }
+        if save_copied > 0 {
+            files_copied += save_copied;
+            imported_sections.push(format!("Game saves ({save_copied} files)"));
+        }
+    }
+
+    // 2. Mods & VISE / plugin host files (never core executables or runtimes)
+    if options.mods && !same_install_dir
+        && let Some(src_install) = src_install_dir.as_deref()
+    {
+        let mut mod_copied = 0u64;
+        let src_mods = src_install.join("mods");
+        if src_mods.is_dir() {
+            mod_copied += copy_tree_clean(&src_mods, &dst_install_dir.join("mods"))?;
+        }
+        let src_native_mods = src_install.join("native").join("mods");
+        if src_native_mods.is_dir() {
+            mod_copied += copy_tree_clean(&src_native_mods, &dst_install_dir.join("native").join("mods"))?;
+        }
+        for name in TEQUILA_ROOT_MOD_FILES {
+            let src_file = src_install.join(name);
+            if src_file.is_file() {
+                fs::create_dir_all(&dst_install_dir)?;
+                fs::copy(&src_file, dst_install_dir.join(name))
+                    .with_context(|| format!("Copying {}", src_file.display()))?;
+                mod_copied += 1;
+            }
+        }
+        for name in TEQUILA_ROOT_MOD_DIRS {
+            let src_dir = src_install.join(name);
+            if src_dir.is_dir() {
+                mod_copied += copy_tree_clean(&src_dir, &dst_install_dir.join(name))?;
+            }
+        }
+        if mod_copied > 0 {
+            files_copied += mod_copied;
+            imported_sections.push(format!("Mods & plugins ({mod_copied} files)"));
+        }
+    }
+
+    // 3. Per-title settings (all `.ini` and `.json` files directly under each TitleID folder)
+    if options.settings && !same_data_dir {
+        let mut settings_copied = 0u64;
+        for title in &titles {
+            let src_title = src_data_dir.join(title);
+            let dst_title = teq_data_dir.join(title);
+            if let Ok(entries) = fs::read_dir(&src_title) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_settings_file(&path) {
+                        fs::create_dir_all(&dst_title)?;
+                        fs::copy(&path, dst_title.join(entry.file_name()))
+                            .with_context(|| format!("Copying {}", path.display()))?;
+                        settings_copied += 1;
+                    }
+                }
+            }
+        }
+        if settings_copied > 0 {
+            files_copied += settings_copied;
+            imported_sections.push(format!("Settings ({settings_copied} files)"));
+        }
+    }
+
+    // 4. Controls / keybinds (`bindings.ini`)
+    if options.bindings && !same_data_dir
+        && let Some(src_bindings) = locate_bindings_ini(&resolved_root, &src_data_dir, src_cfg.as_ref())
+    {
+        fs::create_dir_all(tequila_base)?;
+        let dst_bindings = tequila_base.join("bindings.ini");
+        if canonical_or_owned(&src_bindings) != canonical_or_owned(&dst_bindings) {
+            fs::copy(&src_bindings, &dst_bindings)
+                .with_context(|| format!("Copying {}", src_bindings.display()))?;
+        }
+        current_config.paths.bindings = dst_bindings;
+        files_copied += 1;
+        imported_sections.push("Controls (bindings.ini)".to_owned());
+    }
+
+    // 5. Game paths & launch options (preserving current identity)
+    if options.launcher_options && !same_data_dir
+        && let Some(tcfg) = src_cfg
+    {
+        let whole = |dir: &Path| matches!(game_folder(dir), GameFolder::Whole);
+        let theirs = tcfg.paths.game_dir;
+        if !theirs.as_os_str().is_empty() && theirs.is_dir() && (whole(&theirs) || !whole(&current_config.paths.game_dir)) {
+            current_config.paths.game_dir = theirs;
+        }
+        if current_config.paths.cache_dir.as_os_str().is_empty() {
+            current_config.paths.cache_dir = tequila_base.join("cache");
+        }
+        if current_config.paths.data_dir.as_os_str().is_empty() {
+            current_config.paths.data_dir = teq_data_dir.clone();
+        }
+        let mut launch = tcfg.launch;
+        launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
+        if launch.rt != "hardware" {
+            launch.rt = "hardware".into();
+        }
+        current_config.launch = launch;
+        imported_sections.push("Game paths & launch options".to_owned());
+    }
+
+    if imported_sections.is_empty() {
+        bail!("None of the selected items were found in {}", source_dir.display());
+    }
+
+    current_config.save(tequila_base)?;
+
+    Ok(TequilaImportReport {
+        files_copied,
+        backup_path,
+        imported_sections,
+        config: current_config,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +1349,167 @@ mod tests {
         assert_eq!(report.files_copied, 1);
         assert!(teq_data.join(DEFAULT_TITLE).join("settings.ini").is_file());
         assert!(!teq_data.join(DEFAULT_TITLE).join("saves").join("s1.bin").exists());
+    }
+
+    #[test]
+    fn tequila_portable_import_copies_data_and_mods_without_touching_core_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_teq = tmp.path().join("tequila-0.7.1");
+        let old_data = old_teq.join("data");
+        let old_game = tmp.path().join("GameDir");
+        fs::create_dir_all(&old_game).unwrap();
+        fs::create_dir_all(&old_teq).unwrap();
+        fs::write(old_teq.join("tequila-portable.txt"), b"").unwrap();
+        fs::write(old_teq.join("tequila.exe"), b"OLD-CORE-EXE").unwrap();
+        fs::write(old_teq.join("SDL3.dll"), b"OLD-SDL3").unwrap();
+        fs::create_dir_all(old_teq.join("native")).unwrap();
+        fs::write(old_teq.join("native").join("tequila_native.dll"), b"OLD-NATIVE-DLL").unwrap();
+        fs::create_dir_all(old_teq.join("mods")).unwrap();
+        fs::write(old_teq.join("mods").join("trainer.asi"), b"TRAINER").unwrap();
+        fs::create_dir_all(old_teq.join("native").join("mods")).unwrap();
+        fs::write(old_teq.join("native").join("mods").join("extra.dll"), b"EXTRA").unwrap();
+        fs::write(old_teq.join("xinput1_4.dll"), b"VISE-PROXY").unwrap();
+        fs::write(old_teq.join("vise_core.dll"), b"VISE-CORE").unwrap();
+        fs::write(old_teq.join("vise.ini"), b"[vise]\nenabled=1\n").unwrap();
+        fs::create_dir_all(old_teq.join("plugins")).unwrap();
+        fs::write(old_teq.join("plugins").join("cool.asi"), b"COOL").unwrap();
+
+        let save_slot = old_data.join(DEFAULT_TITLE).join("saves").join("SARC0001");
+        fs::create_dir_all(&save_slot).unwrap();
+        fs::write(save_slot.join("save.dat"), b"MY_SAVE").unwrap();
+        fs::write(old_data.join(DEFAULT_TITLE).join("settings.ini"), b"[picture]\nhdr = on\n").unwrap();
+        fs::write(old_data.join(DEFAULT_TITLE).join("prefs.json"), b"{\"ok\":true}").unwrap();
+        fs::write(old_teq.join("bindings.ini"), b"[keys]\njump = Space\n").unwrap();
+
+        let old_cfg = Config {
+            paths: Paths {
+                game_dir: old_game.clone(),
+                larp_exe: old_teq.join("tequila.exe"),
+                data_dir: old_data.clone(),
+                cache_dir: old_teq.join("cache"),
+                bindings: old_teq.join("bindings.ini"),
+                shader_replace: old_teq.join("shader-replace"),
+            },
+            launch: LaunchOptions {
+                console: "series-x".into(),
+                subrender_workers: 7,
+                ..LaunchOptions::default()
+            },
+            theme: Theme { preset: "obsidian".into(), colors: Default::default() },
+            ..Config::default()
+        };
+        old_cfg.save(&old_teq).unwrap();
+
+        let new_teq = tmp.path().join("tequila-dev");
+        let new_data = new_teq.join("data");
+        fs::create_dir_all(new_teq.join("mods")).unwrap();
+        fs::write(new_teq.join("mods").join("existing.dll"), b"EXISTING").unwrap();
+        fs::write(new_teq.join("tequila.exe"), b"NEW-CORE-EXE").unwrap();
+        fs::write(new_teq.join("SDL3.dll"), b"NEW-SDL3").unwrap();
+        fs::create_dir_all(new_teq.join("native")).unwrap();
+        fs::write(new_teq.join("native").join("tequila_native.dll"), b"NEW-NATIVE-DLL").unwrap();
+        fs::create_dir_all(&new_data).unwrap();
+        let new_cfg = Config {
+            paths: Paths {
+                game_dir: PathBuf::new(),
+                larp_exe: new_teq.join("tequila.exe"),
+                data_dir: new_data.clone(),
+                cache_dir: new_teq.join("cache"),
+                bindings: PathBuf::new(),
+                shader_replace: new_teq.join("shader-replace"),
+            },
+            theme: Theme::default(),
+            ..Config::default()
+        };
+        new_cfg.save(&new_teq).unwrap();
+
+        let preview = inspect_tequila_install(&new_teq, &new_data, Some(&new_teq), Some(&old_teq));
+        assert!(preview.found);
+        assert!(!preview.same_data_dir);
+        assert!(!preview.same_install_dir);
+        assert_eq!(preview.save_files, 1);
+        assert_eq!(preview.mod_files, 6); // trainer.asi, extra.dll, xinput1_4.dll, vise_core.dll, vise.ini, plugins/cool.asi
+        assert_eq!(preview.settings_files, 2); // settings.ini + prefs.json
+        assert!(preview.has_bindings_ini);
+        assert!(preview.has_launcher_config);
+
+        let report = import_from_tequila(
+            &new_teq,
+            Some(&new_teq),
+            new_cfg,
+            &old_teq,
+            &TequilaImportOptions {
+                saves: true,
+                mods: true,
+                settings: true,
+                bindings: true,
+                launcher_options: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.files_copied, 10); // 1 save + 6 mod files + 2 settings + 1 bindings
+        assert!(report.backup_path.is_dir());
+        assert!(report.backup_path.join("mods").join("existing.dll").is_file());
+        // Core runtimes untouched!
+        assert_eq!(fs::read(new_teq.join("tequila.exe")).unwrap(), b"NEW-CORE-EXE");
+        assert_eq!(fs::read(new_teq.join("SDL3.dll")).unwrap(), b"NEW-SDL3");
+        assert_eq!(fs::read(new_teq.join("native").join("tequila_native.dll")).unwrap(), b"NEW-NATIVE-DLL");
+        // Identity preserved!
+        assert_eq!(report.config.paths.larp_exe, new_teq.join("tequila.exe"));
+        assert_eq!(report.config.paths.data_dir, new_data);
+        assert_eq!(report.config.theme.preset, "sunset");
+        assert_eq!(report.config.paths.game_dir, old_game);
+        assert_eq!(report.config.launch.console, "series-x");
+        // Mods & VISE copied!
+        assert_eq!(fs::read(new_teq.join("mods").join("trainer.asi")).unwrap(), b"TRAINER");
+        assert_eq!(fs::read(new_teq.join("native").join("mods").join("extra.dll")).unwrap(), b"EXTRA");
+        assert_eq!(fs::read(new_teq.join("xinput1_4.dll")).unwrap(), b"VISE-PROXY");
+        assert_eq!(fs::read(new_teq.join("vise_core.dll")).unwrap(), b"VISE-CORE");
+        assert_eq!(fs::read(new_teq.join("plugins").join("cool.asi")).unwrap(), b"COOL");
+        // Source completely untouched!
+        assert_eq!(fs::read(old_teq.join("mods").join("trainer.asi")).unwrap(), b"TRAINER");
+    }
+
+    #[test]
+    fn tequila_import_allows_mods_only_when_sharing_appdata_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_profile = tmp.path().join("app.tequila.launcher");
+        let shared_data = shared_profile.join("data");
+        fs::create_dir_all(shared_data.join(DEFAULT_TITLE)).unwrap();
+        fs::write(shared_data.join(DEFAULT_TITLE).join("settings.ini"), b"ok=1\n").unwrap();
+
+        let old_inst = tmp.path().join("old-install");
+        let new_inst = tmp.path().join("new-install");
+        fs::create_dir_all(old_inst.join("mods")).unwrap();
+        fs::write(old_inst.join("tequila.exe"), b"OLD").unwrap();
+        fs::write(old_inst.join("mods").join("hud.asi"), b"HUD").unwrap();
+        fs::create_dir_all(&new_inst).unwrap();
+        fs::write(new_inst.join("tequila.exe"), b"NEW").unwrap();
+
+        let preview = inspect_tequila_install(&shared_profile, &shared_data, Some(&new_inst), Some(&old_inst));
+        assert!(preview.found);
+        assert!(!preview.same_install_dir);
+        assert_eq!(preview.mod_files, 1);
+
+        let mut cfg = Config::initial(&shared_profile);
+        cfg.paths.data_dir = shared_data.clone();
+        cfg.paths.larp_exe = new_inst.join("tequila.exe");
+        let report = import_from_tequila(
+            &shared_profile,
+            Some(&new_inst),
+            cfg,
+            &old_inst,
+            &TequilaImportOptions {
+                saves: false,
+                mods: true,
+                settings: false,
+                bindings: false,
+                launcher_options: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(fs::read(new_inst.join("mods").join("hud.asi")).unwrap(), b"HUD");
     }
 }

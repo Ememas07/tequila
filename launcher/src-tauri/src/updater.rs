@@ -1194,6 +1194,9 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
+        assert_eq!(REPO, "recompdev/tequila");
+        assert!(!is_newer("0.7.2-marc", "0.7.1"));
+        assert!(is_newer("0.7.2-marc", "0.7.2"));
     }
 
     // Run the exact updater replacement/launch path in a disposable directory.

@@ -546,6 +546,47 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
 }
 
 #[tauri::command]
+fn inspect_tequila_install(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    custom_dir: Option<PathBuf>,
+) -> migrate::TequilaInstallPreview {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_owned));
+    migrate::inspect_tequila_install(
+        &state.base,
+        &data_dir,
+        install_dir.as_deref(),
+        custom_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn import_from_tequila(
+    state: State<'_, Launcher>,
+    config: Config,
+    source_dir: PathBuf,
+    options: migrate::TequilaImportOptions,
+) -> Reply<migrate::TequilaImportReport> {
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_owned));
+    let access = if options.saves { SaveAccess::Replace } else { SaveAccess::Inspect };
+    save_operation(state, access, move |state| {
+        let _settings = state.settings_io.lock().unwrap();
+        migrate::import_from_tequila(
+            &state.base,
+            install_dir.as_deref(),
+            config,
+            &source_dir,
+            &options,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 fn inspect_vodka_profile(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
@@ -787,6 +828,8 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            inspect_tequila_install,
+            import_from_tequila,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,

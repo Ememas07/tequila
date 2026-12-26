@@ -1,5 +1,20 @@
 # Changelog — Tequila
 
+## v0.7.2-marc (2026-12-26) — Community native fixes & previous TEQUILA import
+
+> Pre-release community build combining 5 open PRs against `recompdev/tequila` v0.7.1.
+> **Check for Updates** still points to the official `recompdev/tequila` repository, so you will be offered official **v0.7.2** once released.
+
+### Included Fixes
+- **Prepare Shaders button for Native** (#52): makes the launcher's Prepare Shaders button work with the Native PC renderer.
+- **Native performance improvements** (#65): reduces D3DSCache contention, avoids zlib zero-fill overhead, and fixes `native-prepare` `Sheet` layout.
+- **DualSense / PS5 prompt glyph refinements** (#35): refines L2/R2, L1/R1, Options, and L3/R3 glyphs for both Classic and Native.
+- **Classic-to-Native / VISE mod compatibility, Xbox trigger hook chaining & Series X vibration fix** (#66): loads root proxies (`xinput1_4.dll`, `winmm.dll`, `dinput8.dll`, `version.dll`), hands mapped image to VISE (`vise_core.dll`), restores classic PE header fields when VISE is absent, chains `scripthook` over existing `E9`/`FF 25` mod hooks, scales Xbox impulse triggers by the in-game vibration slider, clears SDL rumble on takeover, deduplicates `SetVibration` reports, and softens default trigger gains.
+- **Native Resizable BAR / `GPU_UPLOAD` fallback** (#67): automatically falls back to ordinary system memory (`L0`) when ReBAR is off or Windows lacks `GPU_UPLOAD` (`LARP_PC_RENDER_SHARED=0` turns it off).
+
+### Launcher
+- **Import from Previous TEQUILA**: copy-only importer (with automatic backup) in Settings and PC Setup to bring saves, mods, VISE plugins, per-title settings, `bindings.ini`, and game paths/launch options from an older TEQUILA folder without touching core runtimes or launcher theme.
+
 ## v0.7.1 (2026-12-26) — Native PC version: the update brings all its files
 
 **Your shaders are kept:** nothing is rebuilt when you come from 0.6.0 or 0.7.0.

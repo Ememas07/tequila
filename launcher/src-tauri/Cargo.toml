@@ -1,6 +1,6 @@
 [package]
 name = "tequila-launcher"
-version = "0.7.1"
+version = "0.7.2-marc"
 edition = "2024"
 
 [workspace]
