@@ -350,3 +350,11 @@ export interface VodkaImportReport {
   importedSections: string[]
   config: Config
 }
+
+export interface AutoShaderImportReport {
+  imported: boolean
+  filesCopied: number
+  bytesCopied: number
+  source: string | null
+  summary: string
+}

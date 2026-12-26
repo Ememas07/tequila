@@ -58,6 +58,7 @@ import {
 } from './palette'
 import type {
   AutoCenterMode,
+  AutoShaderImportReport,
   Bindings,
   BindingsPayload,
   Bootstrap as BaseBootstrap,
@@ -516,6 +517,52 @@ async function lookForGame(): Promise<void> {
 function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): void {
   notice = text === undefined || text === '' ? undefined : { text: String(text), error, actions }
   renderNotice()
+}
+
+let autoShaderImportTimer: number | undefined
+let autoShaderImportInFlight = false
+
+function isHigherPriorityNoticeVisible(): boolean {
+  if (!notice) return false
+  if (notice.error) return true
+  if (updateInstalling) return true
+  if (/update|up to date/i.test(notice.text)) return true
+  if (notice.actions?.length) return true
+  return false
+}
+
+function scheduleAutoImportShaders(reason: string, delayMs = 350): void {
+  window.clearTimeout(autoShaderImportTimer)
+  autoShaderImportTimer = window.setTimeout(() => {
+    autoShaderImportTimer = undefined
+    whenIdle('auto-shaders', () => {
+      if (autoShaderImportInFlight || isBusyProcess() || updateInstalling) {
+        console.info(`[auto-shaders] skipped (${reason}): busy`)
+        return
+      }
+      autoShaderImportInFlight = true
+      void invoke<AutoShaderImportReport>('auto_import_shaders', { config })
+        .then(report => {
+          if (report.imported) {
+            const msg = `Automatically imported compatible shaders (${report.summary}) from previous TEQUILA install.`
+            console.info(`[auto-shaders] ${msg}`, report)
+            if (!isHigherPriorityNoticeVisible()) {
+              setNotice(msg)
+            } else {
+              console.info('[auto-shaders] kept higher-priority notice visible')
+            }
+            void refreshReady()
+            if (tab === 'Setup') void refreshSetup()
+          }
+        })
+        .catch(error => {
+          console.warn(`[auto-shaders] failed (${reason}):`, error)
+        })
+        .finally(() => {
+          autoShaderImportInFlight = false
+        })
+    })
+  }, delayMs)
 }
 
 /** The game's folder is for the player to choose, and links (AMD notice, driver page) are no fixes: those have buttons of their own. */
@@ -3856,6 +3903,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       modReplace = undefined
       modsRequest++
       if (tab === 'Mods') void refreshMods()
+      scheduleAutoImportShaders('larpExe changed')
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
@@ -4084,6 +4132,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const prevEngine = config.launch.engine
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
@@ -4097,7 +4146,12 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
-  if (key === 'engine') void refreshMfgStatus()
+  if (key === 'engine') {
+    void refreshMfgStatus()
+    if (value === 'native' && prevEngine !== 'native') {
+      scheduleAutoImportShaders('engine switched to native')
+    }
+  }
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
@@ -6038,6 +6092,7 @@ async function main(): Promise<void> {
   window.setTimeout(() => {
     whenIdle('update', () => void checkForUpdates(false))
   }, 1200)
+  scheduleAutoImportShaders('startup', 600)
 
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true
