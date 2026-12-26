@@ -105,16 +105,16 @@ pub(super) fn forced() -> bool {
     })
 }
 
+/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
+fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
+    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
+}
+
 /// Whether Max Ray Tracing (`beer_rr`) can safely patch the title at startup:
 /// on cards below [`NEEDS_CARD`] Ray Reconstruction steps aside under frame
 /// generation or VRAM pressure, which would leave raw rays without a denoiser.
 pub(super) fn enough_card_for_raw(room: u64, forced: bool) -> bool {
     forced || room == 0 || room >= NEEDS_CARD
-}
-
-/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
-fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
-    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
 }
 
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while

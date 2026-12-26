@@ -34,7 +34,8 @@ If the native version cannot start, the classic one starts instead, and the laun
 ## Settings that differ
 
 Rows of the launcher that the native version does not use say so once Native is chosen.
-**Prepare Shaders** is for the classic version only.
+**Prepare Shaders** works for both: with Native chosen it makes the native version's files and pipelines without
+starting the game.
 
 ## Where the files are
 
