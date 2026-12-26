@@ -6,9 +6,9 @@
 //! is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
 //! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
-//! stands in automatically (slower the more of it a frame reads). `LARP_PC_RENDER_SHARED=0` turns that fallback off (so the classic version draws instead).
-//! A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where
-//! it is what every such card gets.)
+//! stands in only if opted into with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads; by default it stays off so the classic version
+//! draws instead). A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu,
+//! GPL-3.0-or-later, where it is what every such card gets.)
 //!
 //! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both. `LARP_CVV=0` skips NVIDIA's driver path.
 use std::ffi::c_void;
