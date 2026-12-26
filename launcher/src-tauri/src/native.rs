@@ -59,6 +59,8 @@ pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716
 
 /// `tequila.exe` prints this line where the classic version starts because the player asked for it (`CHOSEN` there).
 pub const CLASSIC_CHOSEN: &str = "native: classic chosen by the player";
+/// What `tequila.exe` says before the reason it starts the classic version instead.
+pub const NOT_USED: &str = "native: not used:";
 /// So long the game may take to end by itself once its `tequila.exe` is gone: one second for the engine, eight for the
 /// saves (`native/`'s `system::ending`), and some to spare. It is ended only after that.
 pub const ENDS_WITHIN: Duration = Duration::from_secs(12);
@@ -791,7 +793,7 @@ mod tests {
                 assert!(source.contains(text), "{file}: {text}");
             }
         };
-        has("apps/larp/src/native.rs", &[&format!("\"{CLASSIC_CHOSEN}\""), &format!("\"{BUILD}\""), "SPARE: u64 = 4 << 30", "PROGRAMS: u64 = 512 << 20"]);
+        has("apps/larp/src/native.rs", &[&format!("\"{CLASSIC_CHOSEN}\""), NOT_USED, &format!("\"{BUILD}\""), "SPARE: u64 = 4 << 30", "PROGRAMS: u64 = 512 << 20"]);
         has("apps/larp/src/native/making.rs", &["file: \"render.pack\"", "room: 3 << 30"]);
         has("apps/larp/src/native/prepare.rs", &["ROOM: u64 = 3 << 30", LATER_LOCK, LATER_STOP]);
         has("native/crates/tequila-pc/src/system/program.rs", &["*b\"HUSTLER2\"", "b\".pcdata\\0\"", LIBRARY]);

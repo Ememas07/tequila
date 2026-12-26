@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.7.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.7.1** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
 
@@ -16,7 +16,7 @@
 
 ---
 
-## What's New in v0.7.0
+## What's New in v0.7
 
 No shader rebuild: your shader cache is kept.
 
@@ -111,7 +111,7 @@ The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTR
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.7.0"
+$env:TEQUILA_BUILD_ID = "0.7.1"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```

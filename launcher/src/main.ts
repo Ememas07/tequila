@@ -4449,8 +4449,8 @@ function renderSetupRow(check: SetupCheck): string {
 function renderNative(): string {
   const n = nativeState
   if (!n || (config.launch.engine !== 'native' && n.missing.length && !n.madeBytes && !n.pipelineBytes)) return ''
-  const status = n.running ? 'Game running' : n.missing.length ? 'Files missing' : n.made ? 'Ready' : 'Not made yet'
-  const dot = n.running || (n.made && !n.missing.length) ? 'ok' : n.missing.length ? 'warn' : 'hollow'
+  const status = n.running ? 'Game running' : n.made && !n.missing.length ? 'Ready' : 'Not made yet'
+  const dot = n.running || (n.made && !n.missing.length) ? 'ok' : 'hollow'
   const nothing = !n.madeBytes && !n.pipelineBytes
   const busy = setupBusy !== null || n.running || !!process?.active
   const actions = nativeAsked
@@ -5889,8 +5889,8 @@ async function main(): Promise<void> {
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       // (A first native start makes its files for a long time before there is a game.)
       else if (process.active && wasStarting && process.message !== NATIVE_STARTING) telemetry.startedAt = Date.now()
-      if (process.active && process.message === NATIVE_FELL_BACK) {
-        setNotice(NATIVE_FELL_BACK, true, [{ label: 'Open Logs Folder', action: 'open-logs' }])
+      if (process.active && process.message.startsWith(NATIVE_FELL_BACK)) {
+        setNotice(process.message, true, [{ label: 'Open Logs Folder', action: 'open-logs' }])
       }
       if (!process.active) {
         stopping = false

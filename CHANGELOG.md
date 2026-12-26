@@ -1,5 +1,17 @@
 # Changelog — Tequila
 
+## v0.7.1 (2026-12-26) — Native PC version: the update brings all its files
+
+**Your shaders are kept:** nothing is rebuilt when you come from 0.6.0 or 0.7.0.
+
+### Fixed
+- **The native version's files now come with the update.** The updater of 0.6.0 left the `native` folder out, and the launcher then said **Files missing**. `tequila.exe` now carries every file the native version needs, its Direct3D 12 component included, and puts them in place when you turn it on.
+- **The native version showed "v0.6.0"** in the performance overlay and in the F1 menu. It was only the label.
+
+### Launcher
+- **When the native version does not start, the launcher says why** next to "playing the classic one", instead of leaving the reason in `tequila.log`.
+- **PC Setup** no longer reports files as missing when Tequila makes them itself at the first start.
+
 ## v0.7.0 (2026-12-26) — Native PC version (experimental), faster textures, new launcher
 
 **Your shaders are kept:** nothing is rebuilt when you come from 0.6.0. The classic version stays the default.

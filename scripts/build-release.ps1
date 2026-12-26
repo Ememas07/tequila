@@ -191,6 +191,9 @@ $versions = [ordered]@{
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
+    # (What F1 and the performance overlay of the native version show.)
+    'native/crates/tequila-overlay/Cargo.toml' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'native\crates\tequila-overlay\Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+    'Cargo.toml' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
     'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## v?(\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
@@ -301,6 +304,7 @@ if ($SkipBuild) {
     Invoke-Build $repo ($plainPaths + @{
         TEQUILA_NATIVE_DIR = $nativeOutput
         TEQUILA_NATIVE_LIST = $PipelineList
+        TEQUILA_NATIVE_D3D12 = $D3D12Core
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')

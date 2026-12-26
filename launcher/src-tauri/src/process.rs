@@ -961,6 +961,8 @@ struct Follow {
     classic: bool,
     /// The player asked for that.
     chosen: bool,
+    /// Why, in `tequila.exe`'s words.
+    why: Option<String>,
     /// How the last native game ended, while `tequila.exe` was still there.
     ended: Option<ExitStatus>,
 }
@@ -974,20 +976,24 @@ impl Follow {
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, ended: None })
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None })
     }
 
     /// A line of `tequila.exe`'s own.
     fn read_starter(&mut self, line: &str) {
         self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
+        if let Some(why) = line.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
+            self.why = Some(why.trim().to_owned());
+        }
     }
 
     /// What the page shows once a game is there.
-    fn message(&self) -> &'static str {
-        if self.classic && !self.chosen {
-            "The native version did not start: playing the classic one"
-        } else {
-            "Game running"
+    fn message(&self) -> String {
+        const FAILED: &str = "The native version did not start: playing the classic one";
+        match &self.why {
+            _ if !self.classic || self.chosen => "Game running".to_owned(),
+            Some(why) => format!("{FAILED}. Reason: {why}"),
+            None => FAILED.to_owned(),
         }
     }
 
@@ -1360,7 +1366,7 @@ impl Runner {
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.game_runs(follow.message());
+        output.game_runs(&follow.message());
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
@@ -1780,6 +1786,7 @@ mod tests {
                 looked: None,
                 classic,
                 chosen: false,
+                why: None,
                 ended: None,
             };
             starter.iter().for_each(|line| follow.read_starter(line));
@@ -1787,7 +1794,7 @@ mod tests {
         };
         const FAILED: &str = "The native version did not start: playing the classic one";
         assert_eq!(new(&["engine         native", "native: classic chosen by the player", "engine         classic"], true), "Game running");
-        assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), FAILED);
+        assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), format!("{FAILED}. Reason: no room"));
         assert_eq!(new(&["x native: classic chosen by the player"], true), FAILED);
         assert_eq!(new(&[], false), "Game running");
     }

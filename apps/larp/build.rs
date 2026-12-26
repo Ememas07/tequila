@@ -49,11 +49,13 @@ fn main() {
 /// `native/`, go into the program deflated, with their BLAKE3; a native start writes them to
 /// `native\` beside itself (`src/native/parts.rs`). Without the variable none are carried; with
 /// it, one that is missing fails the build. `TEQUILA_NATIVE_LIST=<file>`: the same for a list of
-/// the engine's pipelines that `tequila pipeline-list --carry` made. From Darner's `build.rs`
+/// the engine's pipelines that `tequila pipeline-list --carry` made. `TEQUILA_NATIVE_D3D12=<file>`:
+/// the same for Microsoft's `D3D12Core.dll`, for an install whose own is missing. From Darner's `build.rs`
 /// (GPL-3.0-or-later).
 fn bundle_native() {
     println!("cargo:rerun-if-env-changed=TEQUILA_NATIVE_DIR");
     println!("cargo:rerun-if-env-changed=TEQUILA_NATIVE_LIST");
+    println!("cargo:rerun-if-env-changed=TEQUILA_NATIVE_D3D12");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let named = |variable: &str| std::env::var_os(variable).filter(|v| !v.is_empty()).map(PathBuf::from);
     let part = |file: &Path, name: &str| {
@@ -73,9 +75,13 @@ fn bundle_native() {
         .iter()
         .flat_map(|dir| ["tequila_native.dll", "tequila-native.exe"].map(|name| part(&dir.join(name), name)))
         .collect();
-    let given = named("TEQUILA_NATIVE_LIST").map(|file| part(&file, "render.pipelines"));
-    let given = given.map_or("None".to_owned(), |part| format!("Some({part})"));
-    let text = format!("pub(super) static PARTS: &[Part] = &[{}];\npub(super) static GIVEN: Option<Part> = {given};\n", parts.join(", "));
+    let one = |variable: &str, name: &str| named(variable).map_or("None".to_owned(), |file| format!("Some({})", part(&file, name)));
+    let given = one("TEQUILA_NATIVE_LIST", "render.pipelines");
+    let core = one("TEQUILA_NATIVE_D3D12", "D3D12Core.dll");
+    let text = format!(
+        "pub(super) static PARTS: &[Part] = &[{}];\npub(super) static GIVEN: Option<Part> = {given};\nstatic CORE: Option<Part> = {core};\n",
+        parts.join(", ")
+    );
     std::fs::write(out.join("bundled_native.rs"), text).expect("writing bundled_native.rs");
 }
 

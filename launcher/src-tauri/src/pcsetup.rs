@@ -454,7 +454,7 @@ fn gpu_programs(config: &Config) -> Vec<PathBuf> {
     [Some(exe.clone()), native].into_iter().flatten().collect()
 }
 
-/// What the native version still lacks: its own files, or room for what it makes.
+/// Room for what the native version makes, and whether it was made. (`tequila.exe` writes the programs it needs itself.)
 fn check_native(config: &Config) -> Option<Check> {
     if !crate::native::chosen(config) {
         return None;
@@ -464,9 +464,7 @@ fn check_native(config: &Config) -> Option<Check> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     Some(if let Some((free, needed)) = state.lacks_room() {
         Check::new("native", title, Status::Warn, format!("Only {:.1} GB free: the native version needs {:.1} GB for the files it makes from your game.", gb(free), gb(needed)))
-    } else if !state.missing.is_empty() {
-        Check::new("native", title, Status::Warn, format!("Not found beside tequila.exe: {}. If this tequila.exe does not bring them itself, Play starts the classic version.", state.missing.join(", ")))
-    } else if state.made {
+    } else if state.made && state.missing.is_empty() {
         Check::new("native", title, Status::Ok, "Ready.")
     } else {
         Check::new("native", title, Status::Info, "The first start makes its files from your game. That takes several minutes, once.")

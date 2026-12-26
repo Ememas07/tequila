@@ -62,10 +62,20 @@ pub(super) fn write(folder: &Path, parts: &[Part]) -> Result<Vec<&'static str>> 
     Ok(written)
 }
 
-/// Microsoft's runtime for the game's program, in `native\D3D12`: the one Tequila has for itself (`agility`).
+/// Microsoft's runtime for the game's program, in `native\D3D12`: the one Tequila has for itself (`agility`), or, where that and the one already there
+/// are missing or of another version, the one this program carries (`CORE`).
 pub(super) fn runtime(folder: &Path, beside: &Path) -> Result<()> {
-    let ours = std::fs::read(beside.join("D3D12/D3D12Core.dll")).ok().filter(|core| version(core) == Some(DIRECT3D));
-    put_runtime(&folder.join("D3D12"), ours)
+    runtime_from(folder, beside, CORE.as_ref())
+}
+
+fn runtime_from(folder: &Path, beside: &Path, carried: Option<&Part>) -> Result<()> {
+    let right = |file: &Path| std::fs::read(file).ok().filter(|core| version(core) == Some(DIRECT3D));
+    let to = folder.join("D3D12");
+    let ours = match right(&beside.join("D3D12/D3D12Core.dll")) {
+        None if right(&to.join("D3D12Core.dll")).is_none() => carried.map(Part::bytes).transpose()?,
+        ours => ours,
+    };
+    put_runtime(&to, ours)
 }
 
 /// The Agility SDK's version of a `D3D12Core.dll` (its file version is `1.<sdk>.<patch>.0`), from its `VS_FIXEDFILEINFO`.
@@ -174,5 +184,37 @@ pub(super) mod tests {
         put_runtime(&at.0, Some(made(620))).unwrap();
         assert_eq!(have(), made(620));
         put_runtime(&at.0, None).unwrap();
+    }
+
+    /// An update from 0.6.0 brings no `native\`, and a runtime of its own can be missing: `tequila.exe` alone is enough.
+    #[test]
+    fn the_carried_runtime_fills_in_where_there_is_none() {
+        let at = Scratch::new("carried-runtime");
+        let made = |minor: u32, more: &[u8]| {
+            let mut dll = 0xFEEF_04BD_u32.to_le_bytes().to_vec();
+            [0x1_0000, 1 << 16 | minor, 0x2_0000, 0].iter().for_each(|n: &u32| dll.extend(n.to_le_bytes()));
+            dll.extend(more);
+            dll
+        };
+        let folder = at.0.join("native");
+        let have = || std::fs::read(folder.join("D3D12/D3D12Core.dll")).unwrap();
+        let carried = part("D3D12Core.dll", &made(620, b"carried"));
+        assert!(runtime_from(&folder, &at.0, None).is_err());
+        runtime_from(&folder, &at.0, Some(&carried)).unwrap();
+        assert_eq!(have(), made(620, b"carried"));
+        // Tequila's own goes first; one of another version counts as none.
+        std::fs::create_dir_all(at.0.join("D3D12")).unwrap();
+        std::fs::write(at.0.join("D3D12/D3D12Core.dll"), made(620, b"own")).unwrap();
+        runtime_from(&folder, &at.0, Some(&carried)).unwrap();
+        assert_eq!(have(), made(620, b"own"));
+        std::fs::write(at.0.join("D3D12/D3D12Core.dll"), made(618, b"old")).unwrap();
+        runtime_from(&folder, &at.0, Some(&carried)).unwrap();
+        assert_eq!(have(), made(620, b"own"));
+        std::fs::write(folder.join("D3D12/D3D12Core.dll"), made(700, b"other")).unwrap();
+        runtime_from(&folder, &at.0, Some(&carried)).unwrap();
+        assert_eq!(have(), made(620, b"carried"));
+        if let Some(core) = &CORE {
+            assert_eq!(version(&core.bytes().unwrap()), Some(DIRECT3D));
+        }
     }
 }

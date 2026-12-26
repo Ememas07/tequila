@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "larp-opus"
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-overlay"
-version = "0.6.0"
+version = "0.7.1"
 dependencies = [
  "smallvec",
  "tracing",
