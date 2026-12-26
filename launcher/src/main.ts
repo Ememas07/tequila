@@ -98,6 +98,7 @@ import type {
   TequilaImportOptions,
   TequilaImportReport as BaseTequilaImportReport,
   TequilaInstallPreview,
+  AutoShaderImportReport,
   SupportBundle,
 } from './types'
 import './theme.css'
@@ -2533,9 +2534,20 @@ function renderKeybindsTab(): string {
     return `<div class="empty-state">Loading bindings.ini…</div>`
   }
   if (!bindingsState) {
-    return `<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
-      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
-    </div>`
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">General</h3>
+        <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
+      </div>
+
+      <div class="adv-section">
+        <h3 class="adv-section-title">DualSense Controller</h3>
+        <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      </div>
+
+      <div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
+        <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
+      </div>`
   }
   const b = bindingsState
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
@@ -4382,6 +4394,7 @@ let tequilaOptions: TequilaImportOptions = {
   settings: true,
   bindings: true,
   launcherOptions: true,
+  shaders: true,
 }
 let tequilaOptionsInit = false
 let tequilaImporting = false
@@ -4392,6 +4405,7 @@ async function refreshTequilaPreview(): Promise<void> {
   try {
     const preview = await invoke<TequilaInstallPreview>('inspect_tequila_install', {
       dataDir: config.paths.dataDir,
+      cacheDir: config.paths.cacheDir || null,
       customDir: tequilaCustomDir,
     })
     tequilaPreview = preview
@@ -4402,6 +4416,7 @@ async function refreshTequilaPreview(): Promise<void> {
         settings: !preview.sameDataDir && preview.settingsFiles > 0,
         bindings: !preview.sameDataDir && preview.hasBindingsIni,
         launcherOptions: !preview.sameDataDir && preview.hasLauncherConfig,
+        shaders: preview.hasCompatibleShaders,
       }
       tequilaOptionsInit = true
     }
@@ -4640,6 +4655,7 @@ function renderTequilaMigration(): string {
   const settingsAvail = Boolean(p && !p.sameDataDir && p.settingsFiles > 0)
   const bindingsAvail = Boolean(p && !p.sameDataDir && p.hasBindingsIni)
   const configAvail = Boolean(p && !p.sameDataDir && p.hasLauncherConfig)
+  const shadersAvail = Boolean(p && p.hasCompatibleShaders)
 
   const canImport =
     hasAny &&
@@ -4649,7 +4665,8 @@ function renderTequilaMigration(): string {
       (tequilaOptions.mods && modsAvail) ||
       (tequilaOptions.settings && settingsAvail) ||
       (tequilaOptions.bindings && bindingsAvail) ||
-      (tequilaOptions.launcherOptions && configAvail))
+      (tequilaOptions.launcherOptions && configAvail) ||
+      (tequilaOptions.shaders && shadersAvail))
 
   const savesMeta = !p
     ? 'Scanning…'
@@ -4686,6 +4703,11 @@ function renderTequilaMigration(): string {
       : p.sameDataDir
         ? 'Same profile folder'
         : 'No launcher-config.json detected'
+  const shadersMeta = !p
+    ? 'Scanning…'
+    : shadersAvail
+      ? `${p.shaderSummary} (${p.shaderFiles} files)`
+      : 'No compatible compiled shaders detected'
 
   const statusPill = !p
     ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
@@ -4740,6 +4762,13 @@ function renderTequilaMigration(): string {
               <span class="vodka-opt-copy">
                 <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
                 <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${shadersAvail ? '' : ' is-disabled'}${tequilaOptions.shaders && shadersAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-tequila-opt="shaders"${tequilaOptions.shaders && shadersAvail ? ' checked' : ''}${shadersAvail && !tequilaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Compatible Compiled Shaders</span>
+                <span class="vodka-opt-meta">${esc(shadersMeta)}</span>
               </span>
             </label>
           </div>
@@ -5491,7 +5520,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   updateChecking = true
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const info = await invoke<UpdateInfo>('check_update', {
+      includeMarc: config.launch.updateFromMarc,
+    })
     updateInfo = info
     if (info.updateAvailable) {
       updateDismissed = false
@@ -5521,7 +5552,10 @@ async function installUpdate(): Promise<void> {
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   updateChrome()
   try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await invoke<UpdateInfo>('install_update', {
+      larpExe: config.paths.larpExe,
+      includeMarc: config.launch.updateFromMarc,
+    })
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined
@@ -6312,6 +6346,19 @@ async function main(): Promise<void> {
   window.setTimeout(() => {
     whenIdle('update', () => void checkForUpdates(false))
   }, 1200)
+  window.setTimeout(() => {
+    whenIdle('auto-shaders', () => {
+      void invoke<AutoShaderImportReport>('auto_import_shaders', { config })
+        .then(report => {
+          if (report.imported) {
+            setNotice(`Automatically imported compatible shaders (${report.summary}) from previous TEQUILA install.`)
+            void refreshReady()
+            if (tab === 'Setup') void refreshSetup()
+          }
+        })
+        .catch(() => {})
+    })
+  }, 600)
 
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true

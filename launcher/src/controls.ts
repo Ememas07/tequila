@@ -175,6 +175,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'updateFromMarc',
+    label: 'Include Marc Fork Updates (Ememas07/tequila)',
+    description: 'Check Marc\'s fork for 0.7.2-marc.x builds in addition to official TEQUILA releases. Official recompdev/tequila releases always take priority.',
+    control: 'toggle',
+  },
+  {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
     description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
@@ -657,7 +663,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['mfgUnlocker', 'updateFromMarc', 'ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {

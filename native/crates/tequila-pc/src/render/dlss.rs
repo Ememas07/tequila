@@ -959,7 +959,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    let rr_release_now = asked.rays.is_some() && !rr::on() && super::card::short();
+    if rr_release_now || asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }

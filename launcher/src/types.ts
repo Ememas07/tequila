@@ -82,6 +82,8 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
+  /** Check Marc's fork (`Ememas07/tequila`) alongside official releases (official always wins). */
+  updateFromMarc: boolean
 }
 
 export interface Theme {
@@ -272,8 +274,10 @@ export interface Bindings {
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
-  /** Lines the game's own menus write (Walk, WalkScale, Horn, ...): sent back as they came. */
+  /** Lines the game's own menus or third-party mods write (`Walk`, `INPUT_*`, ...): sent back as they came. */
   others: [string, string][]
+  /** Non-`Key = Value` lines (`[Section]`, `;` comments) preserved across saves. */
+  extraLines?: string[]
 }
 
 export interface BindingsPayload {
@@ -357,6 +361,7 @@ export interface TequilaImportOptions {
   settings: boolean
   bindings: boolean
   launcherOptions: boolean
+  shaders: boolean
 }
 
 export interface TequilaInstallPreview {
@@ -376,8 +381,20 @@ export interface TequilaInstallPreview {
   hasBindingsIni: boolean
   bindingsPath: string | null
   hasLauncherConfig: boolean
+  hasCompatibleShaders: boolean
+  shaderFiles: number
+  shaderBytes: number
+  shaderSummary: string
   detectedGameDir: string | null
   detectedOptionsSummary: string
+}
+
+export interface AutoShaderImportReport {
+  imported: boolean
+  filesCopied: number
+  bytesCopied: number
+  source: string | null
+  summary: string
 }
 
 export interface TequilaImportReport {

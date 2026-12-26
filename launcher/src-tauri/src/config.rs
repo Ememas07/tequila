@@ -131,6 +131,9 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
+    /// Check Marc's fork (`Ememas07/tequila`) for `0.7.2-marc.x` builds alongside official releases.
+    /// Official `recompdev/tequila` releases always take priority when newer.
+    pub update_from_marc: bool,
 }
 
 fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -246,6 +249,7 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             fg_camera: FG_CAMERA_REAL.into(),
+            update_from_marc: true,
         }
     }
 }

@@ -325,10 +325,16 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
+async fn check_update(state: State<'_, Launcher>, include_marc: Option<bool>) -> Reply<updater::UpdateInfo> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let marc = include_marc.unwrap_or_else(|| {
+            Config::load(&base).map_or(true, |c| c.launch.update_from_marc)
+        });
+        reply(updater::check_with_options(marc))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -336,6 +342,7 @@ async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    include_marc: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -352,7 +359,10 @@ async fn install_update(
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
-            updater::install_and_restart(&app, &state.base, &larp_exe)
+            let marc = include_marc.unwrap_or_else(|| {
+                Config::load(&state.base).map_or(true, |c| c.launch.update_from_marc)
+            });
+            updater::install_and_restart_with_options(&app, &state.base, &larp_exe, marc)
         })())
     })
     .await
@@ -549,6 +559,7 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
 fn inspect_tequila_install(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
     custom_dir: Option<PathBuf>,
 ) -> migrate::TequilaInstallPreview {
     let install_dir = std::env::current_exe()
@@ -558,8 +569,29 @@ fn inspect_tequila_install(
         &state.base,
         &data_dir,
         install_dir.as_deref(),
+        cache_dir.as_deref(),
         custom_dir.as_deref(),
     )
+}
+
+#[tauri::command]
+async fn auto_import_shaders(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<migrate::AutoShaderImportReport> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_owned));
+        Ok(migrate::auto_import_compatible_shaders(
+            &state.base,
+            install_dir.as_deref(),
+            &config,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -830,6 +862,7 @@ fn main() {
             open_saves_folder,
             inspect_tequila_install,
             import_from_tequila,
+            auto_import_shaders,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,

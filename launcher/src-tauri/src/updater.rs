@@ -20,12 +20,15 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
+pub const OFFICIAL_REPO: &str = "recompdev/tequila";
+pub const MARC_REPO: &str = "Ememas07/tequila";
+
 pub const REPO: &str = match option_env!("TEQUILA_UPDATE_REPO") {
     Some(r) => r,
-    None => "recompdev/tequila",
+    None => OFFICIAL_REPO,
 };
 
-/// Where releases are published when `TEQUILA_UPDATE_REPO` is configured at build time.
+/// Where releases are published on GitHub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
@@ -38,15 +41,15 @@ impl Source {
         }
     }
 
-    fn latest_api(self) -> String {
+    fn latest_api(self, repo: &str) -> String {
         match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+            Source::GitHub => format!("https://api.github.com/repos/{repo}/releases/latest"),
         }
     }
 
-    fn latest_page(self) -> String {
+    fn latest_page(self, repo: &str) -> String {
         match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
+            Source::GitHub => format!("https://github.com/{repo}/releases/latest"),
         }
     }
 }
@@ -111,6 +114,32 @@ struct SemVer {
     pre: String,
 }
 
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                if sa == sb {
+                    continue;
+                }
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -119,7 +148,7 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => cmp_prerelease(&self.pre, &other.pre),
             })
     }
 }
@@ -275,8 +304,37 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub when `TEQUILA_UPDATE_REPO` is configured.
+/// Check for updates from the official repository only (backwards-compatible entry point).
+#[allow(dead_code)]
 pub fn check() -> Result<UpdateInfo> {
+    check_with_options(false)
+}
+
+/// Priority rule: an available update from the official repository ALWAYS wins
+/// over any Marc fork release (even if Marc has a higher prerelease or version).
+fn pick_update(
+    official: Result<UpdateInfo>,
+    marc: Option<Result<UpdateInfo>>,
+) -> Result<UpdateInfo> {
+    if let Ok(ref info) = official
+        && info.update_available
+    {
+        return official;
+    }
+    if let Some(Ok(ref info)) = marc
+        && info.update_available
+    {
+        return marc.expect("checked Some");
+    }
+    if official.is_ok() {
+        return official;
+    }
+    marc.unwrap_or(official)
+}
+
+/// Check for updates from `OFFICIAL_REPO` (always priority) and optionally `MARC_REPO`.
+/// When `TEQUILA_UPDATE_REPO` is explicitly pinned at compile time, only that repository is checked.
+pub fn check_with_options(include_marc: bool) -> Result<UpdateInfo> {
     if REPO.is_empty() {
         return Ok(UpdateInfo {
             current_version: CURRENT_VERSION.to_owned(),
@@ -291,20 +349,36 @@ pub fn check() -> Result<UpdateInfo> {
             source: "Local".to_owned(),
         });
     }
-    check_source(Source::GitHub)
+    if option_env!("TEQUILA_UPDATE_REPO").is_some() {
+        return check_repo(REPO, Source::GitHub.name());
+    }
+    let official = check_repo(OFFICIAL_REPO, "GitHub (Official)");
+    if let Ok(ref info) = official
+        && info.update_available
+    {
+        return official;
+    }
+    let marc = include_marc.then(|| check_repo(MARC_REPO, "GitHub (Marc)"));
+    pick_update(official, marc)
 }
 
+#[allow(dead_code)]
 fn check_source(source: Source) -> Result<UpdateInfo> {
+    check_repo(REPO, source.name())
+}
+
+fn check_repo(repo: &str, source_label: &str) -> Result<UpdateInfo> {
+    let source = Source::GitHub;
     let client = http_client(Duration::from_secs(20))?;
     let response = client
-        .get(source.latest_api())
+        .get(source.latest_api(repo))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .with_context(|| format!("Checking {} for TEQUILA updates", source.name()))?;
+        .with_context(|| format!("Checking {source_label} ({repo}) for TEQUILA updates"))?;
     // Follow /latest without fetching the release HTML or spending another API request.
-    check_response(source, response, || {
-        client.head(source.latest_page()).send()
+    check_response_for_repo(source, repo, source_label, response, || {
+        client.head(source.latest_page(repo)).send()
     })
 }
 
@@ -337,15 +411,19 @@ fn github_release_tag<'a>(repo: &str, url: &'a Url) -> Option<&'a str> {
 // Pin both downloads to the same tag. The normal SHA-256 check is mandatory
 // even when the REST API could not supply asset metadata.
 fn github_page_info(page: Response) -> Result<UpdateInfo> {
+    github_page_info_for_repo(REPO, Source::GitHub.name(), page)
+}
+
+fn github_page_info_for_repo(repo: &str, source_label: &str, page: Response) -> Result<UpdateInfo> {
     ensure!(
         page.status().is_success(),
         "GitHub releases page returned HTTP {}",
         page.status()
     );
-    let tag = github_release_tag(REPO, page.url())
+    let tag = github_release_tag(repo, page.url())
         .context("GitHub did not redirect to a valid release tag for this repository")?;
     let version = tag.trim_start_matches(['v', 'V']);
-    let releases = format!("https://github.com/{REPO}/releases");
+    let releases = format!("https://github.com/{repo}/releases");
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version: version.to_owned(),
@@ -356,16 +434,26 @@ fn github_page_info(page: Response) -> Result<UpdateInfo> {
         asset_url: Some(format!("{releases}/download/{tag}/{ASSET_NAME}")),
         asset_size: None,
         checksums_url: Some(format!("{releases}/download/{tag}/{CHECKSUMS_NAME}")),
-        source: Source::GitHub.name().to_owned(),
+        source: source_label.to_owned(),
     })
 }
 
+#[allow(dead_code)]
 fn check_response(
     source: Source,
     response: Response,
     latest_page: impl FnOnce() -> reqwest::Result<Response>,
 ) -> Result<UpdateInfo> {
-    let name = source.name();
+    check_response_for_repo(source, REPO, source.name(), response, latest_page)
+}
+
+fn check_response_for_repo(
+    source: Source,
+    repo: &str,
+    source_label: &str,
+    response: Response,
+    latest_page: impl FnOnce() -> reqwest::Result<Response>,
+) -> Result<UpdateInfo> {
     let status = response.status();
     if !status.is_success() {
         if matches!(
@@ -378,18 +466,18 @@ fn check_response(
         {
             return latest_page()
                 .context("Resolving the latest GitHub release")
-                .and_then(github_page_info)
+                .and_then(|page| github_page_info_for_repo(repo, source_label, page))
                 .map_err(|e| {
-                    anyhow!("{name} API returned HTTP {status}. Release fallback failed: {e:#}")
+                    anyhow!("{source_label} API returned HTTP {status}. Release fallback failed: {e:#}")
                 });
         }
-        bail!("{name} returned HTTP {status}");
+        bail!("{source_label} returned HTTP {status}");
     }
     let body = response
         .text()
-        .with_context(|| format!("Reading the {name} release response"))?;
+        .with_context(|| format!("Reading the {source_label} release response"))?;
     let release: GitHubRelease = serde_json::from_str(&body)
-        .with_context(|| format!("Parsing the {name} release metadata"))?;
+        .with_context(|| format!("Parsing the {source_label} release metadata"))?;
     let latest_version = release
         .tag_name
         .trim()
@@ -415,7 +503,7 @@ fn check_response(
             release.name
         },
         release_url: if release.html_url.is_empty() {
-            source.latest_page()
+            source.latest_page(repo)
         } else {
             release.html_url
         },
@@ -423,7 +511,7 @@ fn check_response(
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: name.to_owned(),
+        source: source_label.to_owned(),
     })
 }
 
@@ -962,9 +1050,21 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_vodka_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
+/// Download, SHA-256 verify, extract, self-replace, and relaunch TEQUILA from the official repository.
+#[allow(dead_code)]
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
+    install_and_restart_with_options(app, base, core_exe, false)
+}
+
+/// Download, SHA-256 verify, extract, self-replace, and relaunch TEQUILA, honoring the Marc fork toggle
+/// while always prioritizing official releases.
+pub fn install_and_restart_with_options(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    include_marc: bool,
+) -> Result<UpdateInfo> {
+    let info = check_with_options(include_marc)?;
     if !info.update_available {
         bail!("TEQUILA v{} is already up to date", info.current_version);
     }
@@ -1505,7 +1605,7 @@ mod tests {
         let client = http_client(Duration::from_secs(20)).unwrap();
         let limited = http::Response::builder().status(403).body("").unwrap();
         let fallback = check_response(source, limited.into(), || {
-            client.head(source.latest_page()).send()
+            client.head(source.latest_page(REPO)).send()
         })
         .expect("GitHub release redirect");
         for url in [&fallback.asset_url, &fallback.checksums_url] {
@@ -1528,5 +1628,54 @@ mod tests {
                 info.latest_version, info.asset_url
             );
         }
+    }
+
+    #[test]
+    fn semver_prerelease_numeric_ordering() {
+        assert!(is_newer("0.7.1", "0.7.2-marc"));
+        assert!(is_newer("0.7.2-marc", "0.7.2-marc.2"));
+        assert!(is_newer("0.7.2-marc.2", "0.7.2-marc.3"));
+        assert!(is_newer("0.7.2-marc.2", "0.7.2-marc.10"));
+        assert!(!is_newer("0.7.2-marc.10", "0.7.2-marc.2"));
+        assert!(is_newer("0.7.2-marc.99", "0.7.2"));
+        assert!(!is_newer("0.7.2", "0.7.2-marc.99"));
+    }
+
+    #[test]
+    fn official_release_always_wins_over_marc_release() {
+        let make = |version: &str, available: bool, source: &str| UpdateInfo {
+            current_version: "0.7.2-marc.2".into(),
+            latest_version: version.into(),
+            update_available: available,
+            release_name: format!("v{version}"),
+            release_url: String::new(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            source: source.into(),
+        };
+        // Official always wins even if Marc version is higher.
+        let picked = pick_update(
+            Ok(make("0.7.2", true, "GitHub (Official)")),
+            Some(Ok(make("0.7.3-marc.1", true, "GitHub (Marc)"))),
+        )
+        .unwrap();
+        assert_eq!(picked.source, "GitHub (Official)");
+        assert_eq!(picked.latest_version, "0.7.2");
+
+        // Marc wins when official has no newer release and Marc is enabled.
+        let picked = pick_update(
+            Ok(make("0.7.1", false, "GitHub (Official)")),
+            Some(Ok(make("0.7.2-marc.3", true, "GitHub (Marc)"))),
+        )
+        .unwrap();
+        assert_eq!(picked.source, "GitHub (Marc)");
+        assert_eq!(picked.latest_version, "0.7.2-marc.3");
+
+        // Official-only ignores Marc.
+        let picked = pick_update(Ok(make("0.7.1", false, "GitHub (Official)")), None).unwrap();
+        assert!(!picked.update_available);
+        assert_eq!(picked.source, "GitHub (Official)");
     }
 }

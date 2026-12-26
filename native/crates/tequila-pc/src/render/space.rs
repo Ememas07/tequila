@@ -442,6 +442,11 @@ impl Second {
     }
 }
 
+/// Empty heaps kept around even after idle trimming: tighter when VRAM is short.
+fn spare_limit(short: bool) -> usize {
+    if short { 2 } else { SPARE }
+}
+
 impl Space {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Space, String> {
         if !cvv::has(device) {
@@ -1195,7 +1200,7 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare_limit(card::short()) {
                 spared.push((now, n, Instant::now()));
                 continue;
             }

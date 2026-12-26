@@ -1,5 +1,20 @@
 # Changelog — Tequila
 
+## v0.7.2-marc.2 (2026-12-26) — Dual-repo updater, shader auto-import & Native fixes
+
+> Pre-release community build (`0.7.2-marc.2` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc`).
+> **Check for Updates** supports both Marc's fork (`Ememas07/tequila`) and official `recompdev/tequila`, with **official releases always taking priority**.
+
+### Fixed
+- **Native crash with `worldsmith.dll` (#66)**: `program::read` now bounds checks using the actual section table end instead of shrunk `OptionalHeader.SizeOfImage`, so classic mod compatibility patching no longer triggers `"this is not the game's own PC program"`.
+- **TrueKeys / custom `bindings.ini` support**: launcher parser now preserves `[Section]` headers, `;` comments, lines without `=`, unknown `Key = Value` entries, and unsupported action tokens instead of failing, and keeps the **Keyboard and mouse** and **DualSense** controls accessible even if `bindings.ini` fails to read.
+- **MFG Unlocker Dynamic mode on Native**: routes `sl.interposer.dll` export resolution through the main executable's hooked `GetProcAddress` IAT slot so MFG Unlocker installs its dynamic gateway, UI tag gateway, and `slPCLSetMarker` wrapper in Native just like Classic.
+- **8 GB VRAM spill & Max Ray Tracing fallback on Native**: tightens the 7–9 GiB `small_card` streamed memory target below Series S's native pool (`3328 MiB` on 8 GB cards), trims idle heaps to 2 under VRAM pressure, releases unwanted Ray Reconstruction features immediately when VRAM is short, and prevents Max Ray Tracing (`beer_rr`) from stripping reflection denoisers on cards below 9.5 GiB where RR steps aside (unless `LARP_RR_FORCE=1`).
+
+### Launcher
+- **Dual-repo auto-updater**: adds **Include Marc Fork Updates (Ememas07/tequila)** in Settings → Advanced with SemVer 2.0 numeric prerelease ordering (`0.7.2-marc < 0.7.2-marc.2 < 0.7.2-marc.3 < 0.7.2-marc.10 < 0.7.2`). Official `recompdev/tequila` releases always take priority.
+- **Automatic compatible shader import**: automatically detects and imports compatible `native/render.pack`, `native/render.pipelines`, and `cache/pipelines/pc/{pipelines.bin, pipelines.list}` from previous TEQUILA installations (verifying game build hash, step version, file size, `HPCPIPE1` headers, and `D3D12Core.dll` stamp; never copying path-specific `ready-*.bin` markers). Also available as a checkbox in **Import from Previous TEQUILA**.
+
 ## v0.7.2-marc (2026-12-26) — Community native fixes & previous TEQUILA import
 
 > Pre-release community build combining 5 open PRs against `recompdev/tequila` v0.7.1.
