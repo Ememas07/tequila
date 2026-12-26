@@ -227,6 +227,23 @@ fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_
     Ok(())
 }
 
+/// Patches only the in-memory PE optional header's `SizeOfImage` in `head`
+/// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
+/// advertised image bounds after mod loaders finish scanning.
+fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
+    let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+    let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+    if sig != b"PE\0\0" {
+        return Err("missing PE signature".into());
+    }
+    let size_off = e_lfanew + 0x50;
+    if size_off + 4 > head.len() {
+        return Err("OptionalHeader out of bounds".into());
+    }
+    head[size_off..size_off + 4].copy_from_slice(&size_of_image.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(windows)]
 fn patch_pe_header_compat(base: usize, original_size_of_image: u32, original_entry_rva: u32) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
@@ -246,6 +263,48 @@ fn patch_pe_header_compat(base: usize, original_size_of_image: u32, original_ent
 #[cfg(not(windows))]
 fn patch_pe_header_compat(_base: usize, _original_size_of_image: u32, _original_entry_rva: u32) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(windows)]
+fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0u32;
+    // SAFETY: first page of the mapped main module image; restored immediately after editing one u32 field.
+    unsafe {
+        if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
+        }
+        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+        let res = patch_pe_size_of_image_bytes(head, size_of_image);
+        let _ = VirtualProtect(base as *const _, 0x1000, old, &mut old);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn patch_pe_size_of_image(_base: usize, _size_of_image: u32) -> Result<(), String> {
+    Ok(())
+}
+
+struct PeSizeRestore {
+    base: usize,
+    mapped_size: u32,
+}
+
+impl Drop for PeSizeRestore {
+    fn drop(&mut self) {
+        match patch_pe_size_of_image(self.base, self.mapped_size) {
+            Ok(()) => tracing::info!(
+                size_of_image = format_args!("{:#x}", self.mapped_size),
+                "mods: restored PE SizeOfImage after mod load so .pcdata import directory stays readable"
+            ),
+            Err(why) => tracing::warn!(
+                error = %why,
+                size_of_image = format_args!("{:#x}", self.mapped_size),
+                "mods: failed to restore PE SizeOfImage after mod load"
+            ),
+        }
+    }
 }
 
 /// Checks if VISE (`vise_core.dll`) is already loaded (via `xinput1_4.dll`) or exists beside root
@@ -533,13 +592,20 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     } else {
         vise_proxy_loaded
     };
+    let mut _pe_size_guard = None;
     if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), vise_present) {
+        let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
         match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
-            Ok(()) => tracing::info!(
-                size_of_image = format_args!("{original_size_of_image:#x}"),
-                entry_rva = format_args!("{original_entry_rva:#x}"),
-                "mods: classic PE header compat active (SizeOfImage & AddressOfEntryPoint restored for mod scanners; LARP_MOD_PE_COMPAT=0 disables)"
-            ),
+            Ok(()) => {
+                if let Some(mapped_size) = mapped_size.filter(|&s| s > original_size_of_image) {
+                    _pe_size_guard = Some(PeSizeRestore { base, mapped_size });
+                }
+                tracing::info!(
+                    size_of_image = format_args!("{original_size_of_image:#x}"),
+                    entry_rva = format_args!("{original_entry_rva:#x}"),
+                    "mods: classic PE header compat active (SizeOfImage & AddressOfEntryPoint restored for mod scanners; LARP_MOD_PE_COMPAT=0 disables)"
+                );
+            }
             Err(why) => tracing::warn!(error = %why, "mods: classic PE header compat skipped"),
         }
     }
@@ -568,6 +634,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         }
         report(event);
     });
+    drop(_pe_size_guard);
     if !loaded.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
@@ -882,5 +949,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x1234_5000);
         head[0x100..0x104].copy_from_slice(b"NOPE");
         assert!(super::patch_pe_header_bytes(&mut head, 1, 2).is_err());
+    }
+
+    #[test]
+    fn patch_pe_size_of_image_restores_size_without_touching_entry_point() {
+        let mut head = vec![0u8; 0x400];
+        let e_lfanew: u32 = 0x100;
+        head[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        head[0x100..0x104].copy_from_slice(b"PE\0\0");
+        super::patch_pe_header_bytes(&mut head, 0x0b06_d000, 0x00ab_cdef).unwrap();
+        super::patch_pe_size_of_image_bytes(&mut head, 0x0b07_3000).unwrap();
+        assert_eq!(u32::from_le_bytes(head[0x128..0x12c].try_into().unwrap()), 0x00ab_cdef);
+        assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x0b07_3000);
+        head[0x100..0x104].copy_from_slice(b"NOPE");
+        assert!(super::patch_pe_size_of_image_bytes(&mut head, 0x0b07_3000).is_err());
     }
 }
