@@ -163,6 +163,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'hidePipelineBanner',
+    label: 'Hide Pipeline Banner',
+    description: 'Hides the "Compiling pipelines" bar at the top of the screen. The pipelines are still made in the background.',
+    control: 'toggle',
+  },
+  {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
     description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
@@ -531,6 +537,7 @@ export const graphicsTabFields: string[] = [
   'texture_detail',
   'gamma',
   'perfOverlay',
+  'hidePipelineBanner',
 ]
 
 /** DualSense options shown on the Controls page. */

@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "效能測試已完成",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "效能測試無效或已取消：請查看主控台和結果資料夾",
   "The benchmark refused this setup: see the Console for what to change": "效能測試拒絕了此設定：請在主控台查看需要變更的內容",
+  "Hide Pipeline Banner": "隱藏管線進度列",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "隱藏畫面頂端的 \"Compiling pipelines\" 進度列。管線仍會在背景建立。",
 } satisfies Record<string, string>

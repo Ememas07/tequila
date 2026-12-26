@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "基准测试已完成",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "基准测试无效或已取消：请查看控制台和结果文件夹",
   "The benchmark refused this setup: see the Console for what to change": "基准测试拒绝了此配置：请在控制台中查看需要更改的内容",
+  "Hide Pipeline Banner": "隐藏管线进度条",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "隐藏屏幕顶部的 \"Compiling pipelines\" 进度条。管线仍会在后台生成。",
 } satisfies Record<string, string>

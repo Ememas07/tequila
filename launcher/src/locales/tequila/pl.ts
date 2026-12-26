@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "Benchmark zakończony",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "Przebieg benchmarku był nieprawidłowy lub został anulowany: sprawdź konsolę i folder wyników",
   "The benchmark refused this setup: see the Console for what to change": "Benchmark odrzucił tę konfigurację: sprawdź w konsoli, co zmienić",
+  "Hide Pipeline Banner": "Ukryj pasek pipeline'ów",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "Ukrywa pasek \"Compiling pipelines\" u góry ekranu. Pipeline'y są nadal tworzone w tle.",
 } satisfies Record<string, string>

@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "벤치마크 완료",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "벤치마크가 유효하지 않거나 취소되었습니다. 콘솔과 결과 폴더를 확인하세요",
   "The benchmark refused this setup: see the Console for what to change": "벤치마크가 이 구성을 거부했습니다. 변경할 내용은 콘솔에서 확인하세요",
+  "Hide Pipeline Banner": "파이프라인 표시줄 숨기기",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "화면 위쪽의 \"Compiling pipelines\" 표시줄을 숨깁니다. 파이프라인은 백그라운드에서 계속 만들어집니다.",
 } satisfies Record<string, string>

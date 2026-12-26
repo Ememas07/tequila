@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "ベンチマークが完了しました",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "ベンチマークが無効か、キャンセルされました。コンソールと結果フォルダーを確認してください",
   "The benchmark refused this setup: see the Console for what to change": "この構成ではベンチマークを実行できません。変更点はコンソールで確認してください",
+  "Hide Pipeline Banner": "パイプラインのバーを隠す",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "画面上部の \"Compiling pipelines\" バーを隠します。パイプラインの作成はバックグラウンドで続きます。",
 } satisfies Record<string, string>

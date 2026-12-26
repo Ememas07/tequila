@@ -133,7 +133,7 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
-static SPEAKER: AtomicBool = AtomicBool::new(true);
+static SPEAKER: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER_LIVE: AtomicBool = AtomicBool::new(false);
@@ -521,6 +521,11 @@ unsafe fn make_pad_group(manager: usize, create: CreateGroup, register: Register
             "haptics: made the Pad group (route 6, the pad speaker's sounds)"
         );
     }
+}
+
+/// Only where the player asks for it: the phone and the menus are heard on the main output otherwise.
+fn speaker_enabled(text: Option<&str>) -> bool {
+    parse_haptics_setting(text) == HapticsSetting::ForceOn
 }
 
 fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
@@ -988,8 +993,8 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         gain_from_env(feel.gain).to_bits(),
         Ordering::Relaxed,
     );
-    let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
-    SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
+    let speaker = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    SPEAKER.store(speaker, Ordering::Relaxed);
     let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
     BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -1003,7 +1008,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         tracing::warn!(%error, "haptics: none, the mixer's output step is not as expected");
         return;
     }
-    if should_hook_pad_speaker(speaker != HapticsSetting::Off) {
+    if should_hook_pad_speaker(speaker) {
         if !unsafe { hook_pad_speaker(base, size) } {
             tracing::warn!(
                 "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
@@ -1011,7 +1016,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         }
     } else {
         tracing::info!(
-            "haptics: pad speaker disabled (LARP_DS_SPEAKER=0); controller-speaker and police-radio audio stay on main output"
+            "haptics: pad speaker off by default (LARP_DS_SPEAKER=1 enables); controller-speaker and police-radio audio stay on main output"
         );
     }
     HOOKED.store(true, Ordering::Release);
@@ -2657,6 +2662,16 @@ mod tests {
                 assert_eq!(p.send_rsp + 8, p.rsp_in - 5 * 8 - 0x48);
             }
             unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn pad_speaker_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
+            assert!(!speaker_enabled(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(speaker_enabled(on), "{on:?}");
         }
     }
 

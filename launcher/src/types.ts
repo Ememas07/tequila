@@ -59,6 +59,7 @@ export interface LaunchOptions {
   cpuProfile: string
   lazyPipelines: boolean
   perfOverlay: boolean
+  hidePipelineBanner: boolean
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean

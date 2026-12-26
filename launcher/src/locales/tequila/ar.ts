@@ -320,4 +320,6 @@ export default {
   "Benchmark finished": "انتهى اختبار الأداء",
   "The benchmark run was invalid or canceled: see the Console and the results folder": "كان اختبار الأداء غير صالح أو أُلغي: راجع وحدة التحكم ومجلد النتائج",
   "The benchmark refused this setup: see the Console for what to change": "رفض اختبار الأداء هذا الإعداد: راجع وحدة التحكم لمعرفة ما يجب تغييره",
+  "Hide Pipeline Banner": "إخفاء شريط الـ pipelines",
+  "Hides the \"Compiling pipelines\" bar at the top of the screen. The pipelines are still made in the background.": "يخفي شريط \"Compiling pipelines\" أعلى الشاشة. يستمر إنشاء الـ pipelines في الخلفية.",
 } satisfies Record<string, string>
