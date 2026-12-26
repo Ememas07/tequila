@@ -84,7 +84,7 @@ jobs:
       - name: Rust cache (native)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "native -> target/native"
+          workspaces: "native"
           cache-on-failure: true
           save-if: "true"
 
@@ -124,7 +124,7 @@ jobs:
 
           $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
           $targetTriple = 'x86_64-pc-windows-msvc'
-          $nativeTargetDir = Join-Path $repo 'target\native'
+          $nativeTargetDir = Join-Path $repo 'native\target'
           $nativeOutput = Join-Path $nativeTargetDir "$targetTriple\release"
           $dxc = Find-Dxc
           & $dxc -help | Out-Null
@@ -175,8 +175,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           path: |
-            target/native/x86_64-pc-windows-msvc/release/tequila_native.dll
-            target/native/x86_64-pc-windows-msvc/release/tequila-native.exe
+            native/target/x86_64-pc-windows-msvc/release/tequila_native.dll
+            native/target/x86_64-pc-windows-msvc/release/tequila-native.exe
 
   build-launcher:
     needs: prepare
@@ -197,13 +197,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: launcher/pnpm-lock.yaml
 
       - name: Rust cache (launcher)
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "launcher/src-tauri -> target/launcher"
+          workspaces: "launcher/src-tauri"
           cache-on-failure: true
           save-if: "true"
 
@@ -226,7 +224,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName
-          $launcherTargetDir = Join-Path $repo 'target\launcher'
+          $launcherTargetDir = Join-Path $repo 'launcher\src-tauri\target'
 
           $user = [Environment]::GetFolderPath('UserProfile')
           $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
@@ -264,7 +262,7 @@ jobs:
           name: launcher-bin
           if-no-files-found: error
           retention-days: 1
-          path: target/launcher/release/tequila-launcher.exe
+          path: launcher/src-tauri/target/release/tequila-launcher.exe
 
   build-classic:
     needs: [prepare, build-native]
