@@ -61,7 +61,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty -SkipInstaller
 
       - name: Publish GitHub Release
         shell: pwsh
