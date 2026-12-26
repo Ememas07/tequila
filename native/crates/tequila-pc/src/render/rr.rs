@@ -75,10 +75,27 @@ pub(super) const NEEDS_CARD: u64 = 19 << 29;
 /// So long after that was so last it stays away: it is not to come and go.
 const STAYS_AWAY_MS: u64 = 15_000;
 
-/// Whether `LARP_RR_FORCE` keeps Ray Reconstruction on even on small cards.
+fn is_truthy_env(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
+    rr_force.is_some_and(is_truthy_env) || force_rt.is_some_and(is_truthy_env)
+}
+
+/// Whether `LARP_RR_FORCE` (or alias `LARP_FORCE_RT`) keeps Ray Reconstruction on even on small cards.
 pub(super) fn forced() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+    *FORCED.get_or_init(|| {
+        let rr = std::env::var("LARP_RR_FORCE").ok();
+        let rt = std::env::var("LARP_FORCE_RT").ok();
+        forced_from(rr.as_deref(), rt.as_deref())
+    })
+}
+
+/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
+fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
+    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
 }
 
 /// Whether Max Ray Tracing (`beer_rr`) can safely patch the title at startup:
@@ -86,11 +103,6 @@ pub(super) fn forced() -> bool {
 /// generation or VRAM pressure, which would leave raw rays without a denoiser.
 pub(super) fn enough_card_for_raw(room: u64, forced: bool) -> bool {
     forced || room == 0 || room >= NEEDS_CARD
-}
-
-/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
-fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
-    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
 }
 
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
