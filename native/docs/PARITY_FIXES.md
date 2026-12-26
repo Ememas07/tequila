@@ -329,7 +329,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 423b | Anti-EcoQoS | there | `placement.rs` `full_speed`, `LARP_DISABLE_ECOQOS` |
 | 424 | heapfeed spin-yield | not needed |  |
 | 425a | RR and retention controls | there | See 294, 397, 289. |
-| 425b | `PIPELINE_BANNER` | now there | `panels/building.rs`: a note only while a draw really waits; `LARP_PIPELINE_BANNER=off` or `startup`, `LARP_HIDE_PIPELINE_BANNER=1` hide it. |
+| 425b | `PIPELINE_BANNER` | now there | `panels/building.rs`: a note only while a draw really waits, and `panels/tequila/mod.rs`: the bar of the start; `LARP_PIPELINE_BANNER=off` or `startup`, `LARP_HIDE_PIPELINE_BANNER=1` hide it. |
 | 425c | `IN_WORLD_PIPELINE_WORKERS` | now there | At most six natively, a sixth of the threads in classic. `LARP_IN_PLAY_WORKERS` and `LARP_IN_WORLD_PIPELINE_WORKERS` are read now (`render/pipelines.rs`). |
 | 425d | `LARP_HITCH_MS` | now there | `render/slow.rs`: frames over 50 ms with their causes; `LARP_HITCH_MS` sets the bound, 0 is never. |
 | 426a | Red/orange smoke #222 | same code | `larp-shader/src/emit/bitcode/opt.rs` (regression test near l.20031) |

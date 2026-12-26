@@ -126,7 +126,7 @@ impl Tequila {
         }
         self.next = Some(now + Self::EVERY);
         let mut stands = render::facts::now(size, dots());
-        stands.starting = self.starts.look(stands.pipelines[0], stands.pipelines[2], render::frames::world_drawn());
+        stands.starting = self.starts.look(stands.pipelines[0], stands.pipelines[2], render::frames::world_drawn(), super::building::at_start());
         advisor::note_frame_cap(render::frames::most());
         tequila_overlay::tell(stands);
         // (Lists have no clock while nobody sees what it says. Asked for, the first answer takes a second.)
@@ -163,7 +163,8 @@ impl Starts {
     /// So few come and go all the time.
     const MANY: u64 = 40;
 
-    fn look(&mut self, made: u64, waiting: u64, world: bool) -> bool {
+    /// Whether the start is making them. `seen`: whether the player wants the bar.
+    fn look(&mut self, made: u64, waiting: u64, world: bool, seen: bool) -> bool {
         if world || waiting == 0 || (self.from.is_none() && waiting < Self::MANY) {
             self.from = None;
             if self.shown.take().is_some() {
@@ -174,7 +175,7 @@ impl Starts {
         let from = *self.from.get_or_insert(made);
         let done = made.saturating_sub(from);
         let now = (done, done + waiting);
-        if self.shown != Some(now) {
+        if seen && self.shown != Some(now) {
             self.shown = Some(now);
             overlay::show_at_top(progress(now.0, now.1));
         }
