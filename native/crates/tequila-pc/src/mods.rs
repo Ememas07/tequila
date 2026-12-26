@@ -83,6 +83,20 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn is_external_input_mod_name(name: &str) -> bool {
+    tequila_input::EXTERNAL_INPUT_MODS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn notify_external_input_mod(path: &Path) {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_external_input_mod_name(name)
+    {
+        tequila_input::note_external_input_mod(name);
+    }
+}
+
 /// Loads the mods of `folders` (each one's load order and its `.dll` and
 /// `.asi` files, the folders in search order) with `load`, within a folder in
 /// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
@@ -242,6 +256,7 @@ pub fn load_mods() {
     load_from(&dirs, load_library, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            notify_external_input_mod(path);
         }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
@@ -406,6 +421,14 @@ mod tests {
     fn what_a_mod_leaves_out_is_there() {
         let read = [include_str!("engine/futex.rs"), include_str!("engine/joinwake.rs"), include_str!("engine/spins.rs"), include_str!("engine/jobs.rs")].concat();
         assert!(JOB_HOOKS.iter().all(|name| read.contains(&format!("var(\"{name}\")"))));
+    }
+
+    #[test]
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
     }
 
     #[test]

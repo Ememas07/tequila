@@ -139,6 +139,7 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static LOOK_HOOKED: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -191,15 +192,27 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    LOOK_HOOKED.load(Ordering::Acquire)
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and its
-/// `NativeAim` not off.
+/// `NativeAim` not off. Always records `base` so `ui_mode()`, `paused()`, and
+/// `menu_or_paused()` remain accurate even when `mnk` is disabled or an external
+/// input mod is loaded.
 ///
 /// # Safety
 /// As [`install`].
 pub(super) unsafe fn install_asked(base: usize) {
+    BASE.store(base, Ordering::Release);
+    if crate::external_input_mod() {
+        tracing::info!("mouse aiming: external input mod loaded; skipping LOOK_PULL hook and raw-input thread");
+        return;
+    }
+    // SAFETY: `LOOK_PULL` is inside the mapped title image.
+    if unsafe { *(base.wrapping_add(LOOK_PULL) as *const u8) } == 0xE9 {
+        tracing::info!("mouse aiming: LOOK_PULL already hooked (0xE9); skipping Tequila hook and raw-input thread");
+        return;
+    }
     let Some(aim) = crate::mnk::aim_settings() else { return };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
@@ -216,6 +229,10 @@ pub(super) unsafe fn install_asked(base: usize) {
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs.
 unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+    BASE.store(base, Ordering::Release);
+    if crate::external_input_mod() {
+        return;
+    }
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -227,10 +244,10 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
+            LOOK_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
@@ -244,7 +261,7 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
             }
         }
         Err(e) => {
-            BASE.store(0, Ordering::Release);
+            LOOK_HOOKED.store(false, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }

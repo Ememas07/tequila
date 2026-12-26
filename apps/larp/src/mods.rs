@@ -52,6 +52,11 @@ const EARLY_PROXIES: &[&str] = &[
     "nvngx_dlss.dll",
     "nvngx_dlssd.dll",
     "nvngx_dlssg.dll",
+    "native_input.dll",
+    "truekeys.dll",
+    "truekey.dll",
+    "truekeys.asi",
+    "truekey.asi",
 ];
 
 /// What happened to one mod file during loading.
@@ -896,5 +901,32 @@ mod tests {
             assert!(error_meaning(code).is_some());
         }
         assert_eq!(error_meaning(5), None);
+    }
+
+    #[test]
+    fn input_mods_are_classified_as_early_proxies() {
+        let folders = vec![(
+            Vec::new(),
+            vec![
+                "m/native_input.dll".into(),
+                "m/TrueKeys.dll".into(),
+                "m/truekey.dll".into(),
+                "m/truekeys.asi".into(),
+                "m/TrueKey.ASI".into(),
+                "m/other.dll".into(),
+            ],
+        )];
+        let (early, deferred) = plan_folders(folders);
+        assert_eq!(
+            early,
+            vec![
+                PathBuf::from("m/TrueKey.ASI"),
+                PathBuf::from("m/TrueKeys.dll"),
+                PathBuf::from("m/native_input.dll"),
+                PathBuf::from("m/truekey.dll"),
+                PathBuf::from("m/truekeys.asi"),
+            ]
+        );
+        assert_eq!(deferred, vec![DeferredEntry::Library("m/other.dll".into())]);
     }
 }

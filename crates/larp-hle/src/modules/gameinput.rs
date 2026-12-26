@@ -2598,27 +2598,29 @@ impl State {
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
         let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
-        let keys = if mnk::refused() { Vec::new() } else { keys };
+        let refused = mnk::refused();
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
         let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
-            _ if holding => (PadState::default(), false),
+            _ if holding || refused => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad.pressed() && ((!refused && !keys.is_empty()) || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         // Compare the title's keys after F10 and pipeline filtering, before
         // storing this poll. A retained virtual pad tap is not a new key.
-        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
-            Some(Value::Keys(keys)) => keys.as_slice(),
-            _ => &[],
-        };
-        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        if !refused {
+            let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+                Some(Value::Keys(keys)) => keys.as_slice(),
+                _ => &[],
+            };
+            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        }
         let typed = self.taps.poll(typed, retain_taps, now);
         // The pads' presses too: none fits between two of the title's reads
         // unseen. Not while the menu or a pipeline hold has them.
@@ -3616,7 +3618,9 @@ pub(super) fn extended_scan_code(vk: u8, raw_scan: u32) -> u32 {
     }
 }
 
-/// `LARP_MNK=0`: neither the keyboard nor the keys that stand in for a pad reach the title.
+/// `LARP_MNK=0`: raw keyboard readings still reach GameInput consumers (e.g.
+/// `jf-pc-native-controls`), while keyboard-to-pad fallback and `LastInput::KeyboardMouse`
+/// are suppressed.
 #[test]
 fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
     // The switch is read once: a child of its own.
@@ -3632,6 +3636,7 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
         assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
         return;
     }
+    LAST_INPUT.store(0, Ordering::Relaxed);
     let w = || vec![KeyState { virtual_key: b'W', ..Default::default() }];
     assert_ne!(fallback(&w()), PadState::default());
     let hub = Hub::new(Box::new(host::Host::default()));
@@ -3639,7 +3644,8 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
     state.poll(&hub.devices, PadState::default(), w());
     let last = |slot: usize| state.slots[slot].history.back().map(|r| &r.value);
     assert!(matches!(last(PAD), Some(Value::Pad(p)) if *p == PadState::default()));
-    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if k.is_empty()));
+    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if *k == w()));
+    assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
 }
 
 #[cfg(test)]

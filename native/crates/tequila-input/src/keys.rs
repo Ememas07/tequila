@@ -199,8 +199,10 @@ static ASKED: Mutex<Asked> = Mutex::new(Asked::NEW);
 static LATCH: Mutex<Latch> = Mutex::new(Latch::NEW);
 /// The window lost the focus since the last frame.
 static UNFOCUSED: AtomicBool = AtomicBool::new(false);
-/// What the frame being made is given.
+/// What the frame being made is given (filtered by `mnk::refused()`).
 static HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Raw keyboard + mouse state for `KEY_TABLES` and the `GameInput` shim even when `mnk::refused()`.
+static RAW_HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn asked() -> MutexGuard<'static, Asked> {
     ASKED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -228,25 +230,42 @@ pub(crate) fn down() -> Keys {
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
-pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
+/// Returns `(raw_for_keyboard, filtered_for_mnk)`. When `mnk::refused()` is true,
+/// `filtered_for_mnk` is empty so Tequila's pad-mapper stays off, while
+/// `raw_for_keyboard` still carries raw keyboard keys for `KEY_TABLES` and the
+/// `GameInput` shim.
+pub(crate) fn frame_with_raw(down: Keys, keep: Keep) -> (Keys, Keys) {
     // SAFETY: a plain query. After `down` was read, so that no press in it is younger than this.
     let now = unsafe { GetTickCount() };
-    let mut held = latch().frame(down, now, keep);
+    let mut raw = latch().frame(down, now, keep);
     if !crate::ways::on("game_keyboard") {
-        held = held.and(MOUSE);
+        raw = raw.and(MOUSE);
     }
-    if crate::mnk::refused() {
-        held = Keys::default();
+    let held = if crate::mnk::refused() { Keys::default() } else { raw };
+    for (word, bits) in RAW_HELD.iter().zip(raw.0) {
+        word.store(bits, Relaxed);
     }
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
-    held
+    (raw, held)
+}
+
+/// What this frame is given, `down` being down: the presses since the frame before are in it.
+#[cfg(test)]
+pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
+    frame_with_raw(down, keep).1
 }
 
 /// What the frame being made was given.
 pub(crate) fn held() -> Keys {
     Keys(std::array::from_fn(|i| HELD[i].load(Relaxed)))
+}
+
+/// Raw frame keys before `mnk::refused()` filtering.
+#[allow(dead_code)]
+pub(crate) fn raw_held() -> Keys {
+    Keys(std::array::from_fn(|i| RAW_HELD[i].load(Relaxed)))
 }
 
 /// A key or a button went down, by the message the window's procedure is at.

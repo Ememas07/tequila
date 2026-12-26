@@ -18,6 +18,7 @@ mod feedback;
 mod feel;
 pub mod flight;
 mod frame;
+pub mod gameinput_shim;
 mod generic;
 mod haptics;
 pub mod hotkeys;
@@ -53,6 +54,7 @@ mod xbox_led;
 mod xinput;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use larp_loader::LoadedImage;
@@ -61,6 +63,29 @@ use feedback::Feedback;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
 pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
+
+/// External input mods whose cursor lock / look-hook ownership we cooperate with.
+pub const EXTERNAL_INPUT_MODS: &[&str] = &[
+    "native_input.dll",
+    "truekeys.dll",
+    "truekey.dll",
+    "truekeys.asi",
+    "truekey.asi",
+];
+
+static EXTERNAL_INPUT_MOD: AtomicBool = AtomicBool::new(false);
+
+/// Records that an external input mod (e.g. `native_input.dll`, `TrueKey.dll`) was loaded.
+pub fn note_external_input_mod(name: &str) {
+    if !EXTERNAL_INPUT_MOD.swap(true, Ordering::Release) {
+        tracing::info!(mod_name = name, "input: external input mod detected");
+    }
+}
+
+/// Returns `true` when an external input mod was recorded via [`note_external_input_mod`].
+pub fn external_input_mod() -> bool {
+    EXTERNAL_INPUT_MOD.load(Ordering::Acquire)
+}
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
@@ -258,21 +283,11 @@ pub fn stirs() -> bool {
     frame::stirs()
 }
 
-/// What stands in the game's address slot for the library's one function. Nothing of the engine's calls it any more. If something does, the log
-/// says so, and the engine stops at once: it has no way to go on without the library.
+/// What stands in the game's address slot for `gameinput.dll` ordinal `#1`.
+/// Backs external mods such as `jf-pc-native-controls` with live raw host
+/// pad and keyboard state ([`gameinput_shim`]).
 pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
-    vec![("gameinput.dll", "#1", no_library as *const () as usize)]
-}
-
-extern "system" fn no_library(library: *mut usize) -> i32 {
-    const NOT_THERE: i32 = 0x8000_4001_u32 as i32;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| tracing::error!("input: the engine asked for the console's controller library, which is not here"));
-    if !library.is_null() {
-        // SAFETY: the caller's place for the library's object.
-        unsafe { library.write(0) };
-    }
-    NOT_THERE
+    vec![("gameinput.dll", "#1", gameinput_shim::game_input_create as *const () as usize)]
 }
 
 /// The end: motors off, the pads' light as it was, triggers released, and nothing turns them on again, whatever the game still asks for. For every
@@ -312,14 +327,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_library_is_not_there() {
+    fn imports_exposes_gameinput_shim() {
         let [(library, function, address)] = imports()[..] else { panic!("one function") };
         assert_eq!((library, function), ("gameinput.dll", "#1"));
-        assert_ne!(address, 0);
-        let mut object = 5;
-        assert!(no_library(&mut object) < 0);
-        assert_eq!(object, 0);
-        assert!(no_library(std::ptr::null_mut()) < 0);
+        assert_eq!(address, gameinput_shim::game_input_create as *const () as usize);
+        let mut object = std::ptr::null();
+        assert_eq!(gameinput_shim::game_input_create(&mut object), gameinput_shim::S_OK);
+        assert!(!object.is_null());
+        assert!(gameinput_shim::game_input_create(std::ptr::null_mut()) < 0);
+    }
+
+    #[test]
+    fn external_input_mod_list_matches_supported_names() {
+        for name in ["native_input.dll", "truekeys.dll", "truekey.dll", "truekeys.asi", "truekey.asi"] {
+            assert!(EXTERNAL_INPUT_MODS.contains(&name), "missing {name}");
+        }
     }
 
     #[test]

@@ -311,16 +311,25 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
-    menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    let (raw_held, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let refused = mnk::refused();
+    if !refused {
+        menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    } else {
+        reader.held = Keys::default();
+    }
     mnk::update_pad_cursor(all.pressed(), !down.is_empty());
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
+    if typed.is_none() {
+        mnk::update_external_cursor_lock(window.filter(|_| !out));
+    }
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
-    let mut keyboard = held.without(keys::MOUSE);
+    let mut keyboard = raw_held.without(keys::MOUSE);
     let mut typed = match typed {
+        _ if refused => PadState::REST,
         Some(typed) => typed.pad,
         None if reader.pad_used => PadState::REST,
-        None => fallback(keyboard),
+        None => fallback(held.without(keys::MOUSE)),
     };
     match crate::first_look((pad.buttons | typed.buttons) & A != 0, all.buttons & A != 0 || !down.is_empty()) {
         Look::Games => {}
@@ -333,9 +342,10 @@ pub(crate) fn next() -> Keys {
         }
         Look::Menu => pad.buttons |= MENU,
     }
-    if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
+    if !pad.pressed() && ((!refused && !keyboard.is_empty()) || typed.pressed()) {
         note_input(LastInput::KeyboardMouse);
     }
+    crate::gameinput_shim::publish(pad, keyboard);
     lock(&SHOWN).next(with_keys(pad, &typed));
     drop(guard);
     asked.into_iter().for_each(crate::ask);
@@ -345,6 +355,7 @@ pub(crate) fn next() -> Keys {
 /// The frame could not be read: nothing is pressed in it.
 pub(crate) fn nothing() -> Keys {
     THE_GAMES.store(false, Relaxed);
+    crate::gameinput_shim::publish(PadState::REST, Keys::default());
     lock(&SHOWN).next(PadState::REST);
     Keys::default()
 }
