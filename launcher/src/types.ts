@@ -192,6 +192,22 @@ export interface ProcessStatus {
   failed: boolean
 }
 
+export interface NativeProgress {
+  phase: 'prepare' | 'waiting'
+  title: string
+  about: string
+  stepLine: string
+  countLine: string
+  doingLine: string
+  percent: number
+  indeterminate: boolean
+  canPlayNow: boolean
+  playLabel: string
+  playAbout: string
+  begins: boolean
+  hastens: boolean
+}
+
 export interface LogLine {
   source: string
   text: string

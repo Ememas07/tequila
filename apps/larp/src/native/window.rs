@@ -48,6 +48,14 @@ const STEP: &str = "step ";
 /// The work's last line, and the one that says why it stopped.
 pub(super) const STEPS_DONE: &str = "steps done";
 pub(super) const FAILED: &str = "failed: ";
+/// When set by the launcher, progress is written here instead of opening a separate Win32 window.
+pub(super) const EMBED_ENV: &str = "TEQUILA_NATIVE_EMBED_DIR";
+
+pub(super) fn clear_embed() {
+    if let Some(dir) = std::env::var_os(EMBED_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        embed::clear(&dir);
+    }
+}
 
 /// A count of pipelines standing still this long gets a note.
 const STILL_AFTER: Duration = Duration::from_secs(60);
@@ -296,7 +304,12 @@ pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usi
             });
         })
     });
-    gdi::show();
+    let embed_dir = std::env::var_os(EMBED_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if let Some(dir) = &embed_dir {
+        embed::show(dir);
+    } else {
+        gdi::show();
+    }
     // Stopping the process closes its output and sets ENDED too: the state at the decision counts.
     let (choice, ended) = (CHOICE.load(Ordering::Relaxed), ENDED.load(Ordering::Relaxed));
     let resolved = resolve(choice, ended);
@@ -310,6 +323,13 @@ pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usi
     let status = child.wait();
     for reader in [out, err].into_iter().flatten() {
         let _ = reader.join();
+    }
+    if let Some(dir) = &embed_dir {
+        match resolved {
+            Resolved::Quit => embed::clear(dir),
+            Resolved::PlayNow | Resolved::Finished if among.1 == 0 => embed::write_starting(dir, look),
+            Resolved::PlayNow | Resolved::Finished => {}
+        }
     }
     match resolved {
         Resolved::PlayNow => Outcome::PlayNow,
@@ -722,6 +742,110 @@ mod gdi {
     }
 }
 
+mod embed {
+    use std::path::Path;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::{CHOICE, ENDED, LOOK, Look, PROGRESS, Progress, lines, lock};
+
+    fn json_esc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn write_file(dir: &Path, payload: &str) {
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = dir.join("state.tmp");
+        let dst = dir.join("state.json");
+        if std::fs::write(&tmp, payload).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::write(&dst, payload);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn write_state(dir: &Path, look: &Look, p: &Progress, now: Instant) {
+        let (step_line, count_line, doing_line) = lines(p, now);
+        let indeterminate = !p.finished && (p.step == 0 || p.total == 0);
+        let percent = if indeterminate { 0 } else { p.percent().min(100) };
+        let can_play_now = !p.finished;
+        let payload = format!(
+            "{{\"phase\":\"prepare\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":{},\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":false,\"hastens\":false}}",
+            json_esc(look.title),
+            json_esc(look.about),
+            json_esc(&step_line),
+            json_esc(&count_line),
+            json_esc(&doing_line),
+            percent,
+            indeterminate,
+            can_play_now,
+            json_esc(look.play),
+            json_esc(look.play_about),
+        );
+        write_file(dir, &payload);
+    }
+
+    pub(super) fn write_starting(dir: &Path, look: &Look) {
+        let payload = format!(
+            "{{\"phase\":\"prepare\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":\"\", \"percent\":100,\"indeterminate\":false,\"canPlayNow\":false,\"playLabel\":{},\"playAbout\":{},\"begins\":true,\"hastens\":false}}",
+            json_esc(look.title),
+            json_esc(look.about),
+            json_esc("The game is starting\u{2026}"),
+            json_esc("100 %"),
+            json_esc(look.play),
+            json_esc(look.play_about),
+        );
+        write_file(dir, &payload);
+    }
+
+    pub(super) fn clear(dir: &Path) {
+        let _ = std::fs::remove_file(dir.join("state.json"));
+        let _ = std::fs::remove_file(dir.join("state.tmp"));
+        let _ = std::fs::remove_file(dir.join("action.txt"));
+    }
+
+    pub(super) fn show(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::remove_file(dir.join("action.txt"));
+        let Some(look) = *lock(&LOOK) else { return };
+        loop {
+            let p = lock(&PROGRESS).clone();
+            write_state(dir, look, &p, Instant::now());
+            if let Ok(action) = std::fs::read_to_string(dir.join("action.txt")) {
+                let _ = std::fs::remove_file(dir.join("action.txt"));
+                match action.trim() {
+                    "play" => {
+                        CHOICE.store(1, Ordering::Relaxed);
+                        break;
+                    }
+                    "quit" => {
+                        CHOICE.store(2, Ordering::Relaxed);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if ENDED.load(Ordering::Relaxed) || CHOICE.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +944,21 @@ mod tests {
         };
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn embed_writes_state_and_handles_actions() {
+        let dir = std::env::temp_dir().join(format!("tequila-win-embed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = after(&[&step_line(1, 2, PIPELINES, (50, 100), Some((40000, 80000)))]);
+        embed::write_starting(&dir, &super::super::PREPARING);
+        let starting = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(starting.contains("\"begins\":true") && starting.contains("\"percent\":100"), "{starting}");
+        embed::clear(&dir);
+        assert!(!dir.join("state.json").exists());
+        assert_eq!(p.percent(), 50);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

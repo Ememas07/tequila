@@ -69,6 +69,7 @@ import type {
   MfgStatus,
   ModList,
   ModRow,
+  NativeProgress,
   NativeState,
   Package,
   PathCheckState,
@@ -475,7 +476,7 @@ function keepTimer(name: string, wanted: boolean, work: () => void, pace: number
 /** Follows each change of what runs. */
 function syncGameRunning(): void {
   const running = gameRuns()
-  document.documentElement.dataset.gameRunning = String(running)
+  document.documentElement.dataset.gameRunning = String(running && !nativeProgress)
   keepTimer('idle', !running, idleTick, 2500)
   keepTimer('outside-game', outsideGame, () => void lookForGame(), 5000)
   keepTimer('shader-clock', !!process?.active && process.kind === 'shaders', updateShaderDrawer, 1000)
@@ -813,6 +814,8 @@ function resetLiveMetrics(kind: ProcessKind): void {
 
 /** How far a native start is with what it makes before play (apps/larp/src/native/window.rs). */
 let nativePreparation: { step: string; steps: string; percent: number } | null = null
+let nativeProgress: NativeProgress | null = null
+let nativeActionSent: 'play' | 'quit' | null = null
 
 /** That, while there is no game yet; nothing once all of it is made. */
 function preparationNow(): typeof nativePreparation {
@@ -889,6 +892,7 @@ function updateLiveFigures(): void {
   updateTopbarLiveChip()
   updateHeroLiveReadout()
   updateShaderDrawer()
+  updateNativePrepDrawer()
 }
 
 /** Behind a game the page gets no new lines (src-tauri/src/process.rs): the last frame rate would stay there for hours. */
@@ -959,9 +963,11 @@ function updateTopbarLiveChip(): void {
         const fpsPart = telemetry.fps != null ? ` · ${telemetry.fps.toFixed(0)} FPS` : ''
         // (The first native start makes its files for some time before there is a game.)
         const making = preparationNow()
-        label.textContent = making
-          ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
-          : process.message === NATIVE_STARTING ? NATIVE_STARTING : `${playingSince()}${fpsPart}`
+        label.textContent = nativeProgress
+          ? `${nativeProgress.title} · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
+          : making
+            ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
+            : process.message === NATIVE_STARTING ? NATIVE_STARTING : `${playingSince()}${fpsPart}`
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -1033,7 +1039,9 @@ function updateChrome(): void {
       statusDot.classList.add('live')
       if (process.kind === 'play') {
         const making = preparationNow()
-        statusText.textContent = making ? `Preparing · ${making.percent}%` : playingSince()
+        statusText.textContent = nativeProgress
+          ? `Preparing · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
+          : making ? `Preparing · ${making.percent}%` : playingSince()
       } else if (process.kind === 'shaders') {
         const pct =
           process.done != null && process.total != null && process.total > 0
@@ -1092,6 +1100,7 @@ function updateChrome(): void {
 
   updateHeroButtons()
   updateShaderDrawer()
+  updateNativePrepDrawer()
   updateSyncPill()
   drawUpdateUi()
 
@@ -1314,6 +1323,57 @@ function updateShaderDrawer(): void {
   if (cPipes) cPipes.textContent = shaderStats.pipelines != null ? shaderStats.pipelines.toLocaleString() : '—'
   if (cElapsed) {
     cElapsed.textContent = telemetry.startedAt ? formatDuration(Date.now() - telemetry.startedAt) : '00:00'
+  }
+}
+
+function updateNativePrepDrawer(): void {
+  const drawer = el('native-prep-drawer')
+  if (!drawer) return
+  const np = nativeProgress
+  const show = !!np && !!process?.active && process.kind === 'play'
+  drawer.hidden = !show
+  if (!show || !np) return
+
+  const titleEl = el('native-prep-title')
+  const stepEl = el('native-prep-step')
+  const aboutEl = el('native-prep-about')
+  const pctEl = el('native-prep-pct')
+  const track = el('native-prep-track')
+  const fill = el('native-prep-fill')
+  const countEl = el('native-prep-count')
+  const doingEl = el('native-prep-doing')
+  const playAboutEl = el('native-prep-play-about')
+  const playBtn = el<HTMLButtonElement>('native-prep-play')
+  const cancelBtn = el<HTMLButtonElement>('native-prep-cancel')
+
+  if (titleEl) titleEl.textContent = np.title || 'Preparing the native version'
+  if (stepEl) stepEl.textContent = np.stepLine || ''
+  if (aboutEl) {
+    aboutEl.textContent = np.about || ''
+    aboutEl.hidden = !np.about
+  }
+  if (pctEl) pctEl.textContent = np.indeterminate ? '…' : `${np.percent}%`
+  if (track && fill) {
+    track.classList.toggle('indeterminate', np.indeterminate)
+    fill.style.width = np.indeterminate ? '34%' : `${Math.min(100, Math.max(0, np.percent))}%`
+  }
+  if (countEl) countEl.textContent = np.countLine || ''
+  if (doingEl) {
+    doingEl.textContent = np.doingLine || ''
+    doingEl.hidden = !np.doingLine
+  }
+  if (playBtn) {
+    playBtn.hidden = !np.canPlayNow
+    playBtn.textContent = nativeActionSent === 'play' ? 'Starting…' : np.playLabel || 'Play now'
+    playBtn.disabled = nativeActionSent !== null || stopping
+  }
+  if (playAboutEl) {
+    playAboutEl.textContent = np.playAbout || ''
+    playAboutEl.hidden = !np.canPlayNow || !np.playAbout
+  }
+  if (cancelBtn) {
+    cancelBtn.hidden = np.begins
+    cancelBtn.disabled = nativeActionSent === 'quit' || stopping
   }
 }
 
@@ -1620,6 +1680,29 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>Pipelines</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>Elapsed</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
+        </div>
+        <div class="shader-drawer native-prep-drawer" id="native-prep-drawer" aria-label="Native preparation" hidden>
+          <div class="shader-drawer-top">
+            <div class="shader-drawer-title">
+              <span class="dot live"></span>
+              <span id="native-prep-title">Preparing the native version</span>
+              <span class="shader-drawer-msg" id="native-prep-step">Starting…</span>
+            </div>
+            <div class="shader-drawer-right">
+              <span class="shader-pct" id="native-prep-pct">…</span>
+              <button type="button" class="btn sm primary" id="native-prep-play" data-action="native-play-now">Play now</button>
+              <button type="button" class="btn sm" id="native-prep-cancel" data-action="native-cancel">Cancel</button>
+            </div>
+          </div>
+          <p class="native-prep-about" id="native-prep-about" hidden></p>
+          <div class="progress-track indeterminate" id="native-prep-track" role="progressbar" aria-label="Native preparation progress">
+            <div class="progress-fill" id="native-prep-fill"></div>
+          </div>
+          <div class="native-prep-meta">
+            <span class="native-prep-count" id="native-prep-count"></span>
+            <span class="native-prep-doing" id="native-prep-doing" hidden></span>
+          </div>
+          <p class="native-prep-hint" id="native-prep-play-about" hidden></p>
         </div>
 
       <section class="quick-card" aria-label="Quick graphics settings">
@@ -4679,6 +4762,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'stop-process':
       await stopProcess()
       break
+    case 'native-play-now':
+      nativeActionSent = 'play'
+      updateNativePrepDrawer()
+      try {
+        await invoke('native_progress_action', { action: 'play' })
+      } catch (error) {
+        nativeActionSent = null
+        updateNativePrepDrawer()
+        setNotice(error, true)
+      }
+      break
+    case 'native-cancel':
+      nativeActionSent = 'quit'
+      updateNativePrepDrawer()
+      try {
+        await invoke('native_progress_action', { action: 'quit' })
+      } catch {
+        await stopProcess()
+      }
+      break
     case 'rail-status':
       if (process?.active || process?.failed) selectTab('Console')
       else selectTab('Play')
@@ -5791,7 +5894,11 @@ async function main(): Promise<void> {
       }
       if (!process.active) {
         stopping = false
+        nativeProgress = null
+        nativeActionSent = null
         telemetry.startedAt = null
+        syncGameRunning()
+        updateNativePrepDrawer()
         if (process.failed && process.message) {
           const refined = refineFailureNotice(process.message)
           setNotice(refined.text, true, refined.actions)
@@ -5828,6 +5935,15 @@ async function main(): Promise<void> {
       }
       updateConsoleFilterCounts()
       if (tab === 'Console') appendConsoleLines(stamped)
+    }),
+    listen<NativeProgress | null>('native-progress', ({ payload }) => {
+      const prevPhase = nativeProgress?.phase
+      nativeProgress = payload
+      if (!payload || payload.phase !== prevPhase) nativeActionSent = null
+      syncGameRunning()
+      updateNativePrepDrawer()
+      updateTopbarLiveChip()
+      updateChrome()
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
       runtimeProgress = payload

@@ -256,10 +256,14 @@ impl Native<'_> {
             match make(game, folder, &source, &job)? {
                 Next::On(made) => steps = made,
                 Next::Skip => {
+                    window::clear_embed();
                     println!("{CHOSEN}");
                     return Ok(Start::Classic);
                 }
-                Next::Quit => return Ok(Start::Over(0)),
+                Next::Quit => {
+                    window::clear_embed();
+                    return Ok(Start::Over(0));
+                }
             }
             self.make_program(&program)?;
         }
@@ -281,7 +285,10 @@ impl Native<'_> {
                     Outcome::Finished(Ok(ended)) if ended.success() => later = first.then_some(true),
                     Outcome::Finished(ended) => println!("native         not every pipeline was made before play: {}", failed(ended)),
                     Outcome::PlayNow => later = Some(true),
-                    Outcome::Quit => return Ok(Start::Over(0)),
+                    Outcome::Quit => {
+                        window::clear_embed();
+                        return Ok(Start::Over(0));
+                    }
                 }
             }
         }
@@ -357,6 +364,7 @@ impl Native<'_> {
             Watched::Over => 0,
         };
         if tether.wants_classic() {
+            window::clear_embed();
             println!("{CHOSEN}");
             return Ok(Start::Classic);
         }

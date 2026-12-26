@@ -291,6 +291,39 @@
 /* One glass sheet: the only raised surface of the app, and the page shows through
    it. The light of the pointer lies under the body: a sheen inside, bright on the
    one-pixel edge. The list is also in liquid-glass.ts. */
+.native-prep-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.native-prep-about,
+.native-prep-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+}
+
+.native-prep-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 16px;
+  font-size: 12.5px;
+}
+
+.native-prep-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.native-prep-doing {
+  color: var(--fg-muted);
+}
+
 .teq-shell :where(.quick-card, .card, .shader-drawer, .onboarding-card, .console-surface, .runtimes-header-bar, .notice, .update-banner, .callout, .kb-toolbar, .settings-content > .flat-rows, .settings-content > .adv-section) {
   --body: var(--fill-rows);
   border: 1px solid transparent;

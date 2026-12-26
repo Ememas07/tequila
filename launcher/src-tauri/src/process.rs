@@ -52,6 +52,28 @@ struct Status {
     failed: bool,
 }
 
+/// Progress emitted by the native preparation steps (`apps/larp/src/native/window.rs` and
+/// `native/crates/tequila-pc/src/panels/waiting.rs`) when embedded in the launcher.
+pub const NATIVE_EMBED_ENV: &str = "TEQUILA_NATIVE_EMBED_DIR";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeProgress {
+    pub phase: String,
+    pub title: String,
+    pub about: String,
+    pub step_line: String,
+    pub count_line: String,
+    pub doing_line: String,
+    pub percent: u64,
+    pub indeterminate: bool,
+    pub can_play_now: bool,
+    pub play_label: String,
+    pub play_about: String,
+    pub begins: bool,
+    pub hastens: bool,
+}
+
 /// How often a running game is looked at, and what it wrote is taken. A game goes on for hours, and nobody waits for
 /// either: the runner sleeps in between.
 const PLAY_PACE: Duration = Duration::from_millis(500);
@@ -97,6 +119,8 @@ struct Active {
     child: Option<Child>,
     /// The native game, which goes on after `tequila.exe` has started it.
     native: Option<native::Game>,
+    /// Folder used for embedded native preparation progress and Play-now/Cancel commands.
+    embed_dir: Option<PathBuf>,
     cancelled: bool,
     /// When Stop ended `tequila.exe`.
     stopped: Option<Instant>,
@@ -121,6 +145,52 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 
 fn ps_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
+}
+
+fn clear_embed_files(dir: &Path) {
+    let _ = fs::remove_file(dir.join("state.json"));
+    let _ = fs::remove_file(dir.join("state.tmp"));
+    let _ = fs::remove_file(dir.join("action.txt"));
+    let _ = fs::remove_file(dir.join("action.tmp"));
+}
+
+fn write_embed_action(dir: &Path, action: &str) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("action.tmp");
+    let dst = dir.join("action.txt");
+    fs::write(&tmp, action)?;
+    if fs::rename(&tmp, &dst).is_err() {
+        fs::write(&dst, action)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn watch_native_embed(app: AppHandle, dir: PathBuf, stop: Arc<AtomicBool>) {
+    let state_path = dir.join("state.json");
+    let mut last: Option<NativeProgress> = None;
+    let mut seen_any = false;
+    while !stop.load(Ordering::Relaxed) {
+        let current = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<NativeProgress>(&raw).ok());
+        if current.is_some() {
+            seen_any = true;
+        }
+        if current != last {
+            let _ = app.emit("native-progress", current.clone());
+            last = current;
+        }
+        // Once preparation has finished and the game window cleared state.json, poll infrequently so background load is negligible.
+        let pace = if last.is_some() {
+            Duration::from_millis(150)
+        } else if seen_any {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(200)
+        };
+        thread::sleep(pace);
+    }
 }
 
 #[cfg(windows)]
@@ -987,6 +1057,9 @@ impl Runner {
         if active.kind.is_some() {
             active.cancelled = true;
             active.stopped.get_or_insert_with(Instant::now);
+            if let Some(dir) = &active.embed_dir {
+                let _ = write_embed_action(dir, "quit");
+            }
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
@@ -999,6 +1072,19 @@ impl Runner {
             // (The native game sees that `tequila.exe` is gone, saves and ends: `Runner::follow` waits for that.)
         }
         Ok(())
+    }
+
+    /// Sends "play" (Play now) or "quit" (Cancel) to an active embedded native preparation stage.
+    pub fn native_progress_action(&self, action: &str) -> Result<()> {
+        ensure!(matches!(action, "play" | "quit"), "Unknown native preparation action");
+        let dir = self
+            .active
+            .lock()
+            .unwrap()
+            .embed_dir
+            .clone()
+            .context("No native preparation is active")?;
+        write_embed_action(&dir, action)
     }
 
     pub fn last_launch_env(&self) -> Vec<(String, String)> {
@@ -1027,6 +1113,7 @@ impl Runner {
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let mut details = false;
+        let mut embed_dir: Option<PathBuf> = None;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
             let off = std::env::var("LARP_GPU_CRASH_DETAILS").is_ok_and(|v| v.trim() == "0");
@@ -1037,6 +1124,11 @@ impl Runner {
             if native::chosen(&config) {
                 let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
                 first.envs(native::environment(&config, &logs, inherited));
+                let dir = logs.join("native-embed");
+                let _ = fs::create_dir_all(&dir);
+                clear_embed_files(&dir);
+                first.env(NATIVE_EMBED_ENV, &dir);
+                embed_dir = Some(dir);
                 if details {
                     // (What of it costs the native version next to nothing.)
                     first.env("LARP_D3D12_DRED", "faults");
@@ -1075,10 +1167,20 @@ impl Runner {
             kind: Some(kind),
             child: None,
             native: None,
+            embed_dir: embed_dir.clone(),
             cancelled: false,
             stopped: None,
         };
         drop(active);
+        let embed_stop = Arc::new(AtomicBool::new(false));
+        let embed_watcher = embed_dir.clone().map(|dir| {
+            let stop = Arc::clone(&embed_stop);
+            let app = output.app.clone();
+            thread::Builder::new()
+                .name("native-embed-watch".into())
+                .spawn(move || watch_native_embed(app, dir, stop))
+                .ok()
+        });
         let runner = self.clone();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
@@ -1091,6 +1193,14 @@ impl Runner {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
             let result = runner.run(first, &config, &root, &mut output);
+            embed_stop.store(true, Ordering::Relaxed);
+            if let Some(Some(handle)) = embed_watcher {
+                let _ = handle.join();
+            }
+            if let Some(dir) = &embed_dir {
+                clear_embed_files(dir);
+            }
+            let _ = output.app.emit("native-progress", Option::<NativeProgress>::None);
             output.playing = false;
             if kind == Kind::Play
                 && let Ok(report) = &result

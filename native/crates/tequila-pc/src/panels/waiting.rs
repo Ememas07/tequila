@@ -3,6 +3,7 @@
 //!
 //! It is a small window of its own, painted like a panel and with a thread of its own, so that it answers while the rest works. It stays until the
 //! game's window is in front. If it went before that, Windows would hand the foreground to another program, and the game would begin behind that one.
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8};
@@ -62,6 +63,11 @@ static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
 static STALE: AtomicBool = AtomicBool::new(false);
+/// When set by the launcher, progress is written into this directory instead of opening a Win32 window.
+const EMBED_ENV: &str = "TEQUILA_NATIVE_EMBED_DIR";
+static EMBED: AtomicBool = AtomicBool::new(false);
+static LAST_ACTION_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_STATE_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Messages of ours: something in it is new; it is not needed any more.
 const NEW: u32 = WM_APP + 1;
@@ -79,6 +85,16 @@ fn now() -> MutexGuard<'static, (Now, Option<Instant>)> {
 pub(crate) fn open() -> bool {
     *now() = Default::default();
     WISH.store(Wish::Wait as u8, Release);
+    if let Some(dir) = embed_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("action.txt"));
+        EMBED.store(true, Release);
+        *LAST_STATE_WRITE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *LAST_ACTION_CHECK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        write_embed(&dir, &Now::default(), true);
+        return true;
+    }
+    EMBED.store(false, Release);
     let (tell, there) = channel();
     let lives = move || {
         let window = make();
@@ -108,11 +124,20 @@ pub(crate) fn at(part: f32, left: Option<Duration>) {
     if is != was {
         *n = (is, if left == was.left { since } else { Some(Instant::now()) });
         drop(n);
-        anew();
+        if EMBED.load(Acquire) {
+            if let Some(dir) = embed_dir() {
+                write_embed(&dir, &is, false);
+            }
+        } else {
+            anew();
+        }
     }
 }
 
 pub(crate) fn wish() -> Wish {
+    if EMBED.load(Acquire) {
+        poll_embed_action();
+    }
     match WISH.load(Acquire) {
         1 => Wish::GoOn,
         2 => Wish::End,
@@ -125,21 +150,144 @@ pub(crate) fn hastens() {
     let mut n = now();
     if !n.0.hastens {
         // (How long all of it takes says nothing any more.)
-        *n = (Now { hastens: true, left: None, ..n.0 }, None);
+        let is = Now { hastens: true, left: None, ..n.0 };
+        *n = (is, None);
         drop(n);
-        anew();
+        if EMBED.load(Acquire) {
+            if let Some(dir) = embed_dir() {
+                write_embed(&dir, &is, true);
+            }
+        } else {
+            anew();
+        }
     }
 }
 
 /// There is nothing to wait for any more but the game's own window.
 pub(crate) fn begins() {
-    now().0.begins = true;
-    anew();
+    let is = {
+        let mut n = now();
+        n.0.begins = true;
+        n.0
+    };
+    if EMBED.load(Acquire) {
+        if let Some(dir) = embed_dir() {
+            write_embed(&dir, &is, true);
+        }
+    } else {
+        anew();
+    }
 }
 
 /// The game's window is in front.
 pub(crate) fn over() {
+    EMBED.store(false, Release);
+    if let Some(dir) = embed_dir() {
+        let _ = std::fs::remove_file(dir.join("state.json"));
+        let _ = std::fs::remove_file(dir.join("action.txt"));
+    }
     post(GOES);
+}
+
+fn embed_dir() -> Option<PathBuf> {
+    std::env::var_os(EMBED_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn poll_embed_action() {
+    {
+        let mut last = LAST_ACTION_CHECK.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let Some(dir) = embed_dir() else { return };
+    let path = dir.join("action.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    match text.trim() {
+        "play" => {
+            if !no_button() {
+                wants(Wish::GoOn);
+            }
+        }
+        "quit" => wants(Wish::End),
+        _ => {}
+    }
+}
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_embed(dir: &Path, is: &Now, force: bool) {
+    if !force {
+        let mut last = LAST_STATE_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(120)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    } else {
+        *LAST_STATE_WRITE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+    let part = if is.begins { 1.0 } else { is.part };
+    let percent = (part * 100.0).round().clamp(0.0, 100.0) as u64;
+    let step_line = if is.begins {
+        "The game is starting\u{2026}".to_owned()
+    } else if is.hastens {
+        "Finishing essential graphics programs\u{2026}".to_owned()
+    } else {
+        "Building D3D12 pipelines for your GPU".to_owned()
+    };
+    let count_line = if is.begins {
+        "100 %".to_owned()
+    } else {
+        format!("{percent} %  {}", how_long(is.left))
+    };
+    let doing_line = if is.begins {
+        String::new()
+    } else if is.hastens {
+        "The game starts as soon as the programs it cannot start without are ready. The rest is prepared at the next start.".to_owned()
+    } else {
+        String::new()
+    };
+    let can_play_now = !is.begins && !is.hastens;
+    let payload = format!(
+        "{{\"phase\":\"waiting\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":false,\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":{},\"hastens\":{}}}",
+        json_esc("Preparing graphics programs"),
+        json_esc("This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play."),
+        json_esc(&step_line),
+        json_esc(&count_line),
+        json_esc(&doing_line),
+        percent,
+        can_play_now,
+        json_esc("Play now"),
+        json_esc("The game may stutter where it is new to you. The rest is prepared at the next start."),
+        is.begins,
+        is.hastens,
+    );
+    let tmp = dir.join("state.tmp");
+    let dst = dir.join("state.json");
+    if std::fs::write(&tmp, &payload).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::write(&dst, &payload);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 fn post(message: u32) {
@@ -392,6 +540,20 @@ mod tests {
         // Pressed, and something the game cannot do without is missing: how far that is, and no button.
         let text = page(&Now { hastens: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("43 %") && text.contains("cannot start without") && !text.contains("Play now"), "{text}");
+    }
+
+    #[test]
+    fn embed_mode_writes_state_reads_actions_and_opens_no_window() {
+        let dir = std::env::temp_dir().join(format!("tequila-wait-embed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_embed(&dir, &Now { part: 0.42, left: Some(Duration::from_secs(120)), begins: false, hastens: false }, true);
+        let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(raw.contains("\"phase\":\"waiting\"") && raw.contains("\"percent\":42") && raw.contains("\"canPlayNow\":true"), "{raw}");
+        write_embed(&dir, &Now { part: 1.0, left: None, begins: true, hastens: false }, true);
+        let raw2 = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(raw2.contains("\"begins\":true") && raw2.contains("\"canPlayNow\":false"), "{raw2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

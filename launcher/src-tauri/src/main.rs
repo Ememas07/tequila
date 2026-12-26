@@ -590,6 +590,11 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
+fn native_progress_action(state: State<'_, Launcher>, action: String) -> Reply<()> {
+    reply(state.runner.native_progress_action(&action))
+}
+
+#[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
@@ -757,6 +762,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            native_progress_action,
             runtime_status,
             install_runtimes,
             import_runtime,
