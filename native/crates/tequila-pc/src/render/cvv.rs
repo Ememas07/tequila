@@ -5,12 +5,12 @@
 //! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked if the player says so (`nvapi_cvv = on`), and only where Windows has none: without either there
 //! is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
-//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker) the classic version draws. With
-//! `LARP_PC_RENDER_SHARED=1` this one does all the same, out of ordinary memory that the card reads over the bus: slower the more of it a frame reads. A
-//! heap that NVIDIA's driver refuses comes from there as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what
-//! every such card gets.)
+//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
+//! stands in automatically (slower the more of it a frame reads). `LARP_PC_RENDER_SHARED=0` turns that fallback off (so the classic version draws instead).
+//! A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where
+//! it is what every such card gets.)
 //!
-//! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
+//! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both. `LARP_CVV=0` skips NVIDIA's driver path.
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -49,10 +49,22 @@ pub(crate) fn ask(on: bool) {
     ASKED.store(on, Relaxed);
 }
 
-/// Whether ordinary memory will do where there is none of the card's (`LARP_PC_RENDER_SHARED=1`).
+fn env_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn shared_enabled_from(value: Option<&str>) -> bool {
+    !env_off(value)
+}
+
+fn nvapi_allowed_from(env_cvv: Option<&str>, _asked: bool) -> bool {
+    !env_off(env_cvv)
+}
+
+/// Whether ordinary memory may stand in where there is none of the card's (on by default; `LARP_PC_RENDER_SHARED=0` turns it off).
 fn shared() -> bool {
     static SHARED: OnceLock<bool> = OnceLock::new();
-    *SHARED.get_or_init(|| std::env::var("LARP_PC_RENDER_SHARED").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+    *SHARED.get_or_init(|| shared_enabled_from(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
 }
 
 /// What Windows says of such heaps on this card.
@@ -79,13 +91,13 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         return true;
     }
     if shared() {
-        tracing::warn!("PC renderer: the processor cannot write this card's memory in place: ordinary memory stands in for it, which the card reads slowly (LARP_PC_RENDER_SHARED=1)");
+        tracing::warn!("PC renderer: the processor cannot write this card's memory in place (Resizable BAR may be off); falling back to ordinary system memory (slower; LARP_PC_RENDER_SHARED=0 turns this fallback off)");
     }
     shared()
 }
 
 fn by_driver(device: &ID3D12Device, vendor: u32) -> bool {
-    if vendor != NVIDIA || !ASKED.load(Relaxed) {
+    if vendor != NVIDIA || !nvapi_allowed_from(std::env::var("LARP_CVV").ok().as_deref(), ASKED.load(Relaxed)) {
         return false;
     }
     match seen(device) {
@@ -94,19 +106,24 @@ fn by_driver(device: &ID3D12Device, vendor: u32) -> bool {
             true
         }
         Ok(all) => {
-            tracing::warn!("nvapi_cvv: of no use: the processor sees {} MiB of the card's memory (Resizable BAR is off)", all >> 20);
+            tracing::warn!("nvapi_cvv: of no use: the processor sees {} MiB of the card's memory (Resizable BAR is off); will use ordinary memory fallback if enabled", all >> 20);
             false
         }
         Err(why) => {
-            tracing::warn!("nvapi_cvv: of no use: {why}");
+            tracing::warn!("nvapi_cvv: of no use: {why}; will use ordinary memory fallback if enabled");
             false
         }
     }
 }
 
+/// Whether heaps actually live in the card's own memory (via Windows `GPU_UPLOAD` or NVAPI CVV), not the `L0` ordinary memory fallback.
+pub(super) fn on_card(device: &ID3D12Device) -> bool {
+    MAKES.get().is_some() || by_windows(device)
+}
+
 /// Whether heaps can be had, by whichever way the card was chosen with.
 pub(super) fn has(device: &ID3D12Device) -> bool {
-    MAKES.get().is_some() || by_windows(device) || shared()
+    on_card(device) || shared()
 }
 
 /// For tests: with `LARP_PC_RENDER_GPU_UPLOAD=0` all of them try the driver's.
@@ -136,7 +153,9 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = MAKES.set(makes);
+                if enough(all) {
+                    let _ = MAKES.set(makes);
+                }
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
@@ -200,6 +219,27 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    #[test]
+    fn shared_fallback_defaults_on_and_opts_out() {
+        assert!(shared_enabled_from(None));
+        assert!(shared_enabled_from(Some("")));
+        assert!(shared_enabled_from(Some("1")));
+        assert!(shared_enabled_from(Some("on")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!shared_enabled_from(Some(off)), "expected off for {off:?}");
+        }
+    }
+
+    #[test]
+    fn nvapi_is_tried_unless_explicitly_disabled() {
+        assert!(nvapi_allowed_from(None, false));
+        assert!(nvapi_allowed_from(Some("1"), false));
+        assert!(nvapi_allowed_from(Some(""), true));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!nvapi_allowed_from(Some(off), true), "expected off for {off:?}");
+        }
     }
 
     /// Ordinary memory in a heap of the kind that stands in for the card's: written by the processor at its mapping, copied by the card.
