@@ -1,0 +1,100 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (defaults to ref name)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            native -> target/native
+            launcher/src-tauri -> target/launcher
+
+      - name: Download DirectX 12 Agility SDK 1.620.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nupkg = Join-Path $env:RUNNER_TEMP 'agility.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'agility'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2' -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $extract -Force
+          New-Item -ItemType Directory -Force -Path 'D3D12' | Out-Null
+          Copy-Item -Force (Join-Path $extract 'build\native\bin\x64\D3D12Core.dll') 'D3D12\D3D12Core.dll'
+          Copy-Item -Force (Join-Path $extract 'LICENSE.txt') 'D3D12\LICENSE.txt'
+          $hash = (Get-FileHash -LiteralPath 'D3D12\D3D12Core.dll' -Algorithm SHA256).Hash
+          if ($hash -ne '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0') {
+            throw "Unexpected D3D12Core.dll SHA256: $hash"
+          }
+
+      - name: Build portable Windows x64 release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-release.ps1 -AllowDirty
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ('${{ inputs.tag }}') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          if (-not ($tag -match '^v')) {
+            throw "Release tag must start with 'v' (got '$tag')."
+          }
+
+          # Extract matching section from CHANGELOG.md if present.
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $changelog = Get-Content -Raw 'CHANGELOG.md'
+          $escaped = [regex]::Escape($tag)
+          $m = [regex]::Match($changelog, "(?ms)^## $escaped\b.*?(?=^## |\z)")
+          if ($m.Success) {
+            Set-Content -Path $notesFile -Value $m.Value.Trim() -Encoding UTF8
+          } else {
+            Set-Content -Path $notesFile -Value "Release $tag" -Encoding UTF8
+          }
+
+          $zip = 'dist\tequila-win64.zip'
+          $sums = 'dist\SHA256SUMS.txt'
+          if (-not (Test-Path $zip) -or -not (Test-Path $sums)) {
+            throw "Missing release artifacts in dist\."
+          }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+            gh release edit $tag --notes-file $notesFile --latest
+          } else {
+            gh release create $tag $zip $sums --title $tag --notes-file $notesFile --latest
+          }

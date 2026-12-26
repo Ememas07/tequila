@@ -1,5 +1,13 @@
 # Changelog — Tequila
 
+## v0.7.2-marc.3 (2026-12-26) — MFG Unlocker Native fix
+
+> Pre-release community build (`0.7.2-marc.3` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc.2`).
+> **Check for Updates** supports both Marc's fork (`Ememas07/tequila`) and official `recompdev/tequila`, with **official releases always taking priority**.
+
+### Fixed
+- **MFG Unlocker on Native (#66, #74)**: restores `OptionalHeader.SizeOfImage` via RAII immediately after classic mod loading so `native/tequila.exe`'s PE Import Directory inside `.pcdata` remains readable to `MFGUnlocker.dll` (and any other IAT-hooking DLLs), and resolves all `sl.interposer.dll` exports before `slInit` so MFG Unlocker's dynamic gateway and UI hooks initialize reliably on Native.
+
 ## v0.7.2-marc.2 (2026-12-26) — Dual-repo updater, shader auto-import & Native fixes
 
 > Pre-release community build (`0.7.2-marc.2` per SemVer 2.0, strictly `< 0.7.2` and `> 0.7.2-marc`).
