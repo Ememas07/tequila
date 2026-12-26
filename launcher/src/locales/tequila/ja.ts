@@ -287,7 +287,7 @@ export default {
   "Preparing · {0}%": "準備中 · {0}%",
   "Experimental: Native PC renderer": "実験的: ネイティブ PC レンダラー",
   "A Windows program made from your own copy of the game. Its first start can take half an hour or more.": "お手持ちのゲームから作成した Windows プログラム。初回起動には30分以上かかることがあります。",
-  "Off: the classic engine, with the same shaders as 0.6.1, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "オフ: クラシックエンジン。0.6.1 と同じシェーダーを使うため、何も再構築されません。オン: お手持ちのゲームから作成した Windows プログラム。初回起動には30分以上かかることがあり、起動できない場合はクラシックエンジンが起動します。",
+  "Off: the classic engine, with the same shaders as 0.6.0, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "オフ: クラシックエンジン。0.6.0 と同じシェーダーを使うため、何も再構築されません。オン: お手持ちのゲームから作成した Windows プログラム。初回起動には30分以上かかることがあり、起動できない場合はクラシックエンジンが起動します。",
   "Tested for 34 minutes on one PC (RTX 4080 SUPER, 3440×1440, DLSS Quality) without an error: 42 FPS on average, against 30 with the classic engine. AMD, Intel, RTX 50 and low-memory cards are untested.": "1台の PC（RTX 4080 SUPER、3440×1440、DLSS Quality）で34分間エラーなくテスト済み: 平均 42 FPS で、クラシックエンジンでは 30 FPS。AMD、Intel、RTX 50、低メモリのカードは未テストです。",
   "Also checked there: ultrawide, 4K HDR, Frame Generation up to 4×, Ray Reconstruction, the screen effect switches and .asi mods.": "ほかに確認した項目: ウルトラワイド、4K HDR、最大 4× の Frame Generation、Ray Reconstruction、画面エフェクトの切り替え、.asi MOD。",
   "Frame Gen Camera": "Frame Gen カメラ",

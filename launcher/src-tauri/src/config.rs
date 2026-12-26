@@ -1108,7 +1108,7 @@ mod tests {
 
     #[test]
     fn the_frame_generation_camera_is_the_games_own_unless_chosen() {
-        // A 0.6.1 file has no fgCamera.
+        // An older file has no fgCamera.
         let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
         assert_eq!(config.launch.fg_camera, FG_CAMERA_REAL);
         for camera in [FG_CAMERA_REAL, FG_CAMERA_PROJECTION] {

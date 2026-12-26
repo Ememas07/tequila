@@ -367,7 +367,7 @@ impl Tight {
 }
 
 /// The packed forms ([`PACKED`]) are disabled while `larp-shader` stays byte-for-byte
-/// identical to Classic 0.6.1 (so unchecked Native never invalidates Classic's shader cache).
+/// identical to Classic 0.6.0 (so unchecked Native never invalidates Classic's shader cache).
 fn packed(_hash: u64, _stage: Stage, _container: &[u8], _native: &NativeProgram, _usual: &[Result<Made, Missing>]) -> Vec<Result<Made, Missing>> {
     Vec::new()
 }

@@ -287,7 +287,7 @@ export default {
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "다이내믹은 게임을 따라갑니다(PS5처럼 경찰 불빛이 빨간색과 파란색으로 깜빡입니다).",
   "Experimental: Native PC renderer": "실험적: 네이티브 PC 렌더러",
   "A Windows program made from your own copy of the game. Its first start can take half an hour or more.": "보유한 게임 사본으로 만든 Windows 프로그램입니다. 첫 실행에는 30분 이상 걸릴 수 있습니다.",
-  "Off: the classic engine, with the same shaders as 0.6.1, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "꺼짐: 클래식 엔진이며 0.6.1과 같은 셰이더를 사용하므로 아무것도 다시 빌드되지 않습니다. 켜짐: 보유한 게임 사본으로 만든 Windows 프로그램입니다. 첫 실행에는 30분 이상 걸릴 수 있으며, 시작할 수 없으면 클래식 엔진이 실행됩니다.",
+  "Off: the classic engine, with the same shaders as 0.6.0, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "꺼짐: 클래식 엔진이며 0.6.0과 같은 셰이더를 사용하므로 아무것도 다시 빌드되지 않습니다. 켜짐: 보유한 게임 사본으로 만든 Windows 프로그램입니다. 첫 실행에는 30분 이상 걸릴 수 있으며, 시작할 수 없으면 클래식 엔진이 실행됩니다.",
   "Tested for 34 minutes on one PC (RTX 4080 SUPER, 3440×1440, DLSS Quality) without an error: 42 FPS on average, against 30 with the classic engine. AMD, Intel, RTX 50 and low-memory cards are untested.": "PC 한 대(RTX 4080 SUPER, 3440×1440, DLSS Quality)에서 34분 동안 오류 없이 테스트됨: 평균 42 FPS로, 클래식 엔진의 30 FPS보다 높습니다. AMD, Intel, RTX 50 및 메모리가 적은 카드는 테스트되지 않았습니다.",
   "Also checked there: ultrawide, 4K HDR, Frame Generation up to 4×, Ray Reconstruction, the screen effect switches and .asi mods.": "그 밖에도 확인한 항목: 울트라와이드, 4K HDR, 최대 4× Frame Generation, Ray Reconstruction, 화면 효과 스위치 및 .asi 모드.",
   "Frame Gen Camera": "Frame Gen 카메라",

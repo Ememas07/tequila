@@ -287,7 +287,7 @@ export default {
   "Dynamic follows the game (police lights flash red and blue, as on PS5).": "動態跟隨遊戲（警燈像在 PS5 上一樣紅藍閃爍）。",
   "Experimental: Native PC renderer": "實驗性：原生 PC 渲染器",
   "A Windows program made from your own copy of the game. Its first start can take half an hour or more.": "由你自己的遊戲副本產生的 Windows 程式。首次啟動可能需要半小時或更久。",
-  "Off: the classic engine, with the same shaders as 0.6.1, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "關：經典引擎，使用與 0.6.1 相同的著色器，因此不會重建任何內容。開：由你自己的遊戲副本產生的 Windows 程式。首次啟動可能需要半小時或更久；如果無法啟動，則由經典引擎啟動。",
+  "Off: the classic engine, with the same shaders as 0.6.0, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.": "關：經典引擎，使用與 0.6.0 相同的著色器，因此不會重建任何內容。開：由你自己的遊戲副本產生的 Windows 程式。首次啟動可能需要半小時或更久；如果無法啟動，則由經典引擎啟動。",
   "Tested for 34 minutes on one PC (RTX 4080 SUPER, 3440×1440, DLSS Quality) without an error: 42 FPS on average, against 30 with the classic engine. AMD, Intel, RTX 50 and low-memory cards are untested.": "在一台 PC（RTX 4080 SUPER、3440×1440、DLSS Quality）上測試了 34 分鐘，沒有錯誤：平均 42 FPS，經典引擎為 30 FPS。AMD、Intel、RTX 50 和低記憶體顯示卡尚未測試。",
   "Also checked there: ultrawide, 4K HDR, Frame Generation up to 4×, Ray Reconstruction, the screen effect switches and .asi mods.": "也在該 PC 上檢查了：超寬螢幕、4K HDR、最高 4× 的 Frame Generation、Ray Reconstruction、畫面效果開關和 .asi 模組。",
   "Frame Gen Camera": "Frame Gen 鏡頭",

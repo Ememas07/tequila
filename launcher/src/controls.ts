@@ -98,7 +98,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'engine',
     label: 'Experimental: Native PC renderer',
-    description: 'Off: the classic engine, with the same shaders as 0.6.1, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.',
+    description: 'Off: the classic engine, with the same shaders as 0.6.0, so nothing is rebuilt. On: a Windows program made from your own copy of the game. Its first start can take half an hour or more, and if it cannot start, the classic engine does.',
     control: 'toggle',
     words: ['classic', 'native'],
     notes: [
