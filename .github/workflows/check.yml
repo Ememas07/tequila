@@ -1,0 +1,60 @@
+name: Check
+
+# Tests for dev, so that a release tag is only put on a commit that passed. Only the fork uses this.
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the classic version
+        shell: pwsh
+        run: .\scripts\check.ps1 -Scope Runtime
+
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Test the native version
+        working-directory: native
+        run: cargo test --locked -p tequila-pc -p tequila-input --lib
+
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+      - name: Build the web UI
+        shell: pwsh
+        working-directory: launcher
+        run: |
+          pnpm install --frozen-lockfile --config.strict-dep-builds=false
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed.' }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm run build failed.' }
+      - name: Test the launcher
+        working-directory: launcher/src-tauri
+        run: cargo test --locked
