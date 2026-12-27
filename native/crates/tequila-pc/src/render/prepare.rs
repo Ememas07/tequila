@@ -15,11 +15,11 @@
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,13 +36,14 @@ use windows::Win32::System::Threading::{
 };
 
 use super::ahead::{OFTEN, Wanted, in_order, often};
+use super::broken::{self, InHand};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::finished::Finished;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
-use super::start::{Places, folder, kept, known};
+use super::start::{Places, broken as known_broken, folder, kept, known};
 use super::{card, created, driver, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, roomy};
@@ -76,6 +77,8 @@ const SAID: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(12);
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
+/// The same behind a pipeline that is made alone because it may be the one the driver crashes on.
+const CALM: Duration = Duration::from_secs(5);
 /// When so many could not be written, there is no room on the disk, and the rest would be compiled for nothing.
 const LOST: u64 = 64;
 
@@ -151,11 +154,12 @@ pub(crate) fn begins_again(places: &Places) {
     }
 }
 
-/// Removes what says that nothing is missing, and with `all` what was compiled and the names of what is finished. The lists of what to compile stay.
+/// Removes what says that nothing is missing, and with `all` what was compiled, the names of what is finished and of what the driver crashes on. The lists
+/// of what to compile stay.
 fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     let ours = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
-        numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST].contains(&name))
+        numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST, broken::FILE].contains(&name))
     };
     let mut n = 0;
     for file in std::fs::read_dir(folder)?.flatten().filter(|file| file.file_name().to_str().is_some_and(ours)) {
@@ -220,7 +224,13 @@ struct Sheet {
     /// The files the driver and Windows keep something of it in: so many bytes, a line for each.
     len: AtomicU32,
     text: [AtomicU8; 16 << 10],
+    /// So many pipelines were found that the driver's compiler crashes on, by all processes that had this sheet.
+    listed: AtomicU32,
+    /// What each thread compiles. It is read by the next process when this one crashed.
+    hand: InHand,
 }
+/// (`apps/larp` has the same number.)
+const _: () = assert!(size_of::<Sheet>() == 31_792);
 
 impl Sheet {
     fn is(&self, far: Far) {
@@ -476,7 +486,7 @@ pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, p
         far.missing == 0 || goes_on.load(Relaxed)
     };
     let minutes = || began.elapsed().as_secs_f64() / 60.0;
-    match all(pipelines, pack, &known(places), drawn, threads, When::Beside, &look) {
+    match all(pipelines, pack, &known(places), drawn, threads, When::Beside, None, &HashMap::new(), &look) {
         Ok((said, true)) => tracing::info!("PC renderer: the rest is compiled beside the game, after {:.1} minutes: {said}", minutes()),
         Ok((said, false)) => tracing::info!("PC renderer: the rest is not compiled whole beside the game, after {:.1} minutes: {said}", minutes()),
         Err(why) => tracing::warn!(why, "PC renderer: the rest is not compiled beside the game"),
@@ -553,19 +563,86 @@ fn stands() -> Option<Duration> {
     seconds.map_or(Some(STANDS), |s| (s != 0).then_some(Duration::from_secs(s)))
 }
 
-/// Has another process compile ([`compile_everything`]). `look` gets how far it is, again and again, and says whether to go on. Then whether everything
-/// is finished that can be, and the files the driver and Windows have of it.
+/// The processes that compile, one after another: when one crashes, the next goes on, and how far they are counts for all of them together.
+#[derive(Default)]
+struct Runs {
+    crashes: u32,
+    /// So many of them one after another that made nothing and found nothing out.
+    idle: u32,
+    listed: u32,
+    /// What those that crashed had made, and the same by what it costs.
+    made: u32,
+    done: u32,
+    /// Of that, what comes before everything else.
+    early: u32,
+    shown: Far,
+}
+
+impl Runs {
+    /// With more crashes than this it is the driver or the PC, and not some pipelines.
+    const MOST: u32 = 30;
+    const IDLE: u32 = 3;
+
+    /// How far all of them are, when this one is so far. `over`: it has ended, and not because somebody wanted that.
+    fn far(&mut self, now: Far, over: bool) -> Far {
+        let Far { looked, missing, made, work, done, early, first } = now;
+        // (While another one looks for what is missing, it stays as it was.)
+        if self.crashes == 0 || missing > 0 || over && looked > 0 {
+            self.shown = Far {
+                looked,
+                missing: self.made + missing,
+                made: self.made + made,
+                work: self.done + work,
+                done: self.done + done,
+                early: self.early + early,
+                first,
+            };
+        }
+        self.shown
+    }
+
+    /// One crashed that was so far; `listed` pipelines were found to be the cause by now. Whether to start another.
+    fn again(&mut self, now: Far, listed: u32) -> bool {
+        self.crashes += 1;
+        self.idle = if now.made > 0 || listed > self.listed { 0 } else { self.idle + 1 };
+        (self.listed, self.made, self.done) = (listed, self.made + now.made, self.done + now.done);
+        self.early += now.done.min(now.early);
+        self.crashes < Self::MOST && self.idle < Self::IDLE
+    }
+}
+
+/// Whether a process that ended so crashed: Windows ended it for an error (0xc...). One that was ended from outside, or ended itself, has another code;
+/// a console that was closed and a session that ends have these three.
+fn crashed(ended: ExitStatus) -> bool {
+    const FROM_OUTSIDE: [u32; 3] = [0xc000_013a, 0xc000_0142, 0xc000_026b];
+    ended.code().is_some_and(|code| code as u32 >> 30 == 3 && !FROM_OUTSIDE.contains(&(code as u32)))
+}
+
+/// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
+/// whether to go on. Then whether everything is finished that can be, and the files the driver and Windows have of it.
 fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
-    let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
-    let ((mut still, mut last), mut stopped) = ((Duration::ZERO, Far::default()), None::<Instant>);
+    let mut start = move || other.spawn().map_err(|e| format!("another process: {e}"));
+    let mut other = start()?;
+    let ((mut still, mut last), mut stopped, mut runs, mut hung) = ((Duration::ZERO, Far::default()), None::<Instant>, Runs::default(), false);
     let (mut looked, stands) = (Instant::now(), stands());
     let ended = loop {
         match other.try_wait() {
             Ok(None) => {}
+            Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) => {
+                let far = sheet.far();
+                if !runs.again(far, sheet.listed.load(Acquire)) {
+                    tracing::warn!("PC renderer: the process that compiles crashed {} times, now with {ended}; it is not started again", runs.crashes);
+                    break ended;
+                }
+                tracing::warn!("PC renderer: the process that compiles crashed ({ended}) when it had made {} of {}; another one goes on", far.made, far.missing);
+                sheet.is(Far::default());
+                (still, last, looked) = (Duration::ZERO, Far::default(), Instant::now());
+                other = start()?;
+            }
             Ok(Some(ended)) => break ended,
             Err(e) => {
                 let _ = other.kill();
@@ -576,7 +653,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         if far != last {
             (still, last) = (Duration::ZERO, far);
         }
-        if !look(far) && stopped.is_none() {
+        if !look(runs.far(far, false)) && stopped.is_none() {
             sheet.stop.store(1, Release);
             stopped = Some(Instant::now());
         }
@@ -584,18 +661,18 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         let now = Instant::now();
         still += (now - std::mem::replace(&mut looked, now)).min(Duration::from_secs(1));
         // (Later on one pipeline alone may take a slow processor longer than that, and there is a window to say so.)
-        let hangs = far.missing == 0 && still > SILENT;
+        hung |= far.missing == 0 && still > SILENT;
         if far.missing > 0 && stands.is_some_and(|most| still > most) && stopped.is_none() {
             tracing::warn!("PC renderer: no pipeline was finished for {} s ({} of {}): the game begins without the rest", still.as_secs(), far.made, far.missing);
             sheet.stop.store(1, Release);
             stopped = Some(now);
         }
-        if hangs || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
+        if hung || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
             let _ = other.kill();
         }
         std::thread::sleep(LOOK);
     };
-    look(sheet.far());
+    look(runs.far(sheet.far(), stopped.is_none()));
     let names = sheet.names();
     let freed = driver::forget(&names);
     if freed > 0 {
@@ -690,7 +767,8 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
     pack.read_ahead();
     let pack = Arc::new(pack);
-    let pipelines = Pipelines::with(device, pack.clone(), 0, Some(compiled))?.finishing(finished);
+    let broken = known_broken(device, folder(places).as_deref());
+    let pipelines = Pipelines::with(device, pack.clone(), 0, Some(compiled))?.finishing(finished).without(broken);
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
@@ -713,7 +791,10 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
 }
 
 fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
-    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, When::Before, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let hand = game.as_ref().map(|g| &g.sheet.hand);
+    let suspects = game.as_ref().map_or_else(HashMap::new, |g| after_a_crash(&pipelines, &g.sheet));
+    let look = |far| game.as_ref().is_none_or(|g| g.goes_on(far));
+    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, When::Before, hand, &suspects, &look)?;
     // (While they are open.)
     let files = driver::files();
     // Behind this all of it is on disk.
@@ -728,9 +809,27 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
     Ok(())
 }
 
+/// What the process before this one left when it crashed: the pipeline it crashed on alone goes on the list, those it had in hand are to be made alone.
+fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
+    let suspects = sheet.hand.left(&mut |name, of| {
+        tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again when it was made alone, so it is left out from now on: {name:032x} {of}");
+        if let Some(broken) = pipelines.broken() {
+            broken.add(name, of);
+        }
+        sheet.listed.fetch_add(1, Release);
+    });
+    if !suspects.is_empty() {
+        tracing::warn!("PC renderer: the process that compiled before crashed; {} pipelines that were in hand then are made first, one at a time:", suspects.len());
+        suspects.iter().for_each(|(name, &at)| tracing::warn!("PC renderer: was in hand: {name:032x} {}", sheet.hand.called(at)));
+    }
+    suspects
+}
+
 /// Compiles every pipeline the engine is known to create (`lists`: [`created`]; one that is not there is passed over) that is not kept on disk yet.
 /// It can be broken off at any time: what is written stays. `look` gets how far it is, again and again, and says whether to go on. What came of it, in
-/// words, and whether nothing is missing now. (Without a list nobody knows that: [`alone`].)
+/// words, and whether nothing is missing now. (Without a list nobody knows that: [`alone`].) `hand`: where it says what each thread compiles; `suspects`: what
+/// goes first, one at a time, with its places there ([`after_a_crash`]).
+#[allow(clippy::too_many_arguments)]
 fn all(
     pipelines: &Pipelines,
     pack: &Pack,
@@ -738,6 +837,8 @@ fn all(
     drawn: Vec<Wanted>,
     threads: usize,
     when: When,
+    hand: Option<&InHand>,
+    suspects: &HashMap<Name, usize>,
     look: &dyn Fn(Far) -> bool,
 ) -> Result<(String, bool), String> {
     let mut listed = Vec::new();
@@ -757,37 +858,52 @@ fn all(
     let others = often(OFTEN, &listed, &drawn);
     let wanted = in_order(listed, [drawn, others].concat());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
+    let (suspected, never) = (Mutex::new(HashMap::<usize, usize>::new()), AtomicUsize::new(0));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
     let looked = each(wanted.len(), threads, &mut looks, &|i| {
         when.begins(pipelines);
         match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
-            Ok(Missing::Nothing) => {}
-            Ok(what) => lock(&missing).push((i, what)),
+            Ok((Missing::Nothing, _)) => {}
+            Ok((Missing::Never, _)) => drop(never.fetch_add(1, Relaxed)),
+            Ok((what, name)) => {
+                lock(&missing).push((i, what));
+                if let Some(&at) = suspects.get(&name) {
+                    lock(&suspected).insert(i, at);
+                }
+            }
             Err(why) => lock(&failed).push(why),
         }
     });
     let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
     missing.sort_unstable_by_key(|(i, _)| *i);
-    let (many, there) = (wanted.len(), wanted.len() - missing.len() - lock(&failed).len());
+    let never = never.into_inner();
+    let (many, there) = (wanted.len(), wanted.len() - missing.len() - lock(&failed).len() - never);
+    let suspected = suspected.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hand) = hand.filter(|_| looked) {
+        // (Made after all, before the crash, or not wanted any more.)
+        suspects.values().filter(|at| !suspected.values().any(|a| a == *at)).for_each(|&at| hand.ends(at));
+    }
     // (Of the others nothing is kept: beside the game this may take hours.)
-    let turn: Vec<(Wanted, u32)> = {
-        let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
+    let turn: Vec<(Wanted, u32, Option<usize>)> = {
+        let mut turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
+        turn.sort_by_key(|(i, _)| !suspected.contains_key(i));
         let mut wanted: Vec<_> = wanted.into_iter().map(|(_, of)| Some(of)).collect();
-        turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work)).collect()
+        turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work, suspected.get(&i).copied())).collect()
     };
-    let work: u32 = turn.iter().map(|(_, work)| work).sum();
-    let leads = || turn.iter().filter(|(of, _)| first(&of.0));
-    let (early, first_left) = (leads().map(|(_, work)| work).sum(), AtomicU32::new(leads().count() as u32));
+    let work: u32 = turn.iter().map(|(_, work, _)| work).sum();
+    let leads = || turn.iter().filter(|(of, ..)| first(&of.0));
+    let (early, first_left) = (leads().map(|(_, work, _)| work).sum(), AtomicU32::new(leads().count() as u32));
     let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
         format!(
             "{made} of {} compiled in {minutes:.1} minutes, {:.0} % of the work ({done} ms expected, {took} on {threads} threads), {there} of {} were \
-             there, {} cannot be; {}{}",
+             there, {} cannot be{}; {}{}",
             turn.len(),
             f64::from(done) / f64::from(work.max(1)) * 100.0,
             many,
             failed.len(),
+            if never > 0 { format!(", {never} the driver's compiler crashes on") } else { String::new() },
             pipelines.kept(),
             failed.first().map_or(String::new(), |f| format!("; the first that cannot be: {f}"))
         )
@@ -806,20 +922,46 @@ fn all(
         let far = Far { looked: many as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), early, first: first_left.load(Acquire) };
         look(far) && pipelines.not_kept() < LOST
     };
+    let make = |k: usize| {
+        when.begins(pipelines);
+        let ((of, quad), work, suspect) = &turn[k];
+        let began = Instant::now();
+        let mut place = *suspect;
+        let mut begins = |name, of: &dyn std::fmt::Display| {
+            if let Some(hand) = hand {
+                match *suspect {
+                    Some(at) => hand.alone(at),
+                    // (The alternate of one that was refused takes its place.)
+                    None => {
+                        if let Some(before) = place.take() {
+                            hand.ends(before);
+                        }
+                        place = hand.begins(name, of);
+                    }
+                }
+            }
+        };
+        if let Err(why) = pipelines.keep_told(of, *quad, &mut begins) {
+            lock(&failed).push(why);
+        }
+        took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
+        if suspect.is_some() {
+            // (The driver's own threads may be the ones that crash on it.)
+            let since = Instant::now();
+            driver::quiet(&mut |_| since.elapsed() < CALM);
+        }
+        if let Some((hand, at)) = hand.zip(place) {
+            hand.ends(at);
+        }
+        done.fetch_add(*work, Relaxed);
+        if first(of) {
+            first_left.fetch_sub(1, Release);
+        }
+    };
+    let alone = turn.iter().filter(|(.., suspect)| suspect.is_some()).count();
     let whole = looked
-        && each(turn.len(), threads, &mut looks, &|k| {
-            when.begins(pipelines);
-            let ((of, quad), work) = &turn[k];
-            let began = Instant::now();
-            if let Err(why) = pipelines.keep(of, *quad) {
-                lock(&failed).push(why);
-            }
-            took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
-            done.fetch_add(*work, Relaxed);
-            if first(of) {
-                first_left.fetch_sub(1, Release);
-            }
-        });
+        && (alone == 0 || each(alone, 1, &mut looks, &make))
+        && each(turn.len() - alone, threads, &mut |made| looks(alone + made), &|k| make(alone + k));
     if whole && !turn.is_empty() && when == When::Before {
         // (What it gives Windows it betters behind everybody's back.)
         let since = Instant::now();

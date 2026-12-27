@@ -39,6 +39,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
+use super::broken::Broken;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
@@ -388,6 +389,8 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
+    /// What the driver's compiler crashes on: never given to it ([`Pipelines::without`]).
+    broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time, beside the game and while it stands still for them ([`Pipelines::hurry`]): a draw that waits
     /// finds another.
     most_ahead: [usize; 2],
@@ -465,6 +468,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
+            broken: OnceLock::new(),
             most_ahead: most_ahead(threads, ahead_asked()),
             hurries: AtomicBool::new(false),
             formats: Formats::of(device),
@@ -505,6 +509,19 @@ impl Pipelines {
             let _ = self.shared.finished.set(finished);
         }
         self
+    }
+
+    /// Those on this list are not made: they fail, and what draws with them is left out.
+    pub(super) fn without(self, broken: Option<Broken>) -> Self {
+        if let Some(broken) = broken {
+            let _ = self.shared.broken.set(broken);
+        }
+        self
+    }
+
+    /// The list of [`Self::without`].
+    pub(super) fn broken(&self) -> Option<&Broken> {
+        self.shared.broken.get()
     }
 
     /// The same, once they are in use. (Whoever draws does not look at it.)
@@ -582,17 +599,22 @@ impl Pipelines {
 impl Pipelines {
     /// Sees to it that what the driver makes of a pipeline is kept on disk, and holds it nowhere else. `Ok(false)`: it was there.
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
-        let s = &*self.shared;
-        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get())
+        self.keep_told(of, quad, &mut |_, _| {})
     }
 
-    /// What [`Self::keep`] has to do for a pipeline.
-    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
+    /// [`Self::keep`]. `begins` hears the pipeline's name and programs right before the driver gets it, if it does.
+    pub(super) fn keep_told(&self, of: &Pipeline, quad: bool, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let s = &*self.shared;
+        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
+        s.recipe(of, quad)?.1.keep(s, compiled, begins)
+    }
+
+    /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
+    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name| Ok(recipe.missing(name, compiled, s.finished.get())))
+        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -927,7 +949,7 @@ impl Shared {
         self.making.fetch_add(1, Ordering::AcqRel);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
+        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -992,6 +1014,8 @@ pub(super) enum Missing {
     /// The first half is kept ([`Compiled`]), the other is not there for this program ([`Finished`]).
     Rest,
     Whole,
+    /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
+    Never,
 }
 
 /// A pipeline made for [`super::trial`]: how long that took, and what the driver was given for it, if anything.
@@ -1183,36 +1207,52 @@ impl Recipe {
     }
 
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        self.with_code(device, pack, compiled, |first, pixel, name| {
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
-            if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
-                    return Ok((state, true));
-                }
-                compiled.refused();
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
+        let mut left_out = None;
+        let made = self.with_code(device, pack, compiled, |first, pixel, name| {
+            // (That is no refusal: its alternate was not tried before play either, and what crashes here ends the game.)
+            if self.lasting && broken.is_some_and(|b| b.has(name)) {
+                left_out = Some(name);
+                return Ok(None);
             }
-            self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
-        })
+            self.make_with(device, first, pixel, name, compiled).map(Some)
+        })?;
+        made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
+    }
+
+    fn make_with(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, name: Name, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
+        let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
+        if let Some(blob) = compiled.get(name) {
+            if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
+                return Ok((state, true));
+            }
+            compiled.refused();
+        }
+        self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
-    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
+            _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
             (false, _) => Missing::Whole,
         }
     }
 
-    /// Has the driver do what is missing. `Ok(false)`: nothing was.
-    fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        self.with_code(device, pack, Some(compiled), |first, pixel, name| {
-            let missing = self.missing(name, compiled, finished);
-            if missing == Missing::Nothing {
+    /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
+    fn keep(&self, s: &Shared, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let (device, finished) = (&s.device, s.finished.get());
+        // (Its alternate goes by the same name here: whichever of the two is crashed on, both are left out.)
+        let mut asked = None;
+        self.with_code(device, &s.pack, Some(compiled), |first, pixel, name| {
+            let missing = self.missing(name, compiled, finished, s.broken.get());
+            if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
+            begins(*asked.get_or_insert(name), &self.programs);
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
             if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
@@ -1248,6 +1288,8 @@ impl Recipe {
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
+        #[cfg(test)]
+        super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
         self.described(first, pixel, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
     }
@@ -2124,14 +2166,14 @@ pub(crate) mod tests {
         }
         {
             let pipelines = open(0);
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
             assert!(!pipelines.keep(&of, false).unwrap());
         }
         std::fs::remove_dir_all(&at).unwrap();
         {
             let pipelines = open(0);
             assert!(pipelines.keep(&of, false).unwrap());
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
         }
         std::fs::remove_dir_all(&at).unwrap();
     }
