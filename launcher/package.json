@@ -1,6 +1,6 @@
 {
   "name": "tequila-launcher",
-  "version": "0.7.3-marc.4",
+  "version": "0.7.3-marc.5",
   "private": true,
   "type": "module",
   "scripts": {
