@@ -27384,6 +27384,7 @@ impl MeterReport {
         let frames = self.frames;
         Meter::intervals_line(self.intervals);
         crate::submitahead::line(self.submit_ahead_frames as f64);
+        crate::busythreads::line(self.submit_ahead_frames as f64);
         crate::reflex::line();
         crate::tickhold::line();
         crate::shown::line();
