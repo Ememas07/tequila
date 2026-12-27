@@ -283,7 +283,7 @@ impl Programs {
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && made.comes(self.wait);
         self.counts.standing.fetch_sub(1, Relaxed);
         let stood = began.elapsed();
         self.counts.waited_us.fetch_add(stood.as_micros() as u64, Relaxed);
@@ -299,6 +299,9 @@ impl Programs {
         if !there {
             // (Whoever asks only once would else never hear why.)
             made.failed().inspect(|why| self.say(why));
+            if let Some(of) = made.stuck() {
+                self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
+            }
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
