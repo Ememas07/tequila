@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::ahead::{Drawn, OFTEN, Wanted, often};
+use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
 use super::created;
@@ -94,6 +95,13 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     }
 }
 
+/// The pipelines this driver's compiler crashes on, as far as that is known. The log names them.
+pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Broken> {
+    let broken = Broken::open(folder?, &compiled::card(device).ok()?);
+    broken.say();
+    Some(broken)
+}
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
@@ -115,7 +123,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts);
+    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts).without(broken(&device, folder.as_deref()));
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);

@@ -39,6 +39,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
+use super::broken::Broken;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
@@ -108,6 +109,8 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// Since when a thread makes it, by [`clock`]. 0: none does.
+    since: AtomicU64,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -159,6 +162,24 @@ const AHEAD: u8 = 1;
 const PRIORITY: u8 = 2;
 const NOW: u8 = 3;
 const BEGUN: u8 = 4;
+/// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
+const STUCK: Duration = Duration::from_secs(30);
+/// What the driver refuses after more than this is not tried again. (It takes a few seconds at most; one that took minutes took all of the PC's memory.)
+const TOO_LONG: Duration = Duration::from_secs(60);
+
+fn too_long() -> Duration {
+    #[cfg(test)]
+    if tests::AT_ONCE.get() {
+        return Duration::ZERO;
+    }
+    TOO_LONG
+}
+
+/// Milliseconds, and never few.
+fn clock() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 3_600_000
+}
 
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
@@ -261,9 +282,26 @@ impl Made {
         self.state()
     }
 
+    /// Whether it is there after a wait of up to `most`, which ends early where the driver is [`Self::stuck`] at it.
+    pub(super) fn comes(&self, most: Duration) -> bool {
+        let began = Instant::now();
+        let mut done = lock(&self.done);
+        while !*done && !self.is_stuck() {
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            // (Nobody says when it is stuck.)
+            done = self.told.wait_timeout(done, left.min(Duration::from_secs(1))).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        drop(done);
+        self.state().is_some()
+    }
+
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
         let mut done = lock(&self.done);
+        self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
                 let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
@@ -278,7 +316,21 @@ impl Made {
     /// For one thread alone: whether it is to make it now, and how urgently it was asked for up to this moment. (It stands in two queues when it was asked
     /// for ahead of its time first.)
     fn begin(&self) -> Option<u8> {
-        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | PRIORITY | NOW).then_some(BEGUN)).ok()
+        let asked = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | PRIORITY | NOW).then_some(BEGUN)).ok();
+        if asked.is_some() {
+            self.since.store(clock(), Ordering::Release);
+        }
+        asked
+    }
+
+    fn is_stuck(&self) -> bool {
+        let since = self.since.load(Ordering::Acquire);
+        since != 0 && clock().saturating_sub(since) > STUCK.as_millis() as u64
+    }
+
+    /// The driver has been at it for so long that it may never be done with it. Then what it is.
+    pub(super) fn stuck(&self) -> Option<String> {
+        self.is_stuck().then(|| self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
@@ -331,6 +383,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            since: AtomicU64::new(0),
         }
     }
 }
@@ -388,6 +441,8 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
+    /// What the driver's compiler crashes on: never given to it ([`Pipelines::without`]).
+    broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time, beside the game and while it stands still for them ([`Pipelines::hurry`]): a draw that waits
     /// finds another.
     most_ahead: [usize; 2],
@@ -465,6 +520,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
+            broken: OnceLock::new(),
             most_ahead: most_ahead(threads, ahead_asked()),
             hurries: AtomicBool::new(false),
             formats: Formats::of(device),
@@ -505,6 +561,19 @@ impl Pipelines {
             let _ = self.shared.finished.set(finished);
         }
         self
+    }
+
+    /// Those on this list are not made: they fail, and what draws with them is left out.
+    pub(super) fn without(self, broken: Option<Broken>) -> Self {
+        if let Some(broken) = broken {
+            let _ = self.shared.broken.set(broken);
+        }
+        self
+    }
+
+    /// The list of [`Self::without`].
+    pub(super) fn broken(&self) -> Option<&Broken> {
+        self.shared.broken.get()
     }
 
     /// The same, once they are in use. (Whoever draws does not look at it.)
@@ -582,17 +651,22 @@ impl Pipelines {
 impl Pipelines {
     /// Sees to it that what the driver makes of a pipeline is kept on disk, and holds it nowhere else. `Ok(false)`: it was there.
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
-        let s = &*self.shared;
-        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get())
+        self.keep_told(of, quad, &mut |_, _| {})
     }
 
-    /// What [`Self::keep`] has to do for a pipeline.
-    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
+    /// [`Self::keep`]. `begins` hears the pipeline's name and programs right before the driver gets it, if it does.
+    pub(super) fn keep_told(&self, of: &Pipeline, quad: bool, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let s = &*self.shared;
+        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
+        s.recipe(of, quad)?.1.keep(s, compiled, begins)
+    }
+
+    /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
+    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name| Ok(recipe.missing(name, compiled, s.finished.get())))
+        recipe.with_code(&s.device, &s.pack, Some(compiled), s.broken.get(), |_, _, name| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -927,7 +1001,7 @@ impl Shared {
         self.making.fetch_add(1, Ordering::AcqRel);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
+        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -992,6 +1066,8 @@ pub(super) enum Missing {
     /// The first half is kept ([`Compiled`]), the other is not there for this program ([`Finished`]).
     Rest,
     Whole,
+    /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
+    Never,
 }
 
 /// A pipeline made for [`super::trial`]: how long that took, and what the driver was given for it, if anything.
@@ -1153,8 +1229,9 @@ impl Recipe {
     /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). Retry a refused program once, on a live device, with the same bindings.
     /// A successful alternate is remembered in the driver-specific cache under both shader digests. An old pack PSO alone must
     /// never take precedence over a newly fixed shader. Never substitute a different dispatch convention or a special form.
+    /// Where this driver cannot compile the first at all ([`super::broken`]), the alternate is the only one asked for.
     fn with_code<T>(
-        &self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>,
+        &self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>,
         mut make: impl FnMut(&[u8], Option<&[u8]>, Name) -> Result<T, String>,
     ) -> Result<T, String> {
         let programs = &self.programs;
@@ -1168,7 +1245,7 @@ impl Recipe {
             None
         };
         if let Some((key, code)) = &other
-            && self.lasting && compiled.is_some_and(|kept| kept.has(*key))
+            && self.lasting && (compiled.is_some_and(|kept| kept.has(*key)) || broken.is_some_and(|b| b.has(name)))
         {
             return make(code, None, *key).map_err(|why| format!("{programs}: alternate: {why}"));
         }
@@ -1183,48 +1260,72 @@ impl Recipe {
     }
 
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        self.with_code(device, pack, compiled, |first, pixel, name| {
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
-            if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
-                    return Ok((state, true));
-                }
-                compiled.refused();
+    fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
+        let mut left_out = None;
+        let made = self.with_code(device, pack, compiled, broken, |first, pixel, name| {
+            // (That is no refusal: where there was something behind it, this is that already.)
+            if self.lasting && broken.is_some_and(|b| b.has(name)) {
+                left_out = Some(name);
+                return Ok(None);
             }
-            self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
-        })
+            self.make_with(device, first, pixel, name, compiled, broken).map(Some)
+        })?;
+        made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
+    }
+
+    fn make_with(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, name: Name, compiled: Option<&Compiled>, broken: Option<&Broken>) -> Result<(ID3D12PipelineState, bool), String> {
+        let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
+        if let Some(blob) = compiled.get(name) {
+            if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
+                return Ok((state, true));
+            }
+            compiled.refused();
+        }
+        self.compile(device, first, pixel, compiled, broken, name).map(|state| (state, false))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
-    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !self.lasting => Missing::Nothing,
+            _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
             (false, _) => Missing::Whole,
         }
     }
 
-    /// Has the driver do what is missing. `Ok(false)`: nothing was.
-    fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        self.with_code(device, pack, Some(compiled), |first, pixel, name| {
-            let missing = self.missing(name, compiled, finished);
-            if missing == Missing::Nothing {
+    /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
+    fn keep(&self, s: &Shared, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let (device, finished) = (&s.device, s.finished.get());
+        // (Where the driver refuses it and its alternate is made at once, that goes by the same name: with it on the list the alternate is what the next
+        // start asks for, by its own.)
+        let mut asked = None;
+        self.with_code(device, &s.pack, Some(compiled), s.broken.get(), |first, pixel, name| {
+            let missing = self.missing(name, compiled, finished, s.broken.get());
+            if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
+            begins(*asked.get_or_insert(name), &self.programs);
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
             if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
-                self.compile(device, first, pixel, compiled, name)?;
+                self.compile(device, first, pixel, compiled, s.broken.get(), name)?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
         })
     }
 
-    fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, name: Name) -> Result<ID3D12PipelineState, String> {
-        let state = self.make_of(device, first, pixel, None)?;
+    fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, broken: Option<&Broken>, name: Name) -> Result<ID3D12PipelineState, String> {
+        let began = Instant::now();
+        let state = self.make_of(device, first, pixel, None).inspect_err(|why| {
+            // SAFETY: a plain query. (A device that is gone refuses everything.)
+            if let Some(broken) = broken.filter(|_| began.elapsed() > too_long() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+                tracing::warn!("PC renderer: the driver gave up on this pipeline after {:.0} s, so it is not tried again: {name:032x} {}: {why}", began.elapsed().as_secs_f64(), self.programs);
+                broken.add(name, &self.programs.to_string());
+            }
+        })?;
         if let Some(blob) = blob(&state) {
             compiled.put(name, blob);
         }
@@ -1248,6 +1349,8 @@ impl Recipe {
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
+        #[cfg(test)]
+        super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
         self.described(first, pixel, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
     }
@@ -1933,6 +2036,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        /// For this thread no time is short enough for the driver to give up ([`TOO_LONG`]).
+        pub(super) static AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What this thread does once at each place of [`meanwhile`].
         pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 2]> = const { std::cell::RefCell::new([None, None]) };
     }
@@ -2124,14 +2229,14 @@ pub(crate) mod tests {
         }
         {
             let pipelines = open(0);
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
             assert!(!pipelines.keep(&of, false).unwrap());
         }
         std::fs::remove_dir_all(&at).unwrap();
         {
             let pipelines = open(0);
             assert!(pipelines.keep(&of, false).unwrap());
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
         }
         std::fs::remove_dir_all(&at).unwrap();
     }
@@ -2194,6 +2299,84 @@ pub(crate) mod tests {
         drop(idle);
         assert_eq!(never.failed(), Some("given up: the renderer ends"));
         assert!(never.wait(Duration::from_secs(20)).is_none());
+    }
+
+    #[test]
+    fn what_the_driver_gave_up_on_after_long_is_not_tried_again() {
+        use super::super::compiled::{Compiled, card};
+        let (Some(device), Some(pack)) = (device(), small_pack("long")) else { return };
+        let at = std::env::temp_dir().join(format!("tequila_pc_gave_up_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let head = card(&device).expect("the card");
+        let open = || {
+            let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+            Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)))
+        };
+        let refused = described(V_FORGOTTEN, None, depth_alone());
+        let pipelines = open();
+        // Refused at once it is asked for again: that may have been anything.
+        assert!(pipelines.keep(&refused, false).unwrap_err().contains("refuses it"));
+        let (what, name) = pipelines.missing(&refused, false).unwrap();
+        assert!(what == Missing::Whole && !pipelines.broken().unwrap().has(name));
+        AT_ONCE.set(true);
+        assert!(pipelines.keep(&refused, false).unwrap_err().contains("refuses it"));
+        AT_ONCE.set(false);
+        assert!(pipelines.missing(&refused, false).unwrap().0 == Missing::Never && !pipelines.keep(&refused, false).unwrap());
+        drop(pipelines);
+        assert!(open().missing(&refused, false).unwrap().0 == Missing::Never, "nor by the next start");
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn where_the_driver_cannot_compile_one_of_ours_the_packs_own_runs() {
+        use super::super::compiled::{Compiled, card};
+        use super::super::bindings::tests::COMPUTE;
+        const RENEWED: u64 = 0x0e90_505e_ff27_4aa4;
+        let Some(device) = device() else { return };
+        let ours = include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil");
+        // (The same in all but its mark: it declares the same.)
+        let mut own = ours.to_vec();
+        own[4] ^= 1;
+        let pack = Arc::new(pack("own", &[(RENEWED, 3, 0, Data::of(COMPUTE).written(), own.clone())]));
+        let at = std::env::temp_dir().join(format!("tequila_pc_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let head = card(&device).expect("the card");
+        let kept = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+        let pipelines = Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&at, &head)));
+        let of = Pipeline { compute: Some(RENEWED), mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
+        let recipe = pipelines.shared.recipe(&of, false).unwrap().1;
+        let broken = pipelines.broken().unwrap();
+        let chosen = || recipe.with_code(&pipelines.shared.device, &pack, None, Some(broken), |code, _, name| Ok((code.to_vec(), name))).unwrap();
+        let (code, name) = chosen();
+        assert!(code == ours);
+        broken.add(name, "compute 0e90505eff274aa4");
+        let (code, other) = chosen();
+        assert!(code == own && other != name);
+        assert_eq!(pipelines.missing(&of, false).unwrap(), (Missing::Whole, other), "it is one to be made");
+        // That one on the list, too: there is nothing behind it.
+        broken.add(other, "compute 0e90505eff274aa4");
+        assert!(pipelines.missing(&of, false).unwrap().0 == Missing::Never);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn no_draw_waits_for_what_the_driver_is_never_done_with() {
+        let (Some(device), Some(pack)) = (device(), small_pack("stuck")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let made = pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false);
+        assert!(made.stuck().is_none(), "nobody is at it");
+        assert!(made.begin().is_some() && made.stuck().is_none(), "it has only just begun");
+        let long = STUCK.as_millis() as u64 + 1000;
+        made.since.store(clock() - long, Ordering::Release);
+        assert_eq!(made.stuck().as_deref(), Some("vertex 0000000000000002"));
+        // Nor does one go on waiting that began before.
+        made.since.store(clock() - long + 2000, Ordering::Release);
+        let began = Instant::now();
+        assert!(made.stuck().is_none() && !made.comes(Duration::from_secs(60)) && began.elapsed() < Duration::from_secs(20));
+        made.finish(Err("at last".into()));
+        assert!(made.stuck().is_none() && made.failed().is_some());
     }
 
     const SIZE: u32 = 4;

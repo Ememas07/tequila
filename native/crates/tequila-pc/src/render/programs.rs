@@ -185,7 +185,7 @@ impl Programs {
     /// engine wants its compute programs one after the other while it enters the world, and stands still for each: with nothing prepared before play
     /// that took minutes, three seconds for each large one, on one thread.
     pub(crate) fn at_once(&self, all: &[Pipeline]) -> usize {
-        let missing = |of: &&Pipeline| self.pipelines.missing(of, false).is_ok_and(|m| m != Missing::Nothing);
+        let missing = |of: &&Pipeline| self.pipelines.missing(of, false).is_ok_and(|(m, _)| !matches!(m, Missing::Nothing | Missing::Never));
         let mut some: Vec<&Pipeline> = all.iter().filter(missing).collect();
         if some.is_empty() {
             return 0;
@@ -283,7 +283,7 @@ impl Programs {
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && made.comes(self.wait);
         self.counts.standing.fetch_sub(1, Relaxed);
         let stood = began.elapsed();
         self.counts.waited_us.fetch_add(stood.as_micros() as u64, Relaxed);
@@ -297,6 +297,11 @@ impl Programs {
             *longest = (*longest).max(stood.as_micros() as u64);
         }
         if !there {
+            // (Whoever asks only once would else never hear why.)
+            made.failed().inspect(|why| self.say(why));
+            if let Some(of) = made.stuck() {
+                self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
+            }
             self.counts.late.fetch_add(1, Relaxed);
         }
         there.then_some(made)
