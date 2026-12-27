@@ -1437,6 +1437,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
+    crate::busythreads::here(crate::busythreads::Role::Records);
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it

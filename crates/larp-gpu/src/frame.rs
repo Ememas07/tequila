@@ -629,6 +629,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    crate::busythreads::here(crate::busythreads::Role::FrameEvents);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let index = (kind as usize).min(LAST.len() - 1);

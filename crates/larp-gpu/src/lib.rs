@@ -191,6 +191,7 @@ mod kernelcalls;
 mod depthmem;
 mod tickhold;
 mod stall;
+mod busythreads;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;

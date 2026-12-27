@@ -1333,6 +1333,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             if !this.is_null() && crate::submitahead::waits_for_translation() {
                 let began = std::time::Instant::now();
                 larp_tracy::title_thread_name("title: submits");
+                crate::busythreads::here(crate::busythreads::Role::Submits);
                 let written = WrittenDown::new(this, crate::list::thin_close(lists));
                 crate::submitahead::push_written(written, began);
                 return;
@@ -1343,6 +1344,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists
         };
         larp_tracy::title_thread_name("title: submits");
+        crate::busythreads::here(crate::busythreads::Role::Submits);
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         // Thin backs are ready. Consume their host recording keys before
         // either submit-ahead or synchronous execution can detach them.
@@ -1686,6 +1688,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    crate::busythreads::here(crate::busythreads::Role::Presents);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
