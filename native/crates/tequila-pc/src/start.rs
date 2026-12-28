@@ -290,6 +290,9 @@ fn set_up() -> Result<Option<usize>, String> {
         scripthook::install(title::BUILD, base);
         trainer::install(base);
         impulse::install();
+        // Classic weather clients must have had a chance to register first.
+        engine::install_weather(base)?;
+        tracing::info!("the engine: every change is in place");
         engine::finish(base, image.info());
     }
     let libraries = system::libraries();

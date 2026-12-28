@@ -167,7 +167,6 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
-        weathers::install(base)?;
     }
     cutscene_bars::install(base);
     csm_tuning::install(crate::title::BUILD, base);
@@ -199,9 +198,64 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    Ok(())
+}
+
+// Check registered images after classic clients have loaded. A file on disk,
+// a disabled library entry or a failed LoadLibrary is not a weather provider.
+fn external_weather(mods_off: bool) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: static, terminated basename. We neither own nor dereference the handle.
+    !mods_off && !unsafe { GetModuleHandleW(windows_sys::w!("DynamicWeatherSeasons.asi")) }.is_null()
+}
+
+/// Decide once before game entry. The standalone rain path also hooks the
+/// dynamic weather update when the normal weather fix is off.
+///
+/// # Safety
+/// Same preconditions as install.
+pub(super) unsafe fn install_weather(base: usize) -> Result<(), String> {
+    if external_weather(larp_modman::env_off()) {
+        tracing::info!("weather: DynamicWeatherSeasons.asi loaded, leaving schedule and rain updates to the plugin");
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { weathers::install(base)? };
     // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
     rain::install(base, image::BYTES, weather::installed());
-    tracing::info!("the engine: every change is in place");
     Ok(())
+}
+
+#[cfg(test)]
+mod weather_owner_tests {
+    use super::external_weather;
+
+    #[test]
+    fn native_when_no_provider_is_loaded() {
+        assert!(!external_weather(true));
+        assert!(!external_weather(false));
+    }
+
+    #[test]
+    #[ignore = "set TQ_TEST_WEATHER_MODULE to DynamicWeatherSeasons.asi and run with --test-threads=1"]
+    fn only_a_loaded_provider_with_mods_enabled_takes_weather() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+
+        let path = std::env::var_os("TQ_TEST_WEATHER_MODULE").expect("weather test image");
+        let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+        assert!(!external_weather(false));
+        // SAFETY: map the test image without running its code or resolving dependencies.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
+        assert!(!module.is_null());
+        let enabled = external_weather(false);
+        let disabled = external_weather(true);
+        // SAFETY: release exactly the reference obtained above.
+        unsafe { FreeLibrary(module) };
+        assert!(enabled);
+        assert!(!disabled);
+        assert!(!external_weather(false));
+    }
 }
