@@ -6,6 +6,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
+mod assets;
 type Files = Map<String, String>;
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Package {
@@ -323,6 +324,7 @@ fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)
         for (rel, h) in &p.files {
             if !p.enabled
                 && (entrypoint(rel)
+                    || assets::active_file(rel)
                     || !rel.contains('/')
                     || rel.starts_with("mods/compat/")
                     || rel.starts_with("native/") && !rel[7..].contains('/')
@@ -350,7 +352,25 @@ fn config_file(rel: &str) -> bool {
     install::has_extension(rel, install::SETTINGS)
 }
 fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
-    let before = placements(&old.packages)?;
+    assets::mirror(root, new)?;
+    let mut before = placements(&old.packages)?;
+    // Older launchers left root assets on disk when disabling a package.
+    // Include those placements in the journal so disabling stays reversible.
+    for p in old.packages.values().filter(|p| !p.enabled && !p.manual) {
+        for (rel, hash) in &p.files {
+            if assets::recognized(rel)
+                && !p.files.contains_key(&format!("native/{rel}"))
+                && check(root, rel)?.is_file()
+            {
+                ensure!(
+                    before
+                        .insert(filekey(rel), (rel.clone(), hash.clone()))
+                        .is_none(),
+                    "Two packages own {rel}"
+                );
+            }
+        }
+    }
     let after = placements(&new.packages)?;
     let mut j = Journal {
         old: old.clone(),
@@ -773,15 +793,24 @@ fn route(
             data.push((target, &item.from));
         }
     }
-    ensure!(
-        !entries.is_empty() || shader_id.is_some(),
-        "{label} has no supported plugin, script or shader profile"
-    );
     entries.sort_by_key(|f| (!metadata(root, f).is_some(), !f.ends_with(".asi"), f.len()));
-    let (mut id, mut title) = identity(
-        root,
-        entries.first().copied().or(shader_id.as_deref()).unwrap(),
-    );
+    let (mut id, mut title) = if let Some(entry) = entries.first().copied().or(shader_id.as_deref())
+    {
+        identity(root, entry)
+    } else {
+        // A VISE asset pack needs no script or ASI. Only import its data files.
+        data.retain(|(rel, _)| assets::recognized(rel));
+        ensure!(
+            !data.is_empty(),
+            "{label} has no supported plugin, script, shader profile or VISE assets"
+        );
+        let name = Path::new(label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(label);
+        let key = hex::encode(Sha256::digest(filekey(name).as_bytes()));
+        (format!("vise-assets-{}", &key[..16]), name.to_owned())
+    };
     if vise
         && entries
             .iter()
@@ -1286,6 +1315,7 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
     if !root.join("ModLibrary").exists() {
         return Ok(());
     }
+    let _held = super::hold_changes();
     ensure!(
         !check(root, PENDING)?.exists(),
         "Open Mods and recover the unfinished installation before playing"
@@ -1305,6 +1335,13 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
                 );
             }
         }
+    }
+    // Backfill managed packages installed before Native asset support, or
+    // before VISE itself. Never change the library from the read-only overview.
+    let mut next = l.clone();
+    if assets::mirror(root, &mut next)? {
+        install::check_writable(&root.join("mods"))?;
+        apply(root, &l, &mut next)?;
     }
     Ok(())
 }
