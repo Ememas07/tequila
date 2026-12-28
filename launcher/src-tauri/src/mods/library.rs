@@ -1,6 +1,7 @@
 //! Mod Manager V2. Blobs are immutable, placements are reversible, and imports
 //! never execute package contents. Unmanaged files are inventoried in place.
 use super::*;
+mod bundle;
 use larp_modman::catalog;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -92,12 +93,14 @@ fn policy(rel: &str) -> Result<()> {
     let k = rel.to_ascii_lowercase();
     let s = k.strip_prefix("native/").unwrap_or(&k);
     let file = install::file_part(s);
-    let ok = matches!(
-        s,
-        "vicehook.dll" | "vise_core.dll" | "vicehook.ini" | "vise.ini" | "xinput1_4.dll"
-    ) || ["mods/", "plugins/", "scripts/", "profiles/"]
-        .iter()
-        .any(|a| s.starts_with(a));
+    let ok = bundle::private(s).is_some()
+        || matches!(
+            s,
+            "vicehook.dll" | "vise_core.dll" | "vicehook.ini" | "vise.ini" | "xinput1_4.dll"
+        )
+        || ["mods/", "plugins/", "scripts/", "profiles/"]
+            .iter()
+            .any(|a| s.starts_with(a));
     ensure!(
         ok && !s.split('/').any(|p| p.starts_with('.')
             || matches!(
@@ -320,6 +323,7 @@ fn current(root: &Path) -> Result<Library> {
 fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)>> {
     let mut files = Map::new();
     for p in pkg.values() {
+        bundle::validate_owners(&p.files)?;
         for (rel, h) in &p.files {
             if !p.enabled
                 && (entrypoint(rel)
@@ -583,6 +587,7 @@ fn select_loader_variant(
 fn route(
     root: &Path,
     items: &[install::Item],
+    mapped: bool,
     label: &str,
     release: Option<&Release>,
     notes: &mut Vec<String>,
@@ -687,7 +692,10 @@ fn route(
                 .rsplit_once('.')
                 .is_some_and(|(stem, _)| vise_entries.contains(&filekey(stem)))
             && idx.is_none_or(|i| dirs[i].eq_ignore_ascii_case("mods") && i + 2 == dirs.len());
-        let mut dest = if trusted_helper {
+        let private = mapped && bundle::private(&filekey(rel)).is_some();
+        let mut dest = if private {
+            rel.to_owned()
+        } else if trusted_helper {
             "plugins/PhoneKit/phone-kit-host.exe".to_owned()
         } else if matches!(
             k.as_str(),
@@ -755,7 +763,8 @@ fn route(
             entries.push(file)
         }
         let mut targets = vec![dest.clone()];
-        if (dest.starts_with("scripts/")
+        if (private
+            || dest.starts_with("scripts/")
             || dest.starts_with("plugins/")
             || dest.starts_with("profiles/")
             || matches!(
@@ -805,6 +814,7 @@ fn route(
     for (dest, from) in data {
         files.insert(dest, remember(root, from)?);
     }
+    bundle::validate_owners(&files)?;
     Ok(Package {
         id,
         title,
@@ -845,10 +855,19 @@ pub(super) fn add(
             loose.extend(items);
             continue;
         }
+        // Folder imports and archives must select the same payload.
+        items.retain(|i| {
+            !install::is_document(install::file_part(&i.rel)) && !install::is_clutter(&i.rel)
+        });
         select_loader_variant(root, &mut items, &mut out.notes)?;
+        let loader_install = release
+            .or(verified.as_ref())
+            .is_some_and(|r| r.id == "vise");
+        let mapped = !loader_install && bundle::select(root, &mut items, &mut out.notes)?;
         batch.push(route(
             root,
             &items,
+            mapped,
             label,
             release.or(verified.as_ref()),
             &mut out.notes,
@@ -858,6 +877,7 @@ pub(super) fn add(
         batch.push(route(
             root,
             &loose,
+            false,
             install::file_part(&loose[0].rel),
             release,
             &mut out.notes,
@@ -1521,6 +1541,62 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn zip_documents_do_not_collide_with_other_packages_or_existing_files() -> Result<()> {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("mods"))?;
+        fs::write(root.join("mods/README.md"), b"keep")?;
+        let archive = |name: &str, paths: &[&str]| -> Result<PathBuf> {
+            let path = root.join(name);
+            let mut zip = ZipWriter::new(fs::File::create(&path)?);
+            for rel in paths {
+                zip.start_file(*rel, SimpleFileOptions::default())?;
+                zip.write_all(rel.as_bytes())?;
+            }
+            zip.finish()?;
+            Ok(path)
+        };
+        let first = archive(
+            "a.zip",
+            &[
+                "scripts/a.luau",
+                "mods/README.md",
+                "mods/readme.MD",
+                "NOTES.markdown",
+                "notes.MARKDOWN",
+                "Read_Me.txt",
+                "LICENSE.txt",
+                "Thumbs.db",
+                "thumbs.DB",
+            ],
+        )?;
+        let second = archive("b.zip", &["scripts/b.luau", "mods/README.md"])?;
+        let out = add(root, &[first, second], false, None)?;
+        assert_eq!(out.installed.len(), 2);
+        let installed = read(root)?;
+        for p in installed.packages.values() {
+            assert_eq!(p.files.len(), 1);
+            assert!(p.files.keys().all(|rel| rel.ends_with(".luau")));
+            action(root, "toggle", &p.id, "")?;
+            action(root, "toggle", &p.id, "")?;
+        }
+        assert_eq!(fs::read(root.join("mods/README.md"))?, b"keep");
+        for paths in [
+            ["scripts/c.luau", "scripts/C.LUAU"],
+            ["scripts/c.luau", "../README.md"],
+            ["scripts/c.luau", "mods/../LICENSE.txt"],
+        ] {
+            let bad = archive("bad.zip", &paths)?;
+            assert!(add(root, &[bad], false, None).is_err());
+            assert!(!root.join("scripts/c.luau").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn variant_selection_does_not_hide_duplicates_or_guess_a_loader() -> Result<()> {
         let t = tempfile::tempdir()?;
