@@ -21,6 +21,12 @@ use super::slow::{self, On};
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 
+/// A PC of the kind on which the fewest states stay ([`super::pipelines::kept_with`]).
+fn small_pc() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| super::pipelines::kept_with(super::pipelines::memory_here()) == KEPT)
+}
+
 /// What the engine's object stands for.
 pub(crate) struct Program {
     of: Pipeline,
@@ -194,14 +200,53 @@ impl Programs {
     /// `there`: so many were asked for this way already. Returned: how many are now.
     pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
         let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
-        before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
-        there + before.len().min(room)
+        let mut asked = 0;
+        let all = before.len().min(room);
+        for (of, quad) in before.iter().take(room) {
+            super::preload::will_come(all - asked);
+            // (What the least room holds comes in any case, the rest only as long as the PC has the memory.)
+            if there + asked >= KEPT * 3 / 4 && asked.is_multiple_of(32) && !self.memory_for_more() {
+                break;
+            }
+            drop(self.pipelines.prepare(of, *quad));
+            asked += 1;
+        }
+        super::preload::will_come(0);
+        there + asked
+    }
+
+    /// Waits until most of what was asked for is made, so that its memory counts, and says whether enough is left. If not, what the driver has of its own
+    /// files in memory goes back first: it reads them whole, gigabytes, and looks into little of it. (Not on a thread of a frame's.)
+    fn memory_for_more(&self) -> bool {
+        use super::pipelines::{ROOMY, memory_free};
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let until = |waiting: u64| {
+            let began = Instant::now();
+            while self.pipelines.stats().waiting > waiting && began.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(32);
+        let free = memory_free();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if free < ROOMY && last.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) {
+            until(0);
+            let mapped = crate::system::trim::the_drivers();
+            *last = Some(Instant::now());
+            tracing::info!("PC renderer: {} MiB of memory were free: the driver's files ({} MiB of them open) went back to Windows, now {} MiB are", free >> 20, mapped >> 20, memory_free() >> 20);
+        }
+        memory_free() >= ROOMY
+    }
+
+    /// Whether the forms that fade are made ahead as well: not on a PC of the smallest kind, though more may stay there now ([`super::pipelines::roomier`]).
+    fn fades_ahead(&self) -> bool {
+        self.pipelines.most() > KEPT && !small_pc()
     }
 
     /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
     pub(crate) fn soon(&self, of: &Pipeline) {
         // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second.)
-        if self.pipelines.most() > KEPT && may_fade(of) {
+        if self.fades_ahead() && may_fade(of) {
             drop(self.pipelines.prepare_next(of, true));
         }
         drop(self.pipelines.prepare_next(of, false));
@@ -269,7 +314,7 @@ impl Programs {
                 let whole = self.pipelines.get(&of, false);
                 // What is drawn whole now fades sooner or later: its form for that is there by then, and nobody waits for it. (On a PC with memory enough:
                 // there are two states of it then.)
-                if self.pipelines.most() > KEPT && may_fade(&of) {
+                if self.fades_ahead() && may_fade(&of) {
                     let _ = self.pipelines.prepare(&of, true);
                 }
                 self.note(&of, false, &words);

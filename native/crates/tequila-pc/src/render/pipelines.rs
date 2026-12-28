@@ -287,6 +287,26 @@ pub(super) fn memory_here() -> u64 {
 pub(crate) fn kept_here() -> usize {
     kept_with(memory_here())
 }
+/// `most` may stay by [`kept_with`]; from 12 GB on three times [`KEPT`], so that all programs of compute (`start.rs`) and all that is often drawn
+/// with have room: 7,700. One that nobody has drawn with yet takes about 0.1 MB (`preload.rs`). How many of them come depends on what is free then
+/// ([`super::programs::Programs::ahead`]), and with little left they go again ([`Pipelines::turn`]).
+pub(super) fn roomier(most: usize, memory: u64) -> usize {
+    if most >= KEPT && memory >> 30 >= 12 { most.max(3 * KEPT) } else { most }
+}
+
+/// Bytes of the PC's memory that are free now. (0: Windows does not say.)
+pub(super) fn memory_free() -> u64 {
+    // SAFETY: a plain question; the structure says how large it is.
+    unsafe {
+        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullAvailPhys }
+    }
+}
+
+/// With less than this free no more are made ahead than [`KEPT`] has room for; and with less than half of it, those nobody ever wanted go down to that.
+pub(super) const ROOMY: u64 = 2 << 30;
+
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
@@ -943,11 +963,12 @@ impl Pipelines {
             drop(free);
         }
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        let most = if count > KEPT.min(self.most) && (1..ROOMY / 2).contains(&memory_free()) { KEPT.min(self.most) } else { self.most };
+        if count <= most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
         // (Some more than need be, or every new one would bring the next look at all of them.)
-        let over = (count - self.most + self.most / 16).min(AT_A_TIME);
+        let over = (count - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
         let mut idle: Vec<(u32, usize)> = there
@@ -2831,6 +2852,8 @@ pub(crate) mod tests {
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
         assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!([8, 16, 32, 64].map(|gb: u64| roomier(KEPT, (gb << 30) - (900 << 20))), [KEPT, 3 * KEPT, 3 * KEPT, 3 * KEPT]);
+        assert_eq!((roomier(500, 16 << 30), roomier(4 * KEPT, 64 << 30)), (500, 4 * KEPT));
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();

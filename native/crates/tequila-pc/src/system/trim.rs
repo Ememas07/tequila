@@ -195,6 +195,24 @@ fn files(all: bool) -> Vec<Stretch> {
     list
 }
 
+/// Takes all of the driver's files with programs out of this process' memory, at once. Nothing is lost: Windows keeps the pages for as long as nobody
+/// else wants the room, and they are read again where the driver looks. How many bytes of them are open. (Only while no pipeline is being made: the driver
+/// holds a lock while it reads.)
+pub(crate) fn the_drivers() -> u64 {
+    const PIECE: usize = 64 << 20;
+    let mut open = 0;
+    for s in files(false).iter().filter(|s| s.driver) {
+        for at in (s.at..s.at + s.bytes).step_by(PIECE) {
+            // SAFETY: of pages that are not held this takes them out of the working set, and says that they were not held. If they are gone by now it only
+            // fails.
+            unsafe { VirtualUnlock(at as *const _, PIECE.min(s.at + s.bytes - at)) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        open += s.bytes as u64;
+    }
+    open
+}
+
 /// The PC's memory and what is free of it.
 fn memory() -> Option<(u64, u64)> {
     // SAFETY: a question with a structure that says how large it is.

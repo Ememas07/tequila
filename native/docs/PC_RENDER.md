@@ -473,8 +473,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
-  (`LARP_PC_RENDER_PIPELINES=<n>`): once a second
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 12,288 on a PC with 12 GB or more and 16,384 on one with
+  more than 32 (`LARP_PC_RENDER_PIPELINES=<n>`; with less than 1 GiB free it is 4,096 again): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. On a PC with more than 20 GB what a draw ever wanted stays altogether, and only
   what was made ahead goes (`LARP_COLD_PSO_EVICT=1`: that too). The driver does not give the memory back to Windows, but takes it for the
@@ -484,10 +484,14 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     of the two always sees the other. A draw that finds none asks for it behind the same lock the state is taken away under.
   * A list does not hold on to the states set in it. One that was taken away goes when the card is through with all lists begun before that
     (`Submission::through`).
-* **`src/often.bin`: what others drew with.** Names of 5,544 pipelines that Tequila's own drives through the map wanted, by the
+* **`src/often.bin`: what others drew with.** Names of 6,403 pipelines that Tequila's and Water's own drives through the map wanted, by the
   number of runs. They are compiled right behind this PC's own `drawn.bin`, and read from disk behind it at every start. A first start prepares 99,787
   forms instead of 96,022: those that fade outside the world's own passes were left to play before.
   `ahead::tests::what_was_drawn_with_is_written_down_for_others` writes the list anew.
+* **All compute programs** are made ahead on a PC with 12 GB or more, behind `drawn.bin` and before `often.bin`, those first that are often drawn with
+  (`ahead::rest_of_compute`). There are 2,682, and they take longest: on a drive of three minutes 119 of the 127 pipelines that draws stood still for and
+  no list had were of these. The first 3,072 pipelines come in any case, more only while 2 GiB of memory are free. When less is, the driver's own cache
+  files are taken out of the process' memory first (`trim::the_drivers`), and that is looked at again (`Programs::ahead`).
 * **`src/met.bin`: what others created.** The engine creates some pipelines in the middle of play that the list beside the pack does not have: in 98 on this PC
   the programs are known together (but for 3), and the state is another one (depth test, bias, blending, or the world's programs into one target). A draw
   wants such a one in the same frame, and it is a compile: 77 to 500 ms each in a player's log of 12-27, two in one second. So 118 of them from four
@@ -1150,7 +1154,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_STARTUP_PRELOAD=0` | only what lists name is made ahead (`drawn.bin`, `often.bin`), as before `preload.rs` |
 | `LARP_PC_PRELOAD_ALL=1` | as many pipelines as there is memory for are made ahead, and stay; what is left when play begins goes on one by one |
 | `LARP_PC_PRELOAD_LIMIT=<n>` | the same for `n` altogether (`auto`: as without it) |
-| `LARP_PC_PRELOAD_WAIT=1` | the game begins when that is done, behind the window with "Play now" |
+| `LARP_PC_PRELOAD_WAIT=0` | the game begins at once. Without it, it begins when what is made ahead is there, at most 75 seconds later, behind the window with "Play now" |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |

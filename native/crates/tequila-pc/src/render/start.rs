@@ -140,7 +140,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::theirs::says(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
-    let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| super::pipelines::roomier(kept_here(), super::pipelines::memory_here()));
     let preload = Preload::asked(most);
     let most = preload.stays(most);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
@@ -300,20 +300,27 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
+            // All programs of compute, those first that are often drawn with. There is a set number of them, and they take longest: on a drive of
+            // three minutes (12-27, Ryzen 5 7535HS, RTX 4050, 16 GB) 119 of the 127 pipelines that draws stood still for and no list had were of these.
+            let compute = super::ahead::rest_of_compute(prepare::alone(&pack), &before);
+            let roomy = super::pipelines::memory_here() >= 11 << 30;
+            let with_compute = if prepared && roomy { r.programs.ahead(&compute, there) } else { there };
+            tracing::info!("PC renderer: {} of {} compute programs not drawn with yet are made ahead", with_compute - there, compute.len());
             // What is often drawn with and this PC has not yet: from disk now, not in the middle of a drive.
             let lookup = Instant::now();
             let all = || descriptions.iter().filter_map(|list| list.get().ok()).flatten().chain(prepare::met(&pack));
-            let others = often(OFTEN, all(), &before);
+            let named = [&before[..], &compute[..with_compute - there]].concat();
+            let others = often(OFTEN, all(), &named);
             tracing::info!(ms = lookup.elapsed().as_millis() as u64, "pc-ahead: looked up frequent pipelines");
-            let now = r.programs.ahead(&others, there);
-            tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with", now - there, others.len());
+            let now = r.programs.ahead(&others, with_compute);
+            tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with; {} MiB of memory are free", now - with_compute, others.len(), super::pipelines::memory_free() >> 20);
             let new = descriptions.iter().find(|l| l.path == own).and_then(|l| l.get().ok()).map_or(0, |all| r.programs.keep(all));
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
             // (Without the step before play most of the others are not on disk, and each would be a compile.)
             let room = if prepared { preload.room(now) } else { 0 };
-            let more = if room > 0 { likely(all().cloned().collect(), [&before[..], &others].concat(), room) } else { Vec::new() };
+            let more = if room > 0 { likely(all().cloned().collect(), [&named[..], &others].concat(), room) } else { Vec::new() };
             drop(descriptions);
             if !more.is_empty() {
                 preload.fill(&r.programs, more);

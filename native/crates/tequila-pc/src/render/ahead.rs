@@ -72,6 +72,20 @@ pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline
     found.into_iter().map(|(_, of)| of).collect()
 }
 
+/// The compute programs of `all` that are not in `drawn`, in the order of [`OFTEN`], those it does not have last.
+pub(super) fn rest_of_compute(all: Vec<Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
+    let drawn: HashSet<Name> = drawn.iter().map(|(of, quad)| name_of(of, *quad)).collect();
+    let place: std::collections::HashMap<Name, usize> = OFTEN.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
+    let mut rest: Vec<(usize, Wanted)> = all
+        .into_iter()
+        .map(|of| (name_of(&of, false), of))
+        .filter(|(name, _)| !drawn.contains(name))
+        .map(|(name, of)| (place.get(&name).copied().unwrap_or(usize::MAX), (of, false)))
+        .collect();
+    rest.sort_by_key(|(place, _)| *place);
+    rest.into_iter().map(|(_, of)| of).collect()
+}
+
 /// A pipeline, and whether in the form that leaves out pixels of each four.
 pub(crate) type Wanted = (Pipeline, bool);
 
@@ -890,6 +904,15 @@ mod tests {
         }
         let mut seen = HashSet::new();
         println!("all pairs of programs: {:?}", work(&mut all.iter().filter(|p| seen.insert([p.compute, p.mesh, p.vertex, p.pixel]))));
+    }
+
+    /// (`start.rs` makes all of the pack's ahead, and leaves out by name what this PC drew with.)
+    #[test]
+    fn a_compute_program_of_the_pack_has_the_name_of_the_engines() {
+        assert_eq!(name_of(&Pipeline::compute(7, 0), false), name_of(&of(&compute(7)), false));
+        assert_ne!(name_of(&Pipeline::compute(8, 0), false), name_of(&of(&compute(7)), false));
+        let all = [7, 8, 9].map(|hash| Pipeline::compute(hash, 0)).to_vec();
+        assert_eq!(hashes(&rest_of_compute(all, &[(of(&compute(8)), false)])), [(7, 0, false), (9, 0, false)]);
     }
 
     #[test]

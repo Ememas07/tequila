@@ -45,6 +45,11 @@ const STANDS: Duration = Duration::from_secs(30);
 /// Still to be asked for, for the bar of the start.
 static COMING: AtomicU64 = AtomicU64::new(0);
 
+/// So many more are to be asked for ([`Programs::ahead`]).
+pub(super) fn will_come(n: usize) {
+    COMING.store(n as u64, Relaxed);
+}
+
 /// How many are not in the renderer's own queue yet, while nobody plays.
 pub(super) fn coming() -> u64 {
     if frames::world_drawn() { 0 } else { COMING.load(Relaxed) }
@@ -96,7 +101,7 @@ pub(super) struct Preload {
     how: How,
     /// So many states are there at the end, if there are so many; 0: none but those by name.
     limit: usize,
-    /// The game begins behind it (`LARP_PC_PRELOAD_WAIT=1`).
+    /// The game begins behind it, unless `LARP_PC_PRELOAD_WAIT=0`. (What is not there when somebody drives costs a frame, and the processor.)
     wait: bool,
 }
 
@@ -107,7 +112,7 @@ impl Preload {
         let how = How::of(of("LARP_PC_STARTUP_PRELOAD").as_deref(), of("LARP_PC_PRELOAD_ALL").as_deref(), of("LARP_PC_PRELOAD_LIMIT").as_deref());
         let (total, free) = (memory_here(), Headroom::now());
         let limit = how.limit(total, free, most);
-        let wait = how != How::Names && super::screen::on("LARP_PC_PRELOAD_WAIT");
+        let wait = how != How::Names && super::dlss_inputs::says("LARP_PC_PRELOAD_WAIT");
         let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
         let [ram, commit] = free.map_or([0.0; 2], |f| [gib(f.ram), gib(f.commit)]);
         tracing::info!(?how, limit, wait, "PC renderer: pipelines made while the game loads: {ram:.1} of {:.1} GiB of memory are free, {commit:.1} with the page file", gib(total));
@@ -155,10 +160,13 @@ impl Preload {
 
     /// Before the game begins: returns when all is made, or the player does not want to wait, or nothing gets on. `over`: nothing more is asked for.
     pub(super) fn wait(&self, programs: &Programs, over: &AtomicBool) {
+        /// Longer than this nobody waits for what is only a help.
+        const MOST: Duration = Duration::from_secs(75);
         if !self.wait {
             return;
         }
         let shown = waiting::again();
+        programs.pipelines.hurry(true);
         let (began, mut last, mut moved) = (Instant::now(), 0, Instant::now());
         loop {
             let [made, _, waiting] = programs.pipelines_are();
@@ -169,13 +177,20 @@ impl Preload {
             if made != last {
                 (last, moved) = (made, Instant::now());
             }
+            if began.elapsed() > MOST {
+                tracing::info!("PC renderer: the game begins, {left} pipelines are made behind it");
+                break;
+            }
             if moved.elapsed() > STANDS {
                 tracing::warn!("PC renderer: no pipeline was made for {} s: the game begins without the rest", STANDS.as_secs());
                 break;
             }
             if shown {
                 let rate = made as f64 / began.elapsed().as_secs_f64().max(0.001);
-                waiting::at(made as f32 / (made + left).max(1) as f32, (made > 1000).then(|| Duration::from_secs_f64(left as f64 / rate.max(1.0))));
+                let part = made as f32 / (made + left).max(1) as f32;
+                // (While more may still be asked for, it is not all.)
+                let part = if over.load(Relaxed) { part } else { part.min(0.97) };
+                waiting::at(part, (made > 1000).then(|| Duration::from_secs_f64(left as f64 / rate.max(1.0))));
                 match waiting::wish() {
                     Wish::Wait => {}
                     Wish::GoOn => break,
@@ -184,6 +199,7 @@ impl Preload {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        programs.pipelines.hurry(false);
         waiting::begins();
         tracing::info!("PC renderer: the game waited {:.1} s for {} pipelines", began.elapsed().as_secs_f64(), programs.made());
     }
