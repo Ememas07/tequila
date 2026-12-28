@@ -3,6 +3,8 @@
 //! Pads, keys and mouse are read at one moment, on the thread that makes the frame, when the engine asks for the first of them
 //! ([`crate::engine`]). Everything it asks afterwards is answered from that, so a press reaches the game in the very frame that reads it.
 
+mod menu_nav;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -212,6 +214,7 @@ struct Reader {
     /// The keyboard in the frame before.
     held: Keys,
     confirms: Confirms,
+    menu_nav: menu_nav::MenuNav,
 }
 
 /// What all pads together read, and which kind of them the player is using.
@@ -246,6 +249,7 @@ impl Reader {
             every_press: false,
             held: Keys::default(),
             confirms: Confirms::default(),
+            menu_nav: menu_nav::MenuNav::default(),
         }
     }
 
@@ -416,6 +420,8 @@ pub(crate) fn next() -> Keys {
     rumble::route(&reader.motors);
     let games = focused && !out;
     let used = used.or(reader.used.take().filter(|_| games));
+    let nav = if games { menu_nav::requested() } else { 0 };
+    reader.taps.consume(nav);
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
     let (all, asked) = reader.asks(out, all, Instant::now());
@@ -449,7 +455,8 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let reserved = reader.menu_nav.begin(nav, down);
+    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
         menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
@@ -477,6 +484,10 @@ pub(crate) fn next() -> Keys {
             given.pad = controller;
             given.typed = PadState::REST;
         }
+    }
+    reader.menu_nav.filter(&mut given);
+    if nav & A != 0 {
+        reader.confirms.late = 0;
     }
     let in_menu = || crate::mouselook::ui_mode() == menumouse::UiMode::Menu;
     let look = reader.look(&mut given, (all, down), games, menumouse::cursor_norm(), in_menu, crate::first_look);
