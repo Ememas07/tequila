@@ -42,6 +42,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub(crate) mod bbc;
 mod homestead;
 mod host_name;
 pub(crate) mod profiles;
@@ -212,8 +213,12 @@ fn prepare_gameinput() {
     }
 }
 
-#[cfg(windows)]
 fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
+    load_library_handle(path, compat).map(|_| ())
+}
+
+#[cfg(windows)]
+fn load_library_handle(path: &Path, compat: bool) -> Result<*mut std::ffi::c_void, u32> {
     use std::os::windows::ffi::OsStrExt;
     static GAMEINPUT: std::sync::Once = std::sync::Once::new();
     GAMEINPUT.call_once(prepare_gameinput);
@@ -230,7 +235,7 @@ fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
     if !compat {
         // SAFETY: flags zero uses the original LoadLibraryW search order.
         let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-        return if handle.is_null() { Err(unsafe { GetLastError() }) } else { Ok(()) };
+        return if handle.is_null() { Err(unsafe { GetLastError() }) } else { Ok(handle) };
     }
     without_load_dialogs(|| {
         // First try modern search dirs (DLL dir + AddDllDirectory folders + System32).
@@ -243,7 +248,7 @@ fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
             )
         };
         if !handle.is_null() {
-            return Ok(());
+            return Ok(handle);
         }
         let code = unsafe { GetLastError() };
         // Do not run a failing DLL initializer twice. Only retry a missing dependency or unsupported flags.
@@ -256,13 +261,13 @@ fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
             // SAFETY: plain query of this thread's last error.
             Err(unsafe { GetLastError() })
         } else {
-            Ok(())
+            Ok(handle)
         }
     })
 }
 
 #[cfg(not(windows))]
-fn load_library_ex(_path: &Path, _compat: bool) -> Result<(), u32> {
+fn load_library_handle(_path: &Path, _compat: bool) -> Result<*mut std::ffi::c_void, u32> {
     Err(0)
 }
 
@@ -958,7 +963,7 @@ fn fastermp_requires_both_libraries() {
 /// Loads classic root proxies beside `tequila.exe`, hands off to VISE if present (or enables
 /// classic PE header compat otherwise), and loads the `.dll` and `.asi` mods ([`dirs_of`],
 /// [`load_folders`]) unless `LARP_NO_MODS=1`.
-pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) -> vicehook::Pending {
+pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) -> (vicehook::Pending, bbc::Pending) {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
     let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
@@ -1027,6 +1032,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
     let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
+    let mut bbc = bbc::Pending::default();
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
             (Some(prog), Some(parent)) => !parent.starts_with(prog),
@@ -1037,7 +1043,12 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         } else {
             None
         };
-        let result = load_library_ex(path, compat);
+        let result = load_library_handle(path, compat).map(|handle| {
+            if compat && has_ext(path, "dll") {
+                // SAFETY: this is the handle we just loaded and keep until process exit.
+                unsafe { bbc.consider(handle, path) };
+            }
+        });
         if homestead::is(path)
             && let Some(start) = start.take()
         {
@@ -1110,7 +1121,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         tracing::info!("mods: leaving F4 available for Kerosene during gameplay");
     }
     let _ = LOADED.set(loaded);
-    pending
+    (pending, bbc)
 }
 
 /// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)

@@ -49,23 +49,33 @@ struct Kept {
 // Keep the entry points in the main image for clients that chain the host's
 // save services. Code is RX throughout; only the separate address table is RW.
 const STORY_COUNT: usize = super::services::STORY.len();
+const SERVICE_COUNT: usize = STORY_COUNT + super::storage::ENTRIES;
 const STRIDE: u32 = 16;
 
 #[derive(Clone, Copy)]
 pub(super) struct StoryEntries {
     slots: u32,
     code: u32,
+    count: usize,
 }
 
 impl StoryEntries {
     /// # Safety
     /// The program is mapped at base. Bind each entry once before publishing it.
     pub(super) unsafe fn bind(self, base: usize, index: usize, target: usize) -> usize {
-        assert!(index < STORY_COUNT);
+        assert!(index < self.count);
         let slot = (base + self.slots as usize) as *mut usize;
         // SAFETY: make reserves one aligned address per entry in .pcdata.
         unsafe { slot.add(index).write(target) };
         base + self.code as usize + index * STRIDE as usize
+    }
+
+    pub(super) unsafe fn storage(self, base: usize, functions: [usize; super::storage::ENTRIES]) -> Option<(*mut super::storage::Layout, [usize; super::storage::ENTRIES])> {
+        if self.count != SERVICE_COUNT { return None; }
+        let data = base + self.slots as usize + self.count * size_of::<usize>();
+        // SAFETY: the maker reserves a separate data block and one service per function.
+        let code = std::array::from_fn(|i| unsafe { self.bind(base, STORY_COUNT + i, functions[i]) });
+        Some((data as *mut _, code))
     }
 }
 
@@ -201,7 +211,8 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
 
     let mut data = Block { rva: info.size_of_image.next_multiple_of(section_align), bytes: Vec::new() };
     let first = data.room(8, size_of::<Kept>());
-    let slots = data.room(8, STORY_COUNT * size_of::<usize>());
+    let slots = data.room(8, SERVICE_COUNT * size_of::<usize>());
+    data.room(8, size_of::<super::storage::Layout>());
     let kept = Kept {
         magic: MAGIC,
         hash,
@@ -211,7 +222,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
         imports: directory(dir::IMPORT)?.1,
         sections: count as u32,
         name: data.text(name),
-        story_count: STORY_COUNT as u32,
+        story_count: SERVICE_COUNT as u32,
     };
     // SAFETY: plain words without gaps between them.
     data.set(first, unsafe { std::slice::from_raw_parts((&raw const kept).cast::<u8>(), size_of::<Kept>()) });
@@ -281,7 +292,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     code.put(1, &slot.wrapping_sub(code.rva + 6).to_le_bytes());
     // After the process entry, one aligned tail jump per service. RIP-relative
     // addressing works at any load address and preserves the entire Windows ABI.
-    for index in 0..STORY_COUNT as u32 {
+    for index in 0..SERVICE_COUNT as u32 {
         let at = code.put(STRIDE as usize, &[0xFF, 0x25]);
         let cell = slots + index * size_of::<usize>() as u32;
         let delta = i32::try_from(i64::from(cell) - i64::from(at + 6)).map_err(|_| "Story service table out of range")?;
@@ -447,14 +458,15 @@ unsafe fn read(base: usize) -> Option<Own> {
     }
     let story = match kept.story_count {
         0 => None,
-        n if n as usize == STORY_COUNT => {
+        n if matches!(n as usize, STORY_COUNT | SERVICE_COUNT) => {
             let code = sections.iter().find(|s| s.name.as_bytes() == &CODE[..7])?;
-            if data.virtual_size < (size_of::<Kept>() + STORY_COUNT * size_of::<usize>()) as u32
+            let extra = if n as usize == SERVICE_COUNT { size_of::<super::storage::Layout>() } else { 0 };
+            if data.virtual_size < (size_of::<Kept>() + n as usize * size_of::<usize>() + extra) as u32
                 || code.virtual_size < (n + 1) * STRIDE
             {
                 return None;
             }
-            Some(StoryEntries { slots: data.rva + size_of::<Kept>() as u32, code: code.rva + STRIDE })
+            Some(StoryEntries { slots: data.rva + size_of::<Kept>() as u32, code: code.rva + STRIDE, count: n as usize })
         }
         _ => return None,
     };
@@ -699,6 +711,27 @@ mod tests {
         assert!(!windows_has("api-ms-win-core-synch-l1-1-0.dll", &name("NoSuchFunction")));
         assert!(windows_has("WS2_32.dll", &ImportSymbol::Ordinal(115)));
         assert!(!windows_has("no-such-library.dll", &name("SetEvent")));
+    }
+
+    #[test]
+    fn storage_services_are_separate_from_story_and_work_after_mapping() {
+        extern "system" fn sample(x: usize) -> usize { x + 17 }
+        mapped(&small_program(), |module| {
+            let base = module as usize;
+            // SAFETY: fresh fixture mapped above, never started.
+            unsafe {
+                let entries = read(base).unwrap().story.unwrap();
+                let story = entries.bind(base, STORY_COUNT-1, sample as *const () as usize);
+                let (data, addresses) = entries.storage(base, [sample as *const () as usize; super::super::storage::ENTRIES]).unwrap();
+                assert_eq!(addresses[0], story + STRIDE as usize);
+                data.write_bytes(0, 1);
+                for entry in addresses.into_iter().chain([story]) {
+                    let call: extern "system" fn(usize) -> usize = std::mem::transmute(entry);
+                    assert_eq!(call(3), 20);
+                }
+                assert_eq!(read(base).unwrap().name, "Seven (d7)");
+            }
+        });
     }
 
     #[test]

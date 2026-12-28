@@ -222,7 +222,7 @@ fn set_up() -> Result<Option<usize>, String> {
     // (Mods may leave no long stretch of low addresses free.)
     render::space::reserve_low_addresses_early();
     // (Others' changes go into the program as it is, before ours.)
-    let vicehook_clients = mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    let (vicehook_clients, bbc_clients) = mods::load_mods(own.info.size_of_image, own.info.entry_rva);
     mods::truekeys::begin(&at.game, own.info.size_of_image);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
@@ -288,7 +288,7 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
-        system::install(title::BUILD, base, game)?;
+        system::install(title::BUILD, base, game, bbc_clients.active())?;
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();
@@ -305,6 +305,12 @@ fn set_up() -> Result<Option<usize>, String> {
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)
     system::census::install(&programs)?;
+    // Native owns the title image from process start. Notify compatible mods
+    // on this thread after binding imports, before handing control to the title.
+    // SAFETY: the verified image and its TLS are live, and title code has not run.
+    unsafe { bbc_clients.start(base, larp_loader::title_tls_index(), &at.program) };
+    // SAFETY: the import table is now final and all clients are still mapped.
+    unsafe { system::storage::connect() };
     // The title imports are complete now, including Native sound and video.
     mods::late_plugins::start(&image);
     system::ends_with_its_start();
