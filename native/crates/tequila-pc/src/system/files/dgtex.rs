@@ -130,8 +130,10 @@ fn scan(folder: &Path) -> BTreeMap<String, Pool> {
     pools
 }
 
+mod residency;
+static POOLS: OnceLock<BTreeMap<String, Pool>> = OnceLock::new();
+
 pub(super) fn for_file(name: &str) -> Option<&'static Pool> {
-    static POOLS: OnceLock<BTreeMap<String, Pool>> = OnceLock::new();
     if !name.ends_with(".ttpf") {
         return None;
     }
@@ -291,6 +293,9 @@ impl Pool {
         let flags = last & !((0x3ff_ffffu64) | (0x3f_ffffu64 << 30));
         words.push(chunk(file.bytes + tail.len() as u64, length)? | flags);
         tracing::info!(pool=%file.name, replaced, added=keys.len()-count, bytes=tail.len(), "Native textures: pool ready");
+        if !additions.is_empty() {
+            residency::schedule();
+        }
         Some(View {
             directory_at: initial.place,
             directory,
