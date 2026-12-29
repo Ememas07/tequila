@@ -258,6 +258,8 @@ pub(super) unsafe fn provide(base: usize, own: &program::Own, places: &mut [(u32
     }
 }
 
+const REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Complete one-shot provider initialization before later plugins inspect
 /// the factory. Only the provider itself can restore its import. Native's
 /// existing reader continues to serve the static texture packs.
@@ -270,11 +272,18 @@ pub(crate) unsafe fn prepare() {
         return;
     }
     // VISE registers on a worker after binding. Bound the wait, and only
-    // allow it when that worker's module is actually in this process.
+    // allow it when that worker's module is actually in this process. The
+    // loop ends as soon as it registers, so a generous bound costs nothing
+    // then, and covers a busy machine.
     if unsafe { host.entry() } == host.get && crate::mods::module_loaded("vise-textures.asi") {
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(80);
-        while unsafe { host.entry() } == host.get && std::time::Instant::now() < until {
+        let start = std::time::Instant::now();
+        while unsafe { host.entry() } == host.get && start.elapsed() < REGISTRATION_WAIT {
             std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if unsafe { host.entry() } == host.get {
+            tracing::warn!(
+                "mods: no texture provider registered in time, plugin textures stay off"
+            );
         }
     }
     unsafe { finish_bootstrap(host) };
@@ -357,6 +366,11 @@ pub(crate) unsafe fn connect() {
     if CLIENT.set(client).is_ok() {
         tracing::info!("mods: Native texture request client connected");
     }
+}
+
+/// Whether a plugin replaces textures in the requests Native reads itself.
+pub(super) fn client_connected() -> bool {
+    CLIENT.get().is_some()
 }
 
 fn dispatch(client: &Client, request: Request, out: &mut [u8]) -> bool {
