@@ -2583,8 +2583,14 @@
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
         "trainer.wind.label": "Wind",
         "exit_game.row": "Exit Game",
-        "exit_game.question": "Exit the game?",
-        "exit_game.warning": "Unsaved progress will be lost.",
+        "exit_game.question": "Exit game?",
+        "exit_game.warning": "Any progress you haven't saved will be lost.",
+        "exit_game.autosave": "Last autosave: {0} ({1})",
+        "exit_game.autosave_unavailable": "Last autosave: unavailable",
+        "exit_game.autosave_now": "just now",
+        "exit_game.autosave_minutes": "{0} min ago",
+        "exit_game.autosave_hours": "{0} hr ago",
+        "exit_game.autosave_days": "{0} d ago",
         "exit_game.cancel": "Cancel",
         "look.reset_all.kept": "Your settings.ini from before is kept: “Restore previous settings” in the launcher brings it back."
     }

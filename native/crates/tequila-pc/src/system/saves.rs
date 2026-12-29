@@ -7,7 +7,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -160,6 +160,10 @@ impl Saved {
     fn bytes(&self) -> u64 {
         self.parts.iter().map(|(_, size)| size).sum()
     }
+
+    fn modified(&self) -> Io<SystemTime> {
+        std::fs::metadata(self.folder.join(MANIFEST))?.modified()
+    }
 }
 
 /// A file or folder itself: something that leads elsewhere is not a save's. (A file OneDrive looks after is marked as well, but it is itself.)
@@ -241,6 +245,23 @@ fn latest(slot: &Path) -> Io<Option<Saved>> {
         }
     }
     if versions.is_empty() { Ok(None) } else { Err(Error::new(ErrorKind::InvalidData, "none of its versions is whole")) }
+}
+
+/// The last complete autosave in the running player's title save directory.
+pub(crate) fn last_autosave() -> Option<SystemTime> {
+    let game = super::GAME.get()?;
+    let configuration = format!("00000000-0000-0000-0000-{:012x}", game.id);
+    let root = game.saves.join(format!("{:016X}", user::ID)).join(configuration);
+    autosave_in(&root)
+}
+
+fn autosave_in(root: &Path) -> Option<SystemTime> {
+    const SLOT: &str = "SARC0015";
+    let saved = latest(&slot_folder(root, SLOT)).ok()??;
+    saved.parts.iter()
+        .any(|(part, size)| Of::story(&saved.name, saved.number, part, *size as usize).is_some())
+        .then(|| saved.modified().ok())
+        .flatten()
 }
 
 /// The folders of all slots.
@@ -681,7 +702,7 @@ pub(super) extern "system" fn plain_answer(block: *mut Block) -> HRESULT {
 
 fn tell_of(root: &Path, which: Option<&str>, context: *mut c_void, tell: OfSlot) -> HRESULT {
     let about = |saved: Saved| {
-        let changed = std::fs::metadata(saved.folder.join(MANIFEST)).and_then(|meta| meta.modified());
+        let changed = saved.modified();
         let since = changed.ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
         (c_string(&saved.name), c_string(&saved.shown), saved.parts.len(), saved.bytes(), since)
     };
@@ -1101,6 +1122,25 @@ mod tests {
         assert_eq!((list(), list()), ((NO_ACCESS, 0), (S_OK, 0)));
         drop(held);
         assert_eq!(list(), (S_OK, 2));
+    }
+
+    #[test]
+    fn last_autosave_ignores_manual_slots_and_incomplete_versions() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let data = vec![0; 65536];
+        let changes = vec![new("Save Game Data", &data), new("Save Game Header", b"head")];
+        write(root, "SARC0001", None, &changes).unwrap();
+        assert_eq!(autosave_in(root), None);
+
+        write(root, "SARC0015", None, &changes).unwrap();
+        let slot = slot_folder(root, "SARC0015");
+        let saved = std::fs::metadata(slot.join("v1/manifest")).unwrap().modified().unwrap();
+        let unfinished = slot.join("v2");
+        std::fs::create_dir(&unfinished).unwrap();
+        std::fs::copy(slot.join("v1/manifest"), unfinished.join(MANIFEST)).unwrap();
+        write(root, "SARC0001", None, &changes).unwrap();
+        assert_eq!(autosave_in(root), Some(saved));
     }
 
     #[test]

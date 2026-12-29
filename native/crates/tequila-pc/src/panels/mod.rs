@@ -31,7 +31,7 @@ use tequila_input::{Asked, mnk, pad};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::{render, rows, screenshot, settings};
@@ -232,6 +232,9 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let again = lparam & STILL_DOWN != 0;
+    if !again && leave::is_open() && matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        tequila_input::note_keyboard_mouse();
+    }
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
@@ -324,7 +327,15 @@ pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
         return;
     }
     use f1::base::mouse;
-    if !tequila::others() && !awards_page::is_open() {
+    let leaving = leave::is_open();
+    if leaving {
+        match message {
+            WM_MOUSEMOVE => leave::pointer_moved(),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_MBUTTONDOWN | WM_XBUTTONDOWN => tequila_input::note_keyboard_mouse(),
+            _ => {}
+        }
+    }
+    if leaving || !tequila::others() && !awards_page::is_open() {
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
             && !mnk::capturing_rebind()
             && let Some(click) = tequila::click(window, lparam, matches!(message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK))

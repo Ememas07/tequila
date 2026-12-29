@@ -203,6 +203,11 @@ pub fn last_pad_used() -> Option<bool> {
     }
 }
 
+/// Records keyboard or mouse activity handled directly by a panel.
+pub fn note_keyboard_mouse() {
+    pad::note_input(pad::LastInput::KeyboardMouse);
+}
+
 static HOST: OnceLock<Host> = OnceLock::new();
 
 fn controls_ready() -> bool {
