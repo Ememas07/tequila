@@ -1491,7 +1491,8 @@ struct Output {
     log: File,
     status: Status,
     /// A game is there, not only what is made before it.
-    playing: bool,
+    game_pid: Option<u32>,
+    launcher_minimized: bool,
     held: Held,
 }
 
@@ -1501,9 +1502,29 @@ impl Output {
         let _ = self.app.emit("process-status", &self.status);
     }
 
-    fn game_runs(&mut self, message: &str) {
-        self.playing = true;
+    fn game_runs(&mut self, pid: u32, message: &str) {
+        self.game_pid = Some(pid);
         self.message(message);
+    }
+
+    fn hand_off_to_game(&mut self) {
+        if !self.launcher_minimized
+            && let Some(pid) = self.game_pid
+            && let Some(window) = self.app.get_webview_window("main")
+            && foreground::show_game(pid)
+        {
+            self.launcher_minimized = window.minimize().is_ok();
+        }
+    }
+
+    fn game_ended(&mut self) {
+        self.game_pid = None;
+        if self.launcher_minimized
+            && let Some(window) = self.app.get_webview_window("main")
+        {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
 
     fn lines(&mut self, lines: Vec<Line>) {
@@ -1518,7 +1539,7 @@ impl Output {
     /// Gives the page the lines it lacks: at once, or, while a game runs, when the launcher is in front. Each batch
     /// wakes the page, which nobody sees behind a game.
     fn show(&mut self) {
-        if !self.held.0.is_empty() && (!self.playing || foreground::is_ours()) {
+        if !self.held.0.is_empty() && (self.game_pid.is_none() || foreground::is_ours()) {
             let _ = self.app.emit("process-log", self.held.take());
         }
     }
@@ -1691,7 +1712,8 @@ impl Runner {
                 total: None,
                 failed: false,
             },
-            playing: false,
+            game_pid: None,
+            launcher_minimized: false,
             held: Held::default(),
         };
         *active = Active {
@@ -1754,7 +1776,7 @@ impl Runner {
                 clear_embed_files(dir);
             }
             let _ = output.app.emit("native-progress", Option::<NativeProgress>::None);
-            output.playing = false;
+            output.game_ended();
             if kind == Kind::Play
                 && let Ok(report) = &result
                 && (report.lost || lost_device(report.removal_reason, report.exit.code()))
@@ -1924,6 +1946,7 @@ impl Runner {
             // one began anew as.
             follow.ended = Some(ended);
             active.native = None;
+            output.game_pid = None;
         }
         let pid = match native::game(Some(&follow.folder)) {
             Some(game) => {
@@ -1950,7 +1973,7 @@ impl Runner {
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.game_runs(&follow.message());
+        output.game_runs(pid, &follow.message());
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
@@ -1984,8 +2007,10 @@ impl Runner {
                 };
                 if let Some(ended) = ended {
                     (last, follow.ended) = (Some(ended), Some(ended));
+                    output.game_pid = None;
                     break;
                 }
+                output.hand_off_to_game();
                 output.lines(follow.read());
                 thread::sleep(PLAY_PACE);
             }
@@ -2013,7 +2038,7 @@ impl Runner {
         if follow.is_some() {
             output.message("Starting the native version");
         } else if output.status.kind == Kind::Play {
-            output.game_runs("Game running");
+            output.game_runs(child_pid, "Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
@@ -2090,6 +2115,7 @@ impl Runner {
                 }
             }
             if exit.is_none() {
+                output.hand_off_to_game();
                 exit = self
                     .active
                     .lock()

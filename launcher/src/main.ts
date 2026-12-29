@@ -2923,7 +2923,8 @@ function syncPadMenu(): Promise<void> {
 let padCapturing = false
 let padCaptureFailed = false
 
-function setPadChord(chord: string): void {
+function setPadChord(chord: string, enable = false): void {
+  if (enable) config.launch.padMenu = true
   config.launch.padMenuChord = chord
   void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
@@ -2969,7 +2970,8 @@ function renderPadChordRow(): string {
   const actions = padCapturing
     ? `<span role="status">Press the buttons on your controller together, then let go.</span>
        <button type="button" class="btn sm" id="pad-capture" data-pad-capture="stop">Cancel</button>`
-    : `<button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
+    : `<button type="button" class="btn sm" id="pad-select-start" data-pad-select-start="1"${off}>Select + Start (View + Menu)</button>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
        <button type="button" class="btn sm ghost" id="pad-clear" data-pad-clear="1"${off || (chord.length ? '' : ' disabled')}>Clear</button>`
   const warning =
     problem === 'empty'
@@ -6391,6 +6393,10 @@ function wireEvents(): void {
           b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
         }
         await applyUiScale()
+        return
+      } else if (button.dataset.padSelectStart) {
+        padCaptureFailed = false
+        setPadChord('View+Menu', true)
         return
       } else if (button.dataset.padButton) {
         padCapturing = false
