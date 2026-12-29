@@ -983,9 +983,9 @@ unsafe fn add_entry(base: usize, scene: &Scene, label: u32) -> Result<(), String
         if pre.iter().any(|&(p, _)| stock_tree.identities.contains(&p)) {
             return Err("copy shares a widget before init".into());
         }
-        // The Achievements entry shows a trophy, not the gear ([`trophy`]).
-        if label == ACH_LABEL {
-            trophy::retarget(base, &pre, &stock_tree.identities);
+        // Achievements and Exit Game show pictures of their own, not the Settings' ([`trophy`]).
+        if let Some(picture) = trophy::of(label) {
+            trophy::retarget(base, picture, &pre, &stock_tree.identities);
         }
         init(clone);
         let copy_tree = inventory(base, c)?;
