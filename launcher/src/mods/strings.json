@@ -95,5 +95,10 @@
   "iniClose": "Close settings",
   "iniSave": "Save",
   "iniUnchanged": "No values were changed.",
-  "internallyDisabled": "Internally disabled"
+  "internallyDisabled": "Internally disabled",
+
+  "filesDeleted": "Files deleted",
+  "filesDeletedDetail": "Deleted outside Mod Manager: {0}",
+  "filesDeletedOff": "Turned off because its files were deleted. Turn it on to restore them.",
+  "repair": "Repair"
 }

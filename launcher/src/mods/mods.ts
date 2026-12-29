@@ -40,6 +40,7 @@ interface Library {
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
   warnings: Record<string,string[]>, ignored: string[], undo: string | null
   configurable: string[], off_inside: string[]
+  deleted: Record<string,string[]>, gone: string[], broken: string[]
     marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
@@ -436,10 +437,12 @@ export function createModsPage(host: ModsHost): ModsPage {
         const detail=[p.manual?'Manual':p.version,files].filter(Boolean).join(' · ')
         const toggle=`<label class="switch"><input type="checkbox" data-vtoggle="${esc(p.id)}" aria-label="Enable ${esc(p.title)}" ${p.enabled?'checked':''} ${lock}><span class="switch-track"></span></label>`
         const inside=lib.off_inside.includes(p.id)
-        const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':inside?strings.internallyDisabled:'Enabled'
+        const lost=(lib.deleted[p.id]||[]).map(f=>f.split('/').pop())
+      const why=lost.length?fill(strings.filesDeletedDetail,[...new Set(lost)].join(', ')):!p.enabled&&lib.broken.includes(p.id)?strings.filesDeletedOff:''
+      const state=!p.enabled?'Disabled':off?'Paused':lost.length?strings.filesDeleted:missingFiles.length?'Missing files':inside?strings.internallyDisabled:'Enabled'
         const settings=lib.configurable.includes(p.id)?action('ini',p.id,editor?.id===p.id?strings.iniClose:strings.iniOpen):''
-        const tools=settings+(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
-        return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length||inside?'warn':'on',rowWarnings(lib,p.id,lock)+rowSettings(p.id,lock))
+        const tools=(lost.length?action('repair',p.id,strings.repair):'')+settings+(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
+        return line(p.title,why||(missingFiles.length?'Needs '+missingFiles.join(', '):detail),tools,state,!p.enabled||off?'idle':lost.length||missingFiles.length||inside?'warn':'on',rowWarnings(lib,p.id,lock)+rowSettings(p.id,lock))
       }).join('')
       body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')
       if (!packages.length && !lib.marketplace.length && !ownVise) body+='<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
@@ -580,6 +583,12 @@ export function createModsPage(host: ModsHost): ModsPage {
       <section class="card" aria-label="${strings.listLabel}">${rows}</section>
       ${dropping ? `<div class="mods-drop" aria-hidden="true"><span>${strings.dropTitle}</span></div>` : ''}
     </div>`
+  }
+
+  /** Takes mods whose files were all deleted by hand out of the list. Reading the
+   *  list changes nothing, so this is a change of its own. */
+  async function tidy(): Promise<void> {
+    if (!locked() && list?.library?.gone.length) await manage('tidy')
   }
 
   async function refresh(): Promise<void> {
@@ -739,7 +748,7 @@ export function createModsPage(host: ModsHost): ModsPage {
       editor = undefined
       notes = []
       dropping = false
-      void refresh()
+      void refresh().then(tidy)
     },
     reset() {
       confirm=undefined; section="Installed"; query=""
@@ -776,6 +785,7 @@ export function createModsPage(host: ModsHost): ModsPage {
           return true
         case 'mods-refresh':
           await refresh()
+          await tidy()
           return true
         case 'mods-all-off':
         case 'mods-all-on':
