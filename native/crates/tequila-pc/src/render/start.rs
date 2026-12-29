@@ -204,6 +204,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .at_most(most)
         .drawn_stay(!evicts)
         .keep_graphics(keep_graphics)
+        .compute_stays(super::pipelines::compute_stays_asked())
         .without(broken(&device, folder.as_deref()));
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);

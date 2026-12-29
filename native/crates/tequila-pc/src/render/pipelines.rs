@@ -367,6 +367,11 @@ fn all_stay_short() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_SHORTAGE") && kept_with(memory_here()) > KEPT)
 }
 
+/// `LARP_PC_KEEP_COMPUTE=0`: compute pipelines go like any other while memory is short, as before ([`Pipelines::compute_stays`]).
+pub(super) fn compute_stays_asked() -> bool {
+    super::dlss_inputs::says("LARP_PC_KEEP_COMPUTE")
+}
+
 /// One switch for the recorder's program cache and re-requests of known PSOs.
 pub(super) fn cache_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -637,6 +642,8 @@ pub struct Pipelines {
     drawn: bool,
     /// Warmed graphics pipelines stay resident and are never evicted mid-session ([`Self::keep_graphics`]).
     keep_graphics: bool,
+    /// Compute pipelines stay while memory is short ([`Self::compute_stays`]).
+    compute_stays: bool,
     /// So many states stay ([`KEPT`]).
     most: usize,
     shortage: Mutex<Shortage>,
@@ -846,7 +853,7 @@ impl Pipelines {
         let threads = (0..threads).map(start).collect::<Result<Vec<_>, _>>()?;
         // The standalone compiler never installs a state in the live set.
         let drops = if !threads.is_empty() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") { PsoDrops::new(4) } else { None };
-        Ok(Self { drops, shared, threads, drawn: false, keep_graphics: false, most: KEPT, shortage: Mutex::default() })
+        Ok(Self { drops, shared, threads, drawn: false, keep_graphics: false, compute_stays: false, most: KEPT, shortage: Mutex::default() })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -903,6 +910,13 @@ impl Pipelines {
     /// Keeps all warmed graphics pipelines resident regardless of [`Self::most`] (opt-in via `LARP_KEEP_GRAPHICS_PIPELINES=1`).
     pub(crate) fn keep_graphics(mut self, on: bool) -> Self {
         self.keep_graphics = on;
+        self
+    }
+
+    /// While memory is short, compute pipelines stay and only the others go. A frame waits for a compute pipeline however long it takes, while a draw
+    /// is left out after a few milliseconds ([`super::programs::should_budget_wait`]). (On PCs with 16 GB frames waited 20 to 40 ms for each that had gone.)
+    pub(crate) fn compute_stays(mut self, on: bool) -> Self {
+        self.compute_stays = on;
         self
     }
 
@@ -1061,8 +1075,7 @@ impl Pipelines {
     }
 
     /// How many states may stay in this turn, `count` being there. Sees to it that memory goes back where it can when it gets short.
-    fn stay_now(&self, count: usize) -> usize {
-        let free = memory_free();
+    fn stay_now(&self, count: usize, free: u64, all_stay: bool) -> usize {
         let mut s = lock(&self.shortage);
         if s.look(free) {
             crate::system::trim::pressed();
@@ -1071,7 +1084,7 @@ impl Pipelines {
             }
         }
         drop(s);
-        if !all_stay_short() && count > KEPT.min(self.most) && (1..ROOMY / 2).contains(&free) { KEPT.min(self.most) } else { self.most }
+        if !all_stay && count > KEPT.min(self.most) && (1..ROOMY / 2).contains(&free) { KEPT.min(self.most) } else { self.most }
     }
 
     /// A draw is about to use the state of `made`: true if there is one, and then it stays for [`STAYS`] turns. If not, [`Self::get`] asks for it.
@@ -1085,6 +1098,15 @@ impl Pipelines {
     /// # Safety
     /// Whoever wanted a state ([`Self::want`]) has it in a list, or is through with it, [`STAYS`] turns later.
     pub(crate) unsafe fn turn(&self, through: &dyn Fn(Instant) -> bool) -> u32 {
+        // SAFETY: the caller's.
+        unsafe { self.turn_with(through, memory_free(), all_stay_short()) }
+    }
+
+    /// [`Self::turn`] with so much memory free. `all_stay`: no state goes for that.
+    ///
+    /// # Safety
+    /// As for [`Self::turn`].
+    unsafe fn turn_with(&self, through: &dyn Fn(Instant) -> bool, free_now: u64, all_stay: bool) -> u32 {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
@@ -1100,7 +1122,10 @@ impl Pipelines {
             drop(free);
         }
         let count = lock(&s.there).len();
-        let most = self.stay_now(count);
+        let most = self.stay_now(count, free_now, all_stay);
+        // (Only while memory is short: with enough of it the limit is for all of them, as ever.)
+        let compute_stays = self.compute_stays && !all_stay && (1..ROOMY / 2).contains(&free_now);
+        let count = if compute_stays { lock(&s.there).iter().filter(|m| !m.is_compute()).count() } else { count };
         if count <= most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
@@ -1120,7 +1145,7 @@ impl Pipelines {
             })
             .filter(|&(last, key)| {
                 let i = if last == 0 { usize::MAX - key } else { key };
-                last <= until && (last == 0 || !self.drawn) && !(self.keep_graphics && !there[i].is_compute())
+                last <= until && (last == 0 || !self.drawn) && !(self.keep_graphics && !there[i].is_compute()) && !(compute_stays && there[i].is_compute())
             })
             .collect();
         let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over)
@@ -3330,6 +3355,38 @@ pub(crate) mod tests {
         turns(2 * STAYS);
         assert!(gfx.iter().all(|m| m.state().is_some()), "warmed graphics pipelines stay resident even with last == 0");
         assert!(compute.state().is_none(), "compute pipelines still follow normal eviction when idle");
+    }
+
+    /// Three that draw and two that compute, none ever wanted, with room for one: which are there after a while with so much memory free.
+    fn left_with(name: &str, compute_stays: bool, free: u64) -> Option<(usize, usize)> {
+        let device = device()?;
+        let depth_word = |stage| Data { words: vec![[1, 1, 0, 3]], ..Data::of(stage) }.written();
+        let (vs, cs) = (compiled("vs_6_0", TRIANGLE)?, compiled("cs_6_0", "[numthreads(1,1,1)] void main() {}")?);
+        let compute = || Data::of(super::super::bindings::tests::COMPUTE).written();
+        let pack = Arc::new(pack(name, &[(V_TRIANGLE, 1, 0, depth_word(VERTEX), vs), (98, 3, 0, compute(), cs.clone()), (99, 3, 0, compute(), cs)]));
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(1).compute_stays(compute_stays);
+        let draws = [0, 1, 2].map(|sample_mask| pipelines.prepare(&described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() }), false));
+        let computes = [98, 99].map(|hash| pipelines.prepare(&Pipeline::compute(hash, 0), false));
+        assert!(draws.iter().chain(&computes).all(|m| m.wait(Duration::from_secs(20)).is_some()));
+        counted(&pipelines, 5);
+        // SAFETY: nothing here has a state in a list.
+        (0..3 * STAYS).for_each(|_| _ = unsafe { pipelines.turn_with(&|_| true, free, false) });
+        let there = |of: &[Arc<Made>]| of.iter().filter(|m| m.state().is_some()).count();
+        Some((there(&draws), there(&computes)))
+    }
+
+    #[test]
+    fn compute_stays_while_memory_is_short() {
+        let Some(left) = left_with("compute-short", true, 512 << 20) else { return };
+        assert_eq!(left, (1, 2), "a frame cannot do without a compute pipeline, so those stay beside the one there is room for");
+    }
+
+    #[test]
+    fn compute_goes_as_before_with_the_switch_off_or_memory_enough() {
+        let Some(off) = left_with("compute-off", false, 512 << 20) else { return };
+        assert_eq!(off.0 + off.1, 1, "LARP_PC_KEEP_COMPUTE=0: {off:?}");
+        let enough = left_with("compute-enough", true, 8 << 30).unwrap();
+        assert_eq!(enough.0 + enough.1, 1, "the limit of a PC with memory free is what it was: {enough:?}");
     }
 
     thread_local! {
