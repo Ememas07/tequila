@@ -821,6 +821,8 @@
         "look.start.dlc_owned.label": "Console add-ons owned",
         "look.start.dlss_preset.about": "The DLSS model preset: K, J, M or L. Needs a recent DLSS file.",
         "look.start.dlss_preset.label": "DLSS model",
+        "look.start.dolby_vision.about": "With HDR on: leaves out the HDR10 metadata so that Windows can process the picture as Dolby Vision. The game still puts out HDR (PQ, BT.2020). Auto: only while Windows sends the screen Dolby Vision. Not yet verified on Dolby Vision hardware. Applies after a restart.",
+        "look.start.dolby_vision.label": "WINDOWS DOLBY VISION COMPATIBILITY",
         "look.start.ds_haptics.about": "Routes the game’s PadHaptics audio submix to the DualSense USB actuators (channels 3–4; built-in speaker stays silent). Toggles live when hooked.",
         "look.start.ds_haptics.label": "DUALSENSE HAPTICS",
         "look.start.ds_lightbar.about": "Controls the DualSense LED light bar live: follow the game’s dynamic light effects, pick a fixed colour, or turn the LED off.",

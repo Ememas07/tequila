@@ -698,6 +698,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
         Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
     }
@@ -2358,6 +2359,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         *state() = None;
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn dolby_vision_compatibility_is_off_until_chosen_and_takes_its_three_words() {
+        use crate::render::hdr::dolby::Mode;
+        let of = setting("dolby_vision");
+        assert_eq!((of.env, of.target.layer_default()), (Some("LARP_DOLBY_VISION"), Some("off")));
+        assert_eq!(Mode::of(None), Mode::Off);
+        for (text, mode) in [("off", Mode::Off), (" AUTO ", Mode::Auto), ("on", Mode::On), ("0", Mode::Off), ("1", Mode::On)] {
+            assert_eq!(Mode::of(meant(of, text)), mode, "{text}");
+            assert!(meant(of, text).is_some(), "{text}");
+        }
+        for text in ["", "lldv", "3"] {
+            assert_eq!(meant(of, text), None, "{text:?}");
+        }
     }
 
     #[test]

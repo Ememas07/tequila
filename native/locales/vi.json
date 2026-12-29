@@ -820,6 +820,8 @@
         "look.start.dlc_owned.label": "Đã sở hữu DLC trên console",
         "look.start.dlss_preset.about": "Preset model DLSS: K, J, M hoặc L. Cần tệp DLSS đời mới.",
         "look.start.dlss_preset.label": "Model DLSS",
+        "look.start.dolby_vision.about": "Khi b?t HDR: b? si?u d? li?u HDR10 ?? Windows c? th? x? l? h?nh ?nh d??i d?ng Dolby Vision. Tr? ch?i v?n xu?t HDR (PQ, BT.2020). T? ??ng: ch? khi Windows g?i Dolby Vision t?i m?n h?nh. Ch?a ???c ki?m ch?ng tr?n ph?n c?ng Dolby Vision. C? hi?u l?c sau khi kh?i ??ng l?i.",
+        "look.start.dolby_vision.label": "T??NG TH?CH DOLBY VISION C?A WINDOWS",
         "look.start.ds_haptics.about": "Đưa luồng âm thanh PadHaptics của game tới bộ rung USB của DualSense (kênh 3–4; loa trong tay cầm vẫn im). Bật/tắt được ngay khi đã hook.",
         "look.start.ds_haptics.label": "HAPTIC DUALSENSE",
         "look.start.ds_lightbar.about": "Điều khiển dải đèn LED của DualSense ngay lập tức: theo hiệu ứng ánh sáng của game, chọn một màu cố định hoặc tắt đèn.",

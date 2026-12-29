@@ -914,6 +914,12 @@ SDR buffers. A new ten-bit chain can retry. The saved request and the Windows sw
 `LARP_HDR_PAPER_WHITE` (80 to 500 nits, 150 by itself) is how bright the interface's white is, `LARP_HDR_MAX_NITS` stands for the screen's brightest.
 `LARP_HDR_PEAK_NITS`, `LARP_HDR_BRIGHTNESS` and `LARP_HDR_UI_LIGHT` are Tequila's.
 
+`dolby_vision` (`LARP_DOLBY_VISION`: `off`, `auto`, `on`; off by default, read at the start) is Windows Dolby Vision compatibility
+(`render/hdr/dolby.rs`). The game puts out PQ over BT.2020 as before, and Windows does the Dolby processing. Engaged, the swap chain is told
+`DXGI_HDR_METADATA_TYPE_NONE` instead of the HDR10 static metadata. `auto` engages when the wire format of the window's screen is Dolby Vision; it is
+asked at each new set of buffers (at most 500 ms), so a window moved to another screen is judged again only when its buffers are made or resized.
+Not yet verified on Dolby Vision hardware, nor what Streamline's and XeSS frame generation's swap chains pass on to the real one.
+
 ### Reflex
 
 `render/reflex.rs`. On an NVIDIA card the driver may hold the engine's thread before each tick of the game until the card can take the frame the tick

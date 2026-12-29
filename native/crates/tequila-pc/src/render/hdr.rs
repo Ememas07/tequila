@@ -8,6 +8,8 @@
 //! Windows or the screen may refuse those buffers all the same. Then the window is an ordinary one, what the engine makes for a bright screen is brought
 //! to it by the same shader, and [`status`] says why, as in Tequila (`crates/larp-gpu/src/hdr.rs`, from which the refusal and the title's own white are;
 //! the interface laid as light is from its `planes.rs`).
+pub(crate) mod dolby;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 
@@ -145,15 +147,20 @@ pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
             return false;
         }
         WINDOW.store(SHOWS, Relaxed);
-        let of = metadata(range);
-        let bytes = std::slice::from_raw_parts((&raw const of).cast::<u8>(), size_of_val(&of));
-        // (Without it the screen goes by what it is itself.)
-        if let Err(e) = swap.cast::<IDXGISwapChain4>().and_then(|swap| swap.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))) {
+        let (kind, of) = told_of(dolby::engaged(|| its_screen().ok().map(|screen| screen.DeviceName)), range);
+        let bytes = of.as_ref().map(|of| std::slice::from_raw_parts((&raw const *of).cast::<u8>(), size_of_val(of)));
+        // (Without it the screen goes by what it is itself. None is said aloud, so that nothing told before stays.)
+        if let Err(e) = swap.cast::<IDXGISwapChain4>().and_then(|swap| swap.SetHDRMetaData(kind, bytes)) {
             tracing::warn!("HDR: Windows is not told how bright the picture gets: {e}");
         }
     }
     tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
     true
+}
+
+/// What the buffers are told of the picture's light: nothing while Dolby Vision compatibility is engaged ([`dolby`]).
+fn told_of(dolby: bool, range: [f32; 3]) -> (DXGI_HDR_METADATA_TYPE, Option<DXGI_HDR_METADATA_HDR10>) {
+    if dolby { (DXGI_HDR_METADATA_TYPE_NONE, None) } else { (DXGI_HDR_METADATA_TYPE_HDR10, Some(metadata(range))) }
 }
 
 fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -360,6 +367,17 @@ mod tests {
         let of = metadata([0.005, 1000.0, 400.0]);
         assert_eq!((of.MaxMasteringLuminance, of.MinMasteringLuminance, of.MaxContentLightLevel, of.MaxFrameAverageLightLevel), (1000, 50, 1000, 400));
         assert_eq!((of.RedPrimary, of.WhitePoint), ([35400, 14600], [15635, 16450]));
+    }
+
+    #[test]
+    fn dolby_vision_compatibility_says_no_metadata_and_hdr10_stays_as_it_was() {
+        let range = [0.005, 1000.0, 400.0];
+        let (kind, of) = told_of(true, range);
+        assert!(kind == DXGI_HDR_METADATA_TYPE_NONE && of.is_none());
+        let (kind, of) = told_of(false, range);
+        let of = of.expect("HDR10 metadata");
+        assert_eq!(kind, DXGI_HDR_METADATA_TYPE_HDR10);
+        assert_eq!((of.MaxMasteringLuminance, of.MinMasteringLuminance, of.MaxContentLightLevel, of.MaxFrameAverageLightLevel), (1000, 50, 1000, 400));
     }
 
     #[test]

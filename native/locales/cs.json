@@ -820,6 +820,8 @@
         "look.start.dlc_owned.label": "Vlastněné doplňky z konzole",
         "look.start.dlss_preset.about": "Předvolba modelu DLSS: K, J, M nebo L. Vyžaduje novější verzi souboru DLSS.",
         "look.start.dlss_preset.label": "Model DLSS",
+        "look.start.dolby_vision.about": "P?i zapnut?m HDR: vynech? metadata HDR10, aby Windows mohl obraz zpracovat jako Dolby Vision. Hra d?l pos?l? HDR (PQ, BT.2020). Auto: jen kdy? Windows pos?l? na obrazovku Dolby Vision. Zat?m neov??eno na hardwaru s Dolby Vision. Projev? se po restartu.",
+        "look.start.dolby_vision.label": "KOMPATIBILITA S DOLBY VISION VE WINDOWS",
         "look.start.ds_haptics.about": "Posílá dílčí zvukový mix PadHaptics do vibračních členů ovladače DualSense připojeného přes USB (kanály 3–4, vestavěný reproduktor zůstane zticha). Pokud je funkce aktivní, lze ji přepínat za běhu.",
         "look.start.ds_haptics.label": "HAPTIKA DUALSENSE",
         "look.start.ds_lightbar.about": "Upravuje světelný proužek ovladače DualSense za běhu. Můžete použít světelné efekty hry, vybrat stálou barvu nebo LED vypnout.",

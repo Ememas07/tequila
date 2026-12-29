@@ -820,6 +820,8 @@
         "look.start.dlc_owned.label": "Posiadane dodatki z konsoli",
         "look.start.dlss_preset.about": "Model DLSS: K, J, M lub L. Wymaga aktualnego pliku DLSS.",
         "look.start.dlss_preset.label": "Model DLSS",
+        "look.start.dolby_vision.about": "Przy w??czonym HDR: pomija metadane HDR10, aby Windows m?g? przetworzy? obraz jako Dolby Vision. Gra nadal wysy?a HDR (PQ, BT.2020). Auto: tylko gdy Windows wysy?a do ekranu Dolby Vision. Jeszcze niesprawdzone na sprz?cie Dolby Vision. Dzia?a po ponownym uruchomieniu.",
+        "look.start.dolby_vision.label": "ZGODNO?? Z DOLBY VISION W WINDOWS",
         "look.start.ds_haptics.about": "Kieruje submiks PadHaptics gry na siłowniki USB DualSense (kanały 3–4; głośnik pozostaje cichy). Przełączane na żywo.",
         "look.start.ds_haptics.label": "Haptyka USB DualSense",
         "look.start.ds_lightbar.about": "Steruje paskiem LED DualSense na żywo: dynamiczne efekty gry, stały kolor lub wyłączona dioda LED.",

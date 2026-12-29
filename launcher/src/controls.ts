@@ -124,6 +124,7 @@ export const nativeOnlyFields: string[] = [
   // HDR, Color & Effects (Native)
   'hdr_brightness_multiplier',
   'hdr_peak_nits',
+  'dolby_vision',
   'color_temperature',
   'darkening_strength',
   'screen_overlay',
@@ -757,6 +758,7 @@ export const hdrColorFields: string[] = [
   'hdr_paper_white',
   'hdr_brightness_multiplier',
   'hdr_peak_nits',
+  'dolby_vision',
   'exposure',
   'gamma',
   'color_temperature',
@@ -1065,6 +1067,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'HDR10', title: "The game's own HDR picture (BT.2020 PQ)." },
     { value: 'renodx', label: 'RenoDX HDR', title: "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is." },
+  ],
+  dolby_vision: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'auto', label: 'Auto', title: "Suppresses HDR10 metadata only while Windows reports Dolby Vision output." },
+    { value: 'on', label: 'On', title: "Always suppresses HDR10 metadata so Windows handles Dolby Vision processing." },
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },

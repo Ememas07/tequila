@@ -133,7 +133,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
 
         // 4. HDR & FX
-        "hdr" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
+        "hdr" | "dolby_vision" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
         | "hdr_paper_white" | "hdr_brightness_multiplier" | "exposure" | "gamma"
         | "color_temperature" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges"
         | "darkening_strength" | "heat_haze" | "yellow_filter" | "lens_flare" | "motion_blur"
@@ -212,7 +212,7 @@ const RAY_TRACING_ORDER: &[&str] = &[
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
 ];
 const HDR_FX_ORDER: &[&str] = &[
-    "hdr", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
+    "hdr", "dolby_vision", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
     "hdr_paper_white", "hdr_brightness_multiplier", "exposure", "gamma", "color_temperature",
     "depth_of_field", "vignette", "aim_vignette", "dark_edges", "darkening_strength",
     "heat_haze", "yellow_filter", "lens_flare", "motion_blur", "motion_blur_limit",
@@ -450,7 +450,7 @@ impl MaxRt {
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits") && !render::hdr::on() {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits" | "dolby_vision") && !render::hdr::on() {
         return larp_core::i18n::text("menu.f10.hdr_inactive").to_owned();
     }
     match def.target {

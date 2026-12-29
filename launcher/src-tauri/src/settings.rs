@@ -307,12 +307,13 @@ fn native_ray_tracing() -> [FileSetting; 11] {
 }
 
 /// HDR, color, effects & weather rows that only the native version keeps.
-fn native_picture_and_effects() -> [FileSetting; 7] {
+fn native_picture_and_effects() -> [FileSetting; 8] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
     }
     const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const DOLBY_VISION: &[Choice] = &[c("off", 0.0), c("auto", 1.0), c("on", 2.0)];
     const WEATHER: &[Choice] = &[c("game", 0.0), c("rain", 1.0), c("varied", 2.0)];
     const HDR_BRIGHTNESS_MULT: &[Choice] = &[
         c("0.25x", 0.25), c("0.50x", 0.5), c("0.75x", 0.75), c("0.875x", 0.875),
@@ -340,6 +341,13 @@ fn native_picture_and_effects() -> [FileSetting; 7] {
             "The brightest the game makes its HDR picture for. Display follows the peak the screen reports. Applies at the next launch.",
             HDR_PEAK_NITS,
             "Display",
+        ),
+        native(
+            "dolby_vision",
+            "Windows Dolby Vision compatibility",
+            "Leaves out HDR10 metadata on the swap chain so Windows handles Dolby Vision processing (output stays PQ/BT.2020). Auto engages only when Windows reports Dolby Vision output. Applies at the next launch.",
+            DOLBY_VISION,
+            "off",
         ),
         native(
             "color_temperature",

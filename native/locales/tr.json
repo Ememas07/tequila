@@ -821,6 +821,8 @@
         "look.start.dlc_owned.label": "Konsolda sahip olunan eklentiler",
         "look.start.dlss_preset.about": "DLSS modeli: K, J, M veya L. Güncel bir DLSS dosyası gerekir.",
         "look.start.dlss_preset.label": "DLSS modeli",
+        "look.start.dolby_vision.about": "HDR a??kken: Windows g?r?nt?y? Dolby Vision olarak i?leyebilsin diye HDR10 ?st verisini g?ndermez. Oyun yine HDR (PQ, BT.2020) ??k??? verir. Otomatik: yaln?zca Windows ekrana Dolby Vision g?nderirken. Dolby Vision donan?m?nda hen?z do?rulanmad?. Yeniden ba?lat?nca ge?erli olur.",
+        "look.start.dolby_vision.label": "WINDOWS DOLBY VISION UYUMLULU?U",
         "look.start.ds_haptics.about": "Oyunun PadHaptics ses alt karışımını DualSense USB aktüatörlerine (3–4. kanallar; dahili hoparlör sessiz kalır) yönlendirir. Canlı açılıp kapatılabilir.",
         "look.start.ds_haptics.label": "DualSense USB haptics",
         "look.start.ds_lightbar.about": "DualSense LED ışık barını canlı ayarlar: oyunun dinamik ışık efektlerini takip eder, sabit renk seçer veya LED’i kapatır.",

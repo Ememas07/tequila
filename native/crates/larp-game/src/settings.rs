@@ -156,6 +156,8 @@ pub enum Target {
 pub enum Ours {
     /// Session camera shortcut, independent of the saved camera mode.
     PadFirstPerson,
+    /// Windows Dolby Vision compatibility: 0 off, 1 on, 2 while Windows sends the screen Dolby Vision.
+    DolbyVision,
     CameraNotice,
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
@@ -355,6 +357,7 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
+            Self::DolbyVision => "off",
             Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -2006,6 +2009,15 @@ pub const SETTINGS: &[Setting] = &[
         ],
         When::Start("the title is told of the screen once"),
         Some("LARP_HDR_PEAK_NITS"),
+    ),
+    ours(
+        "dolby_vision",
+        "Windows Dolby Vision compatibility",
+        "With HDR on: leave out HDR10 metadata so Windows can process the picture as Dolby Vision. Auto: only when Windows sends Dolby Vision.",
+        Ours::DolbyVision,
+        &[c("off", 0.0), c("auto", 2.0), c("on", 1.0)],
+        When::Start("the window's HDR is set up as it was chosen at the start"),
+        Some("LARP_DOLBY_VISION"),
     ),
     ours(
         "adapter",
