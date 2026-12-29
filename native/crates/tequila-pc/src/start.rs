@@ -281,10 +281,6 @@ fn set_up() -> Result<Option<usize>, String> {
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        // (The game's own pause menu stays untouched unless asked for.)
-        if achievements::pause::asked() {
-            achievements::pause::install(base, image.info().size_of_image as usize);
-        }
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
@@ -307,6 +303,11 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     // The title imports are complete now, including Native sound and video.
     mods::late_plugins::start(&image);
+    // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
+    if achievements::pause::asked() || achievements::pause::exit_wanted() {
+        // SAFETY: nothing of the title runs yet.
+        unsafe { achievements::pause::install(base, image.info().size_of_image as usize) };
+    }
     system::ends_with_its_start();
     // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");

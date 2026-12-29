@@ -11,6 +11,7 @@ pub(crate) mod building;
 pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
 mod figures;
+pub(crate) mod leave;
 mod limits;
 mod load;
 mod notice;
@@ -133,7 +134,7 @@ pub(crate) fn pc() -> String {
 
 /// The menu or the achievements' page is open: pads, keys and the mouse are its own.
 pub fn open() -> bool {
-    OPEN.load(Relaxed) || awards_page::is_open()
+    OPEN.load(Relaxed) || awards_page::is_open() || leave::is_open()
 }
 
 /// As if the player had opened the menu, or closed it.
@@ -449,6 +450,8 @@ struct Panels {
     /// The frame rate is, while there are no figures.
     rate: Option<overlay::line::Line>,
     tequila: tequila::Tequila,
+    /// The question before the game ends, as it was painted last.
+    leaving: leave::Shown,
     /// The panels as they were painted last: the menu, the figures, a notice, what limits the frames, the achievements' page or the frame rate.
     painted: [Option<Arc<Pane>>; 6],
     /// Tequila's, over them; and whether the renderer has not got them all yet.
@@ -510,8 +513,11 @@ impl Panels {
             _ => {}
         }
         let others = tequila::others();
+        let asks_to_leave = leave::is_open();
         if !others {
-            if let Some(Event::Click(click)) = &event {
+            if let Some(Event::Click(click)) = &event
+                && !asks_to_leave
+            {
                 self.tequila.clicked(*click);
             }
             self.tequila.turn(picture, now);
@@ -520,7 +526,16 @@ impl Panels {
         let rate = others && figures == 0 && rows::fps_line();
         let another_kind = figures != self.figures || limits != self.limits || rate != self.rate.is_some();
         let figures_due = (figures > 0 || limits || rate) && (another || another_kind || self.next.is_none_or(|next| now >= next));
-        if awards_page::is_open() && !OPEN.load(Relaxed) {
+        let click = match event {
+            Some(Event::Click(click)) => Some(click),
+            _ => None,
+        };
+        if asks_to_leave {
+            let pads = tequila_input::pads_now();
+            self.pad = pads.buttons;
+            let held = wanted_of_pad(&pads);
+            self.leaving.ask(event_key.and_then(|(vk, again)| (!again).then_some(vk)), held, click, picture);
+        } else if awards_page::is_open() && !OPEN.load(Relaxed) {
             self.ask_awards(event_key, now);
         } else {
             self.ask_menu(asked);
@@ -529,11 +544,13 @@ impl Panels {
         let awards = awards_page::shown();
         let awards_changed = awards != self.awards || (awards.is_some() && (another || of_page));
         self.awards = awards;
+        let leave_changed = self.leaving.repaint(picture, another);
+        self.stale |= leave_changed;
         let menu = if others { f1::overlay::changed() } else { 0 };
         let menu_changed = std::mem::replace(&mut self.menu, menu) != menu || others && another && open();
         // (Without a picture nobody would see it: it waits.)
         let notice_changed = picture[0] != 0 && (self.notices.turn(now) || another);
-        if !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
+        if !leave_changed && !menu_changed && !awards_changed && !figures_due && !notice_changed && !another_kind {
             return;
         }
         (self.figures, self.limits) = (figures, limits);
@@ -601,7 +618,7 @@ impl Panels {
         if !std::mem::take(&mut self.stale) {
             return;
         }
-        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).cloned().collect();
+        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).chain(self.leaving.pane()).cloned().collect();
         panes.extend(self.trophies.pane(&panes, self.picture));
         let any = !panes.is_empty();
         *lock(&PANES) = panes;

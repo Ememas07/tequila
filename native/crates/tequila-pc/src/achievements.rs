@@ -141,7 +141,7 @@ fn language(tag: &str) -> &'static str {
     TEXTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(first)).unwrap_or(&TEXTS[0]).1
 }
 
-fn text(key: &str) -> String {
+pub(crate) fn text(key: &str) -> String {
     text_in(texts(), key).or_else(|| text_in(TEXTS[0].1, key)).unwrap_or_else(|| key.to_owned())
 }
 
