@@ -10,6 +10,8 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
 mod assets;
 mod history;
+mod settings;
+pub(crate) use settings::{IniFile, read_settings};
 use super::ini;
 type Files = Map<String, String>;
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -78,6 +80,10 @@ pub(crate) struct Overview {
     /// The compatibility warnings that name a package, by its id.
     warnings: Map<String, Vec<String>>,
     ignored: Set<String>,
+    /// The packages that have settings to edit.
+    configurable: Set<String>,
+    /// The packages whose own settings say `enabled=0`.
+    off_inside: Set<String>,
     /// What undo would take back.
     undo: Option<String>,
     /// Installed and managed by Marketplace; shown here, changed there.
@@ -1189,9 +1195,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
         if let Some(prev) = prev {
             p.enabled = prev.enabled;
         }
-        if let Err(e) = admit(root, &old, &new, &claimed, &p) {
-            out.blockers.push(e.to_string());
-        }
+        let refused = admit(root, &old, &new, &claimed, &p).err();
         let prev = prev.filter(|prev| !prev.manual);
         let mut files = Vec::new();
         for (rel, h) in &p.files {
@@ -1217,23 +1221,48 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
                         "keep"
                     }
                 }
-                Some(a) => {
-                    if had.is_some_and(|had| had != a) {
-                        out.blockers.push(format!(
-                            "{rel} changed outside Mod Manager. No files replaced."
-                        ));
-                    } else if prev.is_some() && had.is_none() && a != h {
-                        out.blockers.push(format!(
-                            "Existing file {rel} belongs to another installation. Kept in place."
-                        ));
-                    }
-                    "replace"
-                }
+                Some(_) => "replace",
             };
             files.push((rel.clone(), action));
-            let placed = p.enabled || config_file(rel);
-            if placed && !matches!(action, "same" | "merge" | "keep") {
+            if !matches!(action, "same" | "merge" | "keep") {
                 incoming.insert(rel.clone(), from[rel].clone());
+            }
+        }
+        // What `apply` would refuse.
+        let placed = |p: &Package| placements(&Map::from([(p.id.clone(), p.clone())]));
+        let before = prev.map(placed).transpose()?.unwrap_or_default();
+        let after = placed(&p)?;
+        // (A disabled package's mods are not placed, so nothing loads them.)
+        incoming.retain(|rel, _| !p.files.contains_key(rel) || after.contains_key(&filekey(rel)));
+        let keys: Set<_> = match refused {
+            None => before.keys().chain(after.keys()).collect(),
+            Some(e) => {
+                out.blockers.push(e.to_string());
+                Set::new()
+            }
+        };
+        for key in keys {
+            let (a, b) = (before.get(key), after.get(key));
+            let rel = &a.or(b).context("No placement")?.0;
+            let path = check(root, rel)?;
+            let actual = if path.is_file() {
+                digest(&path)?
+            } else {
+                String::new()
+            };
+            match a {
+                _ if a == b => {}
+                Some((_, h)) if *h != actual && !config_file(rel) => out.blockers.push(format!(
+                    "{rel} changed outside Mod Manager. No files replaced."
+                )),
+                None if !actual.is_empty()
+                    && !b.is_some_and(|(_, h)| assets::copied_by_hand(rel, h, &actual)) =>
+                {
+                    out.blockers.push(format!(
+                        "Existing file {rel} belongs to another installation. Kept in place."
+                    ))
+                }
+                _ => {}
             }
         }
         for rel in prev.iter().flat_map(|prev| prev.files.keys()) {
@@ -1532,6 +1561,16 @@ fn describe(dir: &Path) -> Result<Overview> {
             .push((row[0].into(), row[1].into(), row[2].into()));
     }
     for p in &mut v.packages {
+        // (Settings that cannot be read only lose the button.)
+        if !p.manual
+            && let Ok(files) = settings::files(root, p)
+            && !files.is_empty()
+        {
+            v.configurable.insert(p.id.clone());
+            if settings::off_inside(&files) {
+                v.off_inside.insert(p.id.clone());
+            }
+        }
         let missing = needs(&rules, p, &present, |rel| {
             check(root, rel)
                 .ok()
@@ -1680,7 +1719,10 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
     let old = current(root)?;
     let mut next = old.clone();
     let mut notes = Vec::new();
+    // Settings files to be written over what is there.
+    let mut merged = Set::new();
     match op {
+        "ini" => merged = settings::edit(root, &mut next, id, value)?,
         "adopt" => {
             import_existing(root, &mut next, id)?;
             for p in next
@@ -1806,9 +1848,10 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         }
         _ => bail!("Unknown operation"),
     }
-    let changed = apply(root, &old, &mut next, &Set::new())?;
+    let changed = apply(root, &old, &mut next, &merged)?;
     let title = match op {
         "safe" => "Safe mode".to_owned(),
+        "good" => "Last good session".to_owned(),
         "last" => old.last.clone(),
         _ => id.to_owned(),
     };
@@ -2290,6 +2333,10 @@ mod tests {
         assert_eq!(action("plugins/sample.ini"), "merge");
         assert!(update.blockers.is_empty() && update.conflicts.is_empty());
         fs::write(root.join("scripts/example.luau"), "edited by hand")?;
+        assert!(preview(root, &[b.clone()])?.blockers[0].contains("changed outside"));
+        assert!(add(root, &[b.clone()], true, None).is_err());
+        // Deleted by hand: the install would be refused, so the preview says so.
+        fs::remove_file(root.join("scripts/example.luau"))?;
         assert!(preview(root, &[b.clone()])?.blockers[0].contains("changed outside"));
         assert!(add(root, &[b], true, None).is_err());
         // A file in the way of a new package is a blocker, not a failure.

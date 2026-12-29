@@ -39,6 +39,7 @@ interface Library {
   safe: boolean, crashed: boolean, good: boolean, feed: string, key: string, serial: number, releases: Release[],
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
   warnings: Record<string,string[]>, ignored: string[], undo: string | null
+  configurable: string[], off_inside: string[]
     marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
@@ -53,6 +54,21 @@ export interface ModList {
   envOff: boolean
   gameFolder: string | null
   mods: ModRow[]
+}
+
+interface Setting { section: string, key: string, nth: number, value: string }
+interface IniFile { path: string, hash: string, settings: Setting[] }
+
+/** The two words of a switch, off first, or nothing for a number or a text. */
+function switchWords({ key, value }: Setting): [string, string] | undefined {
+  const word = value.toLowerCase()
+  const pair = [['false', 'true'], ['off', 'on'], ['no', 'yes']].find(p => p.includes(word))
+    // `0` and `1` are numbers unless the key reads like a switch.
+    ?? (/^[01]$/.test(value) && /^(enable|disable|show|hide|use|allow)|enabled$/i.test(key) ? ['0', '1'] : undefined)
+  if (!pair) return undefined
+  const styled = (w: string) => value === value.toUpperCase() ? w.toUpperCase()
+    : value[0] === value[0].toUpperCase() ? w[0].toUpperCase() + w.slice(1) : w
+  return [styled(pair[0]), styled(pair[1])]
 }
 
 /** What installing would do; nothing is changed yet. */
@@ -209,6 +225,57 @@ export function createModsPage(host: ModsHost): ModsPage {
     return html
   }
 
+  /** The open package's settings, under its row. */
+  function rowSettings(id: string, lock: string): string {
+    if (editor?.id !== id) return ''
+    const { files, drafts } = editor
+    return `<div class="v-ini">${files.map((file, f) => {
+      let section = ''
+      const fields = file.settings.map((setting, s) => {
+        const heading = setting.section !== section ? `<h4 data-no-i18n>[${esc(section = setting.section)}]</h4>` : ''
+        const at = `${f}:${s}`
+        const value = drafts.get(at) ?? setting.value
+        const words = switchWords(setting)
+        const attrs = `data-ini="${at}" aria-label="${esc(setting.key)}" ${lock}`
+        const field = words
+          ? `<label class="switch"><input type="checkbox" ${attrs} ${value.toLowerCase() === words[1].toLowerCase() ? 'checked' : ''}><span class="switch-track"></span></label>`
+          : `<input type="text" ${attrs} value="${esc(value)}" maxlength="1024" spellcheck="false" ${/^-?\d+(\.\d+)?$/.test(setting.value) ? 'inputmode="decimal"' : ''}>`
+        return `${heading}<div class="v-ini-row"><span data-no-i18n>${esc(setting.key)}</span>${field}</div>`
+      }).join('')
+      return `<div class="v-ini-file"><code>${esc(file.path)}</code>${fields}
+        <div class="v-preview-actions">
+          <button type="button" class="btn sm primary" data-work="ini-save" data-id="${f}" ${lock}>${strings.iniSave}</button>
+        </div></div>`
+    }).join('')}</div>`
+  }
+
+  async function openSettings(id: string): Promise<void> {
+    try {
+      const files = await invoke<IniFile[]>('read_mod_settings', { config: host.config(), id })
+      editor = { id, files, drafts: new Map() }
+    } catch (error) {
+      editor = undefined
+      host.notice(error, true)
+    }
+    redraw()
+  }
+
+  /** Saves the changed values of one file. */
+  async function saveSettings(index: number): Promise<void> {
+    const open = editor
+    const file = open?.files[index]
+    if (!open || !file) return
+    const changes = file.settings.flatMap((setting, s) => {
+      const value = open.drafts.get(`${index}:${s}`)?.trim()
+      return value === undefined || value === setting.value ? [] : [{ ...setting, value }]
+    })
+    if (!changes.length) {
+      host.notice(strings.iniUnchanged)
+      return
+    }
+    await manage('ini', open.id, JSON.stringify({ path: file.path, hash: file.hash, changes }))
+  }
+
   /** A package's compatibility warnings, under its row. */
   function rowWarnings(lib: Library, id: string, lock: string): string {
     const all = lib.warnings[id] ?? []
@@ -269,7 +336,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const auto = data.automatic ?? []
     const ready = auto.filter(p => p[4]).length
     const inventory = [...data.plugins, ...data.scripts]
-    const issues = data.warnings.length
+    const issues = data.warnings.filter(w => !list?.library?.ignored.includes(w)).length
     const summary = issues ? `${issues} to review` : 'No conflicts detected'
     return `<section class="card modkit" aria-label="Native compatibility">
       <div class="modkit-line">
@@ -307,6 +374,8 @@ export function createModsPage(host: ModsHost): ModsPage {
   let working = ''
   /** The details the player has opened, which a redraw keeps open. */
   const opened = new Set<string>()
+  /** The settings editor, with what was typed and not saved. */
+  let editor: { id: string, files: IniFile[], drafts: Map<string, string> } | undefined
   const selected = (id: string) => list?.library?.packages.find(p => p.id === id)
   function libraryView(lib: Library, lock: string, rows: string) {
     const { packages, releases, missing } = lib
@@ -359,9 +428,11 @@ export function createModsPage(host: ModsHost): ModsPage {
         const files=[...new Set(Object.keys(p.files).map(f=>f.split('/').pop()))].join(', ')
         const detail=[p.manual?'Manual':p.version,files].filter(Boolean).join(' · ')
         const toggle=`<label class="switch"><input type="checkbox" data-vtoggle="${esc(p.id)}" aria-label="Enable ${esc(p.title)}" ${p.enabled?'checked':''} ${lock}><span class="switch-track"></span></label>`
-        const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':'Enabled'
-        const tools=(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
-        return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on',rowWarnings(lib,p.id,lock))
+        const inside=lib.off_inside.includes(p.id)
+        const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':inside?strings.internallyDisabled:'Enabled'
+        const settings=lib.configurable.includes(p.id)?action('ini',p.id,editor?.id===p.id?strings.iniClose:strings.iniOpen):''
+        const tools=settings+(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
+        return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length||inside?'warn':'on',rowWarnings(lib,p.id,lock)+rowSettings(p.id,lock))
       }).join('')
       body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')
       if (!packages.length && !lib.marketplace.length && !ownVise) body+='<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
@@ -411,6 +482,11 @@ export function createModsPage(host: ModsHost): ModsPage {
     redraw()
     const result=await work
     working=''
+    // What the editor shows is read again after any change.
+    if(result && editor) {
+      if(op==='ini') await openSettings(editor.id)
+      else if(op!=='ignore') editor=undefined
+    }
     if(result){
       notes=result.notes
       if(op==='install'||op==='rollback') section='Installed'
@@ -423,6 +499,12 @@ export function createModsPage(host: ModsHost): ModsPage {
     const input=(key:string)=>(document.getElementById(key) as HTMLInputElement)?.value.trim()||''
     if(!op)return false
     if(op==='page'){section=id;query='';confirm=undefined;redraw();document.getElementById('canvas')?.scrollTo(0,0);return true}
+    if(op==='ini'){
+      if(editor?.id===id){editor=undefined;redraw()}
+      else await openSettings(id)
+      return true
+    }
+    if(op==='ini-save'){await saveSettings(Number(id));return true}
     if(op==='cancel'){confirm=undefined;redraw();return true}
     if(op==='install'||op==='remove'){confirm={op,id};redraw();document.querySelector<HTMLElement>('[data-work="cancel"]')?.focus();return true}
     if(op==='confirm' && confirm)await manage(confirm.op,confirm.id)
@@ -630,6 +712,13 @@ export function createModsPage(host: ModsHost): ModsPage {
     else opened.delete(details.dataset.open)
   },true)
   document.addEventListener('input',e=>{
+    const field=e.target
+    if(editor && field instanceof HTMLInputElement && field.dataset.ini){
+      const [f,s]=field.dataset.ini.split(':').map(Number)
+      const setting=editor.files[f]?.settings[s]
+      const words=setting && switchWords(setting)
+      editor.drafts.set(field.dataset.ini, field.type==='checkbox' && words ? words[field.checked?1:0] : field.value)
+    }
     if(e.target instanceof HTMLInputElement && e.target.id==='v-filter'){query=e.target.value;filterLibrary()}
   })
   return {
@@ -640,6 +729,7 @@ export function createModsPage(host: ModsHost): ModsPage {
       if (list?.library?.crashed) section='Diagnostics'
       confirm=undefined
       pending = undefined
+      editor = undefined
       notes = []
       dropping = false
       void refresh()
@@ -649,6 +739,8 @@ export function createModsPage(host: ModsHost): ModsPage {
       list = undefined
       failed = undefined
       pending = undefined
+      editor = undefined
+      opened.clear()
       notes = []
       request++
       if (host.visible()) void refresh()
@@ -700,6 +792,8 @@ export function createModsPage(host: ModsHost): ModsPage {
       return false
     },
     change(input) {
+      // (The `input` listener has it.)
+      if(input.dataset.ini) return true
       if(input.dataset.vise!==undefined){
         confirm={op:'install',id:'vise'};redraw()
         return true

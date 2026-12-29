@@ -212,6 +212,112 @@ pub(crate) fn merge(base: Option<&[u8]>, user: &[u8], new: &[u8]) -> Option<Vec<
     Some(out)
 }
 
+/// One `key=value` of a file, as the settings editor shows and saves it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Setting {
+    /// As the header writes it; empty before the first one.
+    pub(crate) section: String,
+    pub(crate) key: String,
+    /// Which of the section's lines with this key.
+    pub(crate) nth: usize,
+    pub(crate) value: String,
+}
+
+impl Setting {
+    pub(crate) fn same_key(&self, other: &Setting) -> bool {
+        self.section.eq_ignore_ascii_case(&other.section)
+            && self.key.eq_ignore_ascii_case(&other.key)
+            && self.nth == other.nth
+    }
+}
+
+/// The settings of a plain `.ini`, in its order. A line that is not UTF-8 is
+/// left out, and so stays as it is.
+pub(crate) fn settings(bytes: &[u8]) -> Option<Vec<Setting>> {
+    let body = bytes.strip_prefix(BOM).unwrap_or(bytes);
+    let mut section: &[u8] = b"";
+    let mut out = Vec::new();
+    for line in parse(body)? {
+        let trimmed = line.text.trim_ascii();
+        if trimmed.starts_with(b"[") {
+            section = trimmed[1..trimmed.iter().rposition(|&b| b == b']')?].trim_ascii();
+        }
+        let Some(key) = line.key else { continue };
+        let equals = line.text.iter().position(|&b| b == b'=')?;
+        let text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().map(str::to_owned);
+        if let (Some(section), Some(name), Some(value)) = (
+            text(section),
+            text(line.text[..equals].trim_ascii()),
+            text(&line.text[key.value]),
+        ) {
+            out.push(Setting {
+                section,
+                key: name,
+                nth: key.id.2,
+                value,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// The file with those values, and everything else as it was.
+pub(crate) fn set(bytes: &[u8], changes: &[Setting]) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{Context, ensure};
+    let body = bytes.strip_prefix(BOM).unwrap_or(bytes);
+    let lines = parse(body).context("This file is not a plain .ini")?;
+    let utf8 = std::str::from_utf8(body).is_ok();
+    for change in changes {
+        let value = &change.value;
+        ensure!(
+            value.len() <= 1024 && value.trim_ascii() == value && !value.contains(['\r', '\n', '\0']),
+            "Invalid value for {}",
+            change.key
+        );
+        // (Another code page: new UTF-8 letters would come out garbled.)
+        ensure!(
+            utf8 || value.is_ascii(),
+            "Use plain ASCII characters for {} in this file",
+            change.key
+        );
+    }
+    let mut out = bytes[..bytes.len() - body.len()].to_vec();
+    let mut done = 0;
+    for line in lines {
+        let change = line.key.as_ref().and_then(|key| {
+            changes.iter().find(|c| {
+                c.section.as_bytes().to_ascii_lowercase() == key.id.0
+                    && c.key.as_bytes().to_ascii_lowercase() == key.id.1
+                    && c.nth == key.id.2
+            })
+        });
+        match (change, &line.key) {
+            (Some(change), Some(key)) => {
+                done += 1;
+                out.extend(&line.text[..key.value.start]);
+                out.extend(change.value.as_bytes());
+                let tail = &line.text[key.value.end..];
+                if tail.starts_with(b";") {
+                    out.push(b' ');
+                }
+                out.extend(tail);
+            }
+            _ => out.extend(line.text),
+        }
+        out.extend(line.end);
+    }
+    ensure!(done == changes.len(), "A setting is no longer in the file");
+    // (A value that reads as a comment would not come back.)
+    let read = settings(&out).context("These values would damage the file")?;
+    ensure!(
+        changes
+            .iter()
+            .all(|c| read.iter().any(|r| r.same_key(c) && r.value == c.value)),
+        "A value cannot be written as given; avoid \" ;\" inside it"
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +391,27 @@ mod tests {
             merge(None, b"name=Jos\xe9\n", b"name=\n").unwrap(),
             b"name=Jos\xe9\n"
         );
+    }
+
+    #[test]
+    fn edits_only_the_values_named() {
+        let file = b"\xEF\xBB\xBF; head\r\ntop=1\r\n[Main]\r\nKey = 2 ; note\r\nkey=3\r\nraw=\xe9\r\nlast=x";
+        let found = settings(file).unwrap();
+        let keys: Vec<_> = found.iter().map(|s| (s.section.as_str(), s.key.as_str(), s.nth)).collect();
+        assert_eq!(keys, [("", "top", 0), ("Main", "Key", 0), ("Main", "key", 1), ("Main", "last", 0)]);
+        let mut change = found[2].clone();
+        change.value = "30".into();
+        assert_eq!(
+            set(file, &[change.clone()]).unwrap(),
+            b"\xEF\xBB\xBF; head\r\ntop=1\r\n[Main]\r\nKey = 2 ; note\r\nkey=30\r\nraw=\xe9\r\nlast=x"
+        );
+        for bad in ["a\nb", " padded", "a ; b", "\u{e9}"] {
+            let mut change = found[1].clone();
+            change.value = bad.into();
+            assert!(set(file, &[change]).is_err(), "{bad:?}");
+        }
+        change.nth = 5;
+        assert!(set(file, &[change]).is_err());
     }
 
     #[test]

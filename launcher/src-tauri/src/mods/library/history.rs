@@ -48,7 +48,11 @@ fn state(s: &Snapshot) -> Result<serde_json::Value> {
         .filter(|(_, p)| !p.manual || !p.enabled)
         .collect();
     Ok(serde_json::to_value((
-        kept, &s.previous, &s.presets, &s.active, s.safe,
+        kept,
+        &s.previous,
+        &s.presets,
+        &s.active,
+        s.safe,
     ))?)
 }
 

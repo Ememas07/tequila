@@ -334,6 +334,16 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
  })())
 }
 
+#[tauri::command(async)]
+pub fn read_mod_settings(config: Config, id: String) -> Reply<Vec<library::IniFile>> {
+    reply(
+        exclusive(&config, |dir| {
+            library::read_settings(dir.parent().context("No installation")?, &id)
+        })
+        .map(|(files, _)| files),
+    )
+}
+
 /// What installing would do, before anything is changed.
 #[tauri::command(async)]
 pub fn preview_mods(config: Config, sources: Vec<PathBuf>) -> Reply<library::Preview> {

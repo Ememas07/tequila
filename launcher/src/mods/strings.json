@@ -89,5 +89,11 @@
 
   "undo": "Undo",
   "undoTitle": "Undo the last change: {0}",
-  "undoNothing": "Nothing to undo"
+  "undoNothing": "Nothing to undo",
+
+  "iniOpen": "Settings",
+  "iniClose": "Close settings",
+  "iniSave": "Save",
+  "iniUnchanged": "No values were changed.",
+  "internallyDisabled": "Internally disabled"
 }

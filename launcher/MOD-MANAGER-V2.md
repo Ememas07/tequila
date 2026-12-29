@@ -18,3 +18,10 @@ The outer JSON object contains payload (string) and signature (hex). The payload
 
 ## Diagnostics and rollback
 Diagnostics writes ModLibrary/diagnostics.json locally. Review its contents before sharing. The journal allows an interrupted library change to be reversed on the next action. Recovery refuses to overwrite subsequent external edits. For complete rollback, close the launcher and game and restore a matching backup of the executables and original mod folders. Keep a separate copy of ModLibrary before switching builds. No application or game binaries are included with the developer patch.
+
+## Preview, warnings, undo and settings
+
+- Installing from a file, folder or ZIP first shows the destinations, what gets replaced, missing dependencies, new compatibility conflicts and anything that would block it. Nothing is written until you confirm. New conflicts are found by running the compatibility scan on a temporary copy of the files it reads.
+- Compatibility warnings appear on the rows they name and can be ignored. An ignored warning stays ignored until its text changes.
+- Undo takes back up to the last 15 changes. It refuses when a file it would touch, or the library itself, changed since. Importing manual files clears the history.
+- Settings edits the values of a managed package's `.ini` files, keeping comments, order and line endings. A mod whose own `enabled` switch is off is shown as internally disabled.
