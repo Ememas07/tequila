@@ -46,6 +46,7 @@ mod poolfull;
 #[cfg(test)]
 pub(crate) mod program_tests;
 pub(crate) mod pt;
+mod pt_plants;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -153,6 +154,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        pt_plants::install(crate::title::BUILD, base);
         ray_scene::install(crate::title::BUILD, base);
         far_objects::install(crate::title::BUILD, base);
         steady_reflections::install(crate::title::BUILD, base);

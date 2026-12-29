@@ -89,6 +89,15 @@ pub(super) fn pt_sun_enabled() -> bool {
     mode != 0 && config::current(crate::render::frames::now(), config::Owner::PathTracing(mode)).enable_sun
 }
 
+pub(super) fn pt_sun_plant_shadows_enabled() -> bool {
+    let mode = frontdoor::runtime_mode();
+    if mode == 0 {
+        return false;
+    }
+    let p = config::current(crate::render::frames::now(), config::Owner::PathTracing(mode));
+    p.enable_sun && p.plant_shadows
+}
+
 pub fn bindless_hit_scene_needed() -> bool {
     frontdoor::owns_indirect() && (scene::hit_probe_enabled() || real_bounce_enabled())
 }
