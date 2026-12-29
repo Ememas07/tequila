@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
 mod assets;
+mod gc;
 mod history;
 mod settings;
 pub(crate) use settings::{IniFile, read_settings};
@@ -202,6 +203,9 @@ fn remember(root: &Path, p: &Path) -> Result<String> {
             std::io::copy(&mut fs::File::open(p)?, f)?;
             Ok(())
         })?;
+    } else if let Ok(f) = fs::File::options().write(true).open(&path) {
+        // In use again, so it counts as new to the collector.
+        let _ = f.set_modified(std::time::SystemTime::now());
     }
     ensure!(digest(&path)? == h, "File changed while importing");
     Ok(h)
@@ -427,16 +431,57 @@ fn current(root: &Path) -> Result<Library> {
 fn absent(root: &Path, rel: &str) -> bool {
     check(root, rel).is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
 }
+/// `absent` for the many files of a package. Each folder is listed once, and only
+/// a name that is not listed is looked up on its own.
+struct Folders<'a> {
+    root: &'a Path,
+    listed: Map<String, Set<String>>,
+}
+impl<'a> Folders<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            listed: Map::new(),
+        }
+    }
+    fn absent(&mut self, rel: &str) -> bool {
+        // (Windows takes no notice of case.)
+        let fold = |name: &str| {
+            if cfg!(windows) {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            }
+        };
+        let (folder, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let root = self.root;
+        let names = self.listed.entry(folder.to_owned()).or_insert_with(|| {
+            let path = if folder.is_empty() {
+                Some(root.to_owned())
+            } else {
+                check(root, folder).ok()
+            };
+            path.and_then(|p| fs::read_dir(p).ok())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(fold))
+                .collect()
+        });
+        !names.contains(&fold(name)) && absent(root, rel)
+    }
+}
 /// The files of the managed package `p` that should be in place and were deleted.
 fn deleted(root: &Path, p: &Package) -> Vec<String> {
     if p.manual {
         return Vec::new();
     }
+    let mut folders = Folders::new(root);
     placements(&Map::from([(p.id.clone(), p.clone())]))
         .unwrap_or_default()
         .into_values()
         .map(|(rel, _)| rel)
-        .filter(|rel| absent(root, rel))
+        .filter(|rel| folders.absent(rel))
         .collect()
 }
 /// Whether nothing of `p` is left but, possibly, its settings.
@@ -447,7 +492,8 @@ fn gone(root: &Path, p: &Package) -> bool {
         .keys()
         .filter(|r| all_settings || !config_file(r))
         .peekable();
-    !p.manual && own.peek().is_some() && own.all(|r| absent(root, r))
+    let mut folders = Folders::new(root);
+    !p.manual && own.peek().is_some() && own.all(|r| folders.absent(r))
 }
 /// Catches the library up with mod files deleted by hand. A package with none
 /// left is removed, and can be restored like any removed one. Before Play, one
@@ -1382,6 +1428,7 @@ pub(crate) fn add(
     if out.conflicts.is_empty() {
         let changed = apply(root, &old, &mut new, &merged)?;
         history::record(root, out.installed.join(", "), &old, &new, changed);
+        gc::collect(root);
     } else {
         out.installed.clear()
     }
@@ -1707,6 +1754,13 @@ fn needs(
     present: &Set<String>,
     vise_plugin: impl Fn(&str) -> bool,
 ) -> Vec<String> {
+    // What each catalogued file needs, looked up once per file of the package.
+    let mut catalogued = Map::new();
+    for row in catalog::rows(rules) {
+        for name in row[2].split(',') {
+            catalogued.entry(name).or_insert(row[3]);
+        }
+    }
     let mut needed = Set::new();
     if p.id == "vicenet" && !present.contains("vicenet.asi") {
         needed.insert("vicenet.asi");
@@ -1733,8 +1787,8 @@ fn needs(
         if name.ends_with(".luau") {
             needed.extend(["vise_core.dll", "vise-luau.asi"]);
         }
-        if let Some(row) = catalog::rows(rules).find(|r| r[2].split(',').any(|s| s == name)) {
-            for req in row[3].split(',').filter(|s| !s.is_empty()) {
+        if let Some(reqs) = catalogued.get(name.as_str()) {
+            for req in reqs.split(',').filter(|s| !s.is_empty()) {
                 if req == "hook" {
                     if !present.contains("vise_core.dll") {
                         needed.insert("vicehook.dll");
@@ -2134,6 +2188,7 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         .or_else(|| next.packages.get(&title))
         .map_or(title, |p| p.title.clone());
     history::record(root, title, &old, &next, changed);
+    gc::collect(root);
     Ok(notes)
 }
 pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()> {
@@ -2265,6 +2320,29 @@ mod tests {
         fs::write(dir.join("pack/installer.cmd"), "skip").unwrap();
         dir
     }
+    #[test]
+    fn listed_folders_answer_like_looking_up_each_file() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("scripts/a"))?;
+        fs::write(root.join("scripts/a/here.luau"), b"")?;
+        fs::write(root.join("vise.ini"), b"")?;
+        let mut folders = Folders::new(root);
+        for rel in [
+            "scripts/a/here.luau",
+            "scripts/a/HERE.luau",
+            "scripts/a/gone.luau",
+            "scripts/none/gone.luau",
+            "vise.ini",
+            "vicehook.ini",
+        ] {
+            assert_eq!(folders.absent(rel), absent(root, rel), "{rel}");
+        }
+        assert!(folders.absent("scripts/a/gone.luau"));
+        assert!(!folders.absent("scripts/a/here.luau"));
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn content_folders_linked_from_elsewhere_are_used() -> Result<()> {
