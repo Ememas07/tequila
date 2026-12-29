@@ -68,6 +68,8 @@ const GAMES_OWN: &[&str] = &[
     "WalkScale",
     "Horn",
     "AutoPadLayout",
+    "AircraftThrottle",
+    "AircraftBrake",
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
@@ -660,6 +662,14 @@ mod tests {
             ("Bad=Key".into(), "1".into()),
         ];
         assert!(validate_and_normalize(odd).unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn aircraft_keys_of_the_f10_menu_are_known_without_compatibility() {
+        let text = "MoveUp = W\nAircraftThrottle = LShift\nAircraftBrake = LCtrl\n";
+        let parsed = parse_file(text, false).unwrap();
+        let saved = format_ini(&validate_and_normalize(parsed).unwrap());
+        assert!(saved.contains("AircraftThrottle = LShift\n") && saved.contains("AircraftBrake = LCtrl\n"));
     }
 
     #[test]
