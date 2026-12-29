@@ -6,10 +6,9 @@
 //! Tequila's hooks (immediately before the title's main thread starts).
 //! `LARP_NO_MODS=1` turns mod loading off.
 //!
-//! A mod that waits for the title image to be loaded ([`waits_for_title_load`])
-//! is loaded before the image is mapped, as the proxies are: Windows reports a
-//! library's load only to callbacks registered before it.
-//! `LARP_MODS_TITLE_WATCH=0` defers such a mod like the others.
+//! A mod that waits for the title image to be loaded is deferred like the
+//! others and told of the mapped image once it has loaded (`title_watch`):
+//! Windows reports a library's load only to callbacks registered before it.
 //!
 //! Ported from LarpCity's `apps/larp/src/mods.rs` (deferred loading adapted
 //! from `larp-more-better`). The folder is managed with `larp-modman`
@@ -29,6 +28,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod title_watch;
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -135,9 +137,30 @@ impl DeferredMods {
     }
 
     /// Loads all deferred mods and plugin hosts, then reports disabled mods
-    /// and the combined startup summary.
-    pub fn load(self) {
-        load_deferred_with(self, load_library, |event| {
+    /// and the combined startup summary. A mod that waits for the title's load
+    /// is told of the image mapped from the file `image`, `size` bytes at
+    /// `base`.
+    pub fn load(self, image: &Path, base: usize, size: u32) {
+        #[cfg(windows)]
+        let load = {
+            let title = title_watch::TitleImage { path: image, base, size };
+            let enabled = title_watch::enabled();
+            move |path: &Path| {
+                let watch = title_watch::before(path, enabled);
+                let loaded = load_library(path);
+                if let Some(watch) = watch {
+                    // SAFETY: the caller's mapped image; a loaded mod stays loaded.
+                    unsafe { watch.after(path, loaded.is_ok(), title) };
+                }
+                loaded
+            }
+        };
+        #[cfg(not(windows))]
+        let load = {
+            let _ = (image, base, size);
+            load_library
+        };
+        load_deferred_with(self, load, |event| {
             if let ModEvent::Loaded(ref path) = event {
                 notify_dualsense_mod(path);
             }
@@ -229,33 +252,12 @@ fn is_early_proxy(path: &Path) -> bool {
         .is_some_and(|name| EARLY_PROXIES.contains(&name.as_str()))
 }
 
-/// Whether the library's file names both the loader's notification
-/// registration and the mapped title image (`larp-image-<hash>.dll`), in
-/// ASCII or UTF-16. Compilers can keep only the start of a compared name as a
-/// constant, so eight bytes of it are looked for.
-fn names_title_load_watch(bytes: &[u8]) -> bool {
-    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|at| at == needle);
-    let image = b"larp-ima";
-    let wide: Vec<u8> = image.iter().flat_map(|&c| [c, 0]).collect();
-    has(b"LdrRegisterDllNotification") && (has(image) || has(&wide))
-}
-
-/// Whether `path` is a mod to load before the title image is mapped
-/// ([`names_title_load_watch`]). An unreadable file is not.
-fn waits_for_title_load(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| names_title_load_watch(&bytes))
-}
-
 /// Splits `folders` (each one's load order and its `.dll` and `.asi` files, in
-/// search order) into early libraries (proxy DLLs, and with `title_watch` the
-/// mods that wait for the title's load) and deferred native mods/plugin hosts.
+/// search order) into early proxy libraries and deferred native mods/plugin hosts.
 /// Deduplicates filenames case-insensitively across folders, preserving load
 /// order within each folder. In a folder with a plugin host (`vicehook.dll`),
 /// sibling `.asi` files are attached to that host entry.
-fn plan_folders(
-    folders: Vec<(Vec<String>, Vec<PathBuf>)>,
-    title_watch: bool,
-) -> (Vec<PathBuf>, Vec<DeferredEntry>) {
+fn plan_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>) -> (Vec<PathBuf>, Vec<DeferredEntry>) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
     let mut early = Vec::new();
@@ -278,7 +280,7 @@ fn plan_folders(
             } else if host.as_ref() == Some(&path) {
                 host_index = Some(deferred.len());
                 deferred.push(DeferredEntry::Host { dll: path, asis: Vec::new() });
-            } else if is_early_proxy(&path) || (title_watch && waits_for_title_load(&path)) {
+            } else if is_early_proxy(&path) {
                 early.push(path);
             } else {
                 deferred.push(DeferredEntry::Library(path));
@@ -304,8 +306,7 @@ fn plan_from(dirs: &[PathBuf]) -> ModPlan {
     }
     let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_default();
     let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
-    let title_watch = !std::env::var("LARP_MODS_TITLE_WATCH").is_ok_and(|v| asks_off(&v));
-    let (early, deferred) = plan_folders(folders, title_watch);
+    let (early, deferred) = plan_folders(folders);
     let mut disabled = Vec::new();
     for dir in dirs {
         let mut files = files_in(&dir.join(larp_modman::DISABLED_DIR));
@@ -485,8 +486,7 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads early proxy DLLs ([`EARLY_PROXIES`]) and the mods that wait for the
-/// title's load ([`waits_for_title_load`]) immediately, turns off the
+/// Loads early proxy DLLs ([`EARLY_PROXIES`]) immediately, turns off the
 /// job-system hooks that clash with mods when mods are present
 /// ([`quiet_job_hooks`]), and returns the deferred native mods and plugin hosts
 /// to load right before the title starts.
@@ -680,7 +680,7 @@ fn report(event: ModEvent) {
 mod tests {
     use super::{
         DeferredEntry, DeferredMods, JOB_HOOK_PARENTS, JOB_HOOKS, ModEvent, error_meaning,
-        load_deferred_with, load_early_list, named_job_hooks, names_title_load_watch,
+        load_deferred_with, load_early_list, named_job_hooks,
         plan_folders, plan_from,
         quiet_job_hooks,
     };
@@ -754,7 +754,7 @@ mod tests {
 
     fn run_plan(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
         let folders = folders.into_iter().map(|f| (Vec::new(), f.into_iter().map(PathBuf::from).collect())).collect();
-        let (early, entries) = plan_folders(folders, true);
+        let (early, entries) = plan_folders(folders);
         let mut events = Vec::new();
         let mut load = |p: &Path| if fail.iter().any(|f| p.ends_with(f)) { Err(126) } else { Ok(()) };
         let (early_loaded, early_failed) = load_early_list(early, &mut load, |e| events.push(e));
@@ -786,7 +786,7 @@ mod tests {
             ),
             (Vec::new(), vec!["b/WorldSmith.dll".into(), "b/other.dll".into()]),
         ];
-        let (early, deferred) = plan_folders(folders, true);
+        let (early, deferred) = plan_folders(folders);
         assert_eq!(
             early,
             vec![
@@ -836,7 +836,7 @@ mod tests {
                 "m/ViceHook.dll".into(),
                 "m/DualSense.asi".into(),
             ],
-        )], true);
+        )]);
         let deferred = DeferredMods {
             entries,
             disabled: Vec::new(),
@@ -947,33 +947,14 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_that_waits_for_the_title_image_loads_before_it() {
-        let wide: Vec<u8> = "larp-image-".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let register = b"\0LdrRegisterDllNotification\0".as_slice();
-        assert!(names_title_load_watch(&[register, b"H\xb8larp-imaH3"].concat()));
-        assert!(names_title_load_watch(&[register, &wide].concat()));
-        assert!(!names_title_load_watch(register));
-        assert!(!names_title_load_watch(b"larp-image-"));
-        assert!(!names_title_load_watch(b""));
-
+    fn a_mod_that_waits_for_the_title_image_is_deferred_like_the_others() {
         let temp = Temp::new("watch");
         let text = "LdrRegisterDllNotification larp-image-";
         let watcher = temp.write("mods/watcher.dll", text);
         let asi = temp.write("mods/watcher.asi", text);
-        let plain = temp.write("mods/plain.dll", "LdrRegisterDllNotification");
-        let files = vec![asi.clone(), plain.clone(), watcher.clone()];
-        let (early, deferred) = plan_folders(vec![(Vec::new(), files.clone())], true);
-        assert_eq!(early, vec![asi.clone(), watcher.clone()]);
-        assert_eq!(deferred, vec![DeferredEntry::Library(plain)]);
-        // Switched off, it waits like any other mod.
-        let (early, deferred) = plan_folders(vec![(Vec::new(), files)], false);
+        let (early, deferred) = plan_folders(vec![(Vec::new(), vec![asi.clone(), watcher.clone()])]);
         assert!(early.is_empty());
-        assert_eq!(deferred.len(), 3);
-
-        // Beside a plugin host an `.asi` stays the host's.
-        let host = temp.write("mods/vicehook.dll", "");
-        let (early, _) = plan_folders(vec![(Vec::new(), vec![host, asi])], true);
-        assert!(early.is_empty());
+        assert_eq!(deferred, vec![DeferredEntry::Library(asi), DeferredEntry::Library(watcher)]);
     }
 
     #[test]
@@ -991,7 +972,7 @@ mod tests {
                 "m/other.dll".into(),
             ],
         )];
-        let (early, deferred) = plan_folders(folders, true);
+        let (early, deferred) = plan_folders(folders);
         assert_eq!(
             early,
             vec![

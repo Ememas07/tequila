@@ -9,12 +9,13 @@ A mod is a `.dll` or `.asi` file in the `mods` folder beside `tequila.exe`. Grap
 input proxy DLLs (such as `dxgi.dll`, `xinput1_4.dll` and `winmm.dll`) load early before the
 game image is mapped; native mods and plugin hosts (`ViceHook.dll`, trainers and `.asi` plugins)
 load after the title image, TLS rewrites, import binding and Tequila's hooks are in place, right
-before the title starts. In the classic version a mod that waits for the game image to be loaded (its
-file names `LdrRegisterDllNotification` and `larp-image-`, as some translation mods do) also
-loads before the image is mapped; `LARP_MODS_TITLE_WATCH=0` defers it like the others. The native
-version's image is the program itself, so there such a mod is told of it once, as soon as it has loaded, and the compressed reads of `data.rpf`
-go by what it puts in the way of DirectStorage. The same switch turns this off. It needs the mod to look up the registration with
-`GetProcAddress`. Where a mod that started earlier already hooks the game's text lookup, its hook stands aside until the waiting
+before the title starts. A mod that waits for the game image to be loaded (its file names
+`LdrRegisterDllNotification` and `larp-image-`, as some translation mods do) is told of the image
+once, as soon as the mod has loaded. In the classic version that is the mapped
+`larp-image-<hash>.dll`, after Tequila's hooks are in place. In the native version the image is the
+program itself, and the compressed reads of `data.rpf` go by what the mod puts in the way of
+DirectStorage. `LARP_MODS_TITLE_WATCH=0` turns this off in both. It needs the mod to look up the
+registration with `GetProcAddress`. In the native version, where a mod that started earlier already hooks the game's text lookup, its hook stands aside until the waiting
 mod has put its own there, and both then run; the log says so, or why they cannot. Tequila's job-system CPU hooks clash with most ASI
 mods, so they are off while mods are loaded, which is a little slower.
 `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;

@@ -148,6 +148,7 @@ pub fn run(
     // The image takes its place first: the libraries that come with the
     // device would take addresses and TLS indices before it.
     let mapped = larp_loader::map(&prepared, &images)?;
+    let image_file = images.join(prepared.file_name());
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -553,7 +554,7 @@ pub fn run(
     // Title image mapping, TLS rewrites, import binding, and all Tequila hooks
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
-    deferred_mods.load();
+    deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
