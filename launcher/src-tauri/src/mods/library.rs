@@ -1075,6 +1075,66 @@ fn stage(
     }
     Ok(batch)
 }
+/// A DLL of a mod loader, which mods often bring along for those without it.
+fn loader_dll(rel: &str) -> bool {
+    let k = filekey(rel);
+    matches!(
+        k.strip_prefix("native/").unwrap_or(&k),
+        "vicehook.dll" | "vise_core.dll" | "xinput1_4.dll"
+    )
+}
+/// Leaves out of `p` its copies of loader DLLs that are there already: another
+/// package's, Marketplace's, or a file in the folder. A loader's own package,
+/// and one with nothing else to install, stay whole for `admit` to refuse.
+fn drop_provided(
+    root: &Path,
+    old: &Library,
+    new: &Library,
+    claimed: &Map<String, String>,
+    p: &mut Package,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    if matches!(p.id.as_str(), "vise" | "vicehook")
+        || p.files.keys().all(|r| loader_dll(r) || config_file(r))
+    {
+        return Ok(());
+    }
+    let had = old.packages.get(&p.id);
+    let mut provided = Vec::new();
+    for rel in p.files.keys().filter(|r| loader_dll(r)) {
+        if had.is_some_and(|h| h.files.keys().any(|n| install::same(n, rel))) {
+            continue;
+        }
+        let file = install::file_part(rel);
+        let owner = new
+            .packages
+            .values()
+            .filter(|o| o.id != p.id && o.files.keys().any(|n| install::same(n, rel)))
+            .max_by_key(|o| o.enabled);
+        let why = if let Some(title) = claimed.get(&filekey(rel)) {
+            format!("{title} already provides it.")
+        } else if let Some(o) = owner {
+            let mut why = format!("{} already provides it.", o.title);
+            if !o.enabled {
+                why += &format!(" Turn {} on to use it.", o.title);
+            }
+            why
+        } else if check(root, rel)?.is_file() {
+            "the installation folder already has it.".into()
+        } else {
+            continue;
+        };
+        let note = format!("Skipped bundled {file} because {why}");
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+        provided.push(rel.clone());
+    }
+    for rel in provided {
+        p.files.remove(&rel);
+    }
+    Ok(())
+}
 /// Why `p` may not take its place among `new`.
 fn admit(
     root: &Path,
@@ -1136,6 +1196,7 @@ pub(crate) fn add(
         } else {
             new.previous.remove(&p.id);
         }
+        drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
         admit(root, &old, &new, &claimed, &p)?;
         out.installed.push(p.title.clone());
         new.last = p.id.clone();
@@ -1195,6 +1256,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
         if let Some(prev) = prev {
             p.enabled = prev.enabled;
         }
+        drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
         let refused = admit(root, &old, &new, &claimed, &p).err();
         let prev = prev.filter(|prev| !prev.manual);
         let mut files = Vec::new();
@@ -2395,6 +2457,116 @@ mod tests {
             "native/scripts"
         );
         assert_eq!(fs::read_to_string(root.join("scripts/A.luau"))?, "scripts");
+        Ok(())
+    }
+    fn folder(root: &Path, name: &str, files: &[&str], bytes: &[u8]) -> Result<PathBuf> {
+        let dir = root.join(name);
+        for file in files {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        Ok(dir)
+    }
+    /// An installation with VISE Runner and its loader DLLs.
+    fn with_runner(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+        fs::create_dir_all(root.join("native"))?;
+        let runner = folder(
+            &root.join("in"),
+            "runner",
+            &[
+                "vise_core.dll",
+                "ViceHook.dll",
+                "xinput1_4.dll",
+                "plugins/vise-luau.asi",
+            ],
+            &pe::sample::dll(&[]),
+        )?;
+        add(root, &[runner], false, None)?;
+        read(root)?.packages["vise"]
+            .files
+            .keys()
+            .map(|rel| Ok((rel.clone(), fs::read(root.join(rel))?)))
+            .collect()
+    }
+
+    #[test]
+    fn bundled_loader_dlls_that_are_there_already_are_left_out() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let runner = with_runner(root)?;
+        let untouched = || {
+            runner
+                .iter()
+                .all(|(rel, b)| fs::read(root.join(rel)).unwrap() == *b)
+        };
+        let bundle = folder(
+            &root.join("in"),
+            "bundle",
+            &["bin/xinput1_4.dll", "mods/ViceHook.dll", "mods/SomeMod.asi"],
+            &pe::sample::dll(&["KERNEL32.dll"]),
+        )?;
+        let note = "Skipped bundled ViceHook.dll because VISE Runner already provides it.";
+
+        let shown = preview(root, std::slice::from_ref(&bundle))?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert_eq!(
+            shown.packages[0].files,
+            [("mods/SomeMod.asi".to_owned(), "add")]
+        );
+        assert!(shown.notes.iter().any(|n| n == note), "{:?}", shown.notes);
+        assert!(shown.notes.iter().any(|n| n.contains("xinput1_4.dll")));
+
+        let out = add(root, &[bundle], false, None)?;
+        assert_eq!(out.notes, shown.notes);
+        let lib = read(root)?;
+        let p = &lib.packages[&lib.last];
+        assert_eq!(p.files.keys().collect::<Vec<_>>(), ["mods/SomeMod.asi"]);
+        assert!(root.join("mods/SomeMod.asi").is_file() && untouched());
+        action(root, "remove", &p.id, "")?;
+        assert!(!root.join("mods/SomeMod.asi").exists() && untouched());
+        Ok(())
+    }
+
+    #[test]
+    fn a_loader_dll_placed_by_hand_is_kept() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::write(root.join("ViceHook.dll"), b"by hand")?;
+        let bundle = folder(
+            &root.join("in"),
+            "bundle",
+            &["mods/ViceHook.dll", "mods/SomeMod.asi"],
+            &pe::sample::dll(&[]),
+        )?;
+        let out = add(root, &[bundle], false, None)?;
+        assert_eq!(
+            out.notes,
+            ["Skipped bundled ViceHook.dll because the installation folder already has it."]
+        );
+        assert_eq!(fs::read(root.join("ViceHook.dll"))?, b"by hand");
+        assert!(root.join("mods/SomeMod.asi").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_loader_dll_alone_and_other_shared_files_are_still_refused() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        with_runner(root)?;
+        let dll = pe::sample::dll(&["KERNEL32.dll"]);
+        let input = root.join("in");
+        let alone = folder(&input, "alone", &["ViceHook.dll"], &dll)?;
+        let first = folder(&input, "first", &["mods/foo.asi", "mods/a.asi"], &dll)?;
+        add(root, &[first], false, None)?;
+        let second = folder(&input, "second", &["mods/foo.asi", "mods/b.asi"], &dll)?;
+        for (source, rel) in [(alone, "ViceHook.dll"), (second, "mods/foo.asi")] {
+            let wanted = format!("Another package owns {rel}");
+            let shown = preview(root, std::slice::from_ref(&source))?;
+            assert_eq!(shown.blockers, std::slice::from_ref(&wanted));
+            let error = add(root, &[source], false, None).unwrap_err();
+            assert_eq!(error.to_string(), wanted);
+        }
         Ok(())
     }
     #[test]
