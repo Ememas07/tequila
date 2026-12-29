@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Map markers go where the cursor is** (from VK 0.9.2), on Classic and Native, with mouse and controller: a marker or destination could land on a place picked a few presses before, because the game read the GPU's answer before it was there. The place is now worked out at the press itself.
+
 ## v0.8.3-rc2 (2026-12-29) — Unified RC2: OptiScaler 2×–6× MFG, Shader & Streaming Stutter Fixes, Full PT Foliage/Weather, Translation Mod Support & Marketplace Defaults
 
 - **Unified release:** all safe and stabilized experimental changes now ship in a single build (no separate `.exp` variant).
