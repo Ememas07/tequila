@@ -1466,6 +1466,7 @@ impl Recorder {
 
     #[cold]
     unsafe fn open_list(&mut self) -> bool {
+        super::busy::here(super::busy::Role::Records);
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };

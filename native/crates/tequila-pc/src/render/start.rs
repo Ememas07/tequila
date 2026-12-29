@@ -428,6 +428,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    super::busy::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     if prepared {
         preload.wait(&r.programs, &over);
     }

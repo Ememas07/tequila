@@ -25,6 +25,7 @@ mod asked;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
+pub(crate) mod busy;
 mod cached;
 pub(crate) mod canvas;
 mod capture;

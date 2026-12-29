@@ -5,6 +5,9 @@
 ### Fixes
 - **Trees in the native version:** `tree_quality` and `imposter_quality` above the engine's own level take effect. The change that keeps such trees from vanishing was in, but the settings were never told of it.
 
+### Diagnostics
+- **CPU use in reports (native version):** every 15 seconds the log says how busy the processor is, with the game and with everything, and names the busiest threads, as in the classic version. `LARP_PC_BUSY_THREADS=0` turns it off.
+
 ### Ray Tracing
 - **Steady Indirect Light, far ceilings (native version):** no more dots of light on balconies and ceilings beside small lamps, and a patch that a lamp lights by chance no longer jumps. A lamp that really goes on is followed as before. It stays off by default; the switch is in the launcher under Settings → Graphics, and now in F10 → Ray Tracing too (from the next start). (From Darner #1273 by nandakoin.)
 - **Shader compatibility:** nothing has to be installed again. The native version makes its `render.pack` anew once at the next start, which takes a few minutes.
