@@ -37,7 +37,7 @@
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
 //!
 //! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
-//! not start: then [`blamed`] names the proxies and the mods.
+//! not start: then [`blamed`] names the proxies and the mods, and what VISE loaded from `native\plugins`.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::collections::HashSet;
@@ -1164,10 +1164,38 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
 
 /// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)
 pub fn blamed(why: String) -> String {
-    match LOADED.get() {
+    let loaded = LOADED.get();
+    let plugins = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("plugins")));
+    let plugins = plugins.map_or_else(Vec::new, |dir| others_plugins(&dir, loaded.map_or(&[], |loaded| &loaded.mods), module_loaded));
+    let why = match loaded {
         Some(loaded) => with_mods(why, loaded),
         None => why,
+    };
+    with_plugins(why, &plugins)
+}
+
+/// The files of `dir` that are in this process (`there`) and that none of our loaders brought: VISE, where it lies beside this program, loads what is in
+/// `native\plugins` by itself, also when our mods are off. Without those that come with VISE (`vise-luau.asi`), as the game starts with them.
+fn others_plugins(dir: &Path, ours: &[String], there: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut names: Vec<String> = larp_modman::mod_files(dir).unwrap_or_default().iter().map(|path| file_name(path)).collect();
+    names.retain(|name| !name.to_ascii_lowercase().starts_with("vise") && !ours.iter().any(|mine| mine.eq_ignore_ascii_case(name)) && there(name));
+    names.sort_unstable();
+    names
+}
+
+/// What [`larp_loader::DetourError::OtherCode`] says: somebody was at that place of the game's program before us.
+const CHANGED_BEFORE: &str = "is not the code the hook was written for";
+
+/// With such a plugin no start works until it is out of there, so that is what the player reads first.
+fn with_plugins(why: String, plugins: &[String]) -> String {
+    if plugins.is_empty() || !why.contains(CHANGED_BEFORE) {
+        return why;
     }
+    format!(
+        "what lies in native\\plugins ({}) has probably changed the game's code first. Turn it off on the launcher's Mods page or move it out of there, and \
+         start again. An .asi that does not need VISE belongs in the mods folder beside tequila.exe. What failed: {why}",
+        plugins.join(", ")
+    )
 }
 
 fn with_mods(why: String, loaded: &Loaded) -> String {
@@ -1425,6 +1453,28 @@ mod tests {
         assert_eq!(said(&["xinput1_4.dll"], &["a.dll", "b.asi"]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll; mods: a.dll, b.asi)");
         assert_eq!(said(&["xinput1_4.dll", "winmm.dll"], &[]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll, winmm.dll)");
         assert_eq!(said(&[], &["a.dll"]), "it is another at +1. Loaded before failure (mods: a.dll)");
+    }
+
+    #[test]
+    fn a_plugin_that_changed_the_code_first_is_named_first() {
+        let folder = std::env::temp_dir().join(format!("tequila-others-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("Kerosene")).unwrap();
+        for name in ["zebra.asi", "Kerosene.asi", "VISE-luau.asi", "both.asi", "idle.asi", "Kerosene.ini"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        // Not what comes with VISE, what our own loader brought, or what nobody loaded.
+        let plugins = super::others_plugins(&folder, &["BOTH.asi".into()], |name| name != "idle.asi");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(plugins, ["Kerosene.asi", "zebra.asi"]);
+        assert!(super::others_plugins(&folder, &[], |_| true).is_empty(), "there is no such folder");
+
+        let other = format!("the game's files, paths at +11348f0: {}", larp_loader::DetourError::OtherCode(0x1_4113_48F0));
+        let said = super::with_plugins(other.clone(), &plugins);
+        assert!(said.starts_with("what lies in native\\plugins (Kerosene.asi, zebra.asi) has probably changed the game's code first."), "{said}");
+        assert!(said.ends_with(&format!("What failed: {other}")), "{said}");
+        // Without one of them, and for whatever else keeps the game from starting, all is as it was.
+        assert_eq!(super::with_plugins(other.clone(), &[]), other);
+        assert_eq!(super::with_plugins("there is no render.pack".into(), &plugins), "there is no render.pack");
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
