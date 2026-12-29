@@ -147,6 +147,8 @@ pub enum Target {
     /// A key of the program's own, by Windows' number for it (0: none), and which it is unless chosen.
     OverlayKey,
     FirstPersonKey,
+    /// The title's own 1P/3P button prompt: 0 as the title has it (none), 1 offered from the start on.
+    FirstPersonPrompt,
     /// Something of the PC program's own, around the title ([`Ours`]).
     Ours(Ours),
 }
@@ -280,6 +282,7 @@ impl Target {
             Target::OverlayMode => Some("launcher"),
             Target::OverlayKey => Some("f9"),
             Target::FirstPersonKey => Some("f7"),
+            Target::FirstPersonPrompt => Some("off"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
@@ -340,6 +343,7 @@ impl Target {
             | Target::OverlayMode
             | Target::OverlayKey
             | Target::FirstPersonKey
+            | Target::FirstPersonPrompt
             | Target::BeerRr
             | Target::HdrPaperWhite
             | Target::RainFix
@@ -1955,6 +1959,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("f7", 0x76 as f64), c("off", 0.0)],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_KEY"),
+    },
+    Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "1P/3P button prompt",
+        about: "The game's own prompt switches first and third person. Next start.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Start("the title's prompt is put in at the start"),
+        env: Some("LARP_FIRST_PERSON_PROMPT"),
     },
     // (Tequila has these two in its menu only, for as long as the game runs.)
     ours(

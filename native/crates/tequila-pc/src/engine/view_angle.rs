@@ -149,6 +149,21 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
     unsafe { selected.lens(base, view_state()) }
 }
 
+/// The engine's actual mode of the view, or third person where there is no view.
+///
+/// # Safety
+/// On the camera thread, with the verified image mapped at `base`.
+unsafe fn view_mode(base: usize) -> u32 {
+    // SAFETY: the same accessor as in `gameplay_lens`, which returns a live view component or null.
+    unsafe {
+        let view = std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE)();
+        if view == 0 || (view as *const usize).read() != base + VIEW_VTABLE {
+            return 0;
+        }
+        ((view + VIEW_MODE) as *const u32).read()
+    }
+}
+
 fn apply(lens: &mut f32, native: f32, horizontal: f32) {
     // A different value is a later override or a reused, already adjusted
     // frame. Never derive a new angle from our previous output.
@@ -160,10 +175,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
 }
 
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
-    let horizontal = f32::from_bits(ASKED.load(Ordering::Acquire));
-    if horizontal == 0.0 || !super::first_person::on() {
-        return;
-    }
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: callhook stores the original return slot at the end of Regs.
     let regs = unsafe { &*regs };
@@ -172,6 +183,12 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         || regs.ret as usize != base + PUBLISH_CALL + 5
         || regs.rcx as usize != caller_sp + STACK_FRAME
     {
+        return;
+    }
+    // SAFETY: as above, on the camera thread with the verified image mapped.
+    super::first_person::saw(unsafe { view_mode(base) });
+    let horizontal = f32::from_bits(ASKED.load(Ordering::Acquire));
+    if horizontal == 0.0 {
         return;
     }
     // SAFETY: checked publisher call, during the camera update.

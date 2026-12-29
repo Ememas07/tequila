@@ -352,6 +352,7 @@
 {"name": "LARP_FINITE_BLOOM", "in": "classic", "about": "FINITE_BLOOM, 7c649c422f6208e4 and 6318f669e4f17d65, and DECAL_FINITE_MATH, b96880482a17f632 and c4183d3cbee28e8e, LARP_FINITE_BLOOM), so they are part of the translator's identity."},
 {"name": "LARP_FIRST_LOAD_HEADROOM_MB", "in": "classic", "about": "LARP_FIRST_LOAD_HEADROOM_MB: the headroom kept under the target while the world first loads (FirstLoad)"},
 {"name": "LARP_FIRST_PERSON_KEY", "in": "native"},
+{"name": "LARP_FIRST_PERSON_PROMPT", "in": "native"},
 {"name": "LARP_FIRST_PERSON_WATCH", "in": "native+classic", "about": "Nothing is changed, and nothing is said while it does not happen; LARP_FIRST_PERSON_WATCH=0 leaves it out.", "value": "0"},
 {"name": "LARP_FIXED_LDS_STORES", "in": "classic", "about": "LDS (thread-group shared memory) and ds_swizzle."},
 {"name": "LARP_FLAT_TABLE_ULDC", "in": "classic", "about": "Native 4K FPS Wave 3 (LMB v0.6.3 exchanges/perm/guarded_facts/uniformity/by_hash/const_fold)"},

@@ -380,7 +380,7 @@ fn native_picture_and_effects() -> [FileSetting; 7] {
 }
 
 /// Display, camera, overlay, world & system rows that only the native version keeps.
-fn native_display_and_system() -> [FileSetting; 24] {
+fn native_display_and_system() -> [FileSetting; 25] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -580,6 +580,13 @@ fn native_display_and_system() -> [FileSetting; 24] {
             "Show First person or Third person when switching views with F7 or the controller shortcut.",
             SWITCH,
             "on",
+        ),
+        native(
+            "first_person_prompt",
+            "In-game 1P/3P prompt",
+            "Adds the game's own button prompt to switch between first and third person and suppresses redundant first-person blinks. Applies at the next launch.",
+            SWITCH,
+            "off",
         ),
     ]
 }

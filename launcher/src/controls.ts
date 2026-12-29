@@ -157,6 +157,7 @@ export const nativeOnlyFields: string[] = [
   'first_person_key',
   'pad_first_person',
   'camera_notice',
+  'first_person_prompt',
   // Sound (Native)
   'audio_device',
   'audio_volume',
@@ -850,6 +851,7 @@ export const cameraFields: string[] = [
   'first_person_fov',
   'first_person_key',
   'pad_first_person',
+  'first_person_prompt',
 ]
 
 /** F10 menu, F9 performance overlay & HUD controls shown under Game & Paths. */

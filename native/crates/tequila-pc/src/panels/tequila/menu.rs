@@ -140,7 +140,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
         // 5. Camera & World
-        "first_person" | "first_person_fov" | "pad_first_person" | "first_person_key"
+        "first_person" | "first_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
         | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
@@ -219,7 +219,7 @@ const HDR_FX_ORDER: &[&str] = &[
     "motion_blur_scale", "taa", "rain_fix", "weather",
 ];
 const CAMERA_WORLD_ORDER: &[&str] = &[
-    "first_person", "first_person_fov", "pad_first_person", "first_person_key",
+    "first_person", "first_person_fov", "pad_first_person", "first_person_key", "first_person_prompt",
     "camera_notice", "draw_scale", "crowd_density", "traffic_density", "texture_detail",
     "sharper_textures", "mip_bias", "leave_out", "nvapi_cvv",
 ];

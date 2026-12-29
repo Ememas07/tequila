@@ -617,6 +617,7 @@ fn tell(o: &Opt) {
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
+        Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
@@ -936,6 +937,21 @@ fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
     }
     o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
     Ok(())
+}
+
+/// The title's own 1P/3P prompt changed the view: the menu's row follows, for this run only, as with the pad's shortcut. Called on the game's
+/// update thread, so it does not wait: while the settings are busy the change stays queued.
+pub(crate) fn follow_first_person() {
+    let mut guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(on) = engine::first_person::take_prompted() else { return };
+    if let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson && o.env.is_none())) {
+        // `pick` is what the file keeps: only `running` belongs to the prompt.
+        o.running = choice(o.def, if on { "on" } else { "off" }).flatten();
+    }
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.

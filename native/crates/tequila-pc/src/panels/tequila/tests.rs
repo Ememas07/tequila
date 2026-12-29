@@ -271,6 +271,34 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
 }
 
 #[test]
+fn the_titles_prompt_is_followed_for_this_run_and_offered_from_a_start_on() {
+    use crate::engine::first_person;
+    let _one = settings::alone();
+    let folder = folder("fp-prompt");
+    let file = folder.join("settings.ini");
+    let saved = "[picture]\nfirst_person = off\n";
+    std::fs::write(&file, saved).unwrap();
+    settings::load(file.clone());
+    assert!(!first_person::offered(), "off unless asked for");
+    for on in [true, false] {
+        first_person::prompted(on);
+        settings::follow_first_person();
+        assert_eq!(pick("first_person"), Some(usize::from(on)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved, "the startup view is not rewritten");
+    }
+    // Chosen while the game runs, it counts at the next start only.
+    settings::choose("first_person_prompt", Some(1)).unwrap();
+    assert!(!first_person::offered());
+    settings::load(file.clone());
+    assert!(first_person::offered());
+    assert!(!first_person::on(), "asking for the prompt does not switch the view");
+    std::fs::write(&file, saved).unwrap();
+    first_person::offer(false);
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = settings::alone();
     let folder = folder("own-menu");
