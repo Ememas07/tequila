@@ -49,6 +49,7 @@ import {
   rayTracingTabFields,
   worldFields,
   promptStyleOptions,
+  autoResolution,
   resolutionAspect,
   resolutionForAspect,
   runtimeHighlights,
@@ -1468,7 +1469,7 @@ function renderResolutionSelectHtml(id: string): string {
   return `
     <div class="select-wrap">
       <select id="${id}" class="select-native" data-option="resolution">
-        <option value="default"${current === 'default' ? ' selected' : ''}>Auto (Desktop)</option>
+        <option value="default"${current === 'default' ? ' selected' : ''}>${esc(autoResolutionLabel())}</option>
         ${resolutionOptionsHtml(resolutionChoices(), current)}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
@@ -1485,6 +1486,12 @@ function resolutionOptionsHtml(choices: readonly string[], current: string): str
     .filter(group => group.sizes.length)
     .map(group => `<optgroup label="${group.aspect}">${group.sizes.map(option).join('')}</optgroup>`)
     .join('')
+}
+
+/** Auto and the size it stands for on this screen. */
+function autoResolutionLabel(): string {
+  const size = autoResolution(config.launch, hardware)
+  return size ? `Auto (${formatChoiceLabel(size)})` : 'Auto (Desktop)'
 }
 
 function resolutionChoices(): readonly string[] {
@@ -2203,7 +2210,7 @@ function renderTitleSettingRow(def: Definition): string {
   } else {
     cellClass += ' wide'
     const defaultLabel = isRes
-      ? 'Auto (Desktop)'
+      ? autoResolutionLabel()
       : def.defaultDetail
         ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
         : 'Auto'
@@ -7207,7 +7214,7 @@ async function askHardware(): Promise<void> {
   if (tab === 'Play') {
     updateFactsBar()
     updateQuickGraphics()
-  } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+  } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics')) {
     drawSettingsTabContent()
   }
   const meta = el('topbar-meta')

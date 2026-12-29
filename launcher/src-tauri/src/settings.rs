@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{NR_FORCE, Page, RR_FORCE, SETTINGS};
+pub use title::{NR_FORCE, Page, RR_FORCE, SETTINGS, TITLE_SIZES};
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 // Native-only INI choices share the parser, writer, presets and import validation.

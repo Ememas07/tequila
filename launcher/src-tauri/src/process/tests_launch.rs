@@ -27,10 +27,11 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
                             .find(|(k, _)| *k == OsStr::new(name))
                             .and_then(|(_, v)| v)
                     };
-                    assert_eq!(
-                        env("LARP_RESOLUTION"),
-                        (resolution != DEFAULT).then(|| OsStr::new(resolution))
-                    );
+                    // (Auto without Ultrawide goes by the screen of whoever runs the tests.)
+                    let auto = crate::hardware::auto_size(&cfg.launch, crate::hardware::primary_display());
+                    assert!(!ultrawide || auto.is_none());
+                    let size = if resolution == DEFAULT { auto } else { Some(resolution.to_owned()) };
+                    assert_eq!(env("LARP_RESOLUTION"), size.as_deref().map(OsStr::new));
                     assert_eq!(
                         env("LARP_ULTRAWIDE"),
                         ultrawide.then(|| OsStr::new("1"))

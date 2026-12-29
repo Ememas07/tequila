@@ -837,6 +837,23 @@ export function resolutionForAspect(
   return fits ?? group.at(-1) ?? current
 }
 
+/** The game's own sizes (`TITLE_SIZES` in crates/larp-game/src/settings.rs), the largest first. */
+const titleSizes: readonly [number, number][] = [[3840, 2160], [2560, 1440], [1920, 1080], [1664, 936], [1280, 720]]
+
+/** What Resolution on Auto comes to (`auto_size` and `output_size` in src-tauri/src/hardware.rs); undefined while the screen is unknown. */
+export function autoResolution(
+  launch: { console: string; ultrawide: boolean },
+  display?: { displayWidth?: number | null; displayHeight?: number | null },
+): string | undefined {
+  const width = display?.displayWidth
+  const height = display?.displayHeight
+  if (!width || !height) return undefined
+  if (launch.ultrawide) return `${width}x${height}`
+  const most = launch.console === 'series-x' ? 3840 : 1920
+  const [w, h] = titleSizes.find(size => size[0] <= Math.min(width, most) && size[1] <= height) ?? titleSizes[titleSizes.length - 1]
+  return `${w}x${h}`
+}
+
 /** DualSense options shown on the Controls page. */
 export const dualsenseFields: string[] = [
   'dsTriggers',
