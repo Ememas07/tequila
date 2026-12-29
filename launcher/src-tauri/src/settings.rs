@@ -573,7 +573,7 @@ fn native_display_and_system() -> [FileSetting; 25] {
         native(
             "panel_side",
             "F9 panel side",
-            "Put the F9 performance overlay in the top left (the default) or the top right corner of the screen.",
+            "Put the F9 performance overlay in the top left (the default) or the top right corner of the screen. Applies at the next launch; F10 > Interface moves it at once.",
             PANEL_SIDES,
             "left",
         ),
@@ -2075,6 +2075,13 @@ mod tests {
     }
 
     const OUTPUT: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
+
+    /// The game reads the file at its start alone, and this row moves nothing on a panel that is already there.
+    #[test]
+    fn the_panels_side_says_when_it_counts() {
+        let side = file_settings().find(|def| def.key == "panel_side").unwrap();
+        assert!(side.about.contains("Applies at the next launch"), "{}", side.about);
+    }
 
     #[test]
     fn the_sound_page_round_trips_and_stays_out_of_presets_and_exports() {
