@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Map markers go where the cursor is** (from VK 0.9.2), on Classic and Native, with mouse and controller: a marker or destination could land on a place picked a few presses before, because the game read the GPU's answer before it was there. The place is now worked out at the press itself.
+- **Saved map points (stars) with the keyboard**, on Classic and Native: with the mouse on the map, Space (or any key that only presses a button) now acts where the mouse points. The cursor went back to the middle of the screen first, so a point could not be set or removed there. The arrows and WASD still take the cursor from the mouse.
 
 ## v0.8.3-rc2 (2026-12-29) — Unified RC2: OptiScaler 2×–6× MFG, Shader & Streaming Stutter Fixes, Full PT Foliage/Weather, Translation Mod Support & Marketplace Defaults
 

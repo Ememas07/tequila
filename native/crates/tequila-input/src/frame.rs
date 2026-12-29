@@ -525,7 +525,8 @@ pub(crate) fn next() -> Keys {
     let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
-        menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+        let previous = std::mem::replace(&mut reader.held, held);
+        menumouse::on_keys(held, previous, crate::mouselook::ui_mode, mnk::only_button);
     }
     mnk::update_pad_cursor(all.pressed(), !down.is_empty());
     mnk::update_external_cursor_lock(window);
