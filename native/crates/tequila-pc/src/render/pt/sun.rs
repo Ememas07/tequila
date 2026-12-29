@@ -5,13 +5,19 @@ pub fn needed() -> bool {
 
 pub const MAIN_DEPTH_ENTRY: u32 = 37;
 
+pub(super) const CLOUD_BUF_MIN_BYTES: u64 = 588;
+pub(super) const CLOUD_PROJ_MIN_BYTES: u64 = 576;
+
 // Tiled sun shadow passes (CS_ShadowRenderTiledCascades and CS_ShadowRenderTiledMisc)
 // always run on Series X / Series S and bind the global cloud shadow map (table 0, entry 39),
-// cloud parameters (table 0, entry 9), and world-space cloud projection (table 1, entry 7).
-const TILED_HASHES: [u64; 3] = [
+// cloud parameters (table 0, entry 9), and camera-relative cloud projection (table 1, entry 7).
+const TILED_HASHES: [u64; 6] = [
     0x191ecaed66eea3b1,
     0x65de113e23fa4fdd,
     0x804b342cb4b9d1e9,
+    0x922e1d0ee1e19a85,
+    0xab5455fc6abb804f,
+    0xbe6ce5d849d51127,
 ];
 
 const HASHES: [u64; 28] = [
@@ -59,14 +65,43 @@ use crate::render::{
 };
 use std::sync::{Arc, Mutex};
 
-// The four distant shadow trace variants do not bind the local cloud shadow
-// projection or map. Preserve cloud inputs captured by the main RT shadow pass.
-const DISTANT_HASHES: [u64; 4] = [
-    0x17829ac71aab4e8d,
-    0xa1b20bc47e3c9597,
-    0xafeea48bbb9913ad,
-    0xe8c962358d862e3f,
+// RT sun shadow variants whose cloud projection CBV is bound at table 1, entry 13 (+416).
+const CLOUD_PROJ_ENTRY_13: [u64; 10] = [
+    0x43ce3255529b200a,
+    0x881646f629ed5b13,
+    0x9701445db7a7e2f9,
+    0x9ad3577822ed8af2,
+    0xa96bb7e19625fc8d,
+    0xb1e1f8b58b12a8bb,
+    0xc2d3fdeffa839418,
+    0xd50c03da6d935d87,
+    0xe9c39e7efe3c508d,
+    0xf656e96a62bb116b,
 ];
+
+// RT sun shadow variants whose cloud projection CBV is bound at table 1, entry 15 (+480).
+const CLOUD_PROJ_ENTRY_15: [u64; 10] = [
+    0x1250dc0656b3c091,
+    0x221925bf9ed4e06e,
+    0x22f3f0f74693bff9,
+    0x534b3645dd344ab2,
+    0x693d1d787d4a22eb,
+    0x7ec122fc9eedf367,
+    0x813783478ebb80e6,
+    0xa41f0b553a07e79d,
+    0xfb515ca95d694c18,
+    0xffd9788ba9fec033,
+];
+
+fn cloud_proj_entry(hash: u64) -> Option<u32> {
+    if CLOUD_PROJ_ENTRY_13.binary_search(&hash).is_ok() {
+        Some(13)
+    } else if CLOUD_PROJ_ENTRY_15.binary_search(&hash).is_ok() {
+        Some(15)
+    } else {
+        None
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct CloudInputs {
@@ -81,7 +116,7 @@ pub(super) struct Inputs {
     pub textures: [u32; 3],
     pub cloud_buffers: [(u64, u64); 2],
     pub cloud_texture: u32,
-    pub cloud_world: bool,
+    pub cloud_from_tiled: bool,
     pub bounce: [u32; 10],
 }
 static INPUTS: Mutex<[Option<(u32, u64, Inputs)>; 2]> = Mutex::new([None; 2]);
@@ -120,6 +155,8 @@ pub(in crate::render) unsafe fn capture(rec: &mut Recorder, pipe: Pipe) {
         let cloud_tex = slot(rec, 0, 39);
         let bounce9 = slot(rec, 0, 9);
         if let (Some(buf), Some(proj)) = (cloud_buf, cloud_proj)
+            && buf.1 >= CLOUD_BUF_MIN_BYTES
+            && proj.1 >= CLOUD_PROJ_MIN_BYTES
             && cloud_tex != 0
         {
             *WORLD_CLOUDS.lock().unwrap_or_else(|e| e.into_inner()) = Some((
@@ -155,16 +192,18 @@ pub(in crate::render) unsafe fn capture(rec: &mut Recorder, pipe: Pipe) {
         }
     }
     inputs.textures = [45, 43, 25].map(|entry| slot(rec, 0, entry));
-    if DISTANT_HASHES.binary_search(&hash).is_err() {
+    if let Some(proj_entry) = cloud_proj_entry(hash) {
         let cloud_buf = unsafe { rec.bytes_at(pipe, 0, 9) };
-        let cloud_proj = unsafe { rec.bytes_at(pipe, 1, 15) };
+        let cloud_proj = unsafe { rec.bytes_at(pipe, 1, proj_entry) };
         let cloud_tex = slot(rec, 0, 39);
         if let (Some(buf), Some(proj)) = (cloud_buf, cloud_proj)
+            && buf.1 >= CLOUD_BUF_MIN_BYTES
+            && proj.1 >= CLOUD_PROJ_MIN_BYTES
             && cloud_tex != 0
         {
             inputs.cloud_buffers = [buf, proj];
             inputs.cloud_texture = cloud_tex;
-            inputs.cloud_world = false;
+            inputs.cloud_from_tiled = false;
         }
         let bounce9 = slot(rec, 0, 9);
         if bounce9 != 0 {
@@ -176,7 +215,7 @@ pub(in crate::render) unsafe fn capture(rec: &mut Recorder, pipe: Pipe) {
     {
         inputs.cloud_buffers = prev.cloud_buffers;
         inputs.cloud_texture = prev.cloud_texture;
-        inputs.cloud_world = prev.cloud_world;
+        inputs.cloud_from_tiled = prev.cloud_from_tiled;
         if inputs.bounce[9] == 0 {
             inputs.bounce[9] = prev.bounce[9];
         }
@@ -200,7 +239,7 @@ pub(super) fn for_depth(r: &Renderer, depth: u32, used: &mut Vec<Arc<Tex>>) -> I
     {
         live.cloud_buffers = clouds.buffers;
         live.cloud_texture = clouds.texture;
-        live.cloud_world = true;
+        live.cloud_from_tiled = true;
         if live.bounce[9] == 0 {
             live.bounce[9] = clouds.bounce9;
         }
@@ -246,4 +285,40 @@ pub(super) fn reset() {
     *INPUTS.lock().unwrap_or_else(|e| e.into_inner()) = [None; 2];
     *WORLD_CLOUDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *IC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_strictly_sorted(values: &[u64]) -> bool {
+        values.windows(2).all(|w| w[0] < w[1])
+    }
+
+    #[test]
+    fn hash_tables_are_sorted_disjoint_and_mapped() {
+        assert!(is_strictly_sorted(&TILED_HASHES));
+        assert!(is_strictly_sorted(&HASHES));
+        assert!(is_strictly_sorted(&CLOUD_PROJ_ENTRY_13));
+        assert!(is_strictly_sorted(&CLOUD_PROJ_ENTRY_15));
+
+        for &h in &CLOUD_PROJ_ENTRY_13 {
+            assert!(HASHES.binary_search(&h).is_ok(), "missing {h:#x} in HASHES");
+            assert!(CLOUD_PROJ_ENTRY_15.binary_search(&h).is_err(), "duplicate {h:#x}");
+        }
+        for &h in &CLOUD_PROJ_ENTRY_15 {
+            assert!(HASHES.binary_search(&h).is_ok(), "missing {h:#x} in HASHES");
+        }
+
+        assert_eq!(cloud_proj_entry(0x43ce3255529b200a), Some(13));
+        assert_eq!(cloud_proj_entry(0x1250dc0656b3c091), Some(15));
+        for distant in [
+            0x17829ac71aab4e8d,
+            0xa1b20bc47e3c9597,
+            0xafeea48bbb9913ad,
+            0xe8c962358d862e3f,
+        ] {
+            assert_eq!(cloud_proj_entry(distant), None);
+        }
+    }
 }

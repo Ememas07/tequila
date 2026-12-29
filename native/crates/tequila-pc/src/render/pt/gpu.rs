@@ -876,37 +876,49 @@ fn prepare(
                     words[48 + i] = slot;
                 }
             }
-            let cloud_eye_ok = !live.cloud_world || frame.eye.is_some();
-            if frame.params.sun_clouds
-                && cloud_eye_ok
-                && valid(meta, live.cloud_texture, TEX, 0)
-                && live.cloud_buffers[0].1 >= 588
-                && live.cloud_buffers[1].1 >= 576
-                && let Some(cloud_buf) = address(r, live.cloud_buffers[0].0, live.cloud_buffers[0].1)
-                && let Some(cloud_proj) = address(r, live.cloud_buffers[1].0, live.cloud_buffers[1].1)
-            {
-                sun[6] = cloud_buf;
-                sun[7] = cloud_proj;
-                words[47] |= 8;
-                if live.cloud_world
-                    && let Some(eye) = frame.eye
+            if frame.params.sun_clouds {
+                words[47] |= 16;
+                let tex_ok = valid(meta, live.cloud_texture, TEX, 0);
+                let buf_bytes = live.cloud_buffers[0].1;
+                let proj_bytes = live.cloud_buffers[1].1;
+                let buf_addr = (buf_bytes >= sun::CLOUD_BUF_MIN_BYTES)
+                    .then(|| address(r, live.cloud_buffers[0].0, sun::CLOUD_BUF_MIN_BYTES))
+                    .flatten();
+                let proj_addr = (proj_bytes >= sun::CLOUD_PROJ_MIN_BYTES)
+                    .then(|| address(r, live.cloud_buffers[1].0, sun::CLOUD_PROJ_MIN_BYTES))
+                    .flatten();
+                if tex_ok
+                    && let (Some(cloud_buf), Some(cloud_proj)) = (buf_addr, proj_addr)
                 {
-                    words[47] |= 16;
-                    for (word, v) in words[56..59].iter_mut().zip(eye) {
-                        *word = v.to_bits();
+                    sun[6] = cloud_buf;
+                    sun[7] = cloud_proj;
+                    words[47] |= 8;
+                    words[53] = live.cloud_texture;
+                    static CLOUD_OK: std::sync::Once = std::sync::Once::new();
+                    CLOUD_OK.call_once(|| {
+                        tracing::info!(
+                            tex = live.cloud_texture,
+                            tiled = live.cloud_from_tiled,
+                            buf_bytes,
+                            proj_bytes,
+                            "Native PT: sun cloud shadows bound"
+                        );
+                    });
+                } else {
+                    static CLOUD_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if CLOUD_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4 {
+                        tracing::warn!(
+                            tex = live.cloud_texture,
+                            tex_ok,
+                            tiled = live.cloud_from_tiled,
+                            buf_bytes,
+                            proj_bytes,
+                            buf_addr = buf_addr.is_some(),
+                            proj_addr = proj_addr.is_some(),
+                            "Native PT: sun cloud shadows unavailable, retaining stock sun shadow mask"
+                        );
                     }
                 }
-                words[53] = live.cloud_texture;
-                static CLOUD_OK: std::sync::Once = std::sync::Once::new();
-                CLOUD_OK.call_once(|| {
-                    tracing::info!(
-                        tex = live.cloud_texture,
-                        world = live.cloud_world,
-                        buf_bytes = live.cloud_buffers[0].1,
-                        proj_bytes = live.cloud_buffers[1].1,
-                        "Native PT: sun cloud shadows bound"
-                    );
-                });
             }
         } else {
             words[23] |= scene.flags;
@@ -1793,7 +1805,10 @@ mod tests {
             assert!(pattern < stays, "{name} keeps a pattern: {pattern}");
         }
 
-        // Verify cloud shadow attenuation in pt_sun_shadow (both texture-sampled and edge k.x fallback).
+        // Verify cloud shadow attenuation in pt_sun_shadow:
+        // 1. Camera-relative projection with non-zero eye (must ignore sun_eye).
+        // 2. Out-of-bounds fallback to k.x.
+        // 3. Safety-net: SUN_CLOUDS_REQUIRED without SUN_CLOUDS_VALID preserves stock mask.
         let cloud_tex = make(
             DXGI_FORMAT_R16G16B16A16_FLOAT,
             &[0x00, 0x00, 0x00, 0x3c, 0x00, 0x49, 0x00, 0x00], // (0.0, 1.0, 10.0, 0.0)
@@ -1809,16 +1824,18 @@ mod tests {
         let cloud_buf = Mapped::new(device, 1024).unwrap();
         let cloud_proj = Mapped::new(device, 1024).unwrap();
         let stock_sun = make(DXGI_FORMAT_R8_UNORM, &[255]);
-        let reads_sun = [
-            (&depth, DXGI_FORMAT_R32_FLOAT),
-            (&facing, DXGI_FORMAT_R8G8B8A8_UNORM),
-            (&stock_sun, DXGI_FORMAT_R8_UNORM),
-        ];
-        for (in_bounds, world, kx, ky, expected_mask) in [
-            (true, false, 0.9f32, 0.0f32, (-2.0f32).exp().sqrt()), // cam-relative c=(0.5,0.5,2.0) -> o=2.0 -> exp(-2)
-            (true, true, 0.9f32, 0.0f32, (-2.0f32).exp().sqrt()),  // world-space P + eye -> c=(0.5,0.5,2.0) -> exp(-2)
-            (false, false, 0.25f32, 0.0f32, 0.5f32),               // c=(2.0,2.0,0.0) -> edge=1 -> cover=k.x=0.25
+        let stock_dark = make(DXGI_FORMAT_R8_UNORM, &[51]);
+        for (label, clouds_valid, in_bounds, kx, ky, expected_mask) in [
+            ("cam_rel_nonzero_eye", true, true, 0.9f32, 0.0f32, (-2.0f32).exp().sqrt()),
+            ("oob_fallback_kx", true, false, 0.25f32, 0.0f32, 0.5f32),
+            ("required_without_valid_keeps_stock", false, true, 0.9f32, 0.0f32, 51.0f32 / 255.0f32),
         ] {
+            let sun_in = if clouds_valid { &stock_sun } else { &stock_dark };
+            let reads_sun = [
+                (&depth, DXGI_FORMAT_R32_FLOAT),
+                (&facing, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (sun_in, DXGI_FORMAT_R8_UNORM),
+            ];
             unsafe {
                 let cb = std::slice::from_raw_parts_mut(cloud_buf.cpu as *mut u32, 1024 / 4);
                 cb.fill(0);
@@ -1826,17 +1843,10 @@ mod tests {
                 cb[584 / 4] = ky.to_bits();
                 let cp = std::slice::from_raw_parts_mut(cloud_proj.cpu as *mut u32, 1024 / 4);
                 cp.fill(0);
-                if world {
-                    // c0 = (0.005, 0, 0, 0) with eye.x = 100 -> u ≈ 0.5; c1.w = 0.5; c2 = (0, 0, 0.02, 0) with eye.z = 100 -> z ≈ 2.0
-                    cp[528 / 4] = 0.005f32.to_bits();
-                    cp[544 / 4 + 3] = 0.5f32.to_bits();
-                    cp[560 / 4 + 2] = 0.02f32.to_bits();
-                } else {
-                    let (u, v, cz) = if in_bounds { (0.5f32, 0.5f32, 2.0f32) } else { (2.0f32, 2.0f32, 0.0f32) };
-                    cp[528 / 4 + 3] = u.to_bits();
-                    cp[544 / 4 + 3] = v.to_bits();
-                    cp[560 / 4 + 3] = cz.to_bits();
-                }
+                let (u, v, cz) = if in_bounds { (0.5f32, 0.5f32, 2.0f32) } else { (2.0f32, 2.0f32, 0.0f32) };
+                cp[528 / 4 + 3] = u.to_bits();
+                cp[544 / 4 + 3] = v.to_bits();
+                cp[560 / 4 + 3] = cz.to_bits();
             }
             let out = passes::texture(device, size, DXGI_FORMAT_R8_UNORM).unwrap();
             let mut slot = Slot::new(device, Lane::Sun, size).unwrap();
@@ -1865,12 +1875,10 @@ mod tests {
                 standalone: None,
             };
             let mut words = frame.words();
-            words[47] |= if world { 8 | 16 } else { 8 };
+            words[47] |= if clouds_valid { 8 | 16 } else { 16 };
             words[53] = cloud_slot;
-            if world {
-                for (w, v) in words[56..59].iter_mut().zip([100.0f32, 0.0, 100.0]) {
-                    *w = v.to_bits();
-                }
+            for (w, v) in words[56..59].iter_mut().zip([100.0f32, 0.0, 100.0]) {
+                *w = v.to_bits();
             }
             let mut sun_vas = [slot.upload.va; 8];
             sun_vas[6] = cloud_buf.va;
@@ -1910,7 +1918,7 @@ mod tests {
                 let avg: f32 = rows.flat_map(|row| &row[..32]).map(|&v| f32::from(v) / 255.0).sum::<f32>() / 1024.0;
                 assert!(
                     (avg - expected_mask).abs() < 0.02,
-                    "cloud shadow in_bounds={in_bounds}: got {avg}, expected {expected_mask}"
+                    "cloud shadow {label}: got {avg}, expected {expected_mask}"
                 );
                 read.Unmap(0, Some(&D3D12_RANGE::default()));
             }

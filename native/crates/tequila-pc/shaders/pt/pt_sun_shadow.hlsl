@@ -46,7 +46,7 @@ static const uint STAT_LIVE_PARALLAX = 13u;
 static const uint STAT_LIVE_CLOUDS = 14u;
 static const uint SUN_STATS_BOUND = 4u;
 static const uint SUN_CLOUDS_VALID = 8u;
-static const uint SUN_CLOUDS_WORLD = 16u;
+static const uint SUN_CLOUDS_REQUIRED = 16u;
 static const uint MAX_CANDIDATES = 64u;
 static const uint HIT_CLEAR = 0u;
 static const uint HIT_BLOCKED = 1u;
@@ -208,11 +208,10 @@ float CloudCover(float3 P, out bool live) {
     float4 c1 = asfloat(sun_cloud_proj.Load4(544u));
     float4 c2 = asfloat(sun_cloud_proj.Load4(560u));
     if (!all(isfinite(k)) || !all(isfinite(c0)) || !all(isfinite(c1)) || !all(isfinite(c2))) return 1.0;
-    float3 pos = (sun_bias_bound & SUN_CLOUDS_WORLD) != 0u ? (P + sun_eye) : P;
     float3 c = float3(
-        dot(c0.xyz, pos) + c0.w,
-        dot(c1.xyz, pos) + c1.w,
-        dot(c2.xyz, pos) + c2.w
+        dot(c0.xyz, P) + c0.w,
+        dot(c1.xyz, P) + c1.w,
+        dot(c2.xyz, P) + c2.w
     );
     float2 s = abs(c.xy * 2.0 - 1.0);
     float3 cloud = 0.0;
@@ -272,6 +271,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float parallax = ReceiverParallax(px, depth, N);
     bool live_clouds = false;
     float cover = CloudCover(P, live_clouds);
+    if ((sun_bias_bound & SUN_CLOUDS_REQUIRED) != 0u && !live_clouds) return;
     float k = live_bias ? live_k : 0.0005;
     float lift = 0.0025 * abs(z);
     float3 origin = live_bias ? P + N * lift : P * 0.9995 + N * max(0.015, lift);
