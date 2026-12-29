@@ -40,6 +40,7 @@
 //! not start: then [`blamed`] names the proxies and the mods.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -779,6 +780,11 @@ impl HostTrace {
     }
 
     fn poll(&mut self) -> std::io::Result<bool> {
+        Ok(fmp_result(&self.read()?))
+    }
+
+    /// What the host has logged since this launch began.
+    fn read(&mut self) -> std::io::Result<String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(&self.path)?;
         if self.start != 0 {
@@ -793,11 +799,13 @@ impl HostTrace {
         file.seek(SeekFrom::Start(self.start))?;
         let mut bytes = Vec::new();
         file.take(256 * 1024).read_to_end(&mut bytes)?;
-        if bytes.is_empty() { return Ok(false); }
-        let text = String::from_utf8_lossy(&bytes);
-        Ok(["host: installed", "host: not installed", "host: existing mod API", "mods: first tick"]
-            .iter().any(|needle| text.contains(needle)))
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+fn fmp_result(log: &str) -> bool {
+    ["host: installed", "host: not installed", "host: existing mod API", "mods: first tick"]
+        .iter().any(|needle| log.contains(needle))
 }
 
 // FasterMP's DLL starts a worker. Give it time to find the original dimensions
@@ -831,8 +839,106 @@ fn classic_window(base: usize, original_size_of_image: u32, original_entry_rva: 
     restore
 }
 
+/// Whether the host knows Tequila Native: it then names `tequila_native.dll` (UTF-16) and, in that process, wants the header as
+/// mapped (`SizeOfImage` above the title's). Older hosts want the title's own size. `false` if the file cannot be read.
+fn native_aware_host(host: &Path) -> bool {
+    let name: Vec<u8> = "tequila_native.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::read(host).is_ok_and(|bytes| bytes.windows(name.len()).any(|part| part == name))
+}
+
+/// When the classic header goes in around the FasterMP pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FmpHeader {
+    /// Compatibility is off.
+    AsMapped,
+    BeforeLoad,
+    /// Once a Native-aware host has checked the mapped header. Its client wants the title's size, and starts after that check.
+    AfterHostCheck,
+}
+
+fn fmp_header(compat: bool, native_process: bool, host: &Path) -> FmpHeader {
+    if !compat {
+        FmpHeader::AsMapped
+    } else if native_process && native_aware_host(host) {
+        FmpHeader::AfterHostCheck
+    } else {
+        FmpHeader::BeforeLoad
+    }
+}
+
+/// Puts the classic header in when the host says it has found the title image, and returns at the host's result.
+/// The host starts its client some tens of ms after that line, so the log is read every 2 ms.
+fn watch_fmp<G>(log: &mut HostTrace, budget: std::time::Duration, cancel: &AtomicBool, window: impl FnOnce() -> G) -> (Option<G>, bool) {
+    let start = std::time::Instant::now();
+    let mut window = Some(window);
+    let mut guard = None;
+    loop {
+        let text = log.read().unwrap_or_default();
+        if text.contains("host: executable title image found")
+            && !text.contains("host: not installed")
+            && let Some(window) = window.take()
+        {
+            guard = Some(window());
+        }
+        if fmp_result(&text) {
+            return (guard, true);
+        }
+        if cancel.load(Ordering::Acquire) || start.elapsed() >= budget {
+            return (guard, false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Loads the pair with the header as `header` says, and waits for the host before anything else is loaded.
+/// What `window` returns is dropped, which undoes it, when the wait ends.
+fn run_fmp<G: Send>(
+    header: FmpHeader,
+    log: &mut HostTrace,
+    budget: std::time::Duration,
+    window: impl FnOnce() -> G + Send,
+    load: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    let start = std::time::Instant::now();
+    let done = |result_seen: bool| {
+        tracing::info!(result_seen, elapsed_ms = start.elapsed().as_millis() as u64,
+            "FasterMP: initial host wait complete, loading remaining mods");
+    };
+    if header != FmpHeader::AfterHostCheck {
+        let _window = (header == FmpHeader::BeforeLoad).then(window);
+        let loaded = load();
+        if fastermp_pair(&loaded) {
+            done(wait_for_fmp(log, budget));
+        }
+        return loaded;
+    }
+    tracing::info!("FasterMP: Native-aware host, classic PE header held back until it has checked the mapped one");
+    let cancel = AtomicBool::new(false);
+    let running = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        // Already running before the loads: the host can answer while the client is still loading.
+        let watcher = scope.spawn(|| {
+            running.wait();
+            watch_fmp(log, budget, &cancel, window)
+        });
+        running.wait();
+        let loaded = load();
+        let pair = fastermp_pair(&loaded);
+        if !pair {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Ok((_window, result_seen)) = watcher.join()
+            && pair
+        {
+            done(result_seen);
+        }
+        loaded
+    })
+}
+
 // The standalone host needs the original title dimensions until its own worker
-// has identified the game. Tequila's regular proxy / plugin loading follows it.
+// has identified the game (a Native-aware one checks the mapped header first, see
+// [`fmp_header`]). Tequila's regular proxy / plugin loading follows it.
 fn load_fmp_pair(dir: &Path, mut load: impl FnMut(&Path) -> Result<(), u32>) -> Vec<String> {
     let mut loaded = Vec::new();
     for file in fmp_files(dir) {
@@ -921,18 +1027,15 @@ fn start_fmp(dir: &Path, compat: bool, base: usize, size: u32, entry: u32) -> Ve
     }
     let path = std::env::var_os("SIXM_HOST_LOG").map(PathBuf::from).unwrap_or_else(|| dir.join("sixm-host.log"));
     let mut log = HostTrace::before(path);
-    let window = if base != 0 && compat && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false) {
-        classic_window(base, size, entry)
-    } else { None };
-    let loaded = load_fmp_pair(dir, |p| load_library_ex(p, compat));
-    if fastermp_pair(&loaded) {
-        let start = std::time::Instant::now();
-        let result_seen = wait_for_fmp(&mut log, std::time::Duration::from_secs(12));
-        tracing::info!(result_seen, elapsed_ms = start.elapsed().as_millis() as u64,
-            "FasterMP: initial host wait complete, loading remaining mods");
-    }
-    drop(window);
-    loaded
+    let patch = base != 0 && compat && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false);
+    let header = fmp_header(patch, module_loaded("tequila_native.dll"), &dir.join("sixm_host.dll"));
+    run_fmp(
+        header,
+        &mut log,
+        std::time::Duration::from_secs(12),
+        || classic_window(base, size, entry),
+        || load_fmp_pair(dir, |p| load_library_ex(p, compat)),
+    )
 }
 
 pub(crate) fn kerosene_menu() -> bool {
@@ -1593,6 +1696,89 @@ mod tests {
         load_from(&mut Default::default(), &[dir], false, Some(2), |_| Ok(()), |e| events.push(e));
         assert_eq!(events, vec![ModEvent::Loaded(b), ModEvent::Loaded(a), ModEvent::Disabled(off),
             ModEvent::Summary { loaded: 4, failed: 0, disabled: 1 }]);
+    }
+
+    #[test]
+    fn native_awareness_is_read_from_the_host() {
+        use super::{FmpHeader, fmp_header, native_aware_host};
+        let temp = Temp::new("fmp-aware");
+        let wide: String = "tequila_native.dll".chars().flat_map(|c| [c, '\0']).collect();
+        let new = temp.write("new.dll", &format!("MZ..{wide}.."));
+        let odd = temp.write("odd.dll", &format!("MZ.{wide}."));
+        let old = temp.write("old.dll", "MZ..tequila_native.dll..larp.exe");
+        assert!(native_aware_host(&new) && native_aware_host(&odd));
+        assert!(!native_aware_host(&old));
+        assert!(!native_aware_host(&temp.0.join("missing.dll")));
+        assert_eq!(fmp_header(true, true, &new), FmpHeader::AfterHostCheck);
+        assert_eq!(fmp_header(true, true, &old), FmpHeader::BeforeLoad);
+        assert_eq!(fmp_header(true, false, &new), FmpHeader::BeforeLoad);
+        // `LARP_MOD_PE_COMPAT=0` arrives here as `compat == false`.
+        let off = super::should_patch_pe_compat(Some("0"), false);
+        assert_eq!(fmp_header(off, true, &new), FmpHeader::AsMapped);
+    }
+
+    /// The order of events of one run of the pair, for a host that logs `after_load` while it loads and `later` afterwards.
+    fn fmp_run(header: super::FmpHeader, after_load: &str, later: Option<&str>) -> Vec<&'static str> {
+        use std::sync::Mutex;
+        struct Undo<'a>(&'a Mutex<Vec<&'static str>>);
+        impl Drop for Undo<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("restored");
+            }
+        }
+        static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let temp = Temp::new(&format!("fmp-run-{}", RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let mut log = super::HostTrace::before(temp.0.join("sixm-host.log"));
+        let events = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            super::run_fmp(
+                header,
+                &mut log,
+                std::time::Duration::from_secs(2),
+                || {
+                    events.lock().unwrap().push("classic");
+                    Undo(&events)
+                },
+                || {
+                    events.lock().unwrap().push("load");
+                    temp.write("sixm-host.log", after_load);
+                    if let Some(later) = later {
+                        let (temp, events) = (&temp, &events);
+                        scope.spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            events.lock().unwrap().push("host result");
+                            temp.write("sixm-host.log", later);
+                        });
+                    }
+                    vec!["sixm_host.dll".into(), "sixm.dll".into()]
+                },
+            );
+        });
+        events.into_inner().unwrap()
+    }
+
+    #[test]
+    fn an_older_host_gets_the_classic_header_before_it_loads() {
+        let events = fmp_run(super::FmpHeader::BeforeLoad, "host: installed", None);
+        assert_eq!(events, ["classic", "load", "restored"]);
+    }
+
+    #[test]
+    fn a_native_aware_host_checks_the_mapped_header_before_the_classic_one_goes_in() {
+        let events = fmp_run(
+            super::FmpHeader::AfterHostCheck,
+            "host: title verified; looking for its executable image\nhost: executable title image found at 0x1",
+            Some("host: executable title image found at 0x1\nhost: installed"),
+        );
+        assert_eq!(events, ["load", "classic", "host result", "restored"]);
+    }
+
+    #[test]
+    fn a_refused_image_or_compat_off_leaves_the_header_alone() {
+        for header in [super::FmpHeader::AfterHostCheck, super::FmpHeader::AsMapped] {
+            let events = fmp_run(header, "host: not installed: unsupported native Tequila image", None);
+            assert_eq!(events, ["load"]);
+        }
     }
 
     #[test]
