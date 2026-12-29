@@ -11,7 +11,8 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -19,6 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use larp_modman::{DISABLED_DIR, mod_kind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     cache::write_json,
@@ -28,9 +30,9 @@ use super::{
         Conflict, InstallReport, InstalledMarketplaceMod, ModFile, ModKey, Places, StoredMod,
     },
 };
-use crate::mods::library;
+use crate::mods::{ini, library};
 use crate::mods::install::{
-    SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
+    Item, SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -382,7 +384,7 @@ pub fn install(
             has_extension(path, SETTINGS) && unpacked.items.iter().any(|item| same(&item.rel, path))
         })?;
         for path in &kept {
-            report.notes.push(format!("Kept your existing {path}."));
+            report.notes.push(kept_note(path));
         }
     }
     for path in in_the_way {
@@ -390,8 +392,16 @@ pub fn install(
             .with_context(|| format!("Moving {} away", path.display()))?;
         undo.steps.push(Step::Moved(path, now));
     }
-    for item in &unpacked.items {
-        if kept.iter().any(|path| same(path, &item.rel)) {
+    for (index, item) in unpacked.items.iter().enumerate() {
+        if let Some(path) = kept.iter().find(|path| same(path, &item.rel)) {
+            if let Some(old) = &old
+                && has_extension(path, &["ini"])
+                && merge_settings(places, old, path, item, &trash.0.join(format!("ini-{index}")), &mut undo)
+                    .with_context(|| format!("Merging {path}"))?
+            {
+                report.notes.retain(|note| *note != kept_note(path));
+                report.notes.push(format!("Merged your settings into {path}."));
+            }
             continue;
         }
         copy(root, item, &target(root, &item.rel)?, false, &mut undo)
@@ -432,12 +442,83 @@ pub fn install(
     }
     report.installed = Some(entry.shown(enabled));
     manifest.mods.push(entry.clone());
+    remember_defaults(places, unpacked)?;
     write_json(&places.manifest, &manifest)?;
     undo.keep();
     drop(trash);
     // (An older version may have had folders that the new one leaves empty.)
     remove_empty(root, &entry.folders);
     Ok(report)
+}
+
+fn kept_note(path: &str) -> String {
+    format!("Kept your existing {path}.")
+}
+
+/// Where the .ini files are kept as mods ship them, named by their SHA-256. An
+/// update compares with them to tell the player's changes from the author's.
+fn default_file(places: &Places, sha256: &str) -> Option<PathBuf> {
+    (sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        places
+            .manifest
+            .with_file_name("marketplace-defaults")
+            .join(sha256)
+    })
+}
+
+fn remember_defaults(places: &Places, unpacked: &Unpacked) -> Result<()> {
+    for item in &unpacked.items {
+        if has_extension(&item.rel, &["ini"])
+            && let Some(path) = default_file(places, &hash_file(&item.from)?)
+        {
+            fs::create_dir_all(path.parent().context("No folder for defaults")?)?;
+            fs::copy(&item.from, path).context("Keeping the shipped settings")?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts the player's values into the new .ini, where the player's file is. The
+/// old one waits in side until the change is done. False when nothing is to be
+/// written, or the two are not plain .ini: the player's file then stays whole.
+fn merge_settings(
+    places: &Places,
+    old: &Entry,
+    path: &str,
+    item: &Item,
+    aside: &Path,
+    undo: &mut Undo,
+) -> Result<bool> {
+    let Some((current, _)) = old.locate(path)? else {
+        return Ok(false);
+    };
+    // Mods installed before defaults were kept have none: every value of the
+    // player's then wins.
+    let base = old
+        .files
+        .iter()
+        .find(|file| same(&file.path, path))
+        .and_then(|file| {
+            let bytes = fs::read(default_file(places, &file.sha256)?).ok()?;
+            (hex::encode(Sha256::digest(&bytes)) == file.sha256).then_some(bytes)
+        });
+    let user = fs::read(&current)?;
+    let Some(merged) = ini::merge(base.as_deref(), &user, &fs::read(&item.from)?) else {
+        return Ok(false);
+    };
+    if merged == user {
+        return Ok(false);
+    }
+    let mut source = tempfile::NamedTempFile::new()?;
+    source.write_all(&merged)?;
+    fs::rename(&current, aside)?;
+    undo.steps.push(Step::Moved(current.clone(), aside.to_owned()));
+    let source = Item {
+        from: source.path().to_owned(),
+        rel: item.rel.clone(),
+    };
+    copy(&places.root, &source, &current, false, undo)?;
+    Ok(true)
 }
 
 /// Deletes a mod's files and the folders it leaves empty. A file that is not the
@@ -717,6 +798,24 @@ mod tests {
             latest: true,
         };
         (StoredMod::new(key(id), format!("Mod {id}")), file)
+    }
+
+    #[test]
+    fn updates_merge_the_players_ini_values() {
+        let bench = Bench::new();
+        let asi = sample::dll(&[]);
+        let first: &[u8] = b"[a]\r\nsize=1\r\nrate=1\r\n";
+        let second: &[u8] = b"; new\r\n[a]\r\nsize=1\r\nrate=2\r\nadded=3\r\n";
+        bench.put(9, "1.0", &[("One.asi", &asi), ("One.ini", first)], false).unwrap();
+        bench.write("mods/One.ini", b"[a]\r\nsize=9\r\nrate=1\r\n");
+        let report = bench.put(9, "2.0", &[("One.asi", &asi), ("One.ini", second)], false).unwrap();
+        assert_eq!(bench.read("mods/One.ini"), b"; new\r\n[a]\r\nsize=9\r\nrate=2\r\nadded=3\r\n");
+        assert_eq!(report.notes.iter().filter(|n| n.contains("One.ini")).count(), 1);
+        assert!(report.notes.iter().any(|n| n.contains("Merged your settings")));
+        // A file that is no .ini any more stays as the player has it.
+        bench.write("mods/One.ini", b"free text");
+        bench.put(9, "3.0", &[("One.asi", &asi), ("One.ini", first)], false).unwrap();
+        assert_eq!(bench.read("mods/One.ini"), b"free text");
     }
 
     #[test]

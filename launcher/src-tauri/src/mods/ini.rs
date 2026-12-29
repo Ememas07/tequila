@@ -103,7 +103,7 @@ fn values<'a>(lines: &[Line<'a>]) -> Map<Id, &'a [u8]> {
 
 /// The new file with the player's settings, or None when one of the two is not
 /// plain `.ini` and nothing can be said.
-pub(super) fn merge(base: Option<&[u8]>, user: &[u8], new: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn merge(base: Option<&[u8]>, user: &[u8], new: &[u8]) -> Option<Vec<u8>> {
     let strip = |b: &[u8]| b.strip_prefix(BOM).unwrap_or(b).to_vec();
     let (user, body) = (strip(user), strip(new));
     let base = base.map(strip);

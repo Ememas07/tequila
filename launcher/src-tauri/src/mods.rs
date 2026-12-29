@@ -4,7 +4,7 @@
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
 mod compat;
-mod ini;
+pub(crate) mod ini;
 pub(crate) mod library;
 pub(crate) mod install;
 pub(crate) mod pe;
