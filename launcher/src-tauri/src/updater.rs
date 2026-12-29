@@ -105,6 +105,8 @@ struct GitHubRelease {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -112,6 +114,27 @@ impl GitHubRelease {
     fn asset(&self, name: &str) -> Option<&GitHubAsset> {
         self.assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
     }
+
+    /// An experimental test build: a pre-release on GitHub whose tag or name says so (`v0.8.3-rc1.exp`, `rc4-exp`,
+    /// "(Experimental Test Build)"). Release candidates are published as full releases and are not these.
+    fn experimental(&self) -> bool {
+        self.prerelease && (experimental_tag(&self.tag_name) || self.name.to_ascii_lowercase().contains("experimental"))
+    }
+}
+
+/// Whether a tag's pre-release parts include `exp` (`0.8.3-rc1.exp`, `0.8.2-rc4-exp`, `0.9.0-exp.2`).
+fn experimental_tag(tag: &str) -> bool {
+    let tag = tag.trim().trim_start_matches(['v', 'V']);
+    tag.split_once('-').is_some_and(|(_, pre)| {
+        pre.split(['.', '-']).any(|part| part.trim_end_matches(|c: char| c.is_ascii_digit()).eq_ignore_ascii_case("exp"))
+    })
+}
+
+/// `TEQUILA_EXPERIMENTAL_UPDATES=1`: also offer the dev repository's experimental test builds. Without it they are
+/// left out, because `0.8.3-rc1.exp` sorts above `0.8.3-rc1` and would otherwise replace the release candidate on
+/// every launcher that allows dev updates (the default).
+fn experimental_updates_allowed() -> bool {
+    std::env::var("TEQUILA_EXPERIMENTAL_UPDATES").is_ok_and(|v| v.trim() == "1")
 }
 
 #[derive(Deserialize)]
@@ -401,7 +424,7 @@ fn github_page_info(source: Source, page: Response) -> Result<UpdateInfo> {
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version: version.to_owned(),
-        update_available: is_newer(CURRENT_VERSION, version),
+        update_available: is_newer(CURRENT_VERSION, version) && (!experimental_tag(tag) || experimental_updates_allowed()),
         release_name: tag.to_owned(),
         release_url: format!("{releases}/tag/{tag}"),
         notes: String::new(),
@@ -441,7 +464,7 @@ fn check_response(
         .text()
         .with_context(|| format!("Reading the {name} release response"))?;
     let release = if source.prereleases {
-        serde_json::from_str(&body).map(newest_release)
+        serde_json::from_str(&body).map(|list| newest_release(list, experimental_updates_allowed()))
     } else {
         serde_json::from_str(&body).map(Some)
     }
@@ -450,11 +473,13 @@ fn check_response(
     Ok(release_info(source, release, CURRENT_VERSION))
 }
 
-/// The highest version of a list, pre-releases included, among those an update could be installed from.
-fn newest_release(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+/// The highest version of a list, pre-releases included, among those an update could be installed from; experimental
+/// test builds only with `experimental`.
+fn newest_release(releases: Vec<GitHubRelease>, experimental: bool) -> Option<GitHubRelease> {
     releases
         .into_iter()
         .filter(|r| !r.draft && r.asset(ASSET_NAME).is_some() && r.asset(CHECKSUMS_NAME).is_some())
+        .filter(|r| experimental || !r.experimental())
         .filter_map(|r| Some((parse_semver(&r.tag_name)?, r)))
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, release)| release)
@@ -1292,7 +1317,7 @@ mod tests {
     }
 
     fn newest_tag(list: &[serde_json::Value]) -> Option<String> {
-        newest_release(serde_json::from_value(list.into()).unwrap()).map(|r| r.tag_name)
+        newest_release(serde_json::from_value(list.into()).unwrap(), false).map(|r| r.tag_name)
     }
 
     /// A check by version `current`: what it offers, and the repositories it asked.
@@ -1304,7 +1329,7 @@ mod tests {
                 serde_json::from_value(release(source, official))?
             } else {
                 let list = dev.iter().map(|tag| release(source, tag)).collect::<Vec<_>>();
-                newest_release(serde_json::from_value(list.into())?).context("none")?
+                newest_release(serde_json::from_value(list.into())?, false).context("none")?
             };
             Ok(release_info(source, found, current))
         })
@@ -1377,6 +1402,54 @@ mod tests {
         list.extend(["v0.8.1-rc1", "v0.8.1-rc2", "v0.7.3-marc.4"].map(good));
         assert_eq!(newest_tag(&list).as_deref(), Some("v0.8.1-rc2"));
         assert_eq!(newest_tag(&[good("v0.8.1-rc3"), good("v0.8.1")]).as_deref(), Some("v0.8.1"));
+    }
+
+    /// As the dev repository publishes them: release candidates as full releases, test builds as pre-releases.
+    fn experimental_build(tag: &str) -> serde_json::Value {
+        let mut build = release(DEV, tag);
+        build["prerelease"] = true.into();
+        build["name"] = format!("Tequila {tag} (Experimental Test Build)").into();
+        build
+    }
+
+    #[test]
+    fn experimental_test_builds_are_not_offered_over_release_candidates() {
+        let mut rc1 = release(DEV, "v0.8.3-rc1");
+        rc1["prerelease"] = false.into();
+        let exp = experimental_build("v0.8.3-rc1.exp");
+        // v0.8.3-rc1.exp sorts above v0.8.3-rc1, so without the filter every rc1 launcher replaced it.
+        assert!(is_newer("0.8.3-rc1", "0.8.3-rc1.exp"));
+        let list = [exp.clone(), rc1.clone(), experimental_build("rc4-exp"), release(DEV, "v0.8.2-rc5")];
+        assert_eq!(newest_tag(&list).as_deref(), Some("v0.8.3-rc1"));
+        let all = newest_release(serde_json::from_value(serde_json::Value::from(list.to_vec())).unwrap(), true);
+        assert_eq!(all.map(|r| r.tag_name).as_deref(), Some("v0.8.3-rc1.exp"));
+        // Already on the test build: nothing older is offered, and the next release candidate is.
+        let found = |list: Vec<serde_json::Value>| newest_release(serde_json::from_value(list.into()).unwrap(), false).unwrap();
+        assert!(!release_info(DEV, found(vec![exp.clone(), rc1.clone()]), "0.8.3-rc1.exp").update_available);
+        let mut rc2 = release(DEV, "v0.8.3-rc2");
+        rc2["prerelease"] = false.into();
+        let info = release_info(DEV, found(vec![exp, rc1, rc2]), "0.8.3-rc1.exp");
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "0.8.3-rc2");
+    }
+
+    #[test]
+    fn only_tagged_or_named_pre_releases_are_experimental() {
+        for tag in ["v0.8.3-rc1.exp", "rc4-exp", "v0.8.2-rc4-exp", "v0.9.0-exp.2", "v0.9.0-EXP1"] {
+            assert!(experimental_tag(tag), "{tag}");
+        }
+        for tag in ["v0.8.3-rc1", "v0.8.3", "v0.7.3-marc.4", "v0.9.0-expanded", "v0.9.0-rc1.export"] {
+            assert!(!experimental_tag(tag), "{tag}");
+        }
+        let parse = |v: serde_json::Value| serde_json::from_value::<GitHubRelease>(v).unwrap();
+        assert!(parse(experimental_build("v0.8.3-rc1.exp")).experimental());
+        // A full release is never left out, whatever its tag; nor a pre-release that does not say it is a test build.
+        let mut full = experimental_build("v0.8.3-rc1.exp");
+        full["prerelease"] = false.into();
+        assert!(!parse(full).experimental());
+        let mut plain = release(DEV, "v0.8.3-rc2");
+        plain["prerelease"] = true.into();
+        assert!(!parse(plain).experimental());
     }
 
     #[test]
