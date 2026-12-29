@@ -179,7 +179,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
-        requests::install(base)?;
+        // (An optional fix: where something else changed this place first, the code is left as it is.)
+        if let Err(error) = requests::install(base) {
+            tracing::warn!(%error, "the engine: skipping the emptied-request guard");
+        }
         object_room::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
