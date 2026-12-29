@@ -143,3 +143,41 @@
 .v-play-strip #play-mod-state {color:var(--fg-muted)}
 .v-play-strip:hover,.v-play-strip:focus-visible {border-color:var(--accent)}
 .v-library .callout {box-shadow:none}
+
+/* Review before an install */
+.v-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.v-preview :is(h3, h4, p) { margin: 0; }
+.v-preview-package {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+}
+.v-files {
+  max-height: 220px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+.v-files li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+.v-preview-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

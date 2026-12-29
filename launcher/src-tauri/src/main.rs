@@ -1101,6 +1101,7 @@ fn main() {
             mods::list_mods,
             mods::set_mod_profile,
             mods::manage_library,
+            mods::preview_mods,
             mods::set_mod_enabled,
             mods::install_mods,
             mods::remove_mod,

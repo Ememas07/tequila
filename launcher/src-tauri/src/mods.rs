@@ -328,3 +328,15 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
  Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
  })())
 }
+
+/// What installing would do, before anything is changed.
+#[tauri::command(async)]
+pub fn preview_mods(config: Config, sources: Vec<PathBuf>) -> Reply<library::Preview> {
+    reply(
+        exclusive(&config, |dir| {
+            install::check_writable(dir)?;
+            library::preview(dir.parent().context("No installation")?, &sources)
+        })
+        .map(|(preview, _)| preview),
+    )
+}
