@@ -1109,7 +1109,16 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
-        let vise = vise_present || module_loaded("vise_core.dll");
+        // Where VISE's own files and its plugins lie. (The Bridge's are somewhere else, so nobody looks through those.)
+        let mut vise_dirs: Vec<PathBuf> = Vec::new();
+        if !bridge {
+            for dir in root_dir.iter().flat_map(|root| [root.clone(), root.join(NATIVE)]).chain(program.clone()) {
+                if !vise_dirs.contains(&dir) {
+                    vise_dirs.push(dir);
+                }
+            }
+        }
+        let vise = (vise_present || module_loaded("vise_core.dll")).then_some(&vise_dirs[..]);
         let clashes = job_clashes(&may_load_others, vise, job_code.as_ref(), &paths, &later);
         let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), !clashes.is_empty());
         if !off.is_empty() {
@@ -1180,18 +1189,18 @@ fn asks_on(value: &str) -> bool {
 }
 
 /// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
-/// what waits for ViceHook and loads once ours are in.
-fn job_clashes(proxies: &[String], vise: bool, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
+/// what waits for ViceHook and loads once ours are in. `vise`: the folders of VISE, if it is there.
+fn job_clashes(proxies: &[String], vise: Option<&[PathBuf]>, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
     // (What these load in their turn is not known here.)
-    let mut why: Vec<String> = proxies.iter().map(|name| format!("{name} in Tequila's folder may load others")).collect();
-    if vise {
-        why.push("VISE loads plugins of its own".into());
-    }
+    let vises = |name: &str| name.eq_ignore_ascii_case(job_code::VISE_PROXY) && vise.is_some_and(job_code::vise_starts_from);
+    let mut why: Vec<String> = proxies.iter().filter(|name| !vises(name)).map(|name| format!("{name} in Tequila's folder may load others")).collect();
     why.extend(later.iter().map(|path| format!("{} loads after them, with ViceHook", file_name(path))));
     let Some(code) = code else {
+        why.extend(vise.map(|_| "VISE loads plugins of its own".to_owned()));
         why.push("the game's program could not be compared".into());
         return why;
     };
+    why.extend(vise.into_iter().flat_map(|dirs| code.vise(dirs)));
     why.extend(code.changed().map(|rva| format!("the engine's code for its jobs was changed (+{rva:#x})")));
     why.extend(paths.iter().filter_map(|path| code.clash(path)));
     why
@@ -1335,10 +1344,26 @@ mod tests {
 
     #[test]
     fn what_loads_others_or_cannot_be_compared_is_a_clash() {
-        let why = job_clashes(&["winmm.dll".into()], true, None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
+        let why = job_clashes(&["winmm.dll".into()], Some(&[]), None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
         assert_eq!(why.len(), 5, "{why:?}");
-        assert!(why[0].contains("winmm.dll") && why[1].contains("VISE"));
-        assert!(why[2].starts_with("Map.asi loads after") && why[3].starts_with("xinput1_4.dll loads after"));
+        assert!(why[0].contains("winmm.dll") && why[3].contains("VISE"));
+        assert!(why[1].starts_with("Map.asi loads after") && why[2].starts_with("xinput1_4.dll loads after"));
+    }
+
+    /// The DLL that starts VISE loads nothing but VISE; another of that name may load anything.
+    #[test]
+    fn only_vises_own_proxy_is_none_that_may_load_others() {
+        let folder = std::env::temp_dir().join(format!("tequila-vise-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let blames_proxy = |proxy: &[u8], vise: bool| {
+            std::fs::write(folder.join("xinput1_4.dll"), proxy).unwrap();
+            let dirs = [folder.clone()];
+            let why = job_clashes(&["XInput1_4.dll".into()], vise.then_some(&dirs[..]), None, &[], &[]);
+            why.iter().any(|why| why.starts_with("XInput1_4.dll"))
+        };
+        let found = [blames_proxy(b"MZ vise_core_bootstrap\0", true), blames_proxy(b"MZ LoadLibraryW\0", true), blames_proxy(b"MZ vise_core_bootstrap\0", false)];
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, [false, true, true]);
     }
 
     /// Every name in the list is one that something here reads.
