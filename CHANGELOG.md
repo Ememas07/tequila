@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixes
+- **DualSense over Bluetooth (classic and native):** the haptics thread sleeps for more of the time between two reports, and all of it while feedback is off. It kept about 7% of one processor core busy with waiting, now about 1%. `LARP_DS_BT_WAIT_OPT=0` brings the old wait back.
 - **Trees in the native version:** `tree_quality` and `imposter_quality` above the engine's own level take effect. The change that keeps such trees from vanishing was in, but the settings were never told of it.
 
 ### Ray Tracing

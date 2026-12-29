@@ -871,6 +871,31 @@ const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
 /// DualSense plays each 480-sample Opus frame over one `512 / 48_000 s` tick
 /// (`10.6667 ms`, effectively 45 kHz), so resample `512 -> 480` (ratio 16:15).
 const BT_SPEAKER_FRAMES: usize = 480;
+
+/// How long the Bluetooth stream stays awake at the end of a wait and looks at the clock. A sleep of Windows' ends some hundredths of a millisecond late,
+/// so a report still goes out in time after 0.3 ms. With feedback off nothing goes out, and it only sleeps. `LARP_DS_BT_WAIT_OPT=0`: 1 ms always, as before.
+fn bluetooth_awake(feedback: bool, short: bool) -> std::time::Duration {
+    std::time::Duration::from_micros(match (short, feedback) {
+        (false, _) => 1000,
+        (true, true) => 300,
+        (true, false) => 0,
+    })
+}
+
+/// Sleeps until `awake` before `next`, and looks at the clock for the rest. How long it did that.
+fn rest_until(next: std::time::Instant, awake: std::time::Duration) -> std::time::Duration {
+    let left = next.saturating_duration_since(std::time::Instant::now());
+    if left > awake {
+        std::thread::sleep(left - awake);
+    }
+    let began = std::time::Instant::now();
+    if !awake.is_zero() {
+        while std::time::Instant::now() < next {
+            std::hint::spin_loop();
+        }
+    }
+    began.elapsed()
+}
 const BT_SPEAKER_BITRATE: i32 = 160_000;
 /// Number of silence frames (~213 ms) sent after speaker audio ends so the
 /// controller's Opus decoder decays cleanly before dropping back to `0x32`.
@@ -1834,6 +1859,8 @@ mod player {
         // and speaker-routing report before the first `0x32`/`0x35` stream packet.
         std::thread::sleep(Duration::from_millis(20));
 
+        let short_waits = !std::env::var("LARP_DS_BT_WAIT_OPT").is_ok_and(|v| v.trim() == "0");
+        let mut feedback = initial_enabled;
         let mut next = Instant::now();
         if encoder.is_some() && SPEAKER.load(Ordering::Relaxed) && BT_SPEAKER.load(Ordering::Relaxed)
         {
@@ -1848,13 +1875,7 @@ mod player {
         while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
             let now = Instant::now();
             if next > now {
-                let rem = next - now;
-                if rem > Duration::from_millis(1) {
-                    std::thread::sleep(rem - Duration::from_millis(1));
-                }
-                while Instant::now() < next {
-                    std::hint::spin_loop();
-                }
+                super::rest_until(next, super::bluetooth_awake(feedback, short_waits));
             } else if now - next > PERIOD * 4 {
                 next = now;
             }
@@ -1868,6 +1889,7 @@ mod player {
                 break;
             }
             let enabled = super::super::Feedback::current().enabled();
+            feedback = enabled;
             BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
             let headphones = link.headphones();
             let want_speaker = encoder.is_some()
@@ -2050,6 +2072,30 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
+        use std::time::{Duration, Instant};
+        assert_eq!(bluetooth_awake(true, true), Duration::from_micros(300));
+        assert_eq!(bluetooth_awake(false, true), Duration::ZERO, "nothing goes out: nothing to be in time for");
+        assert_eq!([true, false].map(|feedback| bluetooth_awake(feedback, false)), [Duration::from_millis(1); 2], "as before");
+
+        let awake = bluetooth_awake(true, true);
+        let mut looked: Vec<Duration> = (0..41)
+            .map(|_| {
+                let next = Instant::now() + Duration::from_millis(5);
+                let looked = rest_until(next, awake);
+                assert!(Instant::now() >= next, "never before its time");
+                looked
+            })
+            .collect();
+        looked.sort_unstable();
+        assert!(looked[20] <= awake + Duration::from_micros(100), "{:?}", looked[20]);
+        // Late already: it goes on at once.
+        let (began, late) = (Instant::now(), Instant::now() - Duration::from_millis(1));
+        rest_until(late, awake);
+        assert!(began.elapsed() < Duration::from_millis(50));
+    }
 
     #[test]
     fn the_motors_hum_on_the_actuators_only_while_they_run() {
