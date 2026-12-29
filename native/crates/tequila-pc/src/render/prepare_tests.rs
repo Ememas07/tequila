@@ -227,9 +227,10 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
             assert_eq!(on_compiler[1], "wake", "cache policy must precede the first compiler wake");
             match mode.as_str() {
                 "auto" => {
-                    assert_eq!(events[0].0, "wake");
-                    assert_ne!(events[0].1, compiler);
-                    assert_eq!(events.len(), 3);
+                    let on_probe: Vec<_> = events.iter().take_while(|(_, id)| *id != compiler).map(|&(op, _)| op).collect();
+                    let expected: &[&str] = if finished.is_some() { &["disable", "wake"] } else { &["disable", "wake", "enable"] };
+                    assert_eq!(on_probe, expected, "the driver's own file is off before the probe wakes the driver");
+                    assert_eq!(events.len(), on_probe.len() + 2);
                     assert_eq!(on_compiler[0], if finished.is_some() { "disable" } else { "keep" });
                 }
                 "rollback" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),

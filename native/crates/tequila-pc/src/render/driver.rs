@@ -100,9 +100,26 @@ fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
 pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
     probe_if(cache_policy(), super::dlss_inputs::says("LARP_PC_PREPARE_PROBE_DEV"), || {
         let probe = probe_device(compiler)?;
-        wake(&probe)?;
-        Ok(Place::among(&files()).is_some())
+        let own = |on: bool| {
+            its_own(&probe, on);
+            #[cfg(test)]
+            CACHE_EVENTS.with_borrow_mut(|events| events.push((if on { "enable" } else { "disable" }, probe.as_raw() as usize)));
+        };
+        woken_without_its_own(own, || wake(&probe).map(|_| Place::among(&files()).is_some()))
     })
+}
+
+/// Whether Windows keeps finished code, seen by `look`, which has the driver compile something. NVIDIA's own file is off by then. Woken with it on, the
+/// driver seems to stay with that file as long as the process lives, though the compiler's device has it off: it finds everything there, Windows is
+/// given nothing to keep, and the game waits for each pipeline at its first draw. (Found by xalow.)
+/// Where Windows keeps nothing it is on again: it is the only one that does, then.
+fn woken_without_its_own(own: impl Fn(bool), look: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    own(false);
+    let windows_cache = look();
+    if windows_cache != Ok(true) {
+        own(true);
+    }
+    windows_cache
 }
 
 fn probe_if(policy: CachePolicy, enabled: bool, probe: impl FnOnce() -> Result<bool, String>) -> bool {
@@ -137,12 +154,15 @@ pub(super) fn configure_cache(device: &ID3D12Device, windows_cache: bool) -> &'s
 /// was switched off here as well. Everything was compiled before play, nothing of it was kept, and each pipeline took 35 ms in play instead of one or two:
 /// 72 draws waited in the first two minutes of a play test, for 40 to 540 ms each (12-24).
 pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
+    if its_own(device, false) { "is off" } else { "stays on" }
+}
+
+/// Switches the driver's own file on or off for `device`. Whether Windows did.
+fn its_own(device: &ID3D12Device, on: bool) -> bool {
     let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
+    let how = if on { D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE } else { D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE };
     // SAFETY: a plain call.
-    match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) }) {
-        Ok(()) => "is off",
-        Err(_) => "stays on",
-    }
+    device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, how) }).is_ok()
 }
 
 /// Asks that the driver compile no program anew beside the game: on NVIDIA's cards its threads for that take a part of three to six processors where the
@@ -550,6 +570,21 @@ mod tests {
         for (policy, enabled) in [(Auto, false), (Keep, false), (Keep, true), (Disable, false), (Disable, true)] {
             let windows = probe_if(policy, enabled, || panic!("unexpected probe for {policy:?}"));
             assert_eq!(should_disable(policy, windows), policy == Disable);
+        }
+    }
+
+    #[test]
+    fn the_probe_wakes_the_driver_only_with_its_own_file_off() {
+        use std::cell::RefCell;
+        for (result, after) in [(Ok(true), None), (Ok(false), Some("on")), (Err("it compiles nothing".to_owned()), Some("on"))] {
+            let events = RefCell::new(Vec::new());
+            let own = |on| events.borrow_mut().push(if on { "on" } else { "off" });
+            let look = || {
+                events.borrow_mut().push("wake");
+                result.clone()
+            };
+            assert_eq!(woken_without_its_own(own, look), result);
+            assert_eq!(events.into_inner(), ["off", "wake"].into_iter().chain(after).collect::<Vec<_>>(), "{result:?}");
         }
     }
 
