@@ -147,6 +147,7 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  language?: string
   discord?: DiscordRpcConfig
 }
 

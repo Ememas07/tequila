@@ -101,7 +101,7 @@ export default {
   "LARP_NO_MODS=1 is set.": "LARP_NO_MODS=1 đang được đặt.",
   "LOD & Streaming": "LOD và streaming",
   "Language": "Ngôn ngữ",
-  "Language of the launcher. The game keeps its own language setting.": "Ngôn ngữ của trình khởi chạy. Game có cài đặt ngôn ngữ riêng.",
+  "Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.": "Ngôn ngữ của trình khởi chạy và menu F10 của bản native, trừ khi bạn chọn ngôn ngữ khác trong F10. Game có cài đặt ngôn ngữ riêng.",
   "Left trigger (aim on foot, cinematic speed down).": "Cò trái (ngắm khi đi bộ, giảm tốc độ camera điện ảnh).",
   "Lighting & Global Illumination": "Ánh sáng và chiếu sáng toàn cục",
   "Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.": "Giới hạn góc xoay mỗi khung hình. Giá trị trên mức mặc định 1,9° có thể làm nhòe rìa ảnh.",

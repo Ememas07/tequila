@@ -414,6 +414,8 @@ pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    /// The language chosen for the launcher, for the game's own menu (`LARP_LANGUAGE`). Empty: the one of Windows.
+    pub language: String,
     pub discord: DiscordRpc,
 }
 
@@ -717,6 +719,9 @@ impl Config {
             self.theme.preset = Theme::default().preset;
         }
         self.theme.colors.retain(|key, value| theme_color_supported(key, value));
+        if !language_supported(&self.language) {
+            self.language.clear();
+        }
         *self != before
     }
 
@@ -780,6 +785,7 @@ impl Config {
         for (key, value) in &self.theme.colors {
             ensure!(theme_color_supported(key, value), "Invalid theme color {key}");
         }
+        ensure!(language_supported(&self.language), "Unknown language");
         let client_id = self.discord.client_id.trim();
         ensure!(
             client_id.is_empty()
@@ -895,6 +901,11 @@ fn theme_preset_supported(value: &str) -> bool {
 fn theme_color_supported(key: &str, value: &str) -> bool {
     let digits = value.strip_prefix('#').unwrap_or("");
     THEME_TOKENS.contains(&key) && digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+}
+
+/// A language tag as the page's list has them ("de", "zh-CN"), or none.
+fn language_supported(value: &str) -> bool {
+    value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
@@ -1592,7 +1603,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x"}"##
             ),
         )
         .unwrap();
@@ -1614,6 +1625,7 @@ mod tests {
         assert_eq!((launch.kept_mips_mb, launch.skip_intro), (Some(512), false));
         assert_eq!(loaded.theme.preset, "sunset");
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
+        assert_eq!(loaded.language, "");
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
         for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {

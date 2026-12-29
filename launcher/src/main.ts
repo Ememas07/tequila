@@ -2953,7 +2953,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Language</span>
             </div>
-            <p class="setting-desc">Language of the launcher. The game keeps its own language setting.</p>
+            <p class="setting-desc">Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.</p>
           </div>
           <div class="setting-control-cell">${renderLanguageControl()}</div>
         </div>
@@ -6610,7 +6610,7 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
     if (target.dataset.language !== undefined) {
-      void setLanguage(target.value)
+      void setLanguage(target.value).then(shareLanguage)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {
@@ -6940,6 +6940,15 @@ async function applyUiScale(): Promise<void> {
   }
 }
 
+/** The game cannot read the page's own storage: the choice is in the settings file too, for the F10 menu of the next start. */
+function shareLanguage(): void {
+  const chosen = getLanguagePreference()
+  const language = chosen === 'auto' ? '' : chosen
+  if ((config.language ?? '') === language) return
+  config.language = language
+  void saveConfig().catch(() => undefined)
+}
+
 function renderLanguageControl(): string {
   const current = getLanguagePreference()
   return `<select id="launcher-language" class="select-native" data-language aria-label="Language">${LAUNCHER_LANGUAGES.map(
@@ -7182,6 +7191,7 @@ async function main(): Promise<void> {
   ])
   boot = started
   config = boot.config
+  shareLanguage()
   playtime = boot.playtime
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true

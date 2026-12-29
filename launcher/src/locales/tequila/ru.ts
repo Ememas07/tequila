@@ -101,7 +101,7 @@ export default {
   "LARP_NO_MODS=1 is set.": "Задана переменная LARP_NO_MODS=1.",
   "LOD & Streaming": "LOD и стриминг",
   "Language": "Язык",
-  "Language of the launcher. The game keeps its own language setting.": "Язык лаунчера. Игра сохраняет собственную настройку языка.",
+  "Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.": "Язык лаунчера и меню F10 нативной версии, если в F10 не выбран другой. Игра сохраняет собственную настройку языка.",
   "Left trigger (aim on foot, cinematic speed down).": "Левый курок (прицеливание пешком, кинематографическое замедление).",
   "Lighting & Global Illumination": "Освещение и глобальное освещение",
   "Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.": "Ограничивает поворот за кадр. Значения выше стандартных 1,9° могут размывать края изображения.",

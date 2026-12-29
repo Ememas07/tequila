@@ -101,7 +101,7 @@ export default {
   "LARP_NO_MODS=1 is set.": "LARP_NO_MODS=1 ist gesetzt.",
   "LOD & Streaming": "LOD & Streaming",
   "Language": "Sprache",
-  "Language of the launcher. The game keeps its own language setting.": "Sprache des Launchers. Das Spiel behält seine eigene Spracheinstellung.",
+  "Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.": "Sprache des Launchers und des F10-Menüs der nativen Version, solange du in F10 keine andere wählst. Das Spiel behält seine eigene Spracheinstellung.",
   "Left trigger (aim on foot, cinematic speed down).": "Linker Trigger (zu Fuß zielen, filmische Zeitlupe).",
   "Lighting & Global Illumination": "Beleuchtung & globale Beleuchtung",
   "Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.": "Begrenzt die Drehung pro Bild. Werte über dem Standard von 1,9° können die Bildränder verschmieren.",

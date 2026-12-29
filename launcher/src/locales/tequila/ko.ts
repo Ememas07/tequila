@@ -101,7 +101,7 @@ export default {
   "LARP_NO_MODS=1 is set.": "LARP_NO_MODS=1이 설정되어 있습니다.",
   "LOD & Streaming": "LOD 및 스트리밍",
   "Language": "언어",
-  "Language of the launcher. The game keeps its own language setting.": "런처의 언어입니다. 게임은 자체 언어 설정을 유지합니다.",
+  "Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.": "런처와 네이티브 버전 F10 메뉴의 언어입니다. F10에서 다른 언어를 고르면 그 언어가 우선합니다. 게임은 자체 언어 설정을 유지합니다.",
   "Left trigger (aim on foot, cinematic speed down).": "왼쪽 트리거 (도보 조준, 시네마틱 감속).",
   "Lighting & Global Illumination": "조명 및 전역 조명",
   "Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.": "프레임당 회전을 제한합니다. 기본값 1.9°보다 크면 이미지 가장자리가 번질 수 있습니다.",

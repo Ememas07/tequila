@@ -727,6 +727,16 @@ fn apply_truekeys_compat(child: &mut Command, kind: Kind, game_dir: &Path, user_
     true
 }
 
+const LANGUAGE: &str = "LARP_LANGUAGE";
+
+/// The language chosen for the launcher is the one of the game's own menu too, unless the player picked another there.
+/// A value the player gave the variable (`user_value`) is kept; without a choice the game asks Windows itself.
+fn pass_language(child: &mut Command, language: &str, user_value: Option<&std::ffi::OsStr>) {
+    if user_value.is_none() && !language.is_empty() {
+        child.env(LANGUAGE, language);
+    }
+}
+
 // Older runtimes accept these Full and Fast spellings too. Balanced needs
 // a newer runtime and must never silently run a different preparation mode.
 fn prepare_args(mode: &str) -> &'static [&'static str] {
@@ -888,6 +898,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env("LARP_MNK_BINDINGS", bindings);
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+        pass_language(&mut child, &config.language, crate::debug_vars::given(&debug, LANGUAGE).as_deref());
     }
 
     // Balanced looks up the warm manifest using the same runtime paths and
@@ -3538,6 +3549,41 @@ mod tests {
         }
         let read = debug_vars(&config.launch.debug_vars);
         assert_eq!(read.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn the_launchers_language_reaches_the_game_and_the_debug_tab_has_the_last_word() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let language = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == "LARP_LANGUAGE").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+            config.launch.engine = engine.into();
+            // Follow system language: the game asks Windows itself.
+            config.language.clear();
+            config.launch.debug_vars.clear();
+            assert_eq!(language(&config), None, "{engine}");
+            config.language = "de".into();
+            assert_eq!(language(&config).as_deref(), Some("de"), "{engine}");
+            config.launch.debug_vars = "LARP_LANGUAGE=fr".into();
+            assert_eq!(language(&config).as_deref(), Some("fr"), "{engine}");
+        }
     }
 
     #[test]
