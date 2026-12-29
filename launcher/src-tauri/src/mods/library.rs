@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
 mod assets;
+mod history;
 use super::ini;
 type Files = Map<String, String>;
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -77,6 +78,8 @@ pub(crate) struct Overview {
     /// The compatibility warnings that name a package, by its id.
     warnings: Map<String, Vec<String>>,
     ignored: Set<String>,
+    /// What undo would take back.
+    undo: Option<String>,
     /// Installed and managed by Marketplace; shown here, changed there.
     marketplace: Vec<MarketMod>,
     catalog: Vec<(String, String, String)>,
@@ -432,7 +435,13 @@ fn config_file(rel: &str) -> bool {
 }
 /// `merged` are settings whose new content is to be written over the player's
 /// file, which every other settings file is safe from.
-fn apply(root: &Path, old: &Library, new: &mut Library, merged: &Set<String>) -> Result<()> {
+/// Returns the hashes of the files it changed, before and after.
+fn apply(
+    root: &Path,
+    old: &Library,
+    new: &mut Library,
+    merged: &Set<String>,
+) -> Result<(Files, Files)> {
     assets::mirror(root, new)?;
     let mut before = placements(&old.packages)?;
     // Older launchers left root assets on disk when disabling a package.
@@ -517,7 +526,12 @@ fn apply(root: &Path, old: &Library, new: &mut Library, merged: &Set<String>) ->
             j.after.insert(rel.clone(), wanted);
         }
     }
-    save(root, PENDING, &j)?;
+    commit(root, &j, new)?;
+    Ok((j.before, j.after))
+}
+/// Makes the journalled change, or takes all of it back.
+fn commit(root: &Path, j: &Journal, new: &Library) -> Result<()> {
+    save(root, PENDING, j)?;
     let result = (|| -> Result<()> {
         for (rel, h) in &j.after {
             let p = check(root, rel)?;
@@ -1122,7 +1136,8 @@ pub(crate) fn add(
         new.packages.insert(p.id.clone(), p);
     }
     if out.conflicts.is_empty() {
-        apply(root, &old, &mut new, &merged)?;
+        let changed = apply(root, &old, &mut new, &merged)?;
+        history::record(root, out.installed.join(", "), &old, &new, changed);
     } else {
         out.installed.clear()
     }
@@ -1489,6 +1504,7 @@ fn describe(dir: &Path) -> Result<Overview> {
         serial: l.serial,
         releases: releases(&l),
         ignored: l.ignored.clone(),
+        undo: history::latest(root),
         ..Default::default()
     };
     if check(root, PENDING)?.exists() {
@@ -1681,9 +1697,12 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             }
             placements(&next.packages)?;
             save(root, STATE, &next)?;
+            // Undoing an older change would silently give up the import.
+            history::clear(root);
             return Ok(vec!["Imported in place. No live files moved.".into()]);
         }
         "recover" => return Ok(vec!["Library checked".into()]),
+        "undo" => return Ok(vec![format!("Undone: {}", history::undo(root)?)]),
         "ignore" => {
             // Only the list of dismissed warnings changes, so no file is looked at.
             let mut lib = read(root)?;
@@ -1787,7 +1806,18 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         }
         _ => bail!("Unknown operation"),
     }
-    apply(root, &old, &mut next, &Set::new())?;
+    let changed = apply(root, &old, &mut next, &Set::new())?;
+    let title = match op {
+        "safe" => "Safe mode".to_owned(),
+        "last" => old.last.clone(),
+        _ => id.to_owned(),
+    };
+    let title = old
+        .packages
+        .get(&title)
+        .or_else(|| next.packages.get(&title))
+        .map_or(title, |p| p.title.clone());
+    history::record(root, title, &old, &next, changed);
     Ok(notes)
 }
 pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()> {
@@ -1822,6 +1852,7 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
     if assets::mirror(root, &mut next)? {
         install::check_writable(&root.join("mods"))?;
         apply(root, &l, &mut next, &Set::new())?;
+        history::clear(root);
     }
     Ok(())
 }

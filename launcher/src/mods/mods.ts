@@ -38,7 +38,7 @@ interface Library {
   hosts: string[], packages: Package[], last: string, rollback: string[], presets: string[], active: string,
   safe: boolean, crashed: boolean, good: boolean, feed: string, key: string, serial: number, releases: Release[],
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
-  warnings: Record<string,string[]>, ignored: string[]
+  warnings: Record<string,string[]>, ignored: string[], undo: string | null
     marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
@@ -324,6 +324,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const bar = `<div class="v-toolbar">
         <div class="v-count"><strong>${esc(profile)}</strong><span>${off?'No mods on next launch':`${enabled} of ${packages.length} enabled`}</span></div>
         <div class="v-tools">
+          <button type="button" class="btn sm" data-work="undo" title="${esc(lib.undo === null ? strings.undoNothing : fill(strings.undoTitle, lib.undo))}" ${lock || (lib.undo === null ? 'disabled' : '')}>${strings.undo}</button>
           <button type="button" class="btn sm" data-action="mods-refresh" title="Rescan installed files" aria-label="Refresh" ${busy?'disabled':''}>${icons.refresh}</button>
           <button type="button" class="btn sm" data-action="mods-add-folder" ${lock}>${icons.folder} Add folder</button>
           <button type="button" class="btn sm primary" data-action="mods-add" ${lock}>${icons.upload} Install mod</button>

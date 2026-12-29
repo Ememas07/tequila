@@ -85,5 +85,9 @@
   "warningsCount": "Warnings to review: {0}",
   "warningsIgnored": "Warnings ignored",
   "warningIgnore": "Ignore",
-  "warningShow": "Stop ignoring"
+  "warningShow": "Stop ignoring",
+
+  "undo": "Undo",
+  "undoTitle": "Undo the last change: {0}",
+  "undoNothing": "Nothing to undo"
 }
