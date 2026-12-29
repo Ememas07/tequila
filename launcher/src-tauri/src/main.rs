@@ -468,11 +468,22 @@ async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> 
         .map_err(|error| error.to_string())?
 }
 
+/// The earlier versions Settings > Game can go back to.
+#[tauri::command]
+async fn previous_versions(state: State<'_, Launcher>) -> Reply<Vec<updater::UpdateInfo>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(updater::previous(allow_dev_updates(&state))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// `version`: one of [`previous_versions`] to go back to, else the update [`check_update`] offers.
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    version: Option<String>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -489,7 +500,11 @@ async fn install_update(
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
-            updater::install_and_restart(&app, &state.base, &larp_exe, allow_dev_updates(&state))
+            let allow = allow_dev_updates(&state);
+            match version {
+                Some(version) => updater::go_back_and_restart(&app, &state.base, &larp_exe, allow, &version),
+                None => updater::install_and_restart(&app, &state.base, &larp_exe, allow),
+            }
         })())
     })
     .await
@@ -1146,6 +1161,7 @@ fn main() {
             import_runtime,
             check_update,
             install_update,
+            previous_versions,
             open_logs,
             support_bundle,
             make_report,

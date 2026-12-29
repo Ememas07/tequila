@@ -15,6 +15,7 @@ import { hasReleaseNotes } from './release-notes'
 import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
+import { askWhichVersion } from './go-back-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -3535,7 +3536,20 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
     return `
       <div class="adv-section">
         <h3 class="adv-section-title">Startup &amp; General</h3>
-        <div class="flat-rows">${gameTabLaunchFields.map(renderFieldByKey).join('')}</div>
+        <div class="flat-rows">
+          ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Go Back to an Earlier Version</span>
+              </div>
+              <p class="setting-desc">Downloads the release before this one again and installs it over this one. Dev builds are offered too while Allow dev updates is on. Saves, mods and game files stay.</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="go-back">${icons.revert}<span>Go back…</span></button>
+            </div>
+          </div>
+        </div>
       </div>
       ${renderDiscordRpcSection()}
       <div class="adv-section">
@@ -6339,6 +6353,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'install-update':
       await installUpdate()
       break
+    case 'go-back':
+      if (triggerBtn) triggerBtn.disabled = true
+      try {
+        await goBack()
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false
+      }
+      break
     case 'dismiss-update':
       updateDismissed = true
       drawUpdateUi()
@@ -6473,16 +6495,43 @@ function recheckUpdates(): void {
   void checkForUpdates(false)
 }
 
-async function installUpdate(): Promise<void> {
-  if (updateInstalling) return
+/** Whether a version can be installed now; says why when not. */
+function canInstallVersion(): boolean {
+  if (updateInstalling) return false
   if (isBusyProcess()) {
     setNotice('Stop TEQUILA before installing an update.', true)
-    return
+    return false
   }
   if (runtimeBusy) {
     setNotice('Wait for runtime installation to finish before updating.', true)
+    return false
+  }
+  return true
+}
+
+/** Offers the releases before this one, of each repository updates come from. */
+async function goBack(): Promise<void> {
+  if (!canInstallVersion()) return
+  let versions: UpdateInfo[]
+  try {
+    // (Which repositories are asked is read from the saved file.)
+    await configQueue
+    versions = await invoke<UpdateInfo[]>('previous_versions')
+  } catch (error) {
+    setNotice(error, true)
     return
   }
+  if (!versions.length) {
+    setNotice('There is no earlier version to go back to on GitHub.')
+    return
+  }
+  const version = await askWhichVersion(versions)
+  if (version) await installUpdate(version)
+}
+
+/** `version`: an earlier one to go back to, else the update that was found. */
+async function installUpdate(version?: string): Promise<void> {
+  if (!canInstallVersion()) return
   closeReleaseNotes()
   updateInstalling = true
   updateDismissed = false
@@ -6490,7 +6539,7 @@ async function installUpdate(): Promise<void> {
   updateChrome()
   try {
     await configQueue
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, version })
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined

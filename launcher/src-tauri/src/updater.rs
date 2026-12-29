@@ -56,6 +56,11 @@ impl Source {
         }
     }
 
+    /// Always the list, also of a repository whose updates are read from `/latest`.
+    fn list(self) -> String {
+        format!("https://api.github.com/repos/{}/releases?per_page=30", self.repo)
+    }
+
     fn latest_page(self) -> String {
         format!("https://github.com/{}/releases/latest", self.repo)
     }
@@ -381,6 +386,55 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
     check_response(source, response, || {
         client.head(source.latest_page()).send()
     })
+}
+
+/// What can be gone back to: the release before this version of each repository updates come from, the newest first.
+pub fn previous(allow_dev_updates: bool) -> Result<Vec<UpdateInfo>> {
+    ensure!(!REPO.is_empty(), "This build does not know where its releases are published");
+    previous_from(allow_dev_updates && PINNED_REPO.is_none(), CURRENT_VERSION, releases_of)
+}
+
+/// One repository out of reach leaves the other. An error when none is left to offer and not every one answered.
+fn previous_from(
+    allow_dev_updates: bool,
+    current: &str,
+    mut fetch: impl FnMut(Source) -> Result<Vec<GitHubRelease>>,
+) -> Result<Vec<UpdateInfo>> {
+    let mut found: Vec<UpdateInfo> = Vec::new();
+    let mut failed = None;
+    for source in [MAIN, DEV].into_iter().filter(|source| *source == MAIN || allow_dev_updates) {
+        match fetch(source) {
+            Ok(mut releases) => {
+                releases.retain(|r| is_newer(&r.tag_name, current) && (source.prereleases || !r.prerelease));
+                let before = newest_release(releases, experimental_updates_allowed());
+                found.extend(before.map(|release| release_info(source, release, current)));
+            }
+            Err(error) => {
+                eprintln!("updater: {} could not be asked for earlier versions: {error:#}", source.repo);
+                failed = Some(error);
+            }
+        }
+    }
+    if let (true, Some(error)) = (found.is_empty(), failed) {
+        return Err(error);
+    }
+    // (Stable: of a version both repositories have, the official one stays in front and is kept.)
+    found.sort_by(|a, b| parse_semver(&b.latest_version).cmp(&parse_semver(&a.latest_version)));
+    found.dedup_by(|b, a| a.latest_version == b.latest_version);
+    Ok(found)
+}
+
+fn releases_of(source: Source) -> Result<Vec<GitHubRelease>> {
+    let response = http_client(Duration::from_secs(20))?
+        .get(source.list())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .with_context(|| format!("Asking {} for earlier TEQUILA versions", source.name))?;
+    let status = response.status();
+    ensure!(status.is_success(), "{} returned HTTP {status}. Try again later", source.name);
+    let body = response.text().with_context(|| format!("Reading the {} releases", source.name))?;
+    serde_json::from_str(&body).with_context(|| format!("Parsing the {} releases", source.name))
 }
 
 // Only accept one version segment from the configured repository. Never splice
@@ -1063,7 +1117,25 @@ pub fn install_and_restart(
     if !info.update_available {
         bail!("TEQUILA v{} is already up to date", info.current_version);
     }
+    install_release(app, base, core_exe, info)
+}
 
+/// The same with a release that [`previous`] offers. It is looked up again: the page names a version, never an address.
+pub fn go_back_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    allow_dev_updates: bool,
+    version: &str,
+) -> Result<UpdateInfo> {
+    let info = previous(allow_dev_updates)?
+        .into_iter()
+        .find(|info| info.latest_version == version)
+        .with_context(|| format!("TEQUILA v{version} is not among the earlier versions on GitHub"))?;
+    install_release(app, base, core_exe, info)
+}
+
+fn install_release(app: &AppHandle, base: &Path, core_exe: &Path, info: UpdateInfo) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = if !core_exe.as_os_str().is_empty() {
         core_exe
@@ -1127,7 +1199,11 @@ pub fn install_and_restart(
     emit_progress(
         app,
         "restarting",
-        format!("Updated to v{} — restarting TEQUILA…", info.latest_version),
+        if info.update_available {
+            format!("Updated to v{} — restarting TEQUILA…", info.latest_version)
+        } else {
+            format!("Back on v{} — restarting TEQUILA…", info.latest_version)
+        },
         0,
         None,
     );
@@ -1813,5 +1889,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What going back offers to version `current`, as (version, source), and the repositories it asked.
+    fn earlier(current: &str, allow: bool, official: &[&str], dev: &[&str]) -> (Vec<(String, String)>, Vec<&'static str>) {
+        let mut asked = Vec::new();
+        let found = previous_from(allow, current, |source| {
+            asked.push(source.repo);
+            let list = if source == MAIN { official } else { dev };
+            Ok(serde_json::from_value(list.iter().map(|tag| release(source, tag)).collect::<Vec<_>>().into())?)
+        })
+        .unwrap();
+        (found.into_iter().map(|info| (info.latest_version, info.source)).collect(), asked)
+    }
+
+    #[test]
+    fn going_back_offers_the_release_before_this_one_of_each_repository() {
+        let (main, dev) = (MAIN.name, DEV.name);
+        let official = &["v0.8.2", "v0.8.1", "v0.8.0"][..];
+        let builds = &["v0.8.3-rc10", "v0.8.3-rc9", "v0.8.3-rc2", "v0.8.2-rc5"][..];
+        for (current, expected) in [
+            ("0.8.3-rc10", &[("0.8.3-rc9", dev), ("0.8.2", main)][..]),
+            // Between two of them, as a build of one's own is.
+            ("0.8.3-rc5", &[("0.8.3-rc2", dev), ("0.8.2", main)]),
+            ("0.8.2", &[("0.8.2-rc5", dev), ("0.8.1", main)]),
+            ("0.8.2-rc5", &[("0.8.1", main)]),
+            ("0.8.0", &[]),
+        ] {
+            let (found, asked) = earlier(current, true, official, builds);
+            let found: Vec<_> = found.iter().map(|(version, source)| (version.as_str(), source.as_str())).collect();
+            assert_eq!(found, expected, "{current}");
+            assert_eq!(asked, [MAIN.repo, DEV.repo]);
+        }
+        // Published in both: once, the official one.
+        assert_eq!(earlier("0.8.3", true, &["v0.8.2"], &["v0.8.2"]).0, [("0.8.2".to_owned(), main.to_owned())]);
+        // "Allow dev updates" off counts here too.
+        let (found, asked) = earlier("0.8.3-rc10", false, official, builds);
+        assert_eq!((found, asked), (vec![("0.8.2".to_owned(), main.to_owned())], vec![MAIN.repo]));
+    }
+
+    #[test]
+    fn going_back_offers_only_what_an_update_could_install() {
+        let mut draft = release(DEV, "v0.8.3-rc8");
+        draft["draft"] = true.into();
+        let mut no_sums = release(DEV, "v0.8.3-rc7");
+        no_sums["assets"].as_array_mut().unwrap().remove(1);
+        let list = serde_json::json!([draft, no_sums, experimental_build("v0.8.3-rc6.exp"), release(DEV, "nightly"), release(DEV, "v0.8.3-rc1")]);
+        let of = |source: Source| -> Result<Vec<GitHubRelease>> {
+            // The official repository's own pre-releases are never offered as updates either.
+            let main = serde_json::json!([release(MAIN, "v0.8.3-beta.1"), release(MAIN, "v0.8.2")]);
+            Ok(serde_json::from_value(if source == MAIN { main } else { list.clone() })?)
+        };
+        let found = previous_from(true, "0.8.3-rc9", of).unwrap();
+        assert_eq!(found.iter().map(|info| info.latest_version.as_str()).collect::<Vec<_>>(), ["0.8.3-rc1", "0.8.2"]);
+        for (info, source) in found.iter().zip([DEV, MAIN]) {
+            assert!(!info.update_available);
+            let base = format!("https://github.com/{}/releases/download/v{}", source.repo, info.latest_version);
+            assert_eq!(info.asset_url, Some(format!("{base}/{ASSET_NAME}")));
+            assert_eq!(info.checksums_url, Some(format!("{base}/{CHECKSUMS_NAME}")));
+        }
+    }
+
+    #[test]
+    fn going_back_works_with_one_repository_out_of_reach() {
+        let only = |up: Source| move |source: Source| -> Result<Vec<GitHubRelease>> {
+            ensure!(source == up, "limited");
+            Ok(serde_json::from_value(serde_json::json!([release(source, "v0.8.1")]))?)
+        };
+        for up in [MAIN, DEV] {
+            let found = previous_from(true, "0.8.2", only(up)).unwrap();
+            assert_eq!(found.iter().map(|info| info.source.as_str()).collect::<Vec<_>>(), [up.name]);
+        }
+        // Nobody knows whether there is one: not "there is none".
+        assert!(previous_from(true, "0.8.2", |_| bail!("limited")).is_err());
+        assert!(previous_from(false, "0.8.2", only(DEV)).is_err());
+        // The repository that answered has none, the other did not answer.
+        assert!(previous_from(true, "0.8.1", only(MAIN)).is_err());
     }
 }
