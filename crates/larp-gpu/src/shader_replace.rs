@@ -450,9 +450,17 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
-// The same shadow for tiles with coloured casters, as long a program. The drivers
-// above have not compiled it yet, so its translation runs on those hosts.
-const SHADOW_ALPHA: ReplacementKey = (ReplacementHash(0xab54_55fc_6abb_804f), "compute");
+// The other three that draw the edge of the sun's shadow by tiles, as long
+// programs. Their translations run on the hosts above. The drivers' compiler
+// does not get through 922e1d0ee1e19a85 and be6ce5d849d51127: it was still at
+// both after 17 minutes, until the memory was gone, so the shaders were never
+// prepared (RTX 5060 Laptop with 616.92, RTX 5070 Ti with 616.56).
+// ab5455fc6abb804f, for tiles with coloured casters, is held back with them.
+const SHADOW_TRANSLATED: [ReplacementHash; 3] = [
+    ReplacementHash(0xab54_55fc_6abb_804f),
+    ReplacementHash(0x922e_1d0e_e1e1_9a85),
+    ReplacementHash(0xbe6c_e5d8_49d5_1127),
+];
 
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
@@ -892,7 +900,7 @@ impl Replacements {
         ) {
             return None;
         }
-        if key == SHADOW_ALPHA && use_od {
+        if use_od && key.1 == "compute" && SHADOW_TRANSLATED.contains(&key.0) {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -3119,10 +3127,13 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
-        let mut alpha = folder(1, None);
-        alpha.files.insert(super::SHADOW_ALPHA, file(5));
-        assert_eq!(alpha.active(super::SHADOW_ALPHA, false).unwrap().bytes, [5]);
-        assert!(alpha.active(super::SHADOW_ALPHA, true).is_none());
+        for edge in [0xab54_55fc_6abb_804f, 0x922e_1d0e_e1e1_9a85, 0xbe6c_e5d8_49d5_1127].map(|hash| (ReplacementHash(hash), "compute")) {
+            let mut translated = folder(1, None);
+            translated.files.insert(edge, file(5));
+            assert_eq!(translated.active(edge, false).unwrap().bytes, [5]);
+            assert!(translated.active(edge, true).is_none(), "{:016x}", edge.0.0);
+            assert_eq!(translated.identity(true), folder(1, None).identity(true));
+        }
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);
