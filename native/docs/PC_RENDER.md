@@ -92,7 +92,7 @@ go as soon as the card has time to spare. With VSync and a rate that is a whole 
 120; two to four refreshes, no generated pictures, no Frame Warp) each picture stands for so many refreshes, the clock is a thousandth shorter than they
 are, and one picture waits for its turn at the most (`vblanks.rs`, from Tequila's; `LARP_VSYNC_HOLD=0`: no). `LARP_SMOOTH_FRAME_PACING=1` leaves at least three
 quarters of a frame between two ticks after a late one; off, as in Tequila. With `pause_idle`, a game paused and untouched for that long makes five frames a second until somebody
-touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
+touches something: a pad, a key, the mouse (its cursor on the map and in a menu too) or a DualSense's touchpad on the map; F9 and F10 name it meanwhile. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
 `cardawake.rs` (`LARP_CARD_AWAKE`) gives the card a little to do behind menus and black pictures, so that its clocks are up when the world is back. It stands
 back while `idle.rs` rests. What the card is given on a black screen goes there in pieces of 1.3 ms, one behind the other, from a thread of its own (`pc-awake`),

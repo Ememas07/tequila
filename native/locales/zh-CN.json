@@ -1738,6 +1738,7 @@
         "perf.submit": "每帧阶段",
         "perf.supersampling": "超采样",
         "perf.system_cpu": "CPU 整机",
+        "perf.tag.idle_saver": "闲置节能",
         "perf.tag.low_memory": "内存不足",
         "perf.tag.shaders": "着色器",
         "perf.tag.shared_full": "共享内存已满",

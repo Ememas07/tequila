@@ -303,6 +303,7 @@ pub fn window_message(window: isize, message: u32, wparam: usize, lparam: isize)
     survived(&ONCE, "a message of the window's was not understood", || {
         ways::window_message(message, wparam);
         keys::window_message(message, wparam, lparam);
+        frame::window_message(message, lparam);
         mnk::window_message(window as _, message, wparam, lparam)
     })?
 }

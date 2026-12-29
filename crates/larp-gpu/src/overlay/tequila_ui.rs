@@ -2884,6 +2884,8 @@ fn advisor_tag(summary: &str) -> &'static str {
         "LOW MEMORY"
     } else if up.contains("COMPILING") {
         "SHADERS"
+    } else if up.starts_with("IDLE") {
+        "IDLE SAVER"
     } else if up.contains("CAP") {
         "FPS CAP"
     } else if up.starts_with("GPU") {
@@ -4279,6 +4281,7 @@ mod tests {
             (Diagnosis::Fine { busy: 78.0 }, "OK"),
             (Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution }, "GPU BOUND"),
             (Diagnosis::CpuBound { busy: 40.0, frame_generation: true }, "CPU BOUND"),
+            (Diagnosis::IdleSaver { cap: 5 }, "IDLE SAVER"),
             (Diagnosis::FrameCap { cap: 30 }, "FPS CAP"),
             (Diagnosis::FrameCap { cap: 60 }, "FPS CAP"),
             (Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }, "VRAM FULL"),

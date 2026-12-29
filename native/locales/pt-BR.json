@@ -1734,6 +1734,7 @@
         "perf.submit": "Fases por quadro",
         "perf.supersampling": "Supersampling",
         "perf.system_cpu": "CPU PC",
+        "perf.tag.idle_saver": "Economia ociosa",
         "perf.tag.low_memory": "Pouca memória",
         "perf.tag.shaders": "Shaders",
         "perf.tag.shared_full": "Compartilhada cheia",

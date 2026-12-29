@@ -1734,6 +1734,7 @@
         "perf.submit": "Fáze snímku",
         "perf.supersampling": "Supersampling",
         "perf.system_cpu": "CPU systému",
+        "perf.tag.idle_saver": "Idle saver",
         "perf.tag.low_memory": "Low memory",
         "perf.tag.shaders": "Shaders",
         "perf.tag.shared_full": "Shared full",

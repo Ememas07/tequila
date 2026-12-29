@@ -1737,6 +1737,7 @@
         "perf.submit": "每畫格階段",
         "perf.supersampling": "Supersampling",
         "perf.system_cpu": "CPU 整機",
+        "perf.tag.idle_saver": "閒置節能",
         "perf.tag.low_memory": "記憶體不足",
         "perf.tag.shaders": "著色器",
         "perf.tag.shared_full": "共用記憶體已滿",

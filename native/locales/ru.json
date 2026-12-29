@@ -1737,6 +1737,7 @@
         "perf.submit": "Фазы за кадр",
         "perf.supersampling": "Supersampling",
         "perf.system_cpu": "CPU ПК",
+        "perf.tag.idle_saver": "Idle saver",
         "perf.tag.low_memory": "Low memory",
         "perf.tag.shaders": "Shaders",
         "perf.tag.shared_full": "Shared full",

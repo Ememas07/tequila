@@ -1747,6 +1747,7 @@
     "perf.submit": "Fases por fotograma",
     "perf.supersampling": "Supersampling",
     "perf.system_cpu": "CPU PC",
+    "perf.tag.idle_saver": "Ahorro en reposo",
     "perf.tag.low_memory": "Memoria baja",
     "perf.tag.shaders": "Sombreadores",
     "perf.tag.shared_full": "Compartida llena",

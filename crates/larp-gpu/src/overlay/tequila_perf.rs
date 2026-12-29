@@ -103,13 +103,16 @@ pub(crate) struct LimiterInfo {
 }
 
 impl LimiterInfo {
-    /// `None` unless `d` is a problem ([`Diagnosis::is_problem`]).
+    /// `None` unless `d` is a problem ([`Diagnosis::is_problem`]) or the
+    /// idle power saver, whose figures look like one.
     pub(crate) fn from_diagnosis(d: &Diagnosis) -> Option<Self> {
         let tag = match d {
             Diagnosis::VramFull { .. } => VRAM_FULL,
             Diagnosis::LowMemory { shared: true, .. } => "SHARED FULL",
             Diagnosis::LowMemory { shared: false, .. } => "LOW MEMORY",
             Diagnosis::CompilingShaders { .. } => "SHADERS",
+            // Nothing is wrong, but the figures look as if something were.
+            Diagnosis::IdleSaver { .. } => "IDLE SAVER",
             Diagnosis::Measuring
             | Diagnosis::FrameCap { .. }
             | Diagnosis::GpuBound { .. }
@@ -1364,6 +1367,7 @@ fn tag_title(tag: &str) -> DrawText {
         "SHARED FULL" => super::tr("perf.tag.shared_full", ""),
         "LOW MEMORY" => super::tr("perf.tag.low_memory", ""),
         "SHADERS" => super::tr("perf.tag.shaders", ""),
+        "IDLE SAVER" => super::tr("perf.tag.idle_saver", ""),
         _ => "",
     };
     if !translated.is_empty() {
@@ -2208,10 +2212,11 @@ pub(crate) mod tests {
             (Diagnosis::LowMemory { left: 1 << 30, shared: false }, Some("LOW MEMORY")),
             (Diagnosis::LowMemory { left: 0, shared: true }, Some("SHARED FULL")),
             (Diagnosis::CompilingShaders { left: 42 }, Some("SHADERS")),
+            (Diagnosis::IdleSaver { cap: 5 }, Some("IDLE SAVER")),
         ] {
             let info = LimiterInfo::from_diagnosis(&d);
             assert_eq!(info.as_ref().map(|i| i.tag), tag, "{d:?}");
-            assert_eq!(info.is_some(), d.is_problem(), "{d:?}");
+            assert_eq!(info.is_some(), d.is_problem() || matches!(d, Diagnosis::IdleSaver { .. }), "{d:?}");
             if let Some(info) = info {
                 assert_eq!(info.severity == LimiterSeverity::Danger, d.is_memory(), "{d:?}");
             }
