@@ -41,6 +41,22 @@ pub(crate) const TOPS: u64 = 8;
 /// What keeps the card awake ([`super::cardawake`]).
 const AWAKE: u64 = 9;
 
+/// The kind of the work of ours recorded from `at` ([`super::recorder`]'s lists of our own), so that the report says where each comes from
+/// instead of one line for all of them. Above every kind of [`super::recorder`]'s own numbers, as programs are.
+pub(crate) fn ours_kind(at: &std::panic::Location<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (at.file(), at.line()).hash(&mut hasher);
+    hasher.finish() | 1 << 63
+}
+
+/// What the work of ours recorded from `at` is called: `of our own: render/pt/gpu.rs:812`.
+pub(crate) fn ours_name(at: &std::panic::Location<'_>) -> String {
+    let file = at.file().replace('\\', "/");
+    let short = file.rsplit_once("/src/").map_or(file.as_str(), |(_, rest)| rest);
+    format!("of our own: {short}:{}", at.line())
+}
+
 /// What those are called ([`super::trail`]).
 pub(super) fn called(kind: u64) -> &'static str {
     match kind {

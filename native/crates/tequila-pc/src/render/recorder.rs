@@ -1684,7 +1684,8 @@ impl Recorder {
             unsafe { self.traces() };
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::ASIDE, || "lists of our own".into());
+        let at = Location::caller();
+        self.mark(clock::ours_kind(at), || clock::ours_name(at));
         if let Some(open) = &self.open {
             trail::aside(open, Location::caller());
         }
@@ -1739,7 +1740,8 @@ impl Recorder {
         open.touch = Some(touch);
         work::begins(&open);
         if let Some(clock) = clock::running() {
-            clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
+            let at = Location::caller();
+            clock.mark(&mut open, clock::ours_kind(at), || clock::ours_name(at));
         }
         trail::aside(&open, Location::caller());
         f(&open.list);
