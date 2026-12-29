@@ -458,6 +458,20 @@ mod tests {
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
+    /// Each place that records work of ours gets a kind of its own, named by its file under `src` and its line, and above every number the recorder
+    /// gives its own kinds (draws and dispatches of the title stay below `1 << 20`, the named kinds are 1 to 9).
+    #[test]
+    fn work_of_ours_is_named_by_where_it_is_recorded() {
+        let here = std::panic::Location::caller();
+        let there = std::panic::Location::caller();
+        assert_ne!(ours_kind(here), ours_kind(there), "two lines, two kinds");
+        assert_eq!(ours_kind(here), ours_kind(here));
+        assert!(ours_kind(here) >= 1 << 63 && ours_kind(there) >= 1 << 63);
+        let name = ours_name(here);
+        assert!(name.starts_with("of our own: render/clock.rs:"), "{name}");
+        assert_eq!(name, format!("of our own: render/clock.rs:{}", here.line()));
+    }
+
     fn queue_totals(spans: &mut [Span]) -> [(u64, u64, u64); 2] {
         queue_times(spans, 1)
             .0

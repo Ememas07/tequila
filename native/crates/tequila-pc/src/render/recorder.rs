@@ -1685,7 +1685,9 @@ impl Recorder {
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         let at = Location::caller();
-        self.mark(clock::ours_kind(at), || clock::ours_name(at));
+        // (Without the clock the kind stays the one it always was: nothing is worked out for it.)
+        let kind = if clock::running().is_some() { clock::ours_kind(at) } else { clock::ASIDE };
+        self.mark(kind, || clock::ours_name(at));
         if let Some(open) = &self.open {
             trail::aside(open, Location::caller());
         }
