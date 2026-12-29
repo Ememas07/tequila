@@ -8,7 +8,7 @@
 mod adapters;
 mod cache;
 mod fetch;
-mod installer;
+pub(crate) mod installer;
 mod layout;
 mod robots;
 mod sources;

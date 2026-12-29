@@ -13,6 +13,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +28,7 @@ use super::{
         Conflict, InstallReport, InstalledMarketplaceMod, ModFile, ModKey, Places, StoredMod,
     },
 };
+use crate::mods::library;
 use crate::mods::install::{
     SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
 };
@@ -211,6 +213,65 @@ pub fn first_file(places: &Places, key: &ModKey) -> Result<PathBuf> {
     bail!("This mod is not installed")
 }
 
+/// An installed mod, as the Mod Manager has to know it: its files that are on
+/// the disk now, also those waiting while it is disabled. Those are Marketplace's
+/// alone.
+pub struct Claim {
+    pub title: String,
+    pub version: Option<String>,
+    pub enabled: bool,
+    pub files: Vec<String>,
+}
+
+static MANIFEST: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(test)]
+thread_local!(pub static TEST_MANIFEST: std::cell::RefCell<Option<PathBuf>> = Default::default());
+
+/// Says once, at the start, where `marketplace-installed.json` is.
+pub fn set_manifest(path: PathBuf) {
+    let _ = MANIFEST.set(path);
+}
+
+fn manifest_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_MANIFEST.with(|path| path.borrow().clone()) {
+        return Some(path);
+    }
+    MANIFEST.get().cloned()
+}
+
+/// What Marketplace has beside this tequila.exe. Nothing when its list cannot be
+/// read: Marketplace reports that itself, and it must not stop the game.
+pub fn claims(root: &Path) -> Vec<Claim> {
+    let Some(manifest) = manifest_path() else {
+        return Vec::new();
+    };
+    let places = Places {
+        root: root.to_owned(),
+        manifest,
+    };
+    let claim = |entry: Entry| {
+        let enabled = entry.enabled().ok()??;
+        let files = entry
+            .files
+            .iter()
+            .filter(|file| matches!(entry.locate(&file.path), Ok(Some(_))))
+            .map(|file| file.path.clone())
+            .collect();
+        Some(Claim {
+            title: entry.title,
+            version: entry.version,
+            enabled,
+            files,
+        })
+    };
+    entries(&places)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(claim)
+        .collect()
+}
+
 /// What is installed, and what is known of it.
 pub struct New<'a> {
     pub own: &'a StoredMod,
@@ -276,6 +337,16 @@ pub fn install(
             .flat_map(|old| &old.files)
             .any(|file| same(&file.path, path))
     };
+    // What the Mod Manager holds is not replaced: it could no longer restore it.
+    let held = library::settle(root)?;
+    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+        if let Some((_, title)) = held.iter().find(|(path, _)| same(path, &item.rel)) {
+            bail!(
+                "{} belongs to {title} in Mod Manager. Remove it there first",
+                item.rel
+            );
+        }
+    }
     let mut in_the_way = Vec::new();
     for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
@@ -379,6 +450,7 @@ pub fn uninstall(places: &Places, key: &ModKey) -> Result<()> {
     let at = manifest
         .at(places, key)
         .context("This mod is not installed")?;
+    library::settle(&places.root)?;
     let entry = manifest.mods.remove(at);
     if mods_dir.is_dir() {
         let trash = trash(&mods_dir)?;
@@ -843,5 +915,97 @@ mod tests {
             assert!(uninstall(&bench.places, &key(1)).is_err(), "{evil}");
         }
         assert!(bench.has("tequila.exe"));
+    }
+    fn with_library(bench: &Bench) -> (PathBuf, PathBuf) {
+        TEST_MANIFEST.with(|path| *path.borrow_mut() = Some(bench.places.manifest.clone()));
+        let root = bench.places.root.clone();
+        (root.join("mods"), root)
+    }
+
+    fn view(dir: &Path) -> serde_json::Value {
+        serde_json::to_value(library::overview(dir)).unwrap()
+    }
+
+    fn pair() -> (Bench, Vec<u8>) {
+        let bench = Bench::new();
+        let asi = sample::dll(&[]);
+        bench
+            .put(1, "1", &[("mods/a.asi", &asi), ("scripts/a.luau", b"one")], false)
+            .unwrap();
+        (bench, asi)
+    }
+
+    #[test]
+    fn the_mod_manager_leaves_marketplace_files_alone() -> Result<()> {
+        let (bench, _) = pair();
+        let (dir, root) = with_library(&bench);
+        let shown = view(&dir);
+        assert_eq!(shown["packages"], serde_json::json!([]));
+        assert_eq!(shown["marketplace"][0]["enabled"], true);
+        // Presets and collections switched off what they saw as manual files.
+        library::action(&root, "preset", "Multiplayer", "")?;
+        library::action(&root, "adopt", "", "")?;
+        assert!(library::action(&root, "toggle", "a.luau", "").is_err());
+        assert!(bench.has("mods/a.asi") && bench.has("scripts/a.luau"));
+
+        set_enabled(&bench.places, &key(1), false)?;
+        assert_eq!(view(&dir)["marketplace"][0]["enabled"], false);
+        library::prepare(&mut std::process::Command::new("unused"), &root)?;
+        uninstall(&bench.places, &key(1))?;
+        assert_eq!(view(&dir)["marketplace"], serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn neither_replaces_the_others_files() -> Result<()> {
+        let (bench, asi) = pair();
+        let (_, root) = with_library(&bench);
+        let script = bench.tmp.path().join("a.luau");
+        fs::write(&script, "other")?;
+        for enabled in [true, false] {
+            set_enabled(&bench.places, &key(1), enabled)?;
+            let error = library::add(&root, std::slice::from_ref(&script), true, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("from Marketplace"), "{error}");
+        }
+
+        let other = bench.tmp.path().join("b.luau");
+        fs::write(&other, "library")?;
+        library::add(&root, &[other], false, None)?;
+        // Also while the Mod Manager has it switched off.
+        for _ in 0..2 {
+            let error = bench
+                .put(2, "1", &[("mods/b.asi", &asi), ("scripts/b.luau", b"market")], true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("in Mod Manager"), "{error}");
+            assert!(!bench.has("mods/b.asi"));
+            library::action(&root, "toggle", "b.luau", "")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_and_switched_off_marketplace_mods_go_back() -> Result<()> {
+        // As an older launcher left it: imported, or switched off there.
+        for op in ["adopt", "toggle"] {
+            let (bench, _) = pair();
+            let dir = bench.places.root.join("mods");
+            let root = bench.places.root.clone();
+            TEST_MANIFEST.with(|path| *path.borrow_mut() = None);
+            let id = if op == "adopt" { "" } else { "a.luau" };
+            library::action(&root, op, id, "")?;
+            with_library(&bench);
+            if op == "toggle" {
+                // Only the Mod Manager still has the script: it stays there.
+                assert_eq!(view(&dir)["packages"][0]["id"], "a.luau");
+                library::action(&root, "toggle", "a.luau", "")?;
+            }
+            assert_eq!(view(&dir)["packages"], serde_json::json!([]), "{op}");
+            uninstall(&bench.places, &key(1))?;
+            library::prepare(&mut std::process::Command::new("unused"), &root)?;
+        }
+        Ok(())
     }
 }

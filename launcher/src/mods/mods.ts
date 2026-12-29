@@ -38,6 +38,7 @@ interface Library {
   hosts: string[], packages: Package[], last: string, rollback: string[], presets: string[], active: string,
   safe: boolean, crashed: boolean, good: boolean, feed: string, key: string, serial: number, releases: Release[],
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
+    marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
   library?: Library
@@ -308,7 +309,9 @@ export function createModsPage(host: ModsHost): ModsPage {
         const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':'Enabled'
         const tools=(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
         return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on')
-      }).join('') || ownVise && ' ' || '<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
+      }).join('')
+      body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')
+      if (!packages.length && !lib.marketplace.length && !ownVise) body+='<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
     } else if(section==='Browse' || section==='Updates') {
       const browse=section==='Browse'
       body=`<div class="v-sub">${search}<button class="btn sm" data-tab="Marketplace">Marketplace</button></div>`

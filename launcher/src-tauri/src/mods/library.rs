@@ -2,12 +2,14 @@
 //! never execute package contents. Unmanaged files are inventoried in place.
 use super::*;
 mod bundle;
+use crate::marketplace::installer;
 use larp_modman::catalog;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
 mod assets;
+use super::ini;
 type Files = Map<String, String>;
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Package {
@@ -17,6 +19,10 @@ struct Package {
     enabled: bool,
     manual: bool,
     files: Files,
+    /// The `.ini` files as the package ships them, to tell the player's changes
+    /// from the author's on the next update.
+    #[serde(default)]
+    defaults: Files,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,15 +42,21 @@ struct Library {
     releases: Vec<Release>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Release {
+pub(crate) struct Release {
     id: String,
     name: String,
     version: String,
     url: String,
     sha256: String,
 }
+#[derive(Debug, Serialize)]
+struct MarketMod {
+    title: String,
+    version: Option<String>,
+    enabled: bool,
+}
 #[derive(Debug, Default, Serialize)]
-pub(super) struct Overview {
+pub(crate) struct Overview {
     hosts: Vec<String>,
     packages: Vec<Package>,
     last: String,
@@ -59,6 +71,8 @@ pub(super) struct Overview {
     serial: u64,
     releases: Vec<Release>,
     missing: Map<String, Vec<String>>,
+    /// Installed and managed by Marketplace; shown here, changed there.
+    marketplace: Vec<MarketMod>,
     catalog: Vec<(String, String, String)>,
     error: String,
 }
@@ -269,11 +283,64 @@ fn identity(root: &Path, f: &str) -> (String, String) {
         _ => (k, f.to_owned()),
     }
 }
-fn discover(root: &Path, lib: &mut Library) -> Result<()> {
+/// The files Marketplace has, each with the mod's title.
+fn claimed(claims: &[installer::Claim]) -> Map<String, String> {
+    claims
+        .iter()
+        .flat_map(|c| c.files.iter().map(|f| (filekey(f), c.title.clone())))
+        .collect()
+}
+/// Forgets the packages that are Marketplace's: it lists their entry points when
+/// they were never imported, or has all but their settings. No file is touched.
+fn release(lib: &mut Library, claimed: &Map<String, String>) {
+    let theirs = |p: &Package| {
+        let all_settings = p.files.keys().all(|r| config_file(r));
+        let mut own = p
+            .files
+            .keys()
+            .filter(|r| all_settings || !config_file(r))
+            .peekable();
+        own.peek().is_some() && own.all(|r| claimed.contains_key(&filekey(r)))
+    };
+    lib.packages.retain(|_, p| !theirs(p));
+    lib.previous.retain(|_, p| !theirs(p));
+    if let Some(good) = &mut lib.good {
+        good.retain(|_, p| !theirs(p));
+    }
+}
+/// Hands Marketplace's packages back for good. Before Marketplace changes its
+/// files: once they are gone, nothing tells whose they were, and the Mod Manager
+/// would miss them. Returns what no one but the Mod Manager may replace: the
+/// files of its own packages, with their titles. Manual files that are on are
+/// not held.
+pub(crate) fn settle(root: &Path) -> Result<Vec<(String, String)>> {
+    let mut lib = read(root)?;
+    let count = |l: &Library| {
+        (
+            l.packages.len(),
+            l.previous.len(),
+            l.good.as_ref().map(Map::len),
+        )
+    };
+    let had = count(&lib);
+    release(&mut lib, &claimed(&installer::claims(root)));
+    // (An unfinished change is recovered first, from the state as it was.)
+    if count(&lib) != had && !check(root, PENDING)?.exists() {
+        save(root, STATE, &lib)?;
+    }
+    Ok(lib
+        .packages
+        .values()
+        .filter(|p| !p.manual || !p.enabled)
+        .flat_map(|p| p.files.keys().map(|r| (r.clone(), p.title.clone())))
+        .collect())
+}
+fn discover(root: &Path, lib: &mut Library, claimed: &Map<String, String>) -> Result<()> {
     let owned: Set<_> = lib
         .packages
         .values()
         .flat_map(|p| p.files.keys().map(|r| filekey(r)))
+        .chain(claimed.keys().cloned())
         .collect();
     for base in ["", "native/"] {
         for sub in ["mods", "plugins", "scripts"] {
@@ -317,8 +384,10 @@ fn discover(root: &Path, lib: &mut Library) -> Result<()> {
 }
 fn current(root: &Path) -> Result<Library> {
     let mut l = read(root)?;
+    let claimed = claimed(&installer::claims(root));
+    release(&mut l, &claimed);
     l.packages.retain(|_, p| !p.manual || !p.enabled);
-    discover(root, &mut l)?;
+    discover(root, &mut l, &claimed)?;
     Ok(l)
 }
 fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)>> {
@@ -355,7 +424,9 @@ fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)
 fn config_file(rel: &str) -> bool {
     install::has_extension(rel, install::SETTINGS)
 }
-fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
+/// `merged` are settings whose new content is to be written over the player's
+/// file, which every other settings file is safe from.
+fn apply(root: &Path, old: &Library, new: &mut Library, merged: &Set<String>) -> Result<()> {
     assets::mirror(root, new)?;
     let mut before = placements(&old.packages)?;
     // Older launchers left root assets on disk when disabling a package.
@@ -387,7 +458,8 @@ fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
     for key in keys {
         let a = before.get(key);
         let b = after.get(key);
-        if a == b {
+        let merge = merged.contains(key);
+        if a == b && !merge {
             continue;
         }
         if a.is_some_and(|x| x.1.is_empty())
@@ -418,13 +490,16 @@ fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
             bail!("Existing file {rel} belongs to another installation. Kept in place.")
         }
         let mut wanted = b.map(|(_, h)| h.clone()).unwrap_or_default();
-        if b.is_some() && (wanted.is_empty() || (config_file(rel) && !actual.is_empty())) {
+        if b.is_some() && (wanted.is_empty() || (config_file(rel) && !actual.is_empty() && !merge)) {
             wanted = actual.clone();
         }
         if b.is_some() {
             ensure!(!wanted.is_empty(), "Missing original file {rel}")
         }
-        for pkg in new.packages.values_mut().chain(new.previous.values_mut()) {
+        // A merged file keeps its own content; only the copy to roll back to
+        // takes what the player had.
+        let current = new.packages.values_mut().filter(|_| !merge);
+        for pkg in current.chain(new.previous.values_mut()) {
             if let Some(h) = pkg.files.get_mut(rel) {
                 if !actual.is_empty() && (h.is_empty() || config_file(rel)) {
                     *h = actual.clone()
@@ -846,6 +921,11 @@ fn route(
         files.insert(dest, remember(root, from)?);
     }
     bundle::validate_owners(&files)?;
+    let defaults = files
+        .iter()
+        .filter(|(rel, _)| install::has_extension(rel, &["ini"]))
+        .map(|(rel, h)| (rel.clone(), h.clone()))
+        .collect();
     Ok(Package {
         id,
         title,
@@ -855,9 +935,44 @@ fn route(
         enabled: true,
         manual: false,
         files,
+        defaults,
     })
 }
-pub(super) fn add(
+/// Carries the settings of `prev` over to its update `p`. An `.ini` the update
+/// ships too gets the player's values put into the new file; those are noted in
+/// `merged`. Every other settings file stays as the player has it.
+fn keep_settings(root: &Path, prev: &Package, p: &mut Package, merged: &mut Set<String>) -> Result<()> {
+    for (rel, h) in prev.files.iter().filter(|(rel, _)| config_file(rel)) {
+        let existing = check(root, rel)?;
+        let theirs = if existing.is_file() {
+            remember(root, &existing)?
+        } else {
+            h.clone()
+        };
+        let shipped = p.files.keys().find(|k| install::same(k, rel)).cloned();
+        if let Some(shipped) = shipped {
+            let new = fs::read(blob(root, &p.files[&shipped])?)?;
+            p.files.remove(&shipped);
+            if install::has_extension(rel, &["ini"]) && !theirs.is_empty() {
+                let base = match prev.defaults.iter().find(|(k, _)| install::same(k, rel)) {
+                    Some((_, h)) => Some(fs::read(blob(root, h)?)?),
+                    None => None,
+                };
+                let user = fs::read(blob(root, &theirs)?)?;
+                if let Some(bytes) = ini::merge(base.as_deref(), &user, &new) {
+                    let mut tmp = tempfile::NamedTempFile::new()?;
+                    tmp.write_all(&bytes)?;
+                    p.files.insert(rel.clone(), remember(root, tmp.path())?);
+                    merged.insert(filekey(rel));
+                    continue;
+                }
+            }
+        }
+        p.files.insert(rel.clone(), theirs);
+    }
+    Ok(())
+}
+pub(crate) fn add(
     root: &Path,
     sources: &[PathBuf],
     overwrite: bool,
@@ -914,6 +1029,8 @@ pub(super) fn add(
             &mut out.notes,
         )?);
     }
+    let claimed = claimed(&installer::claims(root));
+    let mut merged = Set::new();
     let mut ids = Set::new();
     for mut p in batch {
         ensure!(ids.insert(p.id.clone()), "Two versions of {}", p.title);
@@ -928,24 +1045,19 @@ pub(super) fn add(
                 continue;
             }
             p.enabled = prev.enabled;
-            for (rel, h) in &prev.files {
-                if config_file(rel) {
-                    let existing = check(root, rel)?;
-                    p.files.insert(
-                        rel.clone(),
-                        if prev.enabled && existing.is_file() {
-                            remember(root, &existing)?
-                        } else {
-                            h.clone()
-                        },
-                    );
-                }
-            }
+            keep_settings(root, prev, &mut p, &mut merged)?;
             new.previous.insert(p.id.clone(), prev.clone());
         } else {
             new.previous.remove(&p.id);
         }
         for rel in p.files.keys() {
+            if let Some(title) = claimed.get(&filekey(rel)) {
+                let had = old.packages.get(&p.id);
+                ensure!(
+                    had.is_some_and(|h| h.files.keys().any(|n| install::same(n, rel))),
+                    "{rel} belongs to {title} from Marketplace. Remove it there first."
+                );
+            }
             ensure!(
                 !new.packages
                     .values()
@@ -962,14 +1074,14 @@ pub(super) fn add(
         new.packages.insert(p.id.clone(), p);
     }
     if out.conflicts.is_empty() {
-        apply(root, &old, &mut new)?;
+        apply(root, &old, &mut new, &merged)?;
     } else {
         out.installed.clear()
     }
     Ok(out)
 }
 
-pub(super) fn overview(dir: &Path) -> Overview {
+pub(crate) fn overview(dir: &Path) -> Overview {
     match describe(dir) {
         Ok(view) => view,
         Err(e) => Overview {
@@ -1011,6 +1123,22 @@ fn describe(dir: &Path) -> Result<Overview> {
                 .map(|f| filekey(install::file_part(f)))
         })
         .collect();
+    for claim in installer::claims(root) {
+        if claim.enabled {
+            present.extend(
+                claim
+                    .files
+                    .iter()
+                    .filter(|f| entrypoint(f))
+                    .map(|f| filekey(install::file_part(f))),
+            );
+        }
+        v.marketplace.push(MarketMod {
+            title: claim.title,
+            version: claim.version,
+            enabled: claim.enabled,
+        });
+    }
     for base in [root.to_owned(), root.join("native")] {
         for name in ["vicehook.dll", "vise_core.dll"] {
             if base.join(name).is_file() {
@@ -1081,6 +1209,7 @@ fn describe(dir: &Path) -> Result<Overview> {
         // Object hashes stay on disk.
         p.files
             .retain(|rel, _| entrypoint(rel) || !rel.contains('/'));
+        p.defaults.clear();
         for h in p.files.values_mut() {
             h.clear()
         }
@@ -1213,7 +1342,7 @@ fn mode(lib: &mut Library, name: &str) -> Result<()> {
     lib.active = name.into();
     Ok(())
 }
-pub(super) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec<String>> {
+pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec<String>> {
     let old = current(root)?;
     let mut next = old.clone();
     let mut notes = Vec::new();
@@ -1330,7 +1459,7 @@ pub(super) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         }
         _ => bail!("Unknown operation"),
     }
-    apply(root, &old, &mut next)?;
+    apply(root, &old, &mut next, &Set::new())?;
     Ok(notes)
 }
 pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()> {
@@ -1342,7 +1471,8 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
         !check(root, PENDING)?.exists(),
         "Open Mods and recover the unfinished installation before playing"
     );
-    let l = read(root)?;
+    let mut l = read(root)?;
+    release(&mut l, &claimed(&installer::claims(root)));
     if l.safe || l.active == "Vanilla" || larp_modman::is_all_off(&root.join("mods")) {
         cmd.env("LARP_NO_MODS", "1");
         return Ok(());
@@ -1363,7 +1493,7 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
     let mut next = l.clone();
     if assets::mirror(root, &mut next)? {
         install::check_writable(&root.join("mods"))?;
-        apply(root, &l, &mut next)?;
+        apply(root, &l, &mut next, &Set::new())?;
     }
     Ok(())
 }
@@ -1388,6 +1518,7 @@ pub(crate) fn session(root: &Path, success: bool) -> Result<()> {
 }
 
 fn import_existing(root: &Path, lib: &mut Library, id: &str) -> Result<()> {
+    let claimed = claimed(&installer::claims(root));
     for p in lib
         .packages
         .values_mut()
@@ -1439,6 +1570,7 @@ fn import_existing(root: &Path, lib: &mut Library, id: &str) -> Result<()> {
                 }
             }
         }
+        p.files.retain(|rel, _| !claimed.contains_key(&filekey(rel)));
         for (rel, h) in &mut p.files {
             policy(rel)?;
             *h = remember(root, &check(root, rel)?)?;
@@ -1729,6 +1861,52 @@ mod tests {
         let mut cmd = std::process::Command::new("unused");
         prepare(&mut cmd, root)?;
         assert!(cmd.get_envs().any(|(s, _)| s == "LARP_NO_MODS"));
+        Ok(())
+    }
+    #[test]
+    fn updates_merge_ini_into_both_placements() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("native"))?;
+        fs::write(root.join("native/vise_core.dll"), b"")?;
+        let pack = |v: &str, ini: &str| {
+            let dir = sample(root, v);
+            fs::write(dir.join("pack/bin/plugins/sample.ini"), ini).unwrap();
+            dir
+        };
+        let first = "[a]\r\n; one\r\nsize=1\r\nrate=1\r\n";
+        let second = "[a]\r\n; two\r\nsize=1\r\nrate=2\r\nnew=3\r\n";
+        let third = "[a]\r\nsize=4\r\nrate=5\r\nnew=6\r\n";
+        add(root, &[pack("v1", first)], false, None)?;
+        let id = read(root)?.last;
+        let inis = ["plugins/sample.ini", "native/plugins/sample.ini"];
+        let all = |want: &str| {
+            for rel in inis {
+                assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), want, "{rel}");
+            }
+        };
+        for rel in inis {
+            fs::write(root.join(rel), first.replace("size=1", "size=9"))?;
+        }
+        add(root, &[pack("v2", second)], true, None)?;
+        let merged = second.replace("size=1", "size=9");
+        all(&merged);
+        // The next update compares with what v2 shipped, not with the merge.
+        add(root, &[pack("v3", third)], true, None)?;
+        all("[a]\r\nsize=9\r\nrate=5\r\nnew=6\r\n");
+        // A disabled package leaves its settings on disk; they are merged too.
+        action(root, "toggle", &id, "")?;
+        add(root, &[pack("v4", second)], true, None)?;
+        all(&merged);
+        // Rolling a package back keeps the settings, as before.
+        action(root, "rollback", &id, "")?;
+        all(&merged);
+        // A settings file that is no `.ini` stays as the player has it.
+        for rel in inis {
+            fs::write(root.join(rel), "free text")?;
+        }
+        add(root, &[pack("v5", third)], true, None)?;
+        all("free text");
         Ok(())
     }
     #[test]
