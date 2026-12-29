@@ -11,6 +11,7 @@ use tequila_input::mnk;
 use tequila_overlay::overlay::{self, Band, MenuHit, Panel, Row, Span, Tone, advisor};
 
 use super::controls;
+use super::mods_page::ModsPage;
 use crate::panels::f1;
 use crate::render;
 use crate::settings::{self, Shown};
@@ -44,10 +45,15 @@ pub(super) const PICTURE_PAGE: usize = 0;
 pub(super) const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 pub(super) const CONTROLS_PAGE: usize = 3;
+/// The installed mods, to be looked at (`mods_page`).
+pub(super) const MODS_PAGE: usize = 4;
 /// What Tequila's other way to run the game does not have.
-pub(super) const NATIVE_PAGE: usize = 4;
-pub(super) const PAGE_COUNT: usize = 5;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Native"];
+pub(super) const NATIVE_PAGE: usize = 5;
+pub(super) const PAGE_COUNT: usize = 6;
+
+fn page_names() -> [&'static str; PAGE_COUNT] {
+    ["Picture", "HDR & FX", "Untested", "Controls", larp_core::i18n::text("menu.f10.mods.tab"), "Native"]
+}
 
 type Pick = Option<usize>;
 
@@ -78,6 +84,7 @@ pub(super) struct Menu {
     raw_seen: &'static str,
     rr_paused: bool,
     exit_pending: bool,
+    pub(super) mods: ModsPage,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
@@ -364,10 +371,11 @@ pub(super) fn rule() -> Row {
 pub(super) fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
     // (Two columns for brackets at each, and one after it.)
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
+    let names = page_names();
+    let mut column = COLUMNS - names.iter().map(|name| name.chars().count() as u16 + 3).sum::<u16>();
+    for (i, name) in names.iter().enumerate() {
         let text = if i == page { format!("[{name}]") } else { format!(" {name} ") };
-        let width = text.len() as u16 + 1;
+        let width = text.chars().count() as u16 + 1;
         title.push(span(column, text, if i == page { Tone::Value } else { Tone::Dim }));
         column += width;
     }
@@ -405,6 +413,9 @@ impl Menu {
     pub(super) fn rows(&self) -> Vec<&'static str> {
         if self.page == CONTROLS_PAGE {
             return vec![""; controls::all().len()];
+        }
+        if self.page == MODS_PAGE {
+            return vec![""; 2 + self.mods.snapshot.as_ref().map_or(0, |s| s.mods.len())];
         }
         let mut rows: Vec<_> = on_page(self.page).iter().map(|o| o.def.key).collect();
         if self.page == NATIVE_PAGE {
@@ -477,6 +488,8 @@ impl Menu {
         self.put_back();
         self.exit_pending = false;
         mnk::set_capturing_rebind(false);
+        // (The next look at the mods reads the disk anew.)
+        self.mods.snapshot = None;
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
         (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
         overlay::hide();
@@ -533,6 +546,9 @@ impl Menu {
     fn act(&mut self, act: u32) {
         if self.page == CONTROLS_PAGE {
             return self.act_on_controls(act);
+        }
+        if self.page == MODS_PAGE {
+            return self.act_on_mods(act);
         }
         let list = on_page(self.page);
         self.note = None;
@@ -676,7 +692,9 @@ impl Menu {
             }
             MenuHit::Row(n) => {
                 let to = self.top[self.page] + n;
-                if to != self.cursor[self.page] {
+                if self.page == MODS_PAGE {
+                    self.click_on_mods(to, right);
+                } else if to != self.cursor[self.page] {
                     self.leave();
                     (self.note, self.cursor[self.page]) = (None, to);
                 } else if self.page == NATIVE_PAGE && to == on_page(NATIVE_PAGE).len() {
@@ -745,7 +763,11 @@ impl Menu {
         self.limiter_seen = advisor::generation();
         self.rr_paused = self.page == PICTURE_PAGE && render::raw::rr_paused();
         self.raw_seen = if self.page == PICTURE_PAGE { render::raw::status() } else { "" };
-        overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel(self.raw_seen) });
+        overlay::show(match self.page {
+            CONTROLS_PAGE => self.controls_panel(),
+            MODS_PAGE => self.mods_panel(),
+            _ => self.panel(self.raw_seen),
+        });
     }
 
     pub(super) fn panel(&mut self, raw_status: &str) -> Panel {

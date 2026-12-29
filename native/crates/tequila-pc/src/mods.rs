@@ -44,6 +44,7 @@ use std::sync::OnceLock;
 
 mod homestead;
 mod host_name;
+pub(crate) mod installed;
 pub(crate) mod profiles;
 pub(crate) mod vicehook;
 pub(crate) mod late_plugins;

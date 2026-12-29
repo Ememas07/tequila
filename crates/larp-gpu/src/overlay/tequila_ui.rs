@@ -539,6 +539,16 @@ fn parse_hints(raw: &str) -> Vec<HintItem> {
             HintItem { key: "Esc / B".into(), action: "Cancel".into() },
         ];
     }
+    // The page "Mods" of Tequila Native: nothing there is changed.
+    if lower.contains("filter/refresh") {
+        return vec![
+            HintItem { key: "Arrows / D-Pad".into(), action: "Navigate".into() },
+            HintItem { key: "Left/Right".into(), action: "Tab".into() },
+            HintItem { key: "Enter / A".into(), action: "Filter / Refresh".into() },
+            HintItem { key: "Esc / B".into(), action: "Close".into() },
+            HintItem { key: "F10".into(), action: "Hide".into() },
+        ];
+    }
     vec![
         HintItem { key: "Arrows / D-Pad".into(), action: "Navigate".into() },
         HintItem { key: "L/R / LB·RB".into(), action: "Tab".into() },

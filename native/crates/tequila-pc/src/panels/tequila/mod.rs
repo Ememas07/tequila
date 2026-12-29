@@ -4,6 +4,7 @@
 //! `LARP_F1_MENU=1` brings the imported menu instead, with its pages for the trainer and more (`docs/F1_MENU.md`).
 mod controls;
 mod menu;
+mod mods_page;
 #[cfg(test)]
 pub(super) mod tests;
 
