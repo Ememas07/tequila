@@ -31,7 +31,7 @@ pub(crate) struct Limits {
 
 pub(crate) const LIMITS: Limits = Limits {
     files: 20_000,
-    bytes: 2 * 1024 * 1024 * 1024,
+    bytes: 16 * 1024 * 1024 * 1024,
 };
 
 pub(crate) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
@@ -53,6 +53,15 @@ const DOCUMENT_NAMES: &[&str] = &[
     "change-log",
     "change_log",
     "credits",
+];
+/// Lists of checksums that releases ship to verify a download. Exact names:
+/// they are never part of a mod, and two mods' lists would collide.
+const CHECKSUM_LISTS: &[&str] = &[
+    "sha1sums",
+    "sha256sums",
+    "sha512sums",
+    "md5sums",
+    "checksums",
 ];
 
 /// What an install did, or with `conflicts`, what it would replace.
@@ -740,9 +749,11 @@ pub(crate) fn is_reserved(name: &str) -> bool {
 
 pub(crate) fn is_document(file: &str) -> bool {
     let stem = stem(file).to_ascii_lowercase();
+    let text = !file.contains('.') || has_extension(file, &["txt"]);
     has_extension(file, DOCUMENTS)
-        || (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
-            && (!file.contains('.') || has_extension(file, &["txt"])))
+        || (text
+            && (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
+                || CHECKSUM_LISTS.contains(&stem.as_str())))
 }
 
 /// Files that Windows and macOS leave in folders and archives.

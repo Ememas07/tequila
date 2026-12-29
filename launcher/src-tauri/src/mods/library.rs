@@ -707,6 +707,41 @@ fn select_loader_variant(
     ));
     Ok(())
 }
+/// A folder that holds nothing the game loads.
+fn left_out(dir: &str, kind: &str) -> bool {
+    dir.starts_with('.')
+        || (dir.eq_ignore_ascii_case("sdk") && kind != "phone-kit")
+        || matches!(
+            dir.to_ascii_lowercase().as_str(),
+            "disabled" | "docs" | "tools" | "licenses" | "examples" | "optional" | "__macosx"
+        )
+}
+/// The `bin/` folder a release keeps its whole payload in, if it has one. What
+/// lies beside it is for the release's own installer, not for the game. `None`
+/// when a mod file or a game folder lies outside it too.
+fn payload_folder(items: &[install::Item], kind: &str) -> Option<String> {
+    fn game_folder(dir: &str) -> bool {
+        matches!(dir, "mods" | "plugins" | "scripts" | "profiles")
+    }
+    let keys: Vec<_> = items
+        .iter()
+        .map(|i| filekey(&i.rel))
+        .filter(|k| !k.split('/').any(|dir| left_out(dir, kind)))
+        .collect();
+    let folder = keys.iter().find_map(|k| {
+        let dirs: Vec<_> = k.split('/').collect();
+        let at = dirs
+            .windows(3)
+            .position(|w| w[0] == "bin" && game_folder(w[1]))?;
+        Some(format!("{}/", dirs[..=at].join("/")))
+    })?;
+    let elsewhere = keys.iter().filter(|k| !k.starts_with(&folder)).any(|k| {
+        install::has_extension(k, &["asi", "dll", "lua", "luau"])
+            || k.rsplit_once('/')
+                .is_some_and(|(dirs, _)| dirs.split('/').any(game_folder))
+    });
+    (!elsewhere).then_some(folder)
+}
 fn route(
     root: &Path,
     items: &[install::Item],
@@ -732,6 +767,8 @@ fn route(
     let mut names = Set::new();
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut beside = Vec::new();
+    let payload = payload_folder(items, kind);
     let mut shader_id = None;
     // Resolve matching settings even if the archive lists them before the ASI.
     // Key by relative stem so unrelated folders and classic mods stay separate.
@@ -760,20 +797,7 @@ fn route(
         let dirs: Vec<_> = rel.split('/').collect();
         if install::is_clutter(rel)
             || install::is_document(file)
-            || dirs.iter().any(|s| {
-                s.starts_with('.')
-                    || (s.eq_ignore_ascii_case("sdk") && kind != "phone-kit")
-                    || matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "disabled"
-                            | "docs"
-                            | "tools"
-                            | "licenses"
-                            | "examples"
-                            | "optional"
-                            | "__macosx"
-                    )
-            })
+            || dirs.iter().any(|s| left_out(s, kind))
         {
             continue;
         }
@@ -800,6 +824,10 @@ fn route(
             skipped.push(file.into());
             continue;
         }
+        if payload.as_ref().is_some_and(|f| !filekey(rel).starts_with(f)) {
+            beside.push(file.to_owned());
+            continue;
+        }
         let bin = install::has_extension(file, &["dll", "asi"]);
         if bin {
             if let Err(f) = pe::inspect(&item.from)? {
@@ -813,6 +841,14 @@ fn route(
             )
         });
         let short = rel.strip_prefix(&shallow).unwrap_or(rel);
+        // Installation instructions beside the mod. Inside a folder of its own,
+        // a mod may mean something else by the name.
+        if idx.is_none()
+            && !short.contains('/')
+            && matches!(k.as_str(), "install.txt" | "installation.txt")
+        {
+            continue;
+        }
         let detected = (k.ends_with(".asi") || config_file(file))
             && rel
                 .rsplit_once('.')
@@ -860,6 +896,11 @@ fn route(
             });
             format!("{}/{file}", if is_plugin { "plugins" } else { "mods" })
         } else if has_luau && !has_mod {
+            // Text above the folder the scripts are in is about the release.
+            let folder = &rel[..rel.len() - file.len()];
+            if k.ends_with(".txt") && shallow.len() > folder.len() && shallow.starts_with(folder) {
+                continue;
+            }
             format!("scripts/{short}")
         } else {
             format!("mods/{short}")
@@ -943,6 +984,13 @@ fn route(
             "Skipped {} unsupported files: {}",
             skipped.len(),
             skipped.into_iter().take(5).collect::<Vec<_>>().join(", ")
+        ))
+    }
+    if !beside.is_empty() {
+        notes.push(format!(
+            "Left out {} release files outside bin: {}",
+            beside.len(),
+            beside.into_iter().take(5).collect::<Vec<_>>().join(", ")
         ))
     }
     let mut files = Files::new();
@@ -1038,6 +1086,7 @@ fn stage(
             loose.extend(items);
             continue;
         }
+        let noted = notes.len();
         // Folder imports and archives must select the same payload.
         items.retain(|i| {
             !install::is_document(install::file_part(&i.rel)) && !install::is_clutter(&i.rel)
@@ -1057,6 +1106,13 @@ fn stage(
             preview.as_deref_mut(),
         )?);
         temps.extend(tmp);
+        // Releases by one author often leave the same files out, so say which
+        // of the picked ones each note is about.
+        if sources.len() > 1 {
+            for note in &mut notes[noted..] {
+                *note = format!("{label}: {note}");
+            }
+        }
     }
     if !loose.is_empty() {
         batch.push(route(
@@ -1150,6 +1206,29 @@ fn admit(
             p.title
         );
     }
+    // Every file another package has, by owner, so that one line names each.
+    let mut owned: Map<&str, Vec<&str>> = Map::new();
+    for rel in p.files.keys() {
+        if let Some(other) = new
+            .packages
+            .values()
+            .find(|other| other.id != p.id && other.files.keys().any(|n| install::same(n, rel)))
+        {
+            owned.entry(&other.title).or_default().push(rel);
+        }
+    }
+    let owned: Vec<_> = owned
+        .into_iter()
+        .map(|(title, files)| match files[..] {
+            [rel] => format!("{rel} is already owned by {title}"),
+            [rel, ..] => format!(
+                "{rel} and {} more are already owned by {title}",
+                files.len() - 1
+            ),
+            [] => unreachable!("an owner is listed with its files"),
+        })
+        .collect();
+    ensure!(owned.is_empty(), "{}", owned.join("; "));
     for rel in p.files.keys() {
         if let Some(title) = claimed.get(&filekey(rel)) {
             let had = old.packages.get(&p.id);
@@ -1158,12 +1237,6 @@ fn admit(
                 "{rel} belongs to {title} from Marketplace. Remove it there first."
             );
         }
-        ensure!(
-            !new.packages
-                .values()
-                .any(|other| other.id != p.id && other.files.keys().any(|n| install::same(n, rel))),
-            "Another package owns {rel}"
-        );
         if old.packages.get(&p.id).is_none() && check(root, rel)?.exists() {
             bail!("Existing {rel} was left untouched. Resolve the duplicate first.")
         }
@@ -1251,6 +1324,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
     let mut new = old.clone();
     let mut incoming = Map::new();
     let mut outgoing = Vec::new();
+    let several = batch.len() > 1;
     for mut p in batch {
         let prev = old.packages.get(&p.id);
         if let Some(prev) = prev {
@@ -1299,7 +1373,11 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
         let keys: Set<_> = match refused {
             None => before.keys().chain(after.keys()).collect(),
             Some(e) => {
-                out.blockers.push(e.to_string());
+                out.blockers.push(if several {
+                    format!("{}: {e}", p.title)
+                } else {
+                    e.to_string()
+                });
                 Set::new()
             }
         };
@@ -2561,7 +2639,15 @@ mod tests {
         add(root, &[first], false, None)?;
         let second = folder(&input, "second", &["mods/foo.asi", "mods/b.asi"], &dll)?;
         for (source, rel) in [(alone, "ViceHook.dll"), (second, "mods/foo.asi")] {
-            let wanted = format!("Another package owns {rel}");
+            let lib = read(root)?;
+            let owner = lib
+                .packages
+                .values()
+                .find(|p| p.files.contains_key(rel))
+                .unwrap();
+            // (The loader DLL has a second copy in native\.)
+            let more = if rel == "ViceHook.dll" { " and 1 more are" } else { " is" };
+            let wanted = format!("{rel}{more} already owned by {}", owner.title);
             let shown = preview(root, std::slice::from_ref(&source))?;
             assert_eq!(shown.blockers, std::slice::from_ref(&wanted));
             let error = add(root, &[source], false, None).unwrap_err();
@@ -2569,6 +2655,176 @@ mod tests {
         }
         Ok(())
     }
+    /// A release as its authors pack it: the payload in `bin/`, and beside it
+    /// an installer, a manifest and checksums, the same names for every mod.
+    fn release_folder(root: &Path, name: &str) -> Result<PathBuf> {
+        folder(
+            root,
+            name,
+            &[
+                &format!("bin/scripts/{name}.luau"),
+                &format!("bin/mods/textures/{name}/icon.dgtex"),
+                "Install.bat",
+                "Install.ps1",
+                "installer/engine.ps1",
+                "installer/window.ps1",
+                "installer/setup.json",
+                "installer/icon.png",
+                "vise.mod.json",
+                "SHA256SUMS.txt",
+                "checksums.txt",
+                "INSTALL.txt",
+                "README.md",
+            ],
+            b"x",
+        )
+    }
+
+    #[test]
+    fn releases_with_the_same_extra_files_install_together() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let input = root.join("in");
+        let sources = [
+            release_folder(&input, "one")?,
+            release_folder(&input, "two")?,
+        ];
+        let shown = preview(root, &sources)?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        for (package, name) in shown.packages.iter().zip(["one", "two"]) {
+            let files: Vec<_> = package.files.iter().map(|f| f.0.clone()).collect();
+            assert_eq!(
+                files,
+                [
+                    format!("mods/textures/{name}/icon.dgtex"),
+                    format!("scripts/{name}.luau")
+                ]
+            );
+        }
+        let skipped: Vec<_> = shown
+            .notes
+            .iter()
+            .filter(|n| n.contains("unsupported files"))
+            .collect();
+        assert_eq!(skipped.len(), 2, "{:?}", shown.notes);
+        assert!(skipped[0].starts_with("one: ") && skipped[1].starts_with("two: "));
+        let single = preview(root, &sources[..1])?;
+        assert_eq!(
+            single
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("Skipped 4 unsupported files: "))
+                .count(),
+            1,
+            "{:?}",
+            single.notes
+        );
+        add(root, &sources, false, None)?;
+        assert!(root.join("scripts/two.luau").is_file());
+        for stray in ["scripts/SHA256SUMS.txt", "scripts/installer", "mods/vise.mod.json"] {
+            assert!(!root.join(stray).exists(), "{stray}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checksums_and_instructions_are_not_installed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let pack = folder(
+            &root.join("in"),
+            "pack",
+            &[
+                "files/a.luau",
+                "files/data.txt",
+                "notes.txt",
+                "SHA256SUMS",
+                "sha512sums.txt",
+                "md5sums.txt",
+                "sha1sums.txt",
+                "files/Checksums.txt",
+                "files/install.txt",
+                "files/a/install.txt",
+                "files/sha256sums_table.txt",
+            ],
+            b"x",
+        )?;
+        let shown = preview(root, &[pack])?;
+        let files: Vec<_> = shown.packages[0].files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(
+            files,
+            [
+                "scripts/a.luau",
+                "scripts/a/install.txt",
+                "scripts/data.txt",
+                "scripts/sha256sums_table.txt"
+            ]
+        );
+        Ok(())
+    }
+
+    /// Only a `bin/` that holds everything the game loads is taken for the
+    /// whole payload.
+    #[test]
+    fn files_beside_a_partial_bin_folder_are_kept() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let pack = folder(
+            &root.join("in"),
+            "pack",
+            &["bin/mods/data.dat", "scripts/a.luau"],
+            b"x",
+        )?;
+        let shown = preview(root, &[pack])?;
+        assert_eq!(shown.packages[0].files.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn many_files_of_one_owner_make_one_line() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let input = root.join("in");
+        let shared = ["mods/t/1.dgtex", "mods/t/2.dgtex", "mods/t/3.dgtex"];
+        let mut files = vec!["scripts/first.luau"];
+        files.extend(shared);
+        add(root, &[folder(&input, "first", &files, b"x")?], false, None)?;
+        files[0] = "scripts/second.luau";
+        let second = folder(&input, "second", &files, b"x")?;
+        let shown = preview(root, &[second])?;
+        assert_eq!(
+            shown.blockers,
+            ["mods/t/1.dgtex and 2 more are already owned by first.luau"]
+        );
+        Ok(())
+    }
+
+    /// Dry run of real releases against an empty folder:
+    /// `TQ_REAL="a.zip;b.zip" cargo test real_releases -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_releases() -> Result<()> {
+        let list = std::env::var("TQ_REAL").context("no archives")?;
+        let sources: Vec<_> = list.split(';').map(PathBuf::from).collect();
+        let t = tempfile::tempdir()?;
+        let shown = preview(t.path(), &sources)?;
+        for p in &shown.packages {
+            println!("package {} ({} files)", p.title, p.files.len());
+            for (rel, _) in &p.files {
+                let top = rel.strip_prefix("native/").unwrap_or(rel);
+                assert!(
+                    !top.to_ascii_lowercase().contains("sha256sums")
+                        && !top.contains("installer/")
+                        && !top.ends_with("vise.mod.json"),
+                    "{rel}"
+                );
+            }
+        }
+        println!("notes {:#?}", shown.notes);
+        println!("blockers {:#?}", shown.blockers);
+        Ok(())
+    }
+
     #[test]
     fn collision() -> Result<()> {
         let t = tempfile::tempdir()?;
