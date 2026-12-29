@@ -144,6 +144,126 @@ fn view_from(first: u32) -> [u32; 10] {
 }
 
 #[test]
+fn handset_tracks_only_live_cpu_atlases() {
+    use super::super::{objects::tests::call, resources::{handset_atlas, tests::plain}};
+    let address = 0x164800000;
+    let valid = described(3, 512, 1024, 1, 1, 28);
+    assert_eq!(handset_atlas(0), None);
+    assert_eq!(handset_atlas(usize::MAX), None);
+    for (i, value) in [(0, 1), (4, 1), (6, 512), (7, 0x20001), (8, 98), (9, 4), (12, 1)] {
+        let mut bad = valid;
+        bad[i] = value;
+        let api = plain(bad, address);
+        assert_eq!(handset_atlas(api), None);
+        assert_eq!(call!(api, 0x10), 0);
+    }
+    let api = plain(valid, address);
+    assert_eq!(handset_atlas(api), Some((address, valid)));
+    assert_eq!(call!(api, 0x10), 0);
+    assert_eq!(handset_atlas(api), None);
+}
+
+#[test]
+#[ignore = "requires D3D12 Device10 for readback"]
+fn handset_publishes_final_bytes_at_a_reused_address() {
+    let b = Bench::new().expect("D3D12 device required");
+    let mut key = described(3, 512, 1024, 1, 1, 28);
+    key[11] = 0x105;
+    let files = &b.port;
+    let old = File::new(key, 1);
+    let new = File::new(key, 2);
+    let mut memory = old.tiled.clone();
+    let address = memory.as_ptr() as u64;
+    let handle = files.plain(address, &key).unwrap();
+    files.settle();
+    b.holds(handle, &old, 0);
+    // A check while work is pending may not call the existing image ready.
+    memory.copy_from_slice(&new.tiled);
+    let timeout = Duration::from_millis(2);
+    assert_eq!(files.handset_frame(address, &key, timeout), -1);
+    files.settle();
+    b.holds(handle, &new, 0);
+    let refresh = |fail_read: bool| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let queue = lock(&files.loads.0);
+                let (mut queue, _) = files.loads.1.wait_timeout_while(queue, Duration::from_secs(2), |q| q.is_empty()).unwrap();
+                assert!(!queue.is_empty());
+                if fail_read {
+                    let load = queue.pop_front().unwrap();
+                    drop(queue);
+                    files.load_plain(&load, 0, None);
+                } else {
+                    drop(queue);
+                    files.settle();
+                }
+            });
+            files.handset_frame(address, &key, Duration::from_secs(3))
+        })
+    };
+    // An unreadable replacement must not report the previous image as fresh.
+    assert_eq!(refresh(true), -1);
+    b.holds(handle, &new, 0);
+    for image in [&old, &new, &old, &new] {
+        // Object creation can trigger a read before the title fills it.
+        files.memory_written(address);
+        files.settle();
+        memory.copy_from_slice(&image.tiled);
+        assert_eq!(refresh(false), 1);
+        b.holds(handle, image, 0);
+    }
+    b.quiet();
+}
+
+#[test]
+#[ignore = "requires D3D12 Device10 for readback"]
+fn handset_placed_view_only_refreshes_the_known_matching_atlas() {
+    let b = Bench::new().expect("D3D12 device required");
+    let files = &b.port;
+    let mut key = described(3, 512, 1024, 1, 1, 28);
+    key[11] = 0x105;
+    let images = [File::new(key, 31), File::new(key, 32)];
+    let mut memory = images[0].tiled.clone();
+    let address = memory.as_ptr() as u64;
+    let refresh = |key| files.placed_handset_frame(key, Duration::from_millis(2));
+    for unregistered in [0, u64::MAX, address] {
+        assert_eq!(refresh(unregistered), 0);
+    }
+    let unrelated = files.plain(address, &described(3, 64, 64, 1, 1, 28)).unwrap();
+    files.settle();
+    assert_eq!(refresh(address), 0);
+    let alias = b.texture(unrelated).unwrap();
+    let handle = files.plain(address, &key).unwrap();
+    files.view(handle, 22, 1, None);
+    files.settle();
+    b.holds(handle, &images[0], 0);
+    assert_eq!(refresh(address + 1), 0);
+    assert_eq!(refresh(handle), 0);
+    for i in 1..=8 {
+        let image = &images[i % 2];
+        memory.copy_from_slice(&image.tiled);
+        // No worker yet. A delayed upload must leave the old sprite usable.
+        assert_eq!(refresh(address), -1);
+        assert_eq!(lock(&files.loads.0).len(), 1);
+        files.settle();
+        b.holds(handle, image, 0);
+        assert!(Arc::ptr_eq(&alias, &b.texture(unrelated).unwrap()));
+    }
+    files.memory_left(address);
+    assert_eq!(refresh(address), 0);
+    assert!(lock(&files.loads.0).is_empty());
+    // Two live eligible views are ambiguous. Neither should be refreshed.
+    files.plain(address, &key).unwrap();
+    let mut other = key;
+    other[8] = 29;
+    files.plain(address, &other).unwrap();
+    files.settle();
+    assert_eq!(refresh(address), 0);
+    assert!(lock(&files.loads.0).is_empty());
+    b.quiet();
+}
+
+#[test]
 fn a_texture_is_shown_when_its_last_byte_is_there() {
     let Some(b) = Bench::new() else { return };
     let file = File::new(described(3, 512, 256, 1, 10, 98), 1);

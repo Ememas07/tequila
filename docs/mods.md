@@ -130,6 +130,22 @@ The adapter lies in `native\tequila-fmp-v7\`; FasterMP's own files are not chang
 `TEQUILA_FMP_ADAPTER=0` starts without the adapter. Any other host or client, a `sixm-mods` folder
 or a `larp_freemode.dll` beside the pair does the same.
 
+## Handset refresh in Native
+
+GameDevice edits the handset mesh and VISE supplies its screen pixels. Native can keep a
+separate copy on the card even when the title reuses the same address. Two optional exports
+in `tequila_native.dll` let the producer report a completed write on the script tick. Resolve
+them at runtime and keep the usual display if they are absent. Both use the Windows x64 ABI.
+
+- `int32_t tequila_handset_geometry_v1(uintptr_t object, uintptr_t cpu, size_t bytes, uint32_t upload)`
+  checks a live buffer and its CPU base address. Use 0 to validate all parts before editing,
+  then 1 to publish each edited or restored prefix (up to 256 KiB). Returns 1 on success, 0
+  on refusal. Keep the object and its bytes stable through the call.
+- `int32_t tequila_handset_texture_v1(uintptr_t key)` refreshes a CPU-backed 512 × 1024 color
+  texture after filling it and before publishing the sprite. Supply the live resource first.
+  Only on 0 (unknown) try the placed address of an existing view. A return of 1 means ready.
+  On -1 keep the last complete frame. The wait for the upload is limited to 2 ms.
+
 ## Command line
 
 ```

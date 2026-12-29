@@ -43,3 +43,21 @@ extern "system" fn begin() -> usize {
 pub extern "system" fn tequila_story_subscribe_v1(listener: Option<tequila_pc::system::story_events::Listener>, mode: u32) -> u32 {
     tequila_pc::system::story_events::subscribe(listener, mode)
 }
+
+/// GameDevice calls on the script tick while the handset's live mesh is held.
+/// Stage 0 validates a geometry buffer. Stage 1 publishes its edited or
+/// restored prefix. Keep the object and its CPU bytes live and stable until return.
+/// Both stages return 1 on success, 0 if the caller should use its fallback.
+#[unsafe(no_mangle)]
+pub extern "system" fn tequila_handset_geometry_v1(object: usize, cpu: usize, length: usize, upload: u32) -> i32 {
+    i32::from(tequila_pc::render::handset_geometry(object, cpu, length, upload))
+}
+
+/// Called after VISE has filled a new GameDevice frame and before it is
+/// published. The key is a live API resource or a known placed view address.
+/// Keep its allocation live through the call. 1 ready, 0 unknown (try the other
+/// key), -1 not ready (keep the previous frame).
+#[unsafe(no_mangle)]
+pub extern "system" fn tequila_handset_texture_v1(key: usize) -> i32 {
+    tequila_pc::render::handset_texture(key)
+}

@@ -558,6 +558,11 @@ fn dynamic_picture(key: &Key) -> bool {
         )
 }
 
+/// Handset frames are single-level CPU pictures, never render targets or streamed textures.
+pub(super) fn handset_shape(key: &[u32; 14]) -> bool {
+    key[4..7] == [512, 0, 1024] && dynamic_picture(key)
+}
+
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
 type Ask = (u32, u32, Option<[u32; 10]>);
 
@@ -1384,6 +1389,56 @@ impl Files {
 
     // ---- The title's own memory.
 
+    /// A UI atlas may reuse an allocation whose old pixels were read when
+    /// the device made the object, before the game filled it. The caller
+    /// holds the completed atlas and hasn't published its new sprite yet.
+    pub(super) fn handset_frame(&self, address: u64, desc: &[u32; 14], limit: Duration) -> i32 {
+        let Some(handle) = self.plain(address, desc) else { return 0 };
+        self.refresh_handset(handle, address, limit)
+    }
+
+    /// Untracked sprites have no resource object. Only match an address
+    /// that a placed view has already registered with the exact atlas shape.
+    /// Never create a record from a foreign address or read it directly.
+    pub(super) fn placed_handset_frame(&self, address: u64, limit: Duration) -> i32 {
+        if address == 0 || is_handle(address) {
+            return 0;
+        }
+        let handle = {
+            let books = self.books();
+            let mut matches = books.plain.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+                .filter(|((_, key), _)| handset_shape(key));
+            let Some((_, &handle)) = matches.next() else { return 0 };
+            if matches.next().is_some() {
+                return 0;
+            }
+            handle
+        };
+        self.refresh_handset(handle, address, limit)
+    }
+
+    fn refresh_handset(&self, handle: u64, address: u64, limit: Duration) -> i32 {
+        let _urgent = self.hurry(handle);
+        if !self.memory_written_for(address, Some(handle)) {
+            return 0;
+        }
+        // A second read can be queued behind one which began before the fill.
+        // On a failed read/upload, shown may still be the previous frame.
+        let mut result = -1;
+        self.wait(limit, || {
+            let mut books = self.books();
+            let Some(r) = books.get(handle) else { return true };
+            if r.flying != 0 {
+                return false;
+            }
+            if r.shown.is_some() && r.own.as_ref().is_some_and(|p| !p.left && p.sum.is_some()) {
+                result = 1;
+            }
+            true
+        });
+        result
+    }
+
     /// The handle of the texture of this description in memory of the title's own. (Nobody asked for it before: what lies there is on its way now.)
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
         let key = tiles::key(desc);
@@ -1448,7 +1503,12 @@ impl Files {
                 p.seen = None;
                 match copy {
                     Some((sum, _)) if p.sum.replace(sum) != Some(sum) => Some(r.key),
-                    _ => None,
+                    Some(_) => None,
+                    None => {
+                        // As for a failed GPU upload, the next read must verify the bytes again.
+                        p.sum = None;
+                        None
+                    }
                 }
             };
             match (copy, new) {
@@ -2173,12 +2233,24 @@ impl Files {
 
     /// The title made one whose memory of its own begins at `address`, or has written all it wanted into the textures there.
     pub(super) fn memory_written(&self, address: u64) {
+        self.memory_written_for(address, None);
+    }
+
+    fn memory_written_for(&self, address: u64, only: Option<u64>) -> bool {
         let mut told = Vec::new();
+        let mut queued = false;
         self.books().for_plain(address, |handle, r| {
+            if only.is_some_and(|wanted| wanted != handle) {
+                return;
+            }
             let Some(p) = r.own.as_mut() else { return };
+            if only.is_some() && p.left {
+                return;
+            }
             self.counts.written.fetch_add(1, Relaxed);
             p.left = false;
             self.read_again(handle, r, false);
+            queued = true;
             told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
         });
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
@@ -2186,6 +2258,7 @@ impl Files {
                 who.awaited(slot, turn, &|| self.books().get(handle).is_some_and(|r| r.flying > 0 && r.own.as_ref().is_none_or(Plain::awaited)));
             }
         }
+        queued
     }
 
     /// One whose memory begins there is gone.

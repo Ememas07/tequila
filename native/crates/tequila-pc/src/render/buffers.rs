@@ -71,6 +71,18 @@ struct Record {
     shown: bool,
 }
 
+impl Record {
+    // A mod edits only a prefix. The length in the registry may include
+    // alignment padding, so check the original element count and stride too.
+    fn handset_range(self, layout: u64, len: u64) -> bool {
+        let capacity = (layout & 0xffff_ffff) * ((layout >> 32) & 0xfff);
+        let bind = (layout >> 48) as u16;
+        // Vertex, index and shader-readable meshlet data, never constants or UAVs.
+        bind & (1 | 2 | 8) != 0 && bind & (CONSTANTS | 0x80) == 0
+            && (1..=256 * 1024).contains(&len) && len <= capacity && capacity <= self.len
+    }
+}
+
 /// LARP_PC_BUF_SIMD_OPT=0 restores the locked registry walks and the original diff dispatch.
 fn buffer_simd_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1413,6 +1425,56 @@ impl Buffers {
             // SAFETY: the memory of a live buffer of the engine's.
             unsafe { self.put(address, address as usize, len) };
         }
+    }
+
+    /// The caller holds the handset through this call. Resolve the renderer's
+    /// own object record before inspecting the header. Only accept the start
+    /// of its current allocation and never copy alignment padding.
+    pub(super) fn handset(&self, object: usize, cpu: usize, length: usize, upload: bool) -> bool {
+        let address = cpu as u64;
+        let len = length as u64;
+        if object < 65536 || object.checked_add(0x20).is_none() || cpu < 65536
+            || cpu.checked_add(length).is_none() || !(1..=256 * 1024).contains(&length)
+        {
+            return false;
+        }
+        let mut data = Vec::new();
+        if upload && data.try_reserve_exact(length).is_err() {
+            return false;
+        }
+        let record = {
+            let book = self.book(object);
+            let Some(&record) = book.by_object.get(&object) else { return false };
+            if record.address != address || len > record.len || files::word(object as u64 + 0x18) != Some(address) {
+                return false;
+            }
+            let Some(layout) = files::word(object as u64 + 8) else { return false };
+            if !record.handset_range(layout, len) {
+                return false;
+            }
+            if !upload {
+                return true;
+            }
+            // Copy while the record is live. Use the checked copy helper so
+            // an unreadable streamed page returns failure to the plugin.
+            if !record.shown {
+                data.resize(length, 0);
+                if !files::copied(address, &mut data) {
+                    return false;
+                }
+            }
+            record
+        };
+        // Space may block on backing changes. No book lock crosses this call.
+        self.invalidate(address, len);
+        if self.book(object).by_object.get(&object) != Some(&record) {
+            return false;
+        }
+        if record.shown {
+            return self.shown(address, len);
+        }
+        // SAFETY: data is a private snapshot of precisely len bytes.
+        unsafe { self.put(address, data.as_ptr() as usize, len) == len }
     }
 
     /// The engine gives a buffer's memory up.
@@ -2871,6 +2933,61 @@ mod tests {
         unsafe { VirtualFree(AT as *mut _, GRANULE as usize, MEM_DECOMMIT) }.unwrap();
         assert_eq!(piece_end(at), None);
         assert!(!readable(at, page, true));
+    }
+
+    #[test]
+    fn handset_rejects_padding_and_non_geometry_bindings() {
+        let record = Record { address: 0x10000, len: 32, shown: false };
+        let layout = |bind: u64| (bind << 48) | (4 << 32) | 5;
+        for bind in [1, 2, 8, 9] {
+            assert!(record.handset_range(layout(bind), 20));
+            assert!(!record.handset_range(layout(bind), 21));
+            assert!(!record.handset_range(layout(bind), 0));
+        }
+        for bind in [0, 4, 5, 0x80, 0x88] {
+            assert!(!record.handset_range(layout(bind), 4));
+        }
+        assert!(!record.handset_range(layout(1) + 4, 4)); // exceeds the registered size
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 GPU with CPU-visible memory, run in its own process"]
+    fn handset_updates_the_checked_prefix_and_restores_it() {
+        // As in the game, Windows 10 needs this before the first device.
+        crate::render::cvv::probe::ask_windows();
+        let gpu = checked_gpu().expect("D3D12 device required");
+        let m = memory(0x9_5a00_0000, 1 << 20);
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+        for bind in [1, 2, 8] {
+            let at = m + bind as usize * 0x10000;
+            let mut buffer = object(at, 5, 4, bind, 0);
+            buffer[7] = at as u64; // Identical addresses still need an upload.
+            let id = buffer.as_ptr() as usize;
+            put(at, [1u32, 2, 3, 4, 5]);
+            assert!(!buffers.handset(id, at, 20, false));
+            // SAFETY: the test owns and retains the object and its backing.
+            unsafe { buffers.created(id) };
+            let first = || {
+                // SAFETY: the samples are in the live card allocation.
+                unsafe { space.pointer(at as u64).unwrap().cast::<[u32; 2]>().read_unaligned() }
+            };
+            assert_eq!(first(), [1, 2]);
+            put(at, [11u32, 22]);
+            assert!(buffers.handset(id, at, 20, false));
+            assert!(!buffers.handset(id, at, 21, true)); // padded size is 32
+            assert!(!buffers.handset(id, at + 4, 4, true));
+            assert!(!buffers.handset(id, at, 0, true));
+            assert!(!buffers.handset(usize::MAX, at, 4, true));
+            assert_eq!(first(), [1, 2]);
+            assert!(buffers.handset(id, at, 4, true));
+            assert_eq!(first(), [11, 2]);
+            put(at, [1u32, 2]);
+            assert!(buffers.handset(id, at, 20, true));
+            assert_eq!(first(), [1, 2]);
+            buffers.released(id);
+            assert!(!buffers.handset(id, at, 20, true));
+        }
     }
 
     #[test]
