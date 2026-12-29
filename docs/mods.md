@@ -26,6 +26,11 @@ which and why. A mod for the controls in `mods` usually leaves them on. If a mod
 there, try `LARP_MODS_KEEP_JOB_HOOKS=0`, which turns them off with any mod. Changes made with any
 of the tools below apply at the next start.
 
+In the native version, a mod can also find `GameInputCreate` (`GameInput.dll` ordinal 1) through
+the import directory in the game image's headers, and replace methods of the interfaces it returns
+in place. The game's controls then go through them. `LARP_MOD_PE_COMPAT=0` or `LARP_MOD_COMPAT=0`
+leaves that directory out.
+
 ## The mods folder
 
 ```

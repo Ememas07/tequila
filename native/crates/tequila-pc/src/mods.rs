@@ -18,6 +18,8 @@
 //! - When VISE is NOT present and non-VISE classic mods are about to load, `LARP_MOD_PE_COMPAT` (default `auto`) restores the
 //!   original title `OptionalHeader.SizeOfImage` and `AddressOfEntryPoint` in memory so classic 1.0.2.1 scanners match the native process.
 //!   (`LARP_MOD_PE_COMPAT=1` forces; `LARP_MOD_PE_COMPAT=0` disables.)
+//! - Before the first library is loaded, the headers' import directory is the original's again, so mods find `GameInputCreate` there
+//!   (`LARP_MOD_PE_COMPAT=0` disables).
 //!
 //! A mod that waits to be told of the title's load is told of it once it has loaded ([`title_watch`]; `LARP_MODS_TITLE_WATCH=0` turns that off).
 //!
@@ -188,6 +190,59 @@ fn gameinput_rva(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
     (slot != 0 && slot.is_multiple_of(8) && slot.checked_add(8)? <= size).then_some(slot)
 }
 
+/// The size of an import directory of `modules` libraries at `rva`, its empty last row included, if all of it lies in a readable section.
+fn import_directory_size(rva: u32, modules: usize, sections: &[larp_pe::SectionInfo]) -> Option<u32> {
+    /// Bytes of one `IMAGE_IMPORT_DESCRIPTOR`.
+    const DESCRIPTOR: u32 = 20;
+    const READABLE: u32 = 0x4000_0000;
+    let size = u32::try_from(modules).ok()?.checked_add(1)?.checked_mul(DESCRIPTOR)?;
+    let end = rva.checked_add(size)?;
+    let inside = sections.iter().any(|section| {
+        section.characteristics & READABLE != 0 && rva >= section.rva
+            && section.rva.checked_add(section.virtual_size).is_some_and(|last| end <= last)
+    });
+    (rva != 0 && inside).then_some(size)
+}
+
+/// Points the import directory of a PE32+ image, whose first page is `head`, at `size` bytes at `rva`.
+fn set_import_directory(head: &mut [u8], rva: u32, size: u32) -> Result<(), &'static str> {
+    use larp_pe::layout::{self, dir};
+    let lfanew = layout::read_u32(head, layout::DOS_E_LFANEW).ok_or("header too small")? as usize;
+    if lfanew.checked_add(4).and_then(|end| head.get(lfanew..end)) != Some(b"PE\0\0".as_slice()) {
+        return Err("missing PE signature");
+    }
+    let optional = layout::optional_header_offset(head).ok_or("OptionalHeader out of bounds")?;
+    if optional.checked_add(2).and_then(|end| head.get(optional..end)) != Some([0x0B, 0x02].as_slice()) {
+        return Err("not a PE32+ image");
+    }
+    let at = layout::data_directory_offset(head, dir::IMPORT).ok_or("no import directory entry")?;
+    let entry = at.checked_add(layout::DATA_DIRECTORY_SIZE).and_then(|end| head.get_mut(at..end)).ok_or("import directory entry out of bounds")?;
+    entry[..4].copy_from_slice(&rva.to_le_bytes());
+    entry[4..].copy_from_slice(&size.to_le_bytes());
+    Ok(())
+}
+
+/// Some mods find `GameInput.dll` ordinal 1 (`GameInputCreate`) through the import directory in the mapped title's headers and patch the
+/// interfaces it returns. The table Windows was given leaves that library out, so show the original's. Its slots for the console's libraries
+/// hold no addresses until [`crate::system::install`] fills them.
+#[cfg(windows)]
+fn expose_import_directory(base: usize, rva: u32, size: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0u32;
+    // SAFETY: the first page of the mapped program holds its headers; no mod is loaded yet, and the protection is put back at once.
+    unsafe {
+        if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
+        }
+        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+        let result = set_import_directory(head, rva, size);
+        if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
+        }
+        result.map_err(str::to_owned)
+    }
+}
+
 /// A mod can chain GameInputCreate in its DLL initializer, before system::install.
 /// Resolve and bind it once, without touching the IAT when no library is loaded.
 #[cfg(windows)]
@@ -214,6 +269,18 @@ fn prepare_gameinput() {
     // before the first library is loaded and before the title starts.
     if let Err(error) = unsafe { tequila_input::bind_gameinput((base + rva as usize) as *mut usize) } {
         tracing::warn!(%error, "mods: could not bind GameInput before loading mods");
+        return;
+    }
+    if !compat_enabled() || !should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false) {
+        return;
+    }
+    let Some(size) = import_directory_size(own.import_table, info.imports.len(), &info.sections) else {
+        tracing::warn!("mods: original import directory outside a readable title section");
+        return;
+    };
+    match expose_import_directory(base, own.import_table, size) {
+        Ok(()) => tracing::info!("mods: exposed original import directory for GameInput discovery (LARP_MOD_PE_COMPAT=0 disables)"),
+        Err(why) => tracing::warn!(error = %why, "mods: could not expose original import directory"),
     }
 }
 
@@ -1710,6 +1777,44 @@ mod tests {
         for expected in ["xinput1_4.dll", "winmm.dll", "dinput8.dll", "version.dll"] {
             assert!(super::ROOT_PROXIES.contains(&expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn import_directory_size_counts_the_empty_row_and_stays_in_a_readable_section() {
+        let section = |characteristics| {
+            [larp_pe::SectionInfo { name: ".rdata".into(), virtual_size: 0x1000, rva: 0x2000, file_size: 0x1000, file_offset: 0x400, characteristics }]
+        };
+        let readable = section(0x4000_0040);
+        assert_eq!(super::import_directory_size(0x2000, 0, &readable), Some(20));
+        assert_eq!(super::import_directory_size(0x2000, 3, &readable), Some(80));
+        assert_eq!(super::import_directory_size(0x2FB0, 3, &readable), Some(80), "ends with the section");
+        assert_eq!(super::import_directory_size(0x2FB4, 3, &readable), None, "past its end");
+        assert_eq!(super::import_directory_size(0x1FFC, 3, &readable), None, "before it");
+        assert_eq!(super::import_directory_size(0x2000, 3, &section(0x40)), None, "not readable");
+        assert_eq!(super::import_directory_size(0x2000, usize::MAX, &readable), None);
+        assert_eq!(super::import_directory_size(0x2000, u32::MAX as usize / 20, &readable), None);
+        assert_eq!(super::import_directory_size(u32::MAX - 8, 3, &readable), None);
+    }
+
+    #[test]
+    fn set_import_directory_writes_only_its_entry_of_a_pe32_plus_header() {
+        let mut head = vec![0u8; 0x400];
+        head[0x3c..0x40].copy_from_slice(&0x100u32.to_le_bytes());
+        head[0x100..0x104].copy_from_slice(b"PE\0\0");
+        head[0x118..0x11a].copy_from_slice(&0x20Bu16.to_le_bytes());
+        head[0x118 + 108..0x118 + 112].copy_from_slice(&16u32.to_le_bytes());
+        let mut wanted = head.clone();
+        wanted[0x190..0x194].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        wanted[0x194..0x198].copy_from_slice(&80u32.to_le_bytes());
+        super::set_import_directory(&mut head, 0x1234_5678, 80).unwrap();
+        assert_eq!(head, wanted);
+        head[0x118 + 108..0x118 + 112].copy_from_slice(&1u32.to_le_bytes());
+        assert!(super::set_import_directory(&mut head, 1, 20).is_err(), "no such entry");
+        head[0x118..0x11a].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert!(super::set_import_directory(&mut head, 1, 20).is_err(), "PE32");
+        assert!(super::set_import_directory(&mut head[..0x102], 1, 20).is_err());
+        head[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::set_import_directory(&mut head, 1, 20).is_err());
     }
 
     #[test]

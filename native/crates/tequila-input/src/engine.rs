@@ -163,8 +163,9 @@ fn external_pad_buttons() -> Option<u32> {
 
 /// Poll once on the frame thread, before the pause menu takes its share.
 /// A mod may supply only one device. The other keeps its host reading.
+/// A mod that wraps the shim's methods in place leaves the slot ours: then the shim's factory is called, and the reads go through the mod.
 pub(crate) fn external_readings() -> Option<(Option<Keys>, Option<pad::PadState>)> {
-    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let factory = game_input_slot_fn().filter(|&f| f != 0 && (gameinput_shim::is_external_hook_fn(f) || gameinput_shim::shim_wrapped()))?;
     let input = external_gameinput(factory)?;
     // SAFETY: the factory returned a live IGameInput interface.
     unsafe {

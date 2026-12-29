@@ -391,6 +391,8 @@ pub struct Own {
     pub hash: [u8; 32],
     /// What this version is called, if it has a name.
     pub name: String,
+    /// Where the original's import table stands; the headers Windows was given point at another.
+    pub(crate) import_table: u32,
 }
 
 /// Check the Native program's own getter before starting a mod. The exported
@@ -493,7 +495,7 @@ unsafe fn read(base: usize) -> Option<Own> {
         has_load_config: true,
         codeview: None,
     };
-    Some(Own { story, info, hash: kept.hash, name: image.text(kept.name)? })
+    Some(Own { story, info, hash: kept.hash, name: image.text(kept.name)?, import_table: kept.imports })
 }
 
 /// An image in memory, read by the places it names itself.
