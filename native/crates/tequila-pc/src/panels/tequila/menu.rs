@@ -121,7 +121,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
 
         // 2. Upscaling
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
-        | "fsr4_int8" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
+        | "fsr4_int8" | "frame_generation" | "frame_generator" | "amd_anti_lag2" | "reflex" | "frame_warp"
         | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
         | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
@@ -201,7 +201,7 @@ const DISPLAY_ORDER: &[&str] = &[
 ];
 const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
-    "fsr4_int8", "frame_generation", "frame_generator", "reflex", "frame_warp",
+    "fsr4_int8", "frame_generation", "frame_generator", "amd_anti_lag2", "reflex", "frame_warp",
     "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
     "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
@@ -235,6 +235,12 @@ const INTERFACE_ORDER: &[&str] = &[
 
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
+    if page == UPSCALING_PAGE && let Some(enabled) = render::antilag::requested() {
+        let pick = Some(usize::from(enabled));
+        all.push(Shown {
+            def: &larp_game::settings::ANTI_LAG2, pick, running: pick, usual: String::new(), fixed: None,
+        });
+    }
     let order: &[&str] = match page {
         DISPLAY_PAGE => DISPLAY_ORDER,
         UPSCALING_PAGE => UPSCALING_ORDER,
@@ -758,8 +764,8 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
-        } else if default_is_off(o.def) && act & DIRECTIONS != 0 {
-            // The default is Off. Show it just once.
+        } else if (default_is_off(o.def) || o.def.target == Target::Ours(Ours::AntiLag2)) && act & DIRECTIONS != 0 {
+            // These switches have no separate default entry.
             let count = o.def.choices.len();
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
             self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
@@ -795,6 +801,10 @@ impl Menu {
     fn keep(&mut self, o: &Shown, to: Pick) {
         let was = self.tried.take().map_or(o.pick, |(_, pick)| pick);
         (self.edit, self.dragging) = (None, false);
+        if o.def.target == Target::Ours(Ours::AntiLag2) {
+            render::antilag::request(to == Some(1));
+            return;
+        }
         if to == was {
             _ = settings::try_pick(o.def.key, was);
             return;

@@ -51,6 +51,8 @@ export interface LaunchOptions {
   rainBarriers: string | null
   amdFoliageFix: boolean
   rdna2ShadowFix: boolean
+  fsrFgMotion: boolean
+  waterSparkles: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string

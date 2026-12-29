@@ -688,6 +688,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
     "LARP_KILLS_GO_ON",
+    "LARP_FSR_FG_MOTION",
     "LARP_RDNA2_BENT_CONES",
     "LARP_RDNA2_NIGHT_SHADOWS",
     "LARP_DSTORAGE_CACHE_GB",
@@ -831,6 +832,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_ENGINE", &launch.engine)
             .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+        if launch.water_sparkles {
+            child.env("LARP_ASYNC_COMPUTE", "0");
+        }
         if !launch.rdna2_shadow_fix {
             child
                 .env("LARP_RDNA2_BENT_CONES", "0")
@@ -1117,6 +1121,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
+    // Apply after resolving the CPU profile. Keep the saved async preference intact.
+    let async_compute = async_compute && !(native::chosen(config) && launch.water_sparkles);
     if !async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
@@ -1136,6 +1142,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
             .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
+        if launch.fsr_fg_motion {
+            child.env("LARP_FSR_FG_MOTION", "1");
+        }
         if !launch.rdna2_shadow_fix {
             child
                 .env("LARP_RDNA2_BENT_CONES", "0")
@@ -3398,7 +3407,7 @@ mod tests {
     }
 
     #[test]
-    fn native_rdna2_shadow_fix_disables_both_env_vars_only_when_off_in_native() {
+    fn native_radeon_options_follow_engine_and_launch_kind() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
@@ -3423,19 +3432,28 @@ mod tests {
         assert!(is_managed_larp_env("LARP_RDNA2_BENT_CONES"));
         assert!(is_managed_larp_env("LARP_RDNA2_NIGHT_SHADOWS"));
         assert!(config.launch.rdna2_shadow_fix, "on by default");
+        config.launch.cpu_profile = "custom".into();
+        config.launch.async_compute = true;
 
         for enabled in [true, false] {
             config.launch.rdna2_shadow_fix = enabled;
+            config.launch.fsr_fg_motion = enabled;
+            config.launch.water_sparkles = enabled;
             let expected = (!enabled).then_some("0");
             config.launch.engine = config::ENGINE_NATIVE.into();
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(env_val(&cmd, "LARP_FSR_FG_MOTION").as_deref(), (enabled && kind == Kind::Play).then_some("1"));
+                assert_eq!(env_val(&cmd, "LARP_ASYNC_COMPUTE").as_deref(), enabled.then_some("0"));
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES").as_deref(), expected, "native {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS").as_deref(), expected, "native {kind:?} enabled={enabled}");
             }
             config.launch.engine = config::ENGINE_CLASSIC.into();
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
+                for key in ["LARP_FSR_FG_MOTION", "LARP_ASYNC_COMPUTE"] {
+                    assert_eq!(env_val(&cmd, key), None);
+                }
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES"), None, "classic {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS"), None, "classic {kind:?} enabled={enabled}");
             }

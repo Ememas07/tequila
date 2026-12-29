@@ -85,9 +85,12 @@ pub struct LaunchOptions {
     /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
     /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
     pub amd_foliage_fix: bool,
-    /// Native AMD RX 6000 (RDNA 2) ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`, by zadyma).
+    /// Native AMD RX 6000, 7000 and selected 9000 ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`).
     /// On by default; when off, passes `=0` for both variables so Native runs the unpatched pack shaders.
     pub rdna2_shadow_fix: bool,
+    /// Experimental Native features, validated only on a Radeon RX 6800.
+    pub fsr_fg_motion: bool,
+    pub water_sparkles: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -284,6 +287,7 @@ pub(crate) fn host_ram() -> u64 {
 
 impl Default for LaunchOptions {
     fn default() -> Self {
+        let amd = crate::settings::amd_gpu();
         Self {
             engine: DEFAULT_ENGINE.into(),
             console: default_console().into(),
@@ -299,6 +303,8 @@ impl Default for LaunchOptions {
             rain_barriers: None,
             amd_foliage_fix: false,
             rdna2_shadow_fix: true,
+            fsr_fg_motion: amd,
+            water_sparkles: amd,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -1811,6 +1817,21 @@ mod tests {
         assert!(json.contains(r#""rdna2ShadowFix":false"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(!back.launch.rdna2_shadow_fix);
+    }
+
+    #[test]
+    fn experimental_native_defaults_and_independent_opt_out() {
+        let amd = crate::settings::amd_gpu();
+        let old = Config::parse_saved(br#"{"launch":{}}"#).unwrap();
+        assert_eq!((old.launch.fsr_fg_motion, old.launch.water_sparkles), (amd, amd));
+        for (motion, water) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut cfg = Config::default();
+            cfg.launch.fsr_fg_motion = motion;
+            cfg.launch.water_sparkles = water;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let saved = Config::parse_saved(json.as_bytes()).unwrap();
+            assert_eq!((saved.launch.fsr_fg_motion, saved.launch.water_sparkles), (motion, water));
+        }
     }
 
     #[test]

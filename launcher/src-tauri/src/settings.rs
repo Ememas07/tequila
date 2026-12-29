@@ -1035,6 +1035,11 @@ fn find_gpu() -> Option<GpuPresetProfile> {
     None
 }
 
+/// Use the same high-performance adapter as the launcher's graphics presets.
+pub(crate) fn amd_gpu() -> bool {
+    detect_gpu().is_some_and(|gpu| gpu.vendor_id == VENDOR_AMD)
+}
+
 fn ps5_pro_values() -> Values {
     PS5_PRO_PRESET
         .iter()

@@ -606,6 +606,48 @@ fn the_mouse_turns_pages_and_changes_rows() {
 }
 
 #[test]
+#[ignore = "requires a supported Radeon and driver"]
+fn anti_lag_session_switch_in_upscaling() {
+    let _one = settings::alone();
+    let folder = folder("anti-lag");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    let page = menu::UPSCALING_PAGE;
+    m.page = page;
+    assert!(!m.rows().contains(&"amd_anti_lag2"));
+    let driver = render::antilag::menu_test_driver();
+    let i = m.rows().iter().position(|&k| k == "amd_anti_lag2").unwrap();
+    assert_eq!(m.rows()[i - 1], "frame_generator");
+    m.cursor[page] = i;
+    m.scroll();
+    m.show();
+    let original_state = render::antilag::requested().unwrap();
+    for (key, confirm, expected) in [
+        (menu::RIGHT, menu::BACK, original_state),
+        (menu::RIGHT, menu::CONFIRM, !original_state),
+        (menu::LEFT, menu::CONFIRM, original_state),
+    ] {
+        press(&mut m, menu::CONFIRM);
+        press(&mut m, key);
+        press(&mut m, confirm);
+        assert_eq!(render::antilag::requested(), Some(expected));
+    }
+    press(&mut m, f1::TOGGLE);
+    drop(driver);
+    assert!(!m.rows().contains(&"amd_anti_lag2"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn f9_shows_a_strip_then_a_little_then_all_then_nothing() {
     let _one = settings::alone();
     let output = [3840, 2160];

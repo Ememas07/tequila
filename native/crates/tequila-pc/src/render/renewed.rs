@@ -33,7 +33,7 @@ static SIGNED_CONES: &[u8] = include_bytes!("../../shaders/programs/117143a278e9
 
 /// `LARP_RDNA2_BENT_CONES=0`: the pack's own runs, to compare.
 fn use_signed_cones() -> bool {
-    super::card::radeon() == Some(super::card::Radeon::Rdna2) && super::light::rays() && super::dlss_inputs::says("LARP_RDNA2_BENT_CONES")
+    super::card::shadow_gpu() && super::light::rays() && super::dlss_inputs::says("LARP_RDNA2_BENT_CONES")
 }
 
 /// Compute programs by hash, each in the forms a pack may have it in.

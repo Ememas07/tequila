@@ -173,6 +173,8 @@ pub enum Ours {
     DarkTitle,
     /// The screen stays on, and the PC awake.
     KeepAwake,
+    /// Per-session switch in the F10 menu. Starts off.
+    AntiLag2,
     /// Paused and untouched for so many seconds, the game goes at a few frames a second (0: never).
     PauseIdle,
     /// The title's render and recording threads stand as high as its job threads.
@@ -370,7 +372,7 @@ impl Ours {
     pub const fn usual(self) -> &'static str {
         match self {
             Self::DolbyVision => "off",
-            Ours::PadFirstPerson => "off",
+            Ours::PadFirstPerson | Ours::AntiLag2 => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
             Ours::CameraNotice | Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
@@ -837,6 +839,13 @@ const fn untested(
 const fn ours(key: &'static str, label: &'static str, about: &'static str, what: Ours, choices: &'static [Choice], when: When, env: Option<&'static str>) -> Setting {
     Setting { key, page: Page::Picture, label, about, target: Target::Ours(what), choices, when, env }
 }
+
+/// F10 only. This follows the driver context and never goes into settings.ini.
+pub const ANTI_LAG2: Setting = ours(
+    "amd_anti_lag2", "AMD Anti-Lag 2",
+    "Experimental. Reduces input latency until you quit. Tested on RX6000 series.",
+    Ours::AntiLag2, SWITCH, When::Now, None,
+);
 
 /// Keys other programs that share the file keep there, which this one has nothing for: they stay as they are, and nobody is warned of them.
 /// (`bind_` and `macro_`: buttons of the pad.)

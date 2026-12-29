@@ -523,6 +523,9 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
+  if (key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles) {
+    return { disabled: true, offHint: 'Off while the water sparkle workaround is active. Your saved preference is preserved.' }
+  }
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
   }
@@ -2175,7 +2178,9 @@ function nativeMfgNote(): string {
 function cpuProfileNotes(): string {
   const id = config.launch.cpuProfile
   let detail: string
-  if (id === 'custom') {
+  if (config.launch.engine === 'native' && config.launch.waterSparkles) {
+    detail = 'The water sparkle workaround keeps async compute off for this profile.'
+  } else if (id === 'custom') {
     detail = 'Uses your manual Subrender Workers and Async Compute settings.'
   } else if (id === 'auto') {
     detail = hardware
@@ -2192,7 +2197,8 @@ function cpuProfileNotes(): string {
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
-  const val = config.launch[field.key]
+  const waterOverride = field.key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles
+  const val = waterOverride ? false : config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
@@ -2329,7 +2335,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
           ${nativeBadgeKeys.has(field.key) ? '<span class="native-badge">Native</span>' : ''}
-          ${field.key === 'cpuProfile' ? '<span class="exp-badge">Experimental</span>' : ''}
+          ${['cpuProfile', 'rdna2ShadowFix', 'fsrFgMotion', 'waterSparkles'].includes(field.key) ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>

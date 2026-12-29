@@ -102,6 +102,8 @@ export const nativeOnlyFields: string[] = [
   'steadyLight',
   'rtFarObjects',
   'rdna2ShadowFix',
+  'fsrFgMotion',
+  'waterSparkles',
   'fastStartup',
   'sharper_textures',
   'padMenu',
@@ -225,8 +227,20 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'rdna2ShadowFix',
-    label: 'AMD RDNA2 shadow fix',
-    description: 'Native only, on by default. Applies to AMD Radeon RX 6000 (RDNA 2) GPUs with ray tracing: fixes daytime bent-cone tilt and nighttime shadow exposure artifacts (by zadyma). Turn off to compare against the unpatched pack shaders.',
+    label: 'AMD RT shadow fix',
+    description: 'Keeps the existing RX 6000 daytime and nighttime fixes. Support for RX 7000 and selected RX 9000 cards is experimental. Tested on RX6000 series.',
+    control: 'toggle',
+  },
+  {
+    key: 'fsrFgMotion',
+    label: 'FSR car ghosting reduction',
+    description: 'On by default on AMD. Reduces trails and shadow flicker under cars with FSR 3.1 frame generation. May soften nearby road detail. Tested on RX6000 series.',
+    control: 'toggle',
+  },
+  {
+    key: 'waterSparkles',
+    label: 'Water sparkle workaround',
+    description: 'On by default on AMD. Disables async compute during Native play and shader preparation to prevent flashing water reflections. May reduce performance. Tested on RX6000 series.',
     control: 'toggle',
   },
   {
@@ -1021,6 +1035,8 @@ export const advancedEngineFields: string[] = [
   'rainBarriers',
   'amdFoliageFix',
   'rdna2ShadowFix',
+  'fsrFgMotion',
+  'waterSparkles',
   'dstorageCacheGb',
 ]
 
