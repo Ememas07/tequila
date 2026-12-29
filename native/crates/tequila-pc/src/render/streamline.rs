@@ -23,6 +23,7 @@
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
 //! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
+//! * `LARP_PC_SL_KEEP_ON_CUT=0`: a camera cut restarts DLSS's warmup for three presents instead of keeping DLSS-G on with a history reset.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -462,6 +463,12 @@ pub(super) fn safe_resume() -> bool {
 pub(super) fn rides_stalls() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| says("LARP_PC_SL_PRESENT_OPT"))
+}
+
+/// A camera cut while DLSS's pictures are already running leaves them on and only tells Streamline to reset history.
+pub(super) fn keep_on_cut() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_SL_KEEP_ON_CUT"))
 }
 
 /// The first complete frames, once per process even if the swap chain is recreated.
