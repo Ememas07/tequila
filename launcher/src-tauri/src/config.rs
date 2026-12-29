@@ -161,6 +161,10 @@ pub struct LaunchOptions {
     /// 12 GB cards). Missing in older files: those are checked once by [`review_console`].
     #[serde(default)]
     pub console_reviewed: bool,
+    /// A combination of controller buttons opens and closes Native's menu ([`LaunchOptions::pad_menu_chord`]). Off by default.
+    pub pad_menu: bool,
+    /// That combination, as [`pad_chord`] writes it (`LB+RB`), or empty (`LARP_PAD_MENU_CHORD`).
+    pub pad_menu_chord: String,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -231,6 +235,23 @@ impl LaunchOptions {
         self.mip_bias
             .map_or_else(|| self.mip_bias_mode.clone(), |v| v.to_string())
     }
+}
+
+/// The buttons a controller combination is made of, in the order it is written.
+const PAD_BUTTONS: [&str; 16] =
+    ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "View", "Menu", "Up", "Down", "Left", "Right"];
+
+/// A combination of buttons joined by `+`, in any case, written the one way. Empty stays empty; `None`: not one.
+pub fn pad_chord(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some(String::new());
+    }
+    let mut held = [false; PAD_BUTTONS.len()];
+    for name in text.split('+') {
+        held[PAD_BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(name.trim()))?] = true;
+    }
+    let chosen: Vec<_> = PAD_BUTTONS.iter().zip(held).filter_map(|(name, held)| held.then_some(*name)).collect();
+    Some(chosen.join("+"))
 }
 
 /// Quad prewarm doubles the startup quad-mask pipelines. At 32 GiB that
@@ -307,6 +328,8 @@ impl Default for LaunchOptions {
             sharp_shadows: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
+            pad_menu: false,
+            pad_menu_chord: String::new(),
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -639,6 +662,7 @@ impl Config {
         if trophy_volume(&launch.trophy_volume).is_none() {
             launch.trophy_volume = defaults.trophy_volume;
         }
+        launch.pad_menu_chord = pad_chord(&launch.pad_menu_chord).unwrap_or_default();
         launch.mip_bias = launch.mip_bias.filter(|value| value.is_finite());
         launch.texture_policy = launch.texture_policy.take().filter(|v| texture_policy_supported(v));
         launch.rain_barriers = launch.rain_barriers.take().filter(|v| rain_barriers_supported(v));
@@ -684,6 +708,7 @@ impl Config {
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
         ensure!(FRAME_CAPS.contains(&options.frame_cap.as_str()), "Choose a supported total FPS cap");
+        ensure!(pad_chord(&options.pad_menu_chord).is_some(), "Choose controller buttons for the menu combination");
         ensure!(
             TROPHY_SIZES.contains(&options.trophy_size.as_str())
                 && TROPHY_PLACES.contains(&options.trophy_place.as_str())

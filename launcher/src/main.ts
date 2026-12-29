@@ -47,6 +47,7 @@ import {
   type LaunchOptions,
   type SegmentedOption,
 } from './controls'
+import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -2730,6 +2731,79 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+/** A capture of the menu's combination from a controller is under way. */
+let padCapturing = false
+let padCaptureFailed = false
+
+function setPadChord(chord: string): void {
+  config.launch.padMenuChord = chord
+  void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
+  refreshSettingsViewPreservingFocus()
+}
+
+function stopPadCapture(): void {
+  padCapturing = false
+  if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+}
+
+function startPadCapture(): void {
+  padCapturing = true
+  padCaptureFailed = false
+  const capture = createChordCapture()
+  const until = performance.now() + 15_000
+  const read = (): void => {
+    if (!padCapturing) return
+    // Leaving the page ends it.
+    if (tab !== 'Settings' || settingsTab !== 'keybinds') return stopPadCapture()
+    const chord = capture(heldButtons(navigator.getGamepads()))
+    if (chord) {
+      padCapturing = false
+      return setPadChord(chord)
+    }
+    if (performance.now() > until) {
+      padCaptureFailed = true
+      return stopPadCapture()
+    }
+    requestAnimationFrame(read)
+  }
+  refreshSettingsViewPreservingFocus()
+  requestAnimationFrame(read)
+}
+
+function renderPadChordRow(): string {
+  const dim = getFieldDimState('padMenu')
+  const off = dim.disabled ? ' disabled' : ''
+  const chord = parseChord(config.launch.padMenuChord)
+  const problem = config.launch.padMenu && !dim.disabled ? chordProblem(config.launch.padMenuChord) : null
+  const chips = PAD_BUTTONS.map(
+    name => `<button type="button" id="pad-chip-${name}" class="btn sm pad-chip" data-pad-button="${name}" data-no-i18n aria-pressed="${chord.includes(name)}"${off}>${name}</button>`,
+  ).join('')
+  const actions = padCapturing
+    ? `<span role="status">Press the buttons on your controller together, then let go.</span>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="stop">Cancel</button>`
+    : `<button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
+       <button type="button" class="btn sm ghost" id="pad-clear" data-pad-clear="1"${off || (chord.length ? '' : ' disabled')}>Clear</button>`
+  const warning =
+    problem === 'empty'
+      ? 'Pick at least one button. Until then the controller does not open the menu.'
+      : problem === 'single'
+        ? 'A single button clashes with gameplay. Pick two or more.'
+        : ''
+  return `
+    <div class="setting-row pad-chord-row${dim.disabled ? ' is-dimmed' : ''}" data-row-key="padMenuChord">
+      <div class="setting-info">
+        <div class="setting-label-row"><span class="setting-label">Controller button combination</span></div>
+        <p class="setting-desc">${esc(dim.offHint ?? 'Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.')}</p>
+        ${warning ? `<p class="pad-chord-warning" role="alert">${warning}</p>` : ''}
+        ${padCaptureFailed ? '<p class="pad-chord-warning" role="alert">No buttons were captured. Click them here instead.</p>' : ''}
+      </div>
+      <div class="pad-chord-editor">
+        <div class="pad-chips">${chips}</div>
+        <div class="pad-chord-actions">${actions}</div>
+      </div>
+    </div>`
+}
+
 function renderKeybindsTab(): string {
   // These launch options are independent of bindings.ini, even if reading the file fails.
   const launchControls = `
@@ -2740,7 +2814,7 @@ function renderKeybindsTab(): string {
 
     <div class="adv-section">
       <h3 class="adv-section-title">Controllers</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      <div class="flat-rows">${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>`
 
   if (bindingsLoading && !bindingsState) {
@@ -5953,6 +6027,19 @@ function wireEvents(): void {
           b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
         }
         await applyUiScale()
+        return
+      } else if (button.dataset.padButton) {
+        padCapturing = false
+        padCaptureFailed = false
+        setPadChord(toggleChordButton(config.launch.padMenuChord, button.dataset.padButton))
+        return
+      } else if (button.dataset.padClear) {
+        padCaptureFailed = false
+        setPadChord('')
+        return
+      } else if (button.dataset.padCapture) {
+        if (button.dataset.padCapture === 'start') startPadCapture()
+        else stopPadCapture()
         return
       } else if (button.dataset.kbCancel) {
         capturingBind = null

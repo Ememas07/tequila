@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'padMenu', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -238,6 +238,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'keyboardMouse',
     label: 'Keyboard and mouse',
     description: 'Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.',
+    control: 'toggle',
+  },
+  {
+    key: 'padMenu',
+    label: 'Open Tequila menu with controller',
+    description: 'A combination of controller buttons opens and closes Tequila\'s menu (F10). From the next start.',
     control: 'toggle',
   },
   {

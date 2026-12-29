@@ -506,4 +506,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Chuyển lần lượt qua Tắt, Nhỏ gọn, Đơn giản và Đầy đủ. Khi đó phím sẽ không thực hiện tác vụ khác trong game. Tắt: không dùng phím.",
   "First-person key": "Phím góc nhìn thứ nhất",
   "Choose Off to free F7 for another action.": "Chọn Tắt để giải phóng F7 cho hành động khác.",
+  "Open Tequila menu with controller": "Mở menu Tequila bằng tay cầm",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Một tổ hợp nút tay cầm sẽ mở và đóng menu Tequila (F10). Áp dụng từ lần khởi động sau.",
+  "Controller button combination": "Tổ hợp nút tay cầm",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Nhấp các nút để thêm hoặc bỏ, hoặc ghi lại từ tay cầm. Nút bạn bấm đầu tiên vẫn có thể đến game.",
+  "Capture from controller": "Ghi từ tay cầm",
+  "Press the buttons on your controller together, then let go.": "Bấm cùng lúc các nút trên tay cầm rồi thả ra.",
+  "Pick at least one button. Until then the controller does not open the menu.": "Chọn ít nhất một nút. Trước đó tay cầm sẽ không mở menu.",
+  "A single button clashes with gameplay. Pick two or more.": "Một nút đơn sẽ xung đột với lối chơi. Hãy chọn từ hai nút.",
+  "No buttons were captured. Click them here instead.": "Không ghi được nút nào. Hãy nhấp chọn tại đây.",
 } satisfies Record<string, string>

@@ -1395,4 +1395,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "在关闭、迷你、精简和完整之间循环切换。该按键在游戏中不再有其他作用。关闭：不使用按键。",
   "First-person key": "第一人称按键",
   "Choose Off to free F7 for another action.": "选择关闭，即可将 F7 用于其他操作。",
+  "Open Tequila menu with controller": "用手柄打开 Tequila 菜单",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "手柄按键组合可打开和关闭 Tequila 菜单（F10）。下次启动生效。",
+  "Controller button combination": "手柄按键组合",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "点击按键进行添加或移除，或从手柄录入。最先按下的按键仍可能传给游戏。",
+  "Capture from controller": "从手柄录入",
+  "Press the buttons on your controller together, then let go.": "同时按下手柄上的按键，然后松开。",
+  "Pick at least one button. Until then the controller does not open the menu.": "请至少选择一个按键。在此之前手柄无法打开菜单。",
+  "A single button clashes with gameplay. Pick two or more.": "单个按键会与游戏操作冲突。请选择两个或更多。",
+  "No buttons were captured. Click them here instead.": "未录入任何按键。请在此处点选。",
 } satisfies Record<string, string>

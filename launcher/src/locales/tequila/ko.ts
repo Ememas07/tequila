@@ -692,4 +692,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "끄기, 미니, 간단히, 최고 순서로 전환합니다. 지정한 키는 게임에서 다른 동작을 하지 않습니다. 끄기: 단축키 없음.",
   "First-person key": "1인칭 시점 키",
   "Choose Off to free F7 for another action.": "끄기를 선택하면 F7을 다른 동작에 사용할 수 있습니다.",
+  "Open Tequila menu with controller": "컨트롤러로 Tequila 메뉴 열기",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "컨트롤러 버튼 조합으로 Tequila 메뉴(F10)를 열고 닫습니다. 다음 실행부터 적용됩니다.",
+  "Controller button combination": "컨트롤러 버튼 조합",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "버튼을 클릭해 추가하거나 빼거나, 컨트롤러에서 입력받으세요. 처음 누른 버튼은 게임에 전달될 수 있습니다.",
+  "Capture from controller": "컨트롤러에서 입력받기",
+  "Press the buttons on your controller together, then let go.": "컨트롤러의 버튼을 함께 누른 뒤 놓으세요.",
+  "Pick at least one button. Until then the controller does not open the menu.": "버튼을 하나 이상 선택하세요. 그 전에는 메뉴가 열리지 않습니다.",
+  "A single button clashes with gameplay. Pick two or more.": "버튼 하나는 게임 조작과 겹칩니다. 두 개 이상 선택하세요.",
+  "No buttons were captured. Click them here instead.": "입력된 버튼이 없습니다. 여기에서 클릭하세요.",
 } satisfies Record<string, string>

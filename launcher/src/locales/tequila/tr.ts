@@ -692,4 +692,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Kapalı, Mini, Basit ve Tam arasında geçiş yapar. Tuş oyunda artık başka bir şey yapmaz. Kapalı: tuş yok.",
   "First-person key": "Birinci şahıs tuşu",
   "Choose Off to free F7 for another action.": "F7 tuşunu başka bir eyleme ayırmak için Kapalı seçeneğini seçin.",
+  "Open Tequila menu with controller": "Tequila menüsünü oyun kumandasıyla aç",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Kumandadaki bir düğme birleşimi Tequila menüsünü (F10) açar ve kapatır. Sonraki başlatmadan itibaren.",
+  "Controller button combination": "Kumanda düğme birleşimi",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Eklemek veya çıkarmak için düğmelere tıklayın ya da kumandadan yakalayın. Bastığınız ilk düğme yine de oyuna ulaşabilir.",
+  "Capture from controller": "Kumandadan yakala",
+  "Press the buttons on your controller together, then let go.": "Kumandadaki düğmelere birlikte basıp bırakın.",
+  "Pick at least one button. Until then the controller does not open the menu.": "En az bir düğme seçin. O zamana kadar kumanda menüyü açmaz.",
+  "A single button clashes with gameplay. Pick two or more.": "Tek düğme oynanışla çakışır. İki veya daha fazlasını seçin.",
+  "No buttons were captured. Click them here instead.": "Hiçbir düğme yakalanmadı. Bunun yerine buradan tıklayın.",
 } satisfies Record<string, string>

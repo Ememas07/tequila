@@ -692,4 +692,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Переключает: Выкл, Мини, Краткая и Полная. Больше эта клавиша в игре ничего не делает. Выкл: без клавиши.",
   "First-person key": "Клавиша вида от первого лица",
   "Choose Off to free F7 for another action.": "Выберите «Выкл.», чтобы освободить F7 для другого действия.",
+  "Open Tequila menu with controller": "Открывать меню Tequila с геймпада",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Сочетание кнопок геймпада открывает и закрывает меню Tequila (F10). Со следующего запуска.",
+  "Controller button combination": "Сочетание кнопок геймпада",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Нажимайте на кнопки, чтобы добавить или убрать их, или считайте с геймпада. Первая нажатая кнопка ещё может дойти до игры.",
+  "Capture from controller": "Считать с геймпада",
+  "Press the buttons on your controller together, then let go.": "Нажмите кнопки на геймпаде вместе и отпустите.",
+  "Pick at least one button. Until then the controller does not open the menu.": "Выберите хотя бы одну кнопку. Пока геймпад не открывает меню.",
+  "A single button clashes with gameplay. Pick two or more.": "Одна кнопка мешает игре. Выберите две или больше.",
+  "No buttons were captured. Click them here instead.": "Кнопки не считаны. Отметьте их здесь.",
 } satisfies Record<string, string>

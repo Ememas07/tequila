@@ -692,4 +692,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "يتنقل بين معطّل ومصغّر وبسيط وكامل. لا يفعل المفتاح عندها أي شيء آخر في اللعبة. معطّل: بلا مفتاح.",
   "First-person key": "مفتاح منظور الشخص الأول",
   "Choose Off to free F7 for another action.": "اختر إيقاف لاستخدام F7 لإجراء آخر.",
+  "Open Tequila menu with controller": "فتح قائمة Tequila بذراع التحكم",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "تفتح مجموعة أزرار في ذراع التحكم قائمة Tequila ‏(F10) وتغلقها. ابتداءً من التشغيل التالي.",
+  "Controller button combination": "مجموعة أزرار ذراع التحكم",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "انقر الأزرار لإضافتها أو إزالتها، أو التقطها من ذراع التحكم. قد يصل أول زر تضغطه إلى اللعبة.",
+  "Capture from controller": "التقاط من ذراع التحكم",
+  "Press the buttons on your controller together, then let go.": "اضغط الأزرار على ذراع التحكم معًا ثم اتركها.",
+  "Pick at least one button. Until then the controller does not open the menu.": "اختر زرًا واحدًا على الأقل. حتى ذلك الحين لن تفتح ذراع التحكم القائمة.",
+  "A single button clashes with gameplay. Pick two or more.": "يتعارض الزر الواحد مع اللعب. اختر زرين أو أكثر.",
+  "No buttons were captured. Click them here instead.": "لم يُلتقط أي زر. انقر عليها هنا بدلًا من ذلك.",
 } satisfies Record<string, string>

@@ -692,4 +692,13 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Alterna entre Desativado, Mini, Simples e Completo. A tecla não faz mais nada no jogo. Desativado: sem tecla.",
   "First-person key": "Tecla de primeira pessoa",
   "Choose Off to free F7 for another action.": "Escolha Desativado para liberar F7 para outra ação.",
+  "Open Tequila menu with controller": "Abrir o menu do Tequila com o controle",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Uma combinação de botões do controle abre e fecha o menu do Tequila (F10). A partir da próxima inicialização.",
+  "Controller button combination": "Combinação de botões do controle",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Clique nos botões para adicionar ou remover, ou capture-os de um controle. O primeiro botão pressionado ainda pode chegar ao jogo.",
+  "Capture from controller": "Capturar do controle",
+  "Press the buttons on your controller together, then let go.": "Pressione juntos os botões no controle e solte.",
+  "Pick at least one button. Until then the controller does not open the menu.": "Escolha pelo menos um botão. Até lá, o controle não abre o menu.",
+  "A single button clashes with gameplay. Pick two or more.": "Um único botão entra em conflito com o jogo. Escolha dois ou mais.",
+  "No buttons were captured. Click them here instead.": "Nenhum botão capturado. Marque-os aqui.",
 } satisfies Record<string, string>

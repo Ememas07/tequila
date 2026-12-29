@@ -60,6 +60,10 @@ export interface LaunchOptions {
   trophyPlace: string
   trophyVolume: string
   keyboardMouse: boolean
+  /** A combination of controller buttons opens and closes the native menu. Off by default. */
+  padMenu: boolean
+  /** Such as `LB+RB`, or empty. */
+  padMenuChord: string
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
