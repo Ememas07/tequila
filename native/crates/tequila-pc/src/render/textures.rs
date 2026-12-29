@@ -41,8 +41,9 @@ const PC_FLAGS: u32 = 0xf;
 const LONG: Duration = Duration::from_millis(5);
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
-/// So many frames nobody wrote the twins of a depth texture before they may go ([`Textures::trim`]); twice as many each time they came back, up to
-/// this many times twice.
+/// Under pressure, retire unused depth twins sooner on their first stay. Once recreated,
+/// keep the original exponential backoff so recurring writes do not churn allocations.
+const FIRST_IDLE: u64 = 600;
 const IDLE: u64 = 1800;
 const DOUBLED: u32 = 4;
 /// They are looked through once in so many frames, and so many bytes go at a time.
@@ -402,7 +403,9 @@ impl Beside {
 
     /// Nobody was to write them for so long that they may go.
     fn is_idle(&self, now: u64) -> bool {
-        now.saturating_sub(self.used.load(SeqCst)) >= IDLE << self.went.load(Relaxed).min(DOUBLED)
+        let went = self.went.load(Relaxed).min(DOUBLED);
+        let wait = if went == 0 { FIRST_IDLE } else { IDLE << went };
+        now.saturating_sub(self.used.load(SeqCst)) >= wait
     }
 }
 
@@ -3331,13 +3334,13 @@ mod tests {
             watch_release(&a.viewed(true, 0).unwrap(), &send);
 
             // Too early, not short enough, between two looks.
-            at(IDLE - LOOKS, Pressure::Tight);
-            at(IDLE, Pressure::Normal);
-            at(IDLE, Pressure::Small);
-            at(IDLE + 1, Pressure::Tight);
+            at(FIRST_IDLE - LOOKS, Pressure::Tight);
+            at(FIRST_IDLE, Pressure::Normal);
+            at(FIRST_IDLE, Pressure::Small);
+            at(FIRST_IDLE + 1, Pressure::Tight);
             assert_eq!((said(), all.bytes_there()), (vec![], 2 * both));
             // The first one's go. Nobody wrote the other's for a little less.
-            at(IDLE, Pressure::Tight);
+            at(FIRST_IDLE, Pressure::Tight);
             assert_eq!(said(), [1]);
             assert!(a.twins().is_none() && b.twins().is_some() && Arc::ptr_eq(&a, &all.get(1).unwrap()));
             assert_eq!((a.bytes(), all.bytes_there(), all.counts.given_up.load(Relaxed)), (own, own + both, both - own));
@@ -3354,9 +3357,11 @@ mod tests {
             all.frame.store(2 * IDLE, Relaxed);
             assert!(all.to_write(1, &a) && all.to_write(1, &a) && all.to_write(2, &b));
             assert_eq!((said(), all.bytes_there(), all.counts.twins_again.load(Relaxed)), (vec![1], 2 * both, 1));
-            // They stay twice as long, the other's do not.
+            // Recreated twins keep the original 2 * IDLE wait.
             at(3 * IDLE, Pressure::Tight);
             assert_eq!((said(), a.twins().is_some()), (vec![2], true));
+            at(4 * IDLE - LOOKS, Pressure::Tight);
+            assert!(a.twins().is_some());
             at(4 * IDLE, Pressure::Tight);
             assert_eq!((said(), all.bytes_there()), (vec![1], 2 * own));
             assert_eq!(all.counts.bytes.load(Relaxed) - all.counts.given_up.load(Relaxed), all.bytes_there());
