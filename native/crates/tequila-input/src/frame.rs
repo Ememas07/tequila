@@ -20,6 +20,7 @@ use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
 use crate::taps::PadTaps;
 use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, strength};
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The game's window is in front. Until a frame has looked it counts as if it were.
 static FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -100,6 +101,44 @@ fn clock() -> u64 {
 pub(crate) fn touched() {
     if focused() {
         TOUCHED.store(clock() + 1, Relaxed);
+    }
+}
+
+/// A mouse that is free: on the map, in the game's menus, in a panel of ours. (While it turns the view [`crate::mouselook`] says when it moves; its
+/// buttons are among the keys.)
+struct FreeMouse {
+    /// Where its cursor was when it last counted, or was first seen.
+    at: Option<[i32; 2]>,
+}
+
+impl FreeMouse {
+    /// So many pixels are a hand's. Windows says "moved" of a cursor at rest too, and the desk may be knocked.
+    const MOVED: i32 = 4;
+    const NEW: Self = Self { at: None };
+
+    /// Whether a message of the window's says that somebody uses it.
+    fn is_used(&mut self, message: u32, lparam: isize) -> bool {
+        match message {
+            wm::WM_MOUSEMOVE => {
+                let now = [i32::from(lparam as i16), i32::from((lparam >> 16) as i16)];
+                let from = *self.at.get_or_insert(now);
+                let moved = (now[0] - from[0]).pow(2) + (now[1] - from[1]).pow(2) >= Self::MOVED.pow(2);
+                if moved {
+                    self.at = Some(now);
+                }
+                moved
+            }
+            wm::WM_MOUSEWHEEL | wm::WM_MOUSEHWHEEL => true,
+            _ => false,
+        }
+    }
+}
+
+/// The window's messages about a free mouse: they come between the frames, however few those are.
+pub(crate) fn window_message(message: u32, lparam: isize) {
+    static MOUSE: Mutex<FreeMouse> = Mutex::new(FreeMouse::NEW);
+    if matches!(message, wm::WM_MOUSEMOVE | wm::WM_MOUSEWHEEL | wm::WM_MOUSEHWHEEL) && lock(&MOUSE).is_used(message, lparam) {
+        touched();
     }
 }
 
@@ -656,6 +695,23 @@ mod tests {
         let later = untouched_for().expect("a touch");
         FOCUSED.store(true, Relaxed);
         assert!(at_once < Duration::from_secs(5) && later >= at_once + Duration::from_millis(25), "{at_once:?}, {later:?}");
+    }
+
+    #[test]
+    fn a_free_mouse_counts_once_it_moves_or_its_wheel_turns() {
+        let at = |x: i16, y: i16| (isize::from(y) << 16) | (x as u16 as isize);
+        let mut mouse = FreeMouse::NEW;
+        let mut moves = |x, y| mouse.is_used(wm::WM_MOUSEMOVE, at(x, y));
+        assert!(!moves(500, 300), "a first message says where the cursor is, not that it moved");
+        assert!(!moves(500, 300), "Windows says so of a cursor at rest too");
+        assert!(!moves(502, 299) && !moves(499, 301), "a knock on the desk");
+        assert!(moves(504, 300));
+        assert!(!moves(505, 300), "from where it counted last");
+        assert!(moves(505, 304));
+        // Left of the window and above it.
+        assert!(moves(-3, -2) && !moves(-4, -2));
+        assert!(mouse.is_used(wm::WM_MOUSEWHEEL, 0) && mouse.is_used(wm::WM_MOUSEHWHEEL, 0));
+        assert!(!mouse.is_used(wm::WM_SETCURSOR, 0) && !mouse.is_used(wm::WM_PAINT, 0));
     }
 
     #[test]
