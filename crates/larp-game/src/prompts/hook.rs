@@ -704,6 +704,13 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
+    if name == super::STICK_PROBE {
+        let look = match pick() {
+            Some(Style::KeyCaps) if super::STICK_KEYS.load(Ordering::Relaxed) => super::STICK_LOOK,
+            other => look_index(other),
+        };
+        return Some(LOOK_MARKERS[look]);
+    }
     if let Some(number) = super::cap_number(name) {
         let marker = match pick() {
             Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
@@ -779,7 +786,7 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::super::playstation::tests::title_like;
-    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
+    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, STICK_PROBE, Style, icon_class, show_stick_keys};
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
@@ -1040,6 +1047,15 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
+        // The right stick's icons have one look more, among key caps alone.
+        for (keys, caps) in [(false, 1), (true, 3), (false, 1)] {
+            show_stick_keys(keys);
+            for (style, marker) in [(None, 0), (Some(Style::KeyCaps), caps), (Some(Style::PlayStation), 2)] {
+                want(style);
+                assert_eq!(redirected(STICK_PROBE), Some(LOOK_MARKERS[marker]), "{style:?} {keys}");
+            }
+        }
+        want(None);
         // Other classes, and icons no copy exports, are looked up as asked.
         assert_eq!(redirected(b"platform_xbsx.input_icons.Main"), None);
         assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);

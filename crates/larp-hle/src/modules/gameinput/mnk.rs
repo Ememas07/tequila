@@ -1617,7 +1617,8 @@ pub(crate) fn set_prompt_mode(mode: PromptMode) -> Result<PathBuf, String> {
 
 /// Maps `bindings.ini` bindings to `PadControl` (first choice first) for
 /// `larp_game::prompts::use_bound_keys`. Right-stick directions are omitted
-/// so camera-look prompts keep the stick/mouse picture.
+/// so camera-look prompts keep the stick/mouse picture; the driving keys have
+/// them, for the radio's list ([`StickContext::Radio`]).
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let Some(b) = load_bindings() else {
         return Vec::new();
@@ -1710,6 +1711,10 @@ fn driving_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftTrigger, b.axes[4].clone()),
         (C::RightTrigger, b.axes[5].clone()),
         (C::RightShoulder, fire),
+        (C::RightStickLeft, b.axes[6].clone()),
+        (C::RightStickRight, b.axes[7].clone()),
+        (C::RightStickDown, b.axes[8].clone()),
+        (C::RightStickUp, b.axes[9].clone()),
     ]
 }
 
@@ -2630,6 +2635,8 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
+    // The radio's list takes the right stick and leaves the mouse out.
+    larp_game::prompts::show_stick_keys(context == StickContext::Radio);
     let aiming = b.axes[0].iter().copied().any(&held);
     let camera_locked = in_world && !unlocked && !radial_wheel
         && (context == StickContext::Minigame
@@ -4748,6 +4755,27 @@ mod tests {
         };
         assert_eq!(bumper("RT = P\nRB = Q\nMoveUp = W"), [b'Q']);
         assert_eq!(bumper("RT = Mouse5\nRB = Q, Mouse5, Ctrl"), [6, b'Q']);
+    }
+
+    #[test]
+    fn the_radios_prompt_has_the_right_sticks_keys_and_the_look_prompts_none() {
+        use larp_core::pad::PadControl as C;
+        let keys = |b: &Bindings, control| driving_keys_of(b).into_iter().find(|(c, _)| *c == control).unwrap().1;
+        let sticks = [C::RightStickUp, C::RightStickDown, C::RightStickLeft, C::RightStickRight];
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        assert_eq!(sticks.map(|c| keys(&b, c)), [[b'I'], [b'K'], [b'J'], [b'L']]);
+        // The keys the prompt names move the stick at the wheel.
+        for (control, at) in [(C::RightStickUp, 1.0), (C::RightStickDown, -1.0)] {
+            let pressed = keys(&b, control)[0];
+            assert_eq!(flight_pad(&b, &[pressed], Seat::Driver, UiMode::None).right_y, at);
+        }
+        let own = parse("MoveUp = W\nLookUp = Num8, T\nLookDown = none").unwrap();
+        assert_eq!(keys(&own, C::RightStickUp), [0x68, b'T']);
+        assert!(keys(&own, C::RightStickDown).is_empty());
+        // Looking around stays the mouse's.
+        for b in [&b, &own] {
+            assert!(bound_keys_of(b).iter().all(|(control, _)| !sticks.contains(control)));
+        }
     }
 
     #[test]

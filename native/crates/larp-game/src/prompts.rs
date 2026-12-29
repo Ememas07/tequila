@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -307,6 +307,11 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
 // mapping into the movie's prebuilt labels. Zero selects the usual key cap.
 static DRIVING_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 static KEY_CAPS: AtomicU64 = AtomicU64::new(0);
+/// The right stick's icons but its click's. The mouse looks around, so they show
+/// it; the radio's list in a vehicle takes the stick and not the mouse, so there
+/// they show the stick's own keys ([`show_stick_keys`]).
+const STICK_ICONS: [u32; 9] = [21, 22, 23, 24, 26, 27, 28, 29, 59];
+static STICK_KEYS: AtomicBool = AtomicBool::new(false);
 // Title icon numbers in 0x3000..0x300f source order.
 const PAD_ICONS: [u32; 16] = [4, 7, 5, 6, 33, 31, 30, 32, 34, 35, 16, 36, 37, 25, 39, 38];
 // The nine classic action sources in native_actions::FOOT. The runtime
@@ -327,6 +332,13 @@ const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] &
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     let _ = DRIVING_KEYS.set(keys);
+}
+
+/// Has the right stick's icons show its own keys (`keys`), not the mouse.
+pub fn show_stick_keys(keys: bool) {
+    if STICK_KEYS.load(Ordering::Relaxed) != keys {
+        STICK_KEYS.store(keys, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -901,6 +913,10 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
 ];
 
 const CAP_PROBE: &[u8] = b"larp_look.Cap";
+/// What the icons of [`STICK_ICONS`] ask in place of [`LOOK_PROBE`]; their one look
+/// more, the driving one, comes after the three standard ones.
+const STICK_PROBE: &[u8] = b"larp_look.Stick";
+const STICK_LOOK: usize = LOOKS.len();
 const DRIVE_PLATFORM: &[u8] = b"platform_drive";
 
 // One ASCII suffix per input keeps the lookup on the UI thread constant time.
@@ -958,7 +974,11 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
     }
     // Most icons retain their original three children. Only the small
     // group with alternate key caps needs the rest. No glyph work per frame.
-    for (count, base_name) in [(3, LIVE_BASE), (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..])] {
+    for (count, base_name) in [
+        (3, LIVE_BASE),
+        (STICK_LOOK + 1, &b"larp_live.StickIcon"[..]),
+        (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..]),
+    ] {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
@@ -1077,7 +1097,11 @@ fn live_base(
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+        let probe = match count {
+            3 => abc.string(LOOK_PROBE),
+            _ if count == STICK_LOOK + 1 => abc.string(STICK_PROBE),
+            _ => abc.string(&cap_probe(*number)?),
+        };
         code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
         let constructor = Body {
             parameters: 0,
@@ -1168,7 +1192,7 @@ pub(crate) fn with_alternates(
             let Some(number) = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name)) else {
                 continue;
             };
-            if !matches!(number, 16 | 30..=32 | LITERAL_A_ICON | 35..=37)
+            if !(matches!(number, 16 | 30..=32 | LITERAL_A_ICON | 35..=37) || STICK_ICONS.contains(&number))
                 || driving_icons & (1 << number) != 0
             {
                 continue;
@@ -1216,6 +1240,8 @@ pub(crate) fn with_alternates(
             let mut classes = LOOKS.map(class).to_vec();
             if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
                 add_gameplay_caps(&mut classes, number, key_icons, driving_icons);
+            } else if STICK_ICONS.contains(&number) && driving_icons & (1 << number) != 0 {
+                classes.push(icon_class(DRIVE_PLATFORM, number));
             }
             (number, classes)
         })
@@ -2023,6 +2049,61 @@ mod tests {
         let missing = draw(&bindings[..2]);
         let missing = Movie::parse(&missing).unwrap();
         assert!(!missing.classes().unwrap().iter().any(|(_, name)| *name == literal.as_slice()));
+    }
+
+    /// Whether icon `number` of a look of `movie`, served from [`playstation::tests::title_like`],
+    /// is the picture of `labels`.
+    fn shows(movie: &[u8], platform: &[u8], number: u32, labels: &[&str]) -> bool {
+        let served = gfx::Movie::parse(movie).unwrap();
+        let name = super::icon_class(platform, number);
+        let &(id, _) = served.classes().unwrap().iter().find(|(_, class)| *class == name.as_slice()).unwrap();
+        let shapes = super::still_shapes(served.sprites().unwrap().iter().find(|s| s.id == id).unwrap()).unwrap();
+        let bodies: HashMap<u16, &[u8]> = shape_bodies(movie).into_iter().collect();
+        // The same picture drawn into the title's own shapes of that icon.
+        let first = 100 * u16::try_from(number).unwrap();
+        let layers = keys::picture(controls(number).unwrap(), labels).unwrap();
+        let drawn = playstation::drawn_as(&layers, &[first, first + 1, first + 2]).unwrap();
+        let own = playstation::tests::title_like();
+        let drawn = gfx::Movie::parse(&own).unwrap().replace_shapes(&drawn).unwrap();
+        let wanted: HashMap<u16, &[u8]> = shape_bodies(&drawn).into_iter().collect();
+        // (Without the shapes' ids.)
+        shapes.iter().zip(first..).all(|(at, from)| bodies[at][2..] == wanted[&from][2..])
+    }
+
+    #[test]
+    fn a_cars_radio_shows_the_right_sticks_own_keys_and_looking_around_the_mouse() {
+        use super::{DRIVE_PLATFORM, STICK_ICONS, STICK_PROBE, Style, alternate_platform, labels_for, with_alternates};
+        use PadControl as C;
+
+        let own = playstation::tests::title_like();
+        let normal = [(C::A, vec![0x10]), (C::RightStick, vec![b'C'])];
+        let keys = draw_key_caps(&own, &square, &|c| labels_for(Some(&normal), c)).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        let served = |driving: &[(C, Vec<u8>)]| {
+            let driving = draw_key_caps(&own, &square, &|c| labels_for(Some(driving), c)).unwrap();
+            with_alternates(&keys, &looks, Some(&driving)).unwrap().0
+        };
+        let key_caps = alternate_platform(Some(Style::KeyCaps));
+
+        let sticks = [(C::RightStickUp, vec![b'I']), (C::RightStickDown, vec![b'K']), (C::RightStickLeft, vec![b'J']), (C::RightStickRight, vec![b'L'])];
+        let movie = served(&sticks);
+        for (number, labels) in [
+            (21, &["I"][..]), (22, &["K"]), (23, &["J"]), (24, &["L"]), (27, &["I", "K"]), (28, &["J", "L"]),
+            (26, &["I", "J", "K", "L"]), (29, &["I", "J", "K", "L"]), (59, &["I", "J", "K", "L"]),
+        ] {
+            assert!(STICK_ICONS.contains(&number), "{number}");
+            assert!(shows(&movie, DRIVE_PLATFORM, number, labels), "{number}");
+        }
+        // Everywhere else the mouse looks around.
+        assert!(shows(&movie, key_caps, 21, &["M\u{2191}"]));
+        for number in [26, 27, 28, 29, 59] {
+            assert!(shows(&movie, key_caps, number, &["Mouse"]), "{number}");
+        }
+        // The live icons ask which it is; every look they can show is a class of the movie.
+        assert!(movie.windows(STICK_PROBE.len()).any(|at| at == STICK_PROBE));
+        assert!(controls(25).is_some() && !STICK_ICONS.contains(&25), "the stick's click has a key of its own");
+        // Without those keys the mouse stays.
+        assert!(shows(&served(&[]), DRIVE_PLATFORM, 27, &["Mouse"]));
     }
 
     #[test]
