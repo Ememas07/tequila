@@ -38,6 +38,7 @@ interface Library {
   hosts: string[], packages: Package[], last: string, rollback: string[], presets: string[], active: string,
   safe: boolean, crashed: boolean, good: boolean, feed: string, key: string, serial: number, releases: Release[],
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
+  warnings: Record<string,string[]>, ignored: string[]
     marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
@@ -208,6 +209,22 @@ export function createModsPage(host: ModsHost): ModsPage {
     return html
   }
 
+  /** A package's compatibility warnings, under its row. */
+  function rowWarnings(lib: Library, id: string, lock: string): string {
+    const all = lib.warnings[id] ?? []
+    if (!all.length) return ''
+    const open = all.filter(w => !lib.ignored.includes(w)).length
+    const label = open ? fill(strings.warningsCount, open) : strings.warningsIgnored
+    return `<details class="v-warnings" data-open="w:${esc(id)}" ${opened.has('w:' + id) ? 'open' : ''}>
+      <summary><span class="v-state ${open ? 'warn' : 'idle'}">${esc(label)}</span></summary>
+      ${all.map(w => {
+        const ignored = lib.ignored.includes(w)
+        return `<div class="v-warning"><p class="${ignored ? '' : 'mods-problem'}">${esc(w)}</p>
+          <button type="button" class="btn sm ghost" data-work="ignore" data-id="${esc(w)}" ${lock}>${ignored ? strings.warningShow : strings.warningIgnore}</button></div>`
+      }).join('')}
+    </details>`
+  }
+
   function renderPreview(): string {
     if (!pending) return ''
     const { packages, conflicts, blockers, notes: remarks } = pending.preview
@@ -288,13 +305,15 @@ export function createModsPage(host: ModsHost): ModsPage {
   let query = ''
   let confirm: { op: string, id: string } | undefined
   let working = ''
+  /** The details the player has opened, which a redraw keeps open. */
+  const opened = new Set<string>()
   const selected = (id: string) => list?.library?.packages.find(p => p.id === id)
   function libraryView(lib: Library, lock: string, rows: string) {
     const { packages, releases, missing } = lib
     const action = (op: string, id: string, label: string, primary = false, disabled = false) =>
       `<button type="button" class="btn sm ${primary ? 'primary' : 'ghost'}" data-work="${op}" data-id="${esc(id)}" ${lock || (disabled ? 'disabled' : '')}>${esc(label)}</button>`
     const enabled = packages.filter(p => p.enabled).length
-    const issues = (list?.compatibility?.warnings.length ?? 0) + packages.filter(p=>p.enabled && missing[p.id]?.length).length
+    const issues = (list?.compatibility?.warnings.filter(w => !lib.ignored.includes(w)).length ?? 0) + packages.filter(p=>p.enabled && missing[p.id]?.length).length
     const off = lib.safe || lib.active === 'Vanilla' || list?.allOff || list?.envOff
     const profile = lib.safe ? 'Safe mode' : list?.allOff || list?.envOff ? 'Mods off' : lib.active || 'Current setup'
     const missingDeps = [...new Set(packages.filter(p=>p.enabled).flatMap(p=>missing[p.id]||[]))]
@@ -311,9 +330,9 @@ export function createModsPage(host: ModsHost): ModsPage {
         </div></div>
         <nav class="v-nav" aria-label="Mod Manager sections">${sections.map(page).join('')}</nav>`
     const note=(s:string,b='')=>`<div class="v-note"><span>${esc(s)}</span>${b}</div>`
-    const line=(title:string,meta:string,tools:string,status='',tag='')=>`<div class="v-line" data-match="${esc((title+' '+meta).toLowerCase())}">
+    const line=(title:string,meta:string,tools:string,status='',tag='',below='')=>`<div class="v-line" data-match="${esc((title+' '+meta).toLowerCase())}">
       <div class="v-name"><strong data-no-i18n>${esc(title)}</strong><span data-no-i18n>${esc(meta)}</span></div>
-      <span class="v-state ${tag}">${esc(status)}</span><div class="v-controls">${tools}</div></div>`
+      <span class="v-state ${tag}">${esc(status)}</span><div class="v-controls">${tools}</div>${below}</div>`
     const search=`<label class="v-search"><input type="search" id="v-filter" placeholder="Find a mod or file" aria-label="Search mods" value="${esc(query)}"></label>`
     let head = lib.error ? note(lib.error,action('recover','','Recover')) : ''
     if (host.active?.()) head+=note('Close the game before changing files.')
@@ -341,7 +360,7 @@ export function createModsPage(host: ModsHost): ModsPage {
         const toggle=`<label class="switch"><input type="checkbox" data-vtoggle="${esc(p.id)}" aria-label="Enable ${esc(p.title)}" ${p.enabled?'checked':''} ${lock}><span class="switch-track"></span></label>`
         const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':'Enabled'
         const tools=(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
-        return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on')
+        return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on',rowWarnings(lib,p.id,lock))
       }).join('')
       body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')
       if (!packages.length && !lib.marketplace.length && !ownVise) body+='<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
@@ -602,6 +621,13 @@ export function createModsPage(host: ModsHost): ModsPage {
     }
   }).catch(error => console.warn('Drag and drop is not available', error))
 
+  // (`toggle` does not bubble.)
+  document.addEventListener('toggle',e=>{
+    const details=e.target
+    if(!(details instanceof HTMLDetailsElement) || !details.dataset.open) return
+    if(details.open) opened.add(details.dataset.open)
+    else opened.delete(details.dataset.open)
+  },true)
   document.addEventListener('input',e=>{
     if(e.target instanceof HTMLInputElement && e.target.id==='v-filter'){query=e.target.value;filterLibrary()}
   })

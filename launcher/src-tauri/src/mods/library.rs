@@ -40,6 +40,9 @@ struct Library {
     key: String,
     serial: u64,
     releases: Vec<Release>,
+    /// Compatibility warnings the player has dismissed, by their text: another
+    /// conflict reads differently and is shown.
+    ignored: Set<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Release {
@@ -71,6 +74,9 @@ pub(crate) struct Overview {
     serial: u64,
     releases: Vec<Release>,
     missing: Map<String, Vec<String>>,
+    /// The compatibility warnings that name a package, by its id.
+    warnings: Map<String, Vec<String>>,
+    ignored: Set<String>,
     /// Installed and managed by Marketplace; shown here, changed there.
     marketplace: Vec<MarketMod>,
     catalog: Vec<(String, String, String)>,
@@ -1250,6 +1256,55 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
     out.blockers.dedup();
     Ok(out)
 }
+/// Whether `text` names `name` as a word of its own.
+fn mentions(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    text.match_indices(name).any(|(at, _)| {
+        let mut after = text[at + name.len()..].chars();
+        let next = after.next();
+        !text[..at].chars().next_back().is_some_and(part)
+            && !next.is_some_and(part)
+            // (A full stop ends a sentence; `name.dll` is another name.)
+            && !(next == Some('.') && after.next().is_some_and(part))
+    })
+}
+impl Overview {
+    /// Puts each warning of the compatibility scan on the packages it names.
+    pub(super) fn attribute(&mut self, root: &Path, warnings: &[String]) {
+        let rules = catalog::rules(root);
+        for p in &self.packages {
+            let mut names: Set<String> = [p.id.clone(), p.title.clone()].into();
+            let mut script = false;
+            for rel in p.files.keys().filter(|rel| entrypoint(rel)) {
+                let file = install::file_part(rel);
+                names.insert(file.into());
+                script |= install::has_extension(file, &["luau", "lua"]);
+                if let Some((id, name)) = metadata(root, &filekey(file)) {
+                    names.extend([id, name]);
+                }
+                // Enhanced Gore's pack is named after its module.
+                if let Some((stem, _)) = file.rsplit_once('.') {
+                    if catalog::rows(&rules).any(|r| r[2].eq_ignore_ascii_case(file)) {
+                        names.insert(format!("{stem}.pack"));
+                    }
+                }
+            }
+            let names: Vec<_> = names.iter().map(|n| n.to_lowercase()).collect();
+            let found: Vec<_> = warnings
+                .iter()
+                .filter(|w| {
+                    let w = w.to_lowercase();
+                    names.iter().any(|n| mentions(&w, n))
+                        || script && w.starts_with("scripts detected without")
+                })
+                .cloned()
+                .collect();
+            if !found.is_empty() {
+                self.warnings.insert(p.id.clone(), found);
+            }
+        }
+    }
+}
 /// What compat::scan looks at, under a `mods`, `native/mods` or like folder.
 fn scanned(rel: &str) -> bool {
     let k = filekey(rel);
@@ -1433,6 +1488,7 @@ fn describe(dir: &Path) -> Result<Overview> {
         key: l.key.clone(),
         serial: l.serial,
         releases: releases(&l),
+        ignored: l.ignored.clone(),
         ..Default::default()
     };
     if check(root, PENDING)?.exists() {
@@ -1628,6 +1684,16 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             return Ok(vec!["Imported in place. No live files moved.".into()]);
         }
         "recover" => return Ok(vec!["Library checked".into()]),
+        "ignore" => {
+            // Only the list of dismissed warnings changes, so no file is looked at.
+            let mut lib = read(root)?;
+            if !lib.ignored.remove(id) {
+                ensure!(id.len() < 1024 && lib.ignored.len() < 256, "Too many ignored warnings");
+                lib.ignored.insert(id.into());
+            }
+            save(root, STATE, &lib)?;
+            return Ok(notes);
+        }
         "install" => {
             let out = download(root, id)?;
             notes.extend(out.notes);
@@ -2201,6 +2267,31 @@ mod tests {
         fs::write(other.path().join("plugins/sample.ini"), "theirs")?;
         let blocked = preview(other.path(), &[sample(root, "v3")])?;
         assert!(blocked.blockers[0].contains("left untouched"));
+        Ok(())
+    }
+    #[test]
+    fn warnings_go_to_the_rows_they_name_and_stay_ignored() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        for name in ["Demo.dll", "Other.dll"] {
+            let file = root.join(name);
+            fs::write(&file, pe::sample::dll(&[]))?;
+            add(root, &[file], false, None)?;
+        }
+        let warnings = [
+            "F5 requested by demo.dll and other.dll".to_owned(),
+            "Demo.dll has copies of different sizes. Check root and native folders.".to_owned(),
+            "MyDemo.dll is unrelated, and so is demo.dll.bak".to_owned(),
+        ];
+        let mut view = describe(&root.join("mods"))?;
+        view.attribute(root, &warnings);
+        assert_eq!(view.warnings["demo.dll"], warnings[..2]);
+        assert_eq!(view.warnings["other.dll"], warnings[..1]);
+        action(root, "ignore", &warnings[0], "")?;
+        action(root, "toggle", "demo.dll", "")?;
+        assert!(describe(&root.join("mods"))?.ignored.contains(&warnings[0]));
+        action(root, "ignore", &warnings[0], "")?;
+        assert!(describe(&root.join("mods"))?.ignored.is_empty());
         Ok(())
     }
     #[test]

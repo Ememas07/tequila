@@ -130,9 +130,14 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
             position: entry.position,
         })
         .collect();
+    let compatibility = compat::scan(&dir);
+    let mut library = library::overview(&dir);
+    if let Some(root) = dir.parent() {
+        library.attribute(root, &compatibility.warnings);
+    }
     Ok(ModList {
-        compatibility: compat::scan(&dir),
-        library: library::overview(&dir),
+        compatibility,
+        library,
         all_off: larp_modman::is_all_off(&dir),
         env_off: larp_modman::env_off(),
         game_folder: larp_modman::game_folder_of(&dir),

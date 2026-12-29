@@ -80,5 +80,10 @@
   "fileMerge": "Settings merged",
   "fileKeep": "Settings kept",
   "fileSame": "Unchanged",
-  "fileRemove": "Removed"
+  "fileRemove": "Removed",
+
+  "warningsCount": "Warnings to review: {0}",
+  "warningsIgnored": "Warnings ignored",
+  "warningIgnore": "Ignore",
+  "warningShow": "Stop ignoring"
 }
