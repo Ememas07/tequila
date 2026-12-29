@@ -69,6 +69,7 @@ pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 // The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it, live from the menus.
 pub use frame::set_background_pads;
+pub use hotkeys::{chord_buttons, chord_text, menu_chord, set_capturing_chord, set_menu_chord};
 pub use gin_feel::set_boost as set_haptics_boost;
 pub use ps5_trigger::set_trigger_boost;
 pub use touchpad::{set_mode as set_touchpad, set_speed as set_touch_speed};

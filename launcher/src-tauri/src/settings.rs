@@ -378,6 +378,36 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+/// The controller combination for the game's menu as settings.ini has it (`pad_menu`, `pad_menu_chord`); none without a `pad_menu` line.
+pub fn pad_menu(data_dir: &Path) -> Result<Option<(bool, String)>> {
+    let text = read_optional(&path(data_dir))?;
+    let last = |name: &str| {
+        let lines = text.trim_start_matches('\u{feff}').lines().filter_map(entry);
+        lines.filter(|(key, _)| *key == name).last().map(|(_, value)| value.to_owned())
+    };
+    Ok(last("pad_menu").map(|on| (on.eq_ignore_ascii_case("on"), last("pad_menu_chord").unwrap_or_default())))
+}
+
+/// Writes those two lines; every other line stays.
+pub fn keep_pad_menu(data_dir: &Path, on: bool, chord: &str) -> Result<()> {
+    let file = path(data_dir);
+    let before = read_optional(&file)?;
+    let newline = if before.contains("\r\n") || before.is_empty() { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = before.lines().map(str::to_owned).collect();
+    for (name, value) in [("pad_menu", if on { "on" } else { "off" }), ("pad_menu_chord", chord)] {
+        let line = format!("{name} = {value}");
+        let is = |line: &str| entry(line.trim_start_matches('\u{feff}')).is_some_and(|(key, _)| key == name);
+        if let Some(at) = lines.iter().rposition(|line| is(line)) {
+            lines[at] = line;
+        } else if let Some(at) = lines.iter().position(|line| line.trim_start_matches('\u{feff}').trim() == "[controls]") {
+            lines.insert(at + 1, line);
+        } else {
+            lines.extend(["[controls]".to_owned(), line]);
+        }
+    }
+    atomic_write(&file, (lines.join(newline) + newline).as_bytes())
+}
+
 fn backup_path(data_dir: &Path) -> std::path::PathBuf {
     path(data_dir).with_file_name("settings-old.ini")
 }

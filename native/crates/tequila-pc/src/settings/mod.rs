@@ -12,6 +12,7 @@ mod file;
 mod foreign;
 mod held;
 mod late;
+pub(crate) mod pad_menu;
 mod shape;
 pub(crate) mod sound;
 
@@ -319,7 +320,7 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            if e.key == sound::NAME {
+            if e.key == sound::NAME || pad_menu::is(e.key) {
                 continue;
             }
             if anothers_key(e.key) {
@@ -486,6 +487,7 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     tequila_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
+    pad_menu::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
     path_tracing_brings_its_denoiser(&mut opts);

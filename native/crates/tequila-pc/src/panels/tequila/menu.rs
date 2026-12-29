@@ -69,6 +69,7 @@ pub(super) struct Menu {
     tried: Option<(&'static str, Pick)>,
     dragging: bool,
     pub(super) rebind: Option<controls::Rebind>,
+    pub(super) capture: Option<controls::Capture>,
     held: u32,
     repeat: Option<(u32, Instant)>,
     swallow: Option<(u32, Instant)>,
@@ -438,6 +439,12 @@ impl Menu {
             return true;
         }
         let now = Instant::now();
+        if self.open && self.capture.is_some() {
+            if self.captures(tequila_input::chord_buttons(&tequila_input::pads_now()), held, keys, now) {
+                self.show();
+            }
+            return true;
+        }
         if !self.open {
             return match self.swallow {
                 Some((by, until)) if held & by != 0 && now < until => true,
@@ -460,6 +467,9 @@ impl Menu {
             }
             _ => {}
         }
+        if self.deletes_hotkey(keys) {
+            self.show();
+        }
         if act != 0 {
             self.act(act);
             if self.open {
@@ -477,6 +487,8 @@ impl Menu {
         self.put_back();
         self.exit_pending = false;
         mnk::set_capturing_rebind(false);
+        tequila_input::set_capturing_chord(false);
+        self.capture = None;
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
         (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
         overlay::hide();
@@ -645,7 +657,7 @@ impl Menu {
     /// A button went down at a place of the window (parts of its width and height): a tab turns to its page, a row gets the cursor, and the row that
     /// has it its next choice (the right button: the one before).
     pub(super) fn click(&mut self, picture: [u32; 2], at: [f32; 2], right: bool) {
-        if !self.open || self.rebind.is_some() {
+        if !self.open || self.rebind.is_some() || self.capture.is_some() {
             return;
         }
         let picture = (picture[0], picture[1]);

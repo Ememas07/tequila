@@ -89,6 +89,12 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let _lock = state.settings_io.lock().unwrap();
     let (config, notice) = match Config::load(&state.base) {
         Ok(mut config) => {
+            // The choice made in the game's menu is shown, and saved, so that the next save is no change of it.
+            if config.follow_pad_menu().unwrap_or(false)
+                && let Err(error) = config.save(&state.base)
+            {
+                eprintln!("launcher: the controller combination could not be saved: {error:#}");
+            }
             // (Left as it is where the settings cannot be written: the game still gets the variable.)
             let moved = config::data_dir(&config.paths.data_dir)
                 .and_then(|dir| settings::take_over_rr_force(&dir, &mut config.launch));
@@ -153,6 +159,18 @@ fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     reply(config.save(&state.base))?;
     state.discord.update_config(config.discord);
     Ok(())
+}
+
+/// The controller combination as it is now, after the game's menu may have changed it: `(on, combination)`, or nothing new.
+#[tauri::command(async)]
+fn sync_pad_menu(state: State<'_, Launcher>) -> Reply<Option<(bool, String)>> {
+    let _lock = state.settings_io.lock().unwrap();
+    let mut config = reply(Config::load(&state.base))?;
+    if !reply(config.follow_pad_menu())? {
+        return Ok(None);
+    }
+    reply(config.save(&state.base))?;
+    Ok(Some((config.launch.pad_menu, config.launch.pad_menu_chord)))
 }
 
 #[tauri::command]
@@ -1048,6 +1066,7 @@ fn main() {
             check_path,
             read_debug_vars,
             save_config,
+            sync_pad_menu,
             load_settings,
             save_settings,
             export_settings,

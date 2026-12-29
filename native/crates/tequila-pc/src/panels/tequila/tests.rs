@@ -729,3 +729,84 @@ fn the_panels_have_the_programs_version() {
     let version = |text: &str| text.lines().find_map(|l| l.strip_prefix("version = ").map(|v| v.trim().to_owned())).unwrap();
     assert_eq!(version(own), version(root));
 }
+
+#[test]
+fn f10_controls_turn_the_pad_hotkey_on_capture_clear_and_keep_it() {
+    use crate::settings::pad_menu;
+    use std::time::{Duration, Instant};
+    use tequila_input::pad::{A, LEFT_SHOULDER, RIGHT_SHOULDER};
+    const BOTH: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+    let _one = settings::alone();
+    let folder = folder("pad-menu");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[controls]\n").unwrap();
+    settings::load(file.clone());
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let mut menu = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::CONTROLS_PAGE;
+    let list = controls::all();
+    let toggle = list.iter().position(|&c| c == controls::Control::PadMenu).unwrap();
+    assert_eq!(list[toggle + 1], controls::Control::PadMenuKey);
+    assert_eq!(pad_menu::now(), (false, 0), "off by default");
+
+    menu.cursor[menu.page] = toggle;
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::RIGHT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(pad_menu::now(), (true, 0));
+    assert!(read().contains("pad_menu = on"));
+
+    // Capture: A has to be let go first, then what was held together counts on release.
+    press(&mut menu, menu::DOWN);
+    menu.poll(menu::CONFIRM, &[]);
+    assert!(menu.capture.is_some());
+    let now = Instant::now();
+    menu.captures(A, menu::CONFIRM, &[], now);
+    menu.captures(0, 0, &[], now);
+    menu.captures(LEFT_SHOULDER, 0, &[], now);
+    menu.captures(BOTH, 0, &[], now);
+    menu.captures(RIGHT_SHOULDER, 0, &[], now);
+    assert!(menu.capture.is_some());
+    menu.captures(0, 0, &[], now);
+    assert!(menu.capture.is_none());
+    assert_eq!(pad_menu::now(), (true, BOTH));
+    assert!(read().contains("pad_menu_chord = LB+RB"));
+    settings::load(file.clone());
+    assert_eq!(pad_menu::now(), (true, BOTH), "after a restart");
+
+    menu.poll(0, &[]);
+    // Escape and waiting too long change nothing.
+    for (keys, later) in [(&[0x1B_u8][..], 0), (&[][..], 16)] {
+        press(&mut menu, menu::CONFIRM);
+        assert!(menu.capture.is_some());
+        menu.captures(0, 0, keys, Instant::now() + Duration::from_secs(later));
+        assert!(menu.capture.is_none());
+        assert_eq!(pad_menu::now(), (true, BOTH));
+    }
+
+    // X, Delete and Backspace clear.
+    for clear in [None, Some(0x2E_u8), Some(0x08)] {
+        pad_menu::set(true, BOTH).unwrap();
+        match clear {
+            None => press(&mut menu, f1::RESET),
+            Some(vk) => {
+                menu.poll(0, &[vk]);
+                menu.poll(0, &[]);
+            }
+        }
+        assert_eq!(pad_menu::now(), (false, 0), "{clear:?}");
+        assert!(read().contains("pad_menu = off"));
+    }
+
+    // Closing the menu ends a capture.
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, f1::TOGGLE);
+    assert!(menu.capture.is_none() && !menu.open);
+    tequila_input::set_menu_chord(None);
+    std::fs::remove_dir_all(folder).unwrap();
+}

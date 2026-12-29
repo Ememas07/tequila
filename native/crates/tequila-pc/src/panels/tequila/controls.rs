@@ -2,11 +2,13 @@
 //! larp-more-better, GPL-3.0-or-later). All of it is kept in `bindings.ini` by [`tequila_input::mnk`].
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use tequila_input::{AutoCenterMode, mnk};
 use tequila_overlay::overlay::{Band, Panel, Tone};
 
 use super::menu::*;
+use crate::settings::pad_menu;
 
 const AIM: &[f32] = &[0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050, 0.0060];
 const STICK: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
@@ -24,6 +26,9 @@ pub(super) enum Control {
     Wheel,
     Layout,
     Prompts,
+    /// The controller combination for this menu: on or off, and which.
+    PadMenu,
+    PadMenuKey,
     Pad(Pad),
     Bind(usize),
     Reset,
@@ -32,7 +37,7 @@ pub(super) enum Control {
 pub(super) fn all() -> Vec<Control> {
     use Control::*;
     let binds = (0..mnk::CONTROLS.len()).map(Bind);
-    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts].into_iter().chain(self::Pad::ALL.map(Pad)).chain(binds).chain([Reset]).collect()
+    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts, PadMenu, PadMenuKey].into_iter().chain(self::Pad::ALL.map(Pad)).chain(binds).chain([Reset]).collect()
 }
 
 /// What a pad does, for as long as the game runs: the launcher keeps these. (`larp-hle` `gameinput.rs`, `PadControl`, there from VODKA and
@@ -200,6 +205,30 @@ impl Rebind {
     }
 }
 
+/// How long a capture waits before it gives up: a player with only a pad has no Escape.
+const CAPTURE_FOR: Duration = Duration::from_secs(15);
+
+/// The menu's row for its own combination waits for one from a pad.
+#[derive(Debug)]
+pub(super) struct Capture {
+    /// First what began it has to be let go.
+    waits: bool,
+    /// Every button held since then.
+    seen: u32,
+    until: Instant,
+}
+
+impl Capture {
+    fn new(now: Instant) -> Self {
+        Self { waits: true, seen: 0, until: now + CAPTURE_FOR }
+    }
+}
+
+/// `LB + RB`, as the menu shows a combination.
+fn combination(buttons: u32) -> String {
+    tequila_input::chord_text(buttons).replace('+', " + ")
+}
+
 fn nearest(steps: &[f32], is: f32) -> usize {
     let far = |n: &usize| (steps[*n] - is).abs();
     (0..steps.len()).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
@@ -243,8 +272,9 @@ impl Control {
                 let is = mnk::prompt_mode();
                 (mnk::PromptMode::ALL.iter().map(|m| m.as_str().into()).collect(), mnk::PromptMode::ALL.iter().position(|&m| m == is).unwrap_or(0))
             }
+            Self::PadMenu => switch(pad_menu::now().0),
             Self::Pad(pad) => (pad.words().iter().map(|&w| pad.said(w)).collect(), pad.at()),
-            Self::Bind(_) | Self::Reset => (Vec::new(), 0),
+            Self::PadMenuKey | Self::Bind(_) | Self::Reset => (Vec::new(), 0),
         }
     }
 
@@ -266,11 +296,19 @@ impl Control {
             Self::Wheel => said("WheelWeaponSwitch", on_off(on), mnk::set_wheel_weapon_switch_enabled(on)),
             Self::Layout => said("AutoPadLayout", on_off(on), mnk::set_auto_pad_layout(on)),
             Self::Prompts => said("Prompts", mnk::PromptMode::ALL[n].as_str(), mnk::set_prompt_mode(mnk::PromptMode::ALL[n])),
+            Self::PadMenu => {
+                let chord = pad_menu::now().1;
+                match pad_menu::set(on, chord) {
+                    Ok(()) if on && chord == 0 => "Now choose the buttons under Menu hotkey.".into(),
+                    Ok(()) => format!("Open menu with controller -> {}", on_off(on)),
+                    Err(e) => e,
+                }
+            }
             Self::Pad(pad) => {
                 pad.choose(n);
                 String::new()
             }
-            Self::Bind(_) | Self::Reset => String::new(),
+            Self::PadMenuKey | Self::Bind(_) | Self::Reset => String::new(),
         }
     }
 
@@ -282,6 +320,10 @@ impl Control {
             Self::Stick => format!("{:.3}", mnk::stick_sensitivity()),
             Self::Bind(i) => mnk::format_binding(mnk::CONTROLS[i].key),
             Self::Reset => "press Enter".into(),
+            Self::PadMenuKey => match pad_menu::now().1 {
+                0 => "Off".into(),
+                buttons => combination(buttons),
+            },
             _ => {
                 let (choices, at) = self.choices();
                 choices.get(at).cloned().unwrap_or_default()
@@ -302,6 +344,12 @@ impl Control {
             Self::Wheel => ("Wheel weapon switch", "now", "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected)."),
             Self::Layout => ("Automatic controller layout", "now", "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped."),
             Self::Prompts => ("Button prompts", "next start", "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation."),
+            Self::PadMenu => ("Open menu with controller", "now", "A controller button combination opens and closes this menu."),
+            Self::PadMenuKey => (
+                "Menu hotkey",
+                "now",
+                "Enter/A, then press the buttons together and let go. Delete, Backspace or X clears. Two or more avoid clashes with play.",
+            ),
             Self::Pad(Pad::OtherLight) => (
                 "Other controllers LED",
                 "now",
@@ -360,8 +408,10 @@ impl Menu {
         if self.moves(act, list.len()) {
             return;
         }
-        if act & CONFIRM != 0 {
-            if !mnk::enabled() && !matches!(control, Control::Pad(_)) {
+        if act & crate::panels::f1::RESET != 0 && control == Control::PadMenuKey {
+            self.clear_hotkey();
+        } else if act & CONFIRM != 0 {
+            if !mnk::enabled() && !matches!(control, Control::Pad(_) | Control::PadMenu | Control::PadMenuKey) {
                 self.note = Some(if tequila_input::truekeys() {
                     "TrueKeys has the mouse and the keyboard: change its keys in truekeys.ini.".into()
                 } else {
@@ -370,6 +420,10 @@ impl Menu {
                 return;
             }
             match control {
+                Control::PadMenuKey => {
+                    tequila_input::set_capturing_chord(true);
+                    self.capture = Some(Capture::new(Instant::now()));
+                }
                 Control::Bind(control) => self.rebind = Some(Rebind { control, waits: true, ignored: Vec::new() }),
                 Control::Reset => {
                     self.note = Some(match mnk::reset_defaults() {
@@ -382,6 +436,52 @@ impl Menu {
         } else if act & BACK != 0 {
             self.close(BACK);
         }
+    }
+
+    fn clear_hotkey(&mut self) {
+        self.note = Some(match pad_menu::set(false, 0) {
+            Ok(()) => "Menu hotkey cleared.".into(),
+            Err(e) => e,
+        });
+    }
+
+    /// Delete or Backspace on the hotkey's row clears it. Whether that was done.
+    pub(super) fn deletes_hotkey(&mut self, keys: &[u8]) -> bool {
+        let on_it = self.page == CONTROLS_PAGE && self.edit.is_none() && all().get(self.cursor[CONTROLS_PAGE]) == Some(&Control::PadMenuKey);
+        if !on_it || !keys.iter().any(|&vk| matches!(vk, 0x08 | 0x2E)) || pad_menu::now() == (false, 0) {
+            return false;
+        }
+        self.clear_hotkey();
+        true
+    }
+
+    /// The buttons held together until all are let go are the menu's combination; Escape or waiting too long leaves it as it was, Delete or
+    /// Backspace clears it. `buttons` are the pad's, `held` the menu's actions. Whether the panel changed.
+    pub(super) fn captures(&mut self, buttons: u32, held: u32, keys: &[u8], now: Instant) -> bool {
+        let Some(capture) = &mut self.capture else { return false };
+        if keys.contains(&0x1B) || now >= capture.until {
+            self.note = Some("Capture cancelled.".into());
+        } else if keys.iter().any(|&vk| matches!(vk, 0x08 | 0x2E)) {
+            self.clear_hotkey();
+        } else if capture.waits {
+            capture.waits = buttons != 0 || held & CONFIRM != 0;
+            return false;
+        } else if buttons != 0 {
+            let seen = capture.seen | buttons;
+            return std::mem::replace(&mut capture.seen, seen) != seen;
+        } else if capture.seen == 0 {
+            return false;
+        } else {
+            let chord = capture.seen;
+            self.note = Some(match pad_menu::set(true, chord) {
+                Ok(()) if chord.count_ones() == 1 => format!("{} alone is taken from the game while the hotkey is on.", combination(chord)),
+                Ok(()) => format!("Menu hotkey -> {}", combination(chord)),
+                Err(e) => e,
+            });
+        }
+        tequila_input::set_capturing_chord(false);
+        self.capture = None;
+        true
     }
 
     /// The next key or mouse button is the control's; Escape leaves it as it was, Delete takes its keys. Whether that is over.
@@ -439,7 +539,11 @@ impl Menu {
             let selected = top + slot == at;
             let (label, value, when, _) = control.view();
             let mut spans = vec![span(LABEL_AT, label, if selected { Tone::Heading } else { Tone::Text })];
-            if selected && self.rebind.is_some() {
+            if let Some(capture) = self.capture.as_ref().filter(|_| selected) {
+                let seen = if capture.seen == 0 { "[ Press buttons... ]".to_owned() } else { format!("[ {} ]", combination(capture.seen)) };
+                spans.push(span(VALUE_AT, seen, Tone::Later));
+                spans.push(span(WHEN_AT, "listening", Tone::Later));
+            } else if selected && self.rebind.is_some() {
                 spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
                 spans.push(span(WHEN_AT, "listening", Tone::Later));
             } else {
@@ -461,6 +565,8 @@ impl Menu {
         rows.extend(wrapped(list[at].view().3, ABOUT_ROWS, Tone::Text));
         let (effect, tone) = match list[at] {
             _ if self.rebind.is_some() => ("Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned(), Tone::Later),
+            _ if self.capture.is_some() => ("Press the controller buttons together, then let go. Esc cancels; Delete clears.".to_owned(), Tone::Later),
+            Control::PadMenu | Control::PadMenuKey => ("Applies immediately and is kept in settings.ini, which the launcher reads too.".to_owned(), Tone::Now),
             Control::Pad(pad) if pad.row().is_some() => ("Applies immediately and is kept for every start (menu_style.ini).".to_owned(), Tone::Now),
             Control::Pad(_) => ("Applies until the game closes. The launcher keeps this choice for every start.".to_owned(), Tone::Now),
             Control::Bind(i) => (format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text), Tone::Now),
@@ -473,7 +579,9 @@ impl Menu {
         });
         rows.push(row(Band::Plain, vec![span(1, tail(&status, usize::from(COLUMNS - 2)), Tone::Later)]));
         rows.push(rule());
-        let hints = if self.rebind.is_some() {
+        let hints = if self.capture.is_some() {
+            "Press buttons and let go   Esc cancel   Delete clear"
+        } else if self.rebind.is_some() {
             "Press key or Mouse1-5   Esc cancel   Delete clear"
         } else if self.edit.is_some() {
             "Left/Right choose   A/Enter set   B/Esc cancel"

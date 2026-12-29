@@ -2731,6 +2731,17 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+/** The game's menu may have changed the combination. In the save queue, so no older save comes after it. */
+function syncPadMenu(): Promise<void> {
+  configQueue = configQueue.then(async () => {
+    const chosen = await invoke<[boolean, string] | null>('sync_pad_menu')
+    if (!chosen) return
+    ;[config.launch.padMenu, config.launch.padMenuChord] = chosen
+    if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+  }).catch(error => setNotice(error, true))
+  return configQueue
+}
+
 /** A capture of the menu's combination from a controller is under way. */
 let padCapturing = false
 let padCaptureFailed = false
@@ -6400,6 +6411,7 @@ function wireEvents(): void {
   // What may have changed while the launcher was not in front.
   window.addEventListener('focus', () => {
     void refreshSettings()
+    void syncPadMenu()
     void refreshMfgStatus()
     void refreshDevModeTip()
     void lookForGame()

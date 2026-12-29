@@ -9,8 +9,11 @@
 //! `LARP_PAD_MENU_CHORD` is the launcher's own combination for the menu (`LB+RB`), off unless set. It comes on top of the list above and changes
 //! nothing in it. Its buttons are the console pad's sixteen; a PlayStation pad's Create counts as View in it. One button alone is taken too: the
 //! launcher warns that the game loses it (a trigger stays the game's).
+//!
+//! The menu can give another one while the game runs ([`set_menu_chord`]), which then counts in the variable's place.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use crate::Asked;
 use crate::pad::{MENU, PadState, VIEW};
@@ -42,6 +45,29 @@ pub(crate) fn create_is_select() -> bool {
 
 const DEFAULT: &str = "first_person=create+touchpad";
 
+/// The menu has given no combination: the variable's counts.
+const NOT_SAID: u32 = u32::MAX;
+static SAID: AtomicU32 = AtomicU32::new(NOT_SAID);
+/// The menu waits for a combination: no button does anything else.
+pub(crate) static CAPTURING: AtomicBool = AtomicBool::new(false);
+
+/// The menu's combination from now on: `Some(0)` for none, `None` for what `LARP_PAD_MENU_CHORD` says at the start.
+pub fn set_menu_chord(buttons: Option<u32>) {
+    SAID.store(buttons.unwrap_or(NOT_SAID), Relaxed);
+}
+
+/// While on, combinations and bound buttons do nothing, and [`crate::pads_now`] has the buttons as they are.
+pub fn set_capturing_chord(on: bool) {
+    CAPTURING.store(on, Relaxed);
+}
+
+/// What of a pad's buttons a combination for the menu can have (a PlayStation pad's Create is View).
+pub fn chord_buttons(pad: &PadState) -> u32 {
+    let held = held(pad);
+    let view = if held & CREATE != 0 { VIEW } else { 0 };
+    REMAPS.iter().fold(0, |all, b| all | b.bit) & (held | view)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Hotkey {
     buttons: u32,
@@ -51,7 +77,7 @@ struct Hotkey {
 }
 
 /// The buttons of `LARP_PAD_MENU_CHORD`; none if it is not set, empty or not understood (which is said).
-fn menu_chord(value: Option<&str>) -> Option<u32> {
+pub fn menu_chord(value: Option<&str>) -> Option<u32> {
     let text = value?.trim();
     if text.is_empty() {
         return None;
@@ -67,7 +93,7 @@ fn menu_chord(value: Option<&str>) -> Option<u32> {
 }
 
 /// A combination as it is written: `LB+RB`, the buttons in [`BUTTONS`]' order.
-fn chord_text(buttons: u32) -> String {
+pub fn chord_text(buttons: u32) -> String {
     let name = |key: &str| match key {
         "view" => "View".to_owned(),
         "menu" => "Menu".to_owned(),
@@ -118,11 +144,33 @@ pub(crate) struct Hotkeys {
     before: u32,
     /// The buttons of combinations that counted and are still held.
     latched: u32,
+    /// Where the menu gives its combination, and what was last taken from there.
+    said: Option<&'static AtomicU32>,
+    taken: u32,
 }
 
 impl Hotkeys {
     pub(crate) fn from_env() -> Self {
-        Self::of(std::env::var("LARP_PAD_HOTKEYS").ok().as_deref()).with_menu_chord(std::env::var("LARP_PAD_MENU_CHORD").ok().as_deref())
+        let env = Self::of(std::env::var("LARP_PAD_HOTKEYS").ok().as_deref()).with_menu_chord(std::env::var("LARP_PAD_MENU_CHORD").ok().as_deref());
+        Self { said: Some(&SAID), ..env }
+    }
+
+    /// Takes the menu's combination in the place of the one there was.
+    fn follow(&mut self) {
+        let Some(said) = self.said.map(|said| said.load(Relaxed)) else { return };
+        if said == NOT_SAID || said == self.taken {
+            return;
+        }
+        self.taken = said;
+        self.all.retain(|hotkey| !hotkey.create_is_view);
+        if said != 0 {
+            self.all.push(Hotkey { buttons: said, asks: Asked::Menu, create_is_view: true });
+        }
+    }
+
+    /// One reading of the pad that asks nothing: what is held now has to be let go before it counts.
+    pub(crate) fn pass(&mut self, pad: &PadState) {
+        (self.before, self.latched) = (held(pad), 0);
     }
 
     fn with_menu_chord(mut self, value: Option<&str>) -> Self {
@@ -134,11 +182,12 @@ impl Hotkeys {
     }
 
     fn of(value: Option<&str>) -> Self {
-        Self { all: parse(value), before: 0, latched: 0 }
+        Self { all: parse(value), before: 0, latched: 0, said: None, taken: NOT_SAID }
     }
 
     /// One reading of the pad: what is asked, and the pad without what asked it.
     pub(crate) fn step(&mut self, pad: &mut PadState, asked: &mut Vec<Asked>) {
+        self.follow();
         let now = held(pad);
         let before = std::mem::replace(&mut self.before, now);
         let with_view = |held: u32| if held & CREATE != 0 { held | VIEW } else { held };
@@ -262,6 +311,30 @@ mod tests {
         assert_eq!(buttons(&mut keys, CREATE), (CREATE, 0));
         buttons(&mut keys, 0);
         assert_eq!(buttons(&mut keys, VIEW | MENU), (0, 1), "an Xbox pad's View");
+    }
+
+    #[test]
+    fn the_menus_combination_takes_the_variables_place_at_once() {
+        static SAID: AtomicU32 = AtomicU32::new(NOT_SAID);
+        const BOTH: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+        let mut keys = Hotkeys { said: Some(&SAID), ..Hotkeys::of(None).with_menu_chord(Some("LB+RB")) };
+        assert_eq!(buttons(&mut keys, BOTH), (0, 1), "the variable's, while the menu says nothing");
+        buttons(&mut keys, 0);
+        SAID.store(LEFT_STICK | RIGHT_STICK, Relaxed);
+        assert_eq!(buttons(&mut keys, BOTH), (BOTH, 0));
+        buttons(&mut keys, 0);
+        assert_eq!(buttons(&mut keys, LEFT_STICK | RIGHT_STICK), (0, 1));
+        buttons(&mut keys, 0);
+        SAID.store(0, Relaxed);
+        assert_eq!(buttons(&mut keys, LEFT_STICK | RIGHT_STICK), (LEFT_STICK | RIGHT_STICK, 0));
+        assert_eq!(keys.all, Hotkeys::of(None).all, "the others stay");
+    }
+
+    #[test]
+    fn a_capture_reads_the_pads_sixteen_buttons_with_create_as_view() {
+        let pad = PadState { buttons: CREATE | TOUCHPAD | GUIDE | A, left_trigger: 1.0, ..PadState::REST };
+        assert_eq!(chord_buttons(&pad), VIEW | A | LT);
+        assert_eq!(chord_text(chord_buttons(&pad)), "A+LT+View");
     }
 
     #[test]

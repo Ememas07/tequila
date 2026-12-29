@@ -598,7 +598,33 @@ impl Config {
         {
             backup_unreadable(&path, &original)?;
         }
+        self.keep_pad_menu(&path)?;
         settings::atomic_write(&path, &bytes)
+    }
+
+    fn pad_menu_choice(&self) -> (bool, String) {
+        (self.launch.pad_menu, pad_chord(&self.launch.pad_menu_chord).unwrap_or_default())
+    }
+
+    /// The game's menu keeps the controller combination in settings.ini, and that counts there before the launcher's variable.
+    /// So a change made here goes into the file too. A save that does not change it leaves the file alone.
+    fn keep_pad_menu(&self, saved: &Path) -> Result<()> {
+        let before = fs::read(saved).ok().and_then(|bytes| Self::parse_saved(&bytes).ok());
+        let before = before.map_or((false, String::new()), |config| config.pad_menu_choice());
+        let (on, chord) = self.pad_menu_choice();
+        if before != (on, chord.clone()) && !self.paths.data_dir.as_os_str().is_empty() {
+            settings::keep_pad_menu(&self.paths.data_dir, on, &chord)?;
+        }
+        Ok(())
+    }
+
+    /// Takes over what settings.ini says of the controller combination (it was chosen in the game's menu). Whether that changed anything.
+    pub fn follow_pad_menu(&mut self) -> Result<bool> {
+        let Some((on, chord)) = settings::pad_menu(&self.paths.data_dir)? else { return Ok(false) };
+        let chord = pad_chord(&chord).unwrap_or_default();
+        let changed = self.pad_menu_choice() != (on, chord.clone());
+        (self.launch.pad_menu, self.launch.pad_menu_chord) = (on, chord);
+        Ok(changed)
     }
 
     pub(crate) fn parse_saved(bytes: &[u8]) -> Result<Self> {
@@ -1795,5 +1821,37 @@ mod tests {
             assert!(json.contains(&format!(r#""allowDevUpdates":{allow}"#)), "{json}");
             assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
         }
+    }
+}
+
+#[cfg(test)]
+mod pad_menu_tests {
+    use super::*;
+
+    #[test]
+    fn a_change_in_the_launcher_or_in_the_game_is_not_undone_by_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings::path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "[picture]\nhdr = on # keep\n").unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().to_owned();
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), None);
+
+        (config.launch.pad_menu, config.launch.pad_menu_chord) = (true, "LB+RB".into());
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), Some((true, "LB+RB".into())));
+        assert!(fs::read_to_string(&file).unwrap().contains("hdr = on # keep"));
+
+        // Chosen in the game: an unrelated save of the launcher's older values leaves it.
+        settings::keep_pad_menu(dir.path(), false, "LS+RS").unwrap();
+        config.launch.skip_intro = !config.launch.skip_intro;
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), Some((false, "LS+RS".into())));
+
+        assert!(config.follow_pad_menu().unwrap());
+        assert_eq!((config.launch.pad_menu, config.launch.pad_menu_chord.as_str()), (false, "LS+RS"));
+        assert!(!config.follow_pad_menu().unwrap());
     }
 }
