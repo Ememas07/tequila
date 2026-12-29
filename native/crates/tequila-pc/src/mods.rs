@@ -19,6 +19,8 @@
 //!   original title `OptionalHeader.SizeOfImage` and `AddressOfEntryPoint` in memory so classic 1.0.2.1 scanners match the native process.
 //!   (`LARP_MOD_PE_COMPAT=1` forces; `LARP_MOD_PE_COMPAT=0` disables.)
 //!
+//! A mod that waits to be told of the title's load is told of it once it has loaded ([`title_watch`]; `LARP_MODS_TITLE_WATCH=0` turns that off).
+//!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
@@ -52,6 +54,7 @@ pub(crate) mod late_plugins;
 mod job_code;
 pub(crate) mod truekeys;
 pub(crate) mod truekeys_mod;
+pub(crate) mod title_watch;
 
 /// What was loaded, by the files' names.
 #[derive(Default)]
@@ -989,6 +992,9 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     let base = process_base();
     let job_code = job_code::Before::read(base);
+    // Windows' own size of the image, before the compatibility header changes it for a while.
+    let title_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
+    let title_watch = compat && title_watch::enabled();
     // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
     let initial = pair_dir.as_deref().map_or_else(Vec::new, |dir| {
         start_fmp(dir, compat, base, original_size_of_image, original_entry_rva)
@@ -1044,12 +1050,17 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         } else {
             None
         };
+        let watch = title_watch::before(path, title_watch);
         let result = load_library_handle(path, compat).map(|handle| {
             if compat && has_ext(path, "dll") {
                 // SAFETY: this is the handle we just loaded and keep until process exit.
                 unsafe { bbc.consider(handle, path) };
             }
         });
+        if let Some(watch) = watch {
+            // SAFETY: the title's mapping, and a mod that stays loaded until the process ends.
+            unsafe { watch.after(path, result.is_ok(), base, title_size) };
+        }
         if homestead::is(path)
             && let Some(start) = start.take()
         {

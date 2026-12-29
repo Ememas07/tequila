@@ -2,6 +2,9 @@
 //! Native still owns all file handles, scheduling, caching and decompression.
 //! A client may supply a memory replacement while forwarding a request. Anything
 //! else goes through the original Native reader, including unmodified requests.
+//!
+//! A title watcher ([`crate::mods::title_watch`]) wraps the factory import only once the title runs, and edits the tables of what it gets in place. It is
+//! connected at the first compressed read of `data.rpf` after that, gets tables of its own, and hears of no other file's reads.
 use super::{
     imports, program,
     reads::{Packing, Read, Source},
@@ -85,7 +88,11 @@ struct Provider {
     submit: usize,
     early: Tables,
     public: Tables,
+    /// A title watcher's own.
+    watcher: Tables,
     ready: AtomicBool,
+    /// What the import held before the title ran; 0: no title watcher.
+    baseline: AtomicUsize,
 }
 impl Provider {
     fn current(&self) -> Tables {
@@ -99,6 +106,8 @@ impl Provider {
     fn tables(&self, owner: usize) -> Tables {
         if owner == self.early.factory {
             self.early
+        } else if owner == self.watcher.factory {
+            self.watcher
         } else {
             self.public
         }
@@ -117,6 +126,11 @@ struct Client {
 }
 static HOST: OnceLock<Provider> = OnceLock::new();
 static CLIENT: OnceLock<Client> = OnceLock::new();
+static WATCHER: OnceLock<Option<Client>> = OnceLock::new();
+thread_local! {
+    /// Set while the title watcher is being connected on this thread.
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+}
 
 extern "system" fn unsupported() -> i32 {
     UNSUPPORTED
@@ -132,7 +146,8 @@ unsafe extern "system" fn factory(iid: *const u128, out: *mut usize) -> i32 {
     if iid.is_null() || out.is_null() || unsafe { iid.read_unaligned() } != FACTORY_ID {
         return UNSUPPORTED;
     }
-    unsafe { out.write(host.current().factory) };
+    let tables = if WATCHING.get() { host.watcher } else { host.current() };
+    unsafe { out.write(tables.factory) };
     0
 }
 
@@ -249,7 +264,9 @@ pub(super) unsafe fn provide(base: usize, own: &program::Own, places: &mut [(u32
             submit,
             early: t.bootstrap(),
             public: t.tables(),
+            watcher: t.bootstrap(),
             ready: AtomicBool::new(false),
+            baseline: AtomicUsize::new(0),
         })
         .is_ok()
     {
@@ -319,27 +336,20 @@ unsafe fn method(object: usize, slot: usize) -> usize {
     unsafe { table.add(slot).read() }
 }
 
+/// The request handler behind the factory that `entry` hands out, and that factory.
+///
 /// # Safety
-/// Initialization is complete. Both sides retain the interfaces through exit.
-pub(crate) unsafe fn connect() {
-    let Some(host) = HOST.get() else { return };
-    let entry = unsafe { host.entry() };
-    if entry == 0 || entry == host.get {
-        return;
-    }
+/// `entry` has the factory ABI, and both sides retain the interfaces through exit.
+unsafe fn client(host: &Provider, entry: usize) -> Option<(usize, Client)> {
     let get: Get = unsafe { std::mem::transmute(entry) };
     let (mut f, mut q) = (0, 0);
-    if unsafe { get(&FACTORY_ID, &mut f) } < 0
-        || f == 0
-        || f == host.public.factory
-        || f == host.early.factory
-    {
+    if unsafe { get(&FACTORY_ID, &mut f) } < 0 || f == 0 {
         tracing::warn!("mods: texture client did not return a factory view");
-        return;
+        return None;
     }
     let (o, c) = unsafe { (method(f, 4), method(f, 10)) };
     if o == 0 || c == 0 {
-        return;
+        return None;
     }
     let create: Make = unsafe { std::mem::transmute(c) };
     let desc = QueueDesc {
@@ -350,12 +360,12 @@ pub(crate) unsafe fn connect() {
         flags: 1,
     };
     if unsafe { create(f, (&raw const desc).cast(), std::ptr::null(), &mut q) } < 0 || q == 0 {
-        return;
+        return None;
     }
     let e = unsafe { method(q, 3) };
     if e == 0 || e == host.submit {
         tracing::warn!("mods: texture client did not register a request handler");
-        return;
+        return None;
     }
     let client = Client {
         factory: f,
@@ -363,9 +373,71 @@ pub(crate) unsafe fn connect() {
         queue: q,
         enqueue: unsafe { std::mem::transmute::<usize, Enqueue>(e) },
     };
+    Some((f, client))
+}
+
+/// # Safety
+/// Initialization is complete. Both sides retain the interfaces through exit.
+pub(crate) unsafe fn connect() {
+    let Some(host) = HOST.get() else { return };
+    let entry = unsafe { host.entry() };
+    if entry == 0 || entry == host.get {
+        return;
+    }
+    let Some((view, client)) = (unsafe { client(host, entry) }) else {
+        return;
+    };
+    if view == host.public.factory || view == host.early.factory {
+        tracing::warn!("mods: texture client did not return a factory view");
+        return;
+    }
     if CLIENT.set(client).is_ok() {
         tracing::info!("mods: Native texture request client connected");
     }
+}
+
+/// From here on a change of the factory import is a title watcher's.
+///
+/// # Safety
+/// Imports are bound, and the title has not run.
+pub(crate) unsafe fn watch() {
+    let Some(host) = HOST.get() else {
+        tracing::warn!("mods: title watcher gets no file reads, this Native program has no storage adapter");
+        return;
+    };
+    host.baseline.store(unsafe { host.entry() }, Ordering::Release);
+}
+
+/// Connects once the title watcher has wrapped the import. It may hand out the factory it was given, having edited its tables in place.
+fn connect_watcher<'a>(host: &Provider, slot: &'a OnceLock<Option<Client>>) -> Option<&'a Client> {
+    let baseline = host.baseline.load(Ordering::Acquire);
+    if baseline == 0 {
+        return None;
+    }
+    if let Some(client) = slot.get() {
+        return client.as_ref();
+    }
+    // SAFETY: the title's import, which holds a function of the factory ABI.
+    let entry = unsafe { host.entry() };
+    if entry == 0 || entry == baseline {
+        return None;
+    }
+    slot.get_or_init(|| {
+        WATCHING.set(true);
+        // SAFETY: the watcher replaced the import with its wrapper, and stays loaded.
+        let client = unsafe { client(host, entry) };
+        WATCHING.set(false);
+        if client.is_some() {
+            tracing::info!("mods: title watcher connected to Native's data.rpf reads");
+        }
+        client.map(|(_, client)| client)
+    })
+    .as_ref()
+}
+
+/// Whether a title watcher may replace bytes of the file named so.
+fn watched_file(name: &str) -> bool {
+    name.rsplit(['\\', '/', ':']).next() == Some("data.rpf")
 }
 
 /// Whether a plugin replaces textures in the requests Native reads itself.
@@ -412,17 +484,28 @@ fn dispatch(client: &Client, request: Request, out: &mut [u8]) -> bool {
 }
 
 pub(super) fn supply(read: &Read, out: &mut [u8]) -> bool {
-    let Some(client) = CLIENT.get() else {
-        return false;
-    };
     let Source::File(file, offset) = read.from else {
         return false;
     };
-    if read.packing != Packing::Stream || !file.name.ends_with(".ttpf") {
+    if read.packing != Packing::Stream {
         return false;
     }
+    let watched = watched_file(&file.name);
+    let client = if watched {
+        HOST.get().and_then(|host| connect_watcher(host, &WATCHER))
+    } else {
+        CLIENT.get().filter(|_| file.name.ends_with(".ttpf"))
+    };
+    let Some(client) = client else {
+        return false;
+    };
     let Some(source) = *file.storage_view.get_or_init(|| {
-        let name: Vec<u16> = file.name.encode_utf16().chain(Some(0)).collect();
+        // A watcher knows the file by the name Windows has for it.
+        let name: Vec<u16> = if watched {
+            file.host_path().to_vec()
+        } else {
+            file.name.encode_utf16().chain(Some(0)).collect()
+        };
         let mut object = 0;
         // SAFETY: a terminated title path and a valid output. No OS file is opened here.
         let hr = unsafe {
@@ -447,8 +530,13 @@ pub(super) fn supply(read: &Read, out: &mut [u8]) -> bool {
         ..Default::default()
     };
     let supplied = dispatch(client, req, out);
+    static REPLACED: AtomicUsize = AtomicUsize::new(0);
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    if supplied && !LOGGED.swap(true, Ordering::Relaxed) {
+    if supplied && watched {
+        if REPLACED.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(offset = format_args!("{offset:#x}"), bytes = read.bytes, "mods: title watcher replaced data.rpf bytes");
+        }
+    } else if supplied && !LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(pool=%file.name, bytes=read.bytes, "mods: first Native client texture delivered");
     }
     supplied
@@ -504,7 +592,9 @@ mod tests {
                 submit: 3,
                 early: layout.bootstrap(),
                 public: layout.tables(),
+                watcher: layout.bootstrap(),
                 ready: AtomicBool::new(false),
+                baseline: AtomicUsize::new(0),
             };
             FIXTURE.with(|v| v.set(&host));
             unsafe { finish_bootstrap(&host) };
@@ -569,5 +659,83 @@ mod tests {
         assert!(dispatch(&c, req, &mut out));
         assert_eq!(&out, b"view");
         assert!(RESULT.with(|s| s.get().is_none()));
+    }
+
+    // A title watcher as such mods are: its wrapper edits the tables of whatever the factory hands out, in place, and hands out the same.
+    static WRAPPED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "system" fn made(owner: usize, _: *const u8, _: *const u8, out: *mut usize) -> i32 {
+        let host = unsafe { &*FIXTURE.with(Cell::get) };
+        unsafe { object(host.tables(owner).queues, out) }
+    }
+    unsafe extern "system" fn wrapper(_: *const u128, out: *mut usize) -> i32 {
+        let ptr = FIXTURE.with(Cell::get);
+        unsafe {
+            let host = &*ptr;
+            let factory = if WATCHING.get() { host.watcher.factory } else { host.current().factory };
+            out.write(factory);
+            let methods = *(factory as *const *mut usize);
+            methods.add(4).write(open as *const () as usize);
+            methods.add(10).write(made as *const () as usize);
+            (host.tables(factory).queues as *mut usize).add(3).write(replace as *const () as usize);
+        }
+        WRAPPED.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn a_title_watcher_connects_only_once_it_wraps_and_edits_tables_of_its_own() {
+        let mut layout = Box::new(Layout {
+            factory: std::array::from_fn(|i| i),
+            file: [2; 8],
+            queue: [3; 16],
+            factory_object: [0; 3],
+        });
+        layout.factory_object[0] = layout.factory.as_ptr() as usize;
+        let get = factory as *const () as usize;
+        let import = AtomicUsize::new(get);
+        let host = Provider {
+            slot: import.as_ptr() as usize,
+            get,
+            submit: 3,
+            early: layout.bootstrap(),
+            public: layout.tables(),
+            watcher: layout.bootstrap(),
+            ready: AtomicBool::new(true),
+            baseline: AtomicUsize::new(0),
+        };
+        FIXTURE.with(|v| v.set(&host));
+        let slot = OnceLock::new();
+        // No title watcher: a changed import is nobody's.
+        import.store(wrapper as *const () as usize, Ordering::Release);
+        assert!(connect_watcher(&host, &slot).is_none());
+        // A watcher that has not wrapped yet is asked again later.
+        import.store(get, Ordering::Release);
+        host.baseline.store(get, Ordering::Release);
+        assert!(connect_watcher(&host, &slot).is_none());
+        assert!(slot.get().is_none());
+        import.store(wrapper as *const () as usize, Ordering::Release);
+        let client = connect_watcher(&host, &slot).unwrap();
+        assert_eq!(client.factory, host.watcher.factory);
+        assert!(!WATCHING.get());
+        assert!(connect_watcher(&host, &slot).is_some());
+        assert_eq!(WRAPPED.load(Ordering::SeqCst), 1);
+        unsafe {
+            for tables in [host.public, host.early] {
+                assert_eq!(method(tables.factory, 4), 4);
+                assert_eq!(method(tables.factory, 10), 10);
+                assert_eq!(*(tables.queues as *const usize).add(3), 3);
+            }
+        }
+        FIXTURE.with(|v| v.set(std::ptr::null()));
+    }
+
+    #[test]
+    fn a_title_watcher_hears_only_of_data_rpf() {
+        for name in ["data.rpf", "game:\\data.rpf", "platform:/data.rpf", "xg:data.rpf"] {
+            assert!(watched_file(name), "{name}");
+        }
+        for name in ["mydata.rpf", "data.rpf.bak", "game:\\data.rpf\\x.ttpf", "ttdb_ui.ttpf"] {
+            assert!(!watched_file(name), "{name}");
+        }
     }
 }

@@ -305,6 +305,27 @@ fn swap_slot(at: usize, old: usize, new: usize) -> bool {
     }
 }
 
+/// The image [`install`] waits for.
+static LATER: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// [`install`] once the title makes its window. A title watcher changes the text lookup as the title begins, and only if it finds the title's own bytes
+/// there; ours then goes in front of it.
+///
+/// # Safety
+/// As [`install`], and the image stays mapped.
+pub(crate) unsafe fn install_later(base: usize, size: usize) {
+    *LATER.lock().unwrap_or_else(|e| e.into_inner()) = Some((base, size));
+}
+
+/// The title is about to make a window, on the thread it began on.
+pub(crate) fn window_coming() {
+    let later = LATER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((base, size)) = later {
+        // SAFETY: promised to `install_later`. The title has no window yet, so it asks for no text of the menu's.
+        unsafe { install(base, size) };
+    }
+}
+
 /// Puts ours in place; without it the game's menu stays as it is.
 ///
 /// # Safety

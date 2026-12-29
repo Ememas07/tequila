@@ -12,8 +12,9 @@ load after the title image, TLS rewrites, import binding and Tequila's hooks are
 before the title starts. In the classic version a mod that waits for the game image to be loaded (its
 file names `LdrRegisterDllNotification` and `larp-image-`, as some translation mods do) also
 loads before the image is mapped; `LARP_MODS_TITLE_WATCH=0` defers it like the others. The native
-version's image is the program itself, so such a mod is never told of it there: use the classic
-version for it. Tequila's job-system CPU hooks clash with most ASI
+version's image is the program itself, so there such a mod is told of it once, as soon as it has loaded, and the compressed reads of `data.rpf`
+go by what it puts in the way of DirectStorage. The same switch turns this off. It needs the mod to look up the registration with
+`GetProcAddress`. Tequila's job-system CPU hooks clash with most ASI
 mods, so they are off while mods are loaded, which is a little slower.
 `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;
 `LARP_MODS_DISABLE_JOB_HOOKS=<list>` (for example `LARP_TTAS_SPINFIX`) turns off only the ones
