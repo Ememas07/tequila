@@ -30,7 +30,7 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const LIMITS: Limits = Limits {
-    files: 4000,
+    files: 20_000,
     bytes: 2 * 1024 * 1024 * 1024,
 };
 
