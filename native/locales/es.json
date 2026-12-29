@@ -2033,6 +2033,8 @@
     "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
     "setting.start_reason.reset_can_freeze": "un cambio durante la partida puede bloquear el PC con este controlador",
     "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
+    "setting.steady_indirect_light.about": "Mantiene estable la luz reflejada por paredes y suelos, para que las manchas suaves y los puntos no parpadeen con DLSS o al girar la cámara. Desactívala si los árboles parpadean o si queda un rastro de luz o sombra tras los vehículos.",
+    "setting.steady_indirect_light.label": "Luz indirecta estable",
     "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
     "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
     "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",

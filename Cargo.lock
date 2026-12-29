@@ -171,9 +171,9 @@ dependencies = [
 
 [[package]]
 name = "fast-bcpack"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+checksum = "6bca70bd40f7db5dd90e453e818b72e205197a19196cd83b0bb9f5bbc29d89d0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -246,6 +246,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
+ "larp-wide",
  "memchr",
  "mimalloc",
  "tracing",
@@ -430,6 +431,13 @@ name = "larp-ultrawide"
 version = "0.8.3-rc2"
 dependencies = [
  "miniz_oxide",
+]
+
+[[package]]
+name = "larp-wide"
+version = "0.8.3-rc2"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

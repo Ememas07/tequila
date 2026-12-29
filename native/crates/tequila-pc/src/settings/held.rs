@@ -26,7 +26,6 @@ enum Held {
 }
 
 const RULES: &[Rule] = &[
-    Rule { key: "rt_directional_shadows", free: "LARP_RT_SUN_ABOVE_LOW", held: Held::AtMost(0.0), why: "above it hair glows in sunlight" },
     Rule { key: "global_illumination_quality", free: "LARP_RT_GI_ULTRA", held: Held::AtMost(2.0), why: "above it outdoor white fog appears" },
     Rule { key: "directional_screen_space_shadow_quality", free: "LARP_SSS_ABOVE_OFF", held: Held::AtMost(0.0), why: "above it shadows clip on cars, peds and edges" },
     Rule { key: "vrs_enabled", free: "LARP_VRS_ALLOW", held: Held::AtMost(0.0), why: "coarse 2x2 shading destabilizes shadow edges and reflections" },
@@ -40,14 +39,12 @@ const RULES: &[Rule] = &[
     Rule { key: "tree_quality", free: "LARP_TREES_ABOVE_RETAIL", held: Held::AtItsOwn, why: "trees vanish above it" },
     Rule { key: "imposter_quality", free: "LARP_TREES_ABOVE_RETAIL", held: Held::AtItsOwn, why: "trees vanish above it" },
     Rule { key: "alpha_transmission", free: "LARP_THIN_LIGHT_ABOVE_RETAIL", held: Held::AtItsOwn, why: "faces fill with coloured noise above it" },
-    Rule { key: "rt_local_shadows", free: "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", held: Held::AtItsOwn, why: "local lights cast blocky tiles above it" },
 ];
 
 /// Trees above the engine's own level are safe: whoever mends the engine's code for that says so ([`trees_mended`]).
 static TREES: AtomicBool = AtomicBool::new(false);
 
 /// The engine's code is changed so that trees above its own level stay. (Before the engine makes its first settings current.)
-#[allow(dead_code)]
 pub(crate) fn trees_mended() {
     TREES.store(true, Release);
 }
@@ -59,8 +56,8 @@ fn yes(name: &str) -> bool {
 // larp-hle's settings::floor only accepts a literal 1 for these overrides.
 fn opted_in(name: &str, value: &str) -> bool {
     match name {
-        "LARP_RT_SUN_ABOVE_LOW" | "LARP_RT_GI_ULTRA" | "LARP_TREES_ABOVE_RETAIL"
-        | "LARP_THIN_LIGHT_ABOVE_RETAIL" | "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" => value.trim() == "1",
+        "LARP_RT_GI_ULTRA" | "LARP_TREES_ABOVE_RETAIL"
+        | "LARP_THIN_LIGHT_ABOVE_RETAIL" => value.trim() == "1",
         _ => ["1", "true", "on", "yes"].contains(&value.trim().to_ascii_lowercase().as_str()),
     }
 }
@@ -347,14 +344,13 @@ mod tests {
     fn broken_levels_are_held_unless_a_switch_lets_them_run() {
         let of = |key, chosen, own| by_rules(key, chosen, own, |_| false);
         // (The same cases as Tequila's `ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs` and the two beside it.)
-        assert_eq!(of("rt_directional_shadows", Some(3.0), Some(0.0)), Some(0.0));
-        assert_eq!(of("rt_directional_shadows", None, Some(2.0)), Some(0.0));
+        assert_eq!(of("rt_directional_shadows", Some(3.0), Some(0.0)), Some(3.0));
         assert_eq!(of("rt_directional_shadows", None, Some(0.0)), None);
         assert_eq!(of("global_illumination_quality", Some(3.0), Some(1.0)), Some(2.0));
         assert_eq!(of("global_illumination_quality", Some(1.0), Some(3.0)), Some(1.0));
         assert_eq!(of("alpha_transmission", Some(2.0), Some(1.0)), Some(1.0));
         assert_eq!(of("alpha_transmission", Some(0.0), Some(1.0)), Some(0.0));
-        assert_eq!(of("rt_local_shadows", Some(3.0), Some(0.0)), Some(0.0));
+        assert_eq!(of("rt_local_shadows", Some(3.0), Some(0.0)), Some(3.0));
         assert_eq!(of("tree_quality", Some(2.0), Some(1.0)), Some(1.0));
         assert_eq!(of("vrs_enabled", Some(1.0), Some(0.0)), Some(0.0));
         assert_eq!(of("tree_tessellation_enabled", None, Some(1.0)), Some(0.0));

@@ -285,7 +285,8 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
-        system::install(title::BUILD, base, game, bbc_clients.active() || mods::title_watch::active())?;
+        let watch_storage = mods::title_watch::active() || mods::generic_data_rpf_watch();
+        system::install(title::BUILD, base, game, bbc_clients.active() || watch_storage)?;
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();
@@ -307,14 +308,15 @@ fn set_up() -> Result<Option<usize>, String> {
     // SAFETY: the verified image and its TLS are live, and title code has not run.
     unsafe { bbc_clients.start(base, larp_loader::title_tls_index(), &at.program) };
     let watched = mods::title_watch::active();
-    if watched {
+    let watch_storage = watched || mods::generic_data_rpf_watch();
+    if watch_storage {
         // SAFETY: as below. A one-shot texture provider finishes before the watcher can wrap the factory.
         unsafe { system::storage::prepare() };
     }
     // SAFETY: the import table is now final and all clients are still mapped.
     unsafe { system::storage::connect() };
-    if watched {
-        // SAFETY: a title watcher wraps the factory only once the title runs.
+    if watch_storage {
+        // SAFETY: a title watcher wraps the factory only once the title runs (or early from a proxy worker).
         unsafe { system::storage::watch() };
     }
     // The title imports are complete now, including Native sound and video.

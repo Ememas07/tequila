@@ -7,7 +7,7 @@
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -480,6 +480,7 @@ impl Pool {
             self.figures.starved.store(1, Relaxed);
             super::pool_size::refused();
             self.counts.over_budget += 1;
+            TOTAL_OVER_BUDGET.fetch_add(1, Relaxed);
         }
         yes
     }
@@ -753,6 +754,24 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+static FIGURES_USED_PTR: AtomicUsize = AtomicUsize::new(0);
+static FIGURES_BUDGET_PTR: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free `[used_bytes, budget_bytes, cumulative_over_budget_refusals]` for `render::pressure`.
+pub(super) fn pressure_sample() -> Option<[u64; 3]> {
+    let used_ptr = FIGURES_USED_PTR.load(Relaxed);
+    let budget_ptr = FIGURES_BUDGET_PTR.load(Relaxed);
+    if used_ptr == 0 || budget_ptr == 0 {
+        return None;
+    }
+    // SAFETY: mapped title global atomics stored once in `begin` for the lifetime of the process.
+    unsafe {
+        let used = (*(used_ptr as *const AtomicU64)).load(Relaxed);
+        let budget = (*(budget_ptr as *const AtomicU64)).load(Relaxed);
+        Some([used, budget, TOTAL_OVER_BUDGET.load(Relaxed)])
+    }
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
@@ -863,6 +882,8 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let figure = |rva: usize| AtomicU64::from_ptr(word(rva));
         let starved = AtomicU8::from_ptr(word(place::STARVED).cast());
         let figures = Figures { used: figure(place::USED), most: figure(place::MOST), budget: figure(place::BUDGET), starved };
+        FIGURES_USED_PTR.store(std::ptr::from_ref(figures.used) as usize, Relaxed);
+        FIGURES_BUDGET_PTR.store(std::ptr::from_ref(figures.budget) as usize, Relaxed);
         let asked = ASKED.get();
         let own = figures.budget.load(Relaxed);
         let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));

@@ -15,8 +15,10 @@
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
 //! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. When the flip clock regularly holds frames
-//! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
-//! driver in auto mode. The driver itself is asked for nothing but what Streamline has no word for
+//! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold), and for the rest of the session once held ticks have left the
+//! title at half its own 30 frames a second ([`halved`]). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
+//! driver in auto mode. Where MFG Unlocker makes the pictures with Intel's XeSS the ticks stay ours whatever their number and however the presents
+//! stand ([`xemfg`]). The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
 //! there.
 //!
@@ -148,6 +150,16 @@ fn held_by(value: &str) -> Holder {
 /// Streamline must keep Reflex on for DLSS-G. If the driver won't separately turn its own hold off, leave the ticks to it for this session.
 static FG_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Held ticks left DLSS 2x at half the title's frame rate ([`super::tickhold`]): the driver paces it for the rest of the session.
+static HALVED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn halved() {
+    let dlss = super::generate::asked().1 == super::generate::Generator::Dlss && super::streamline::active();
+    if dlss && holder() == Holder::Auto && !xemfg() && !HALVED.swap(true, Relaxed) {
+        tracing::warn!("Reflex: held ticks left DLSS 2x at half the title's frame rate, leaving 2x pacing to the driver");
+    }
+}
+
 fn fg_fix() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_PC_REFLEX_FG_FIX").ok().as_deref().and_then(shared_by) != Some(false))
@@ -162,6 +174,19 @@ fn cap_holds() -> bool {
 /// Keep slReflexSleep before input instead of disabling low latency behind Streamline.
 fn driver_paces(each: u32, fix: bool, refused: bool, capped: bool, unlocked: impl FnOnce() -> bool) -> bool {
     each != 1 || !fix || refused || capped || unlocked()
+}
+
+/// DLSS's pictures go through Streamline and are made by MFG Unlocker with Intel's XeSS. The driver's sleep then holds all that is shown to 60 a
+/// second: an RTX 4080 SUPER with three pictures to a frame had 34 to 40 fps with our hold and 19.7 with the driver's, 33 ms of sleep before each tick,
+/// the card without work for 27 of 51 ms. Presents also stand there as soon as the pictures reach the frame limit (40 fps, 120 shown), which must not
+/// make the hold give up. `LARP_PC_REFLEX_FG_FIX=0` leaves the ticks to the driver all the same, as does `1` for `LARP_SL_REFLEX_SLEEP`.
+pub(super) fn xemfg() -> bool {
+    fg_fix() && !FG_REFUSED.load(Relaxed) && super::generate::by_xemfg() && super::streamline::active()
+}
+
+/// What [`own_hold`] and [`driver_paces`] go by with [`xemfg`]: more pictures to a frame count as one, and the hold neither lends the ticks nor rests.
+fn kept(xemfg: bool, each: u32, useful: bool, given_up: bool, blind: bool) -> (u32, bool, bool) {
+    if xemfg { (each.min(1), true, blind) } else { (each, useful, given_up) }
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
@@ -290,7 +315,10 @@ fn meant() -> (u8, u32) {
     let least = least(mode != OFF, each, dlss);
     let streamline = super::streamline::active();
     let policy = holder();
-    let paced = streamline && dlss && driver_paces(each, fg_fix(), FG_REFUSED.load(Relaxed), cap_holds(), super::generate::unlocked);
+    let xemfg = dlss && xemfg();
+    let (counted, useful, given_up) = kept(xemfg, each, super::tickhold::useful(), super::tickhold::given_up(), super::tickhold::blind());
+    let left = FG_REFUSED.load(Relaxed) || HALVED.load(Relaxed);
+    let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, cap_holds(), || !xemfg && super::generate::unlocked());
     // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
     let refresh = if each == 0 {
         super::refresh::holds()
@@ -300,7 +328,7 @@ fn meant() -> (u8, u32) {
     };
     let who = if mode == OFF {
         0
-    } else if least == 0 && own_hold(policy, each, super::tickhold::useful(), refresh, super::tickhold::given_up(), paced) {
+    } else if least == 0 && own_hold(policy, counted, useful, refresh, given_up, paced) {
         OWN
     } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
         PAUSED
@@ -724,6 +752,7 @@ extern "system" fn ticking(state: usize) -> usize {
     // SAFETY: what the detour left there: the engine's function, with this signature.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICKING.load(Acquire)) };
     tick_begins();
+    super::antilag::input();
     let done = original(state);
     tick_ends();
     done
@@ -822,6 +851,23 @@ pub(super) mod tests {
         assert!(!own_hold(Holder::Auto, 1, true, false, true, false), "the hold gave up");
         assert!(!driver_sleeps(BOOST | STREAMLINE | GENERATES, Holder::Nobody));
         assert!(!driver_sleeps(BOOST | PAUSED, Holder::Driver));
+    }
+
+    #[test]
+    fn with_xemfg_the_ticks_stay_ours_whatever_presents_do() {
+        let own = |xemfg, each, useful, given_up, blind| {
+            let (each, useful, given_up) = kept(xemfg, each, useful, given_up, blind);
+            own_hold(Holder::Auto, each, useful, false, given_up, driver_paces(each, true, false, false, || false))
+        };
+        for each in 1..=3 {
+            // Lent, given up, or both: with it neither counts. Without it all of them do.
+            assert!([(true, false), (false, false), (true, true), (false, true)].into_iter().all(|(useful, rests)| own(true, each, useful, rests, false)));
+            assert!(!own(false, each, false, false, false) && !own(false, each, true, true, false));
+            assert_eq!(own(false, each, true, false, false), each == 1);
+            // Nothing is known of the card.
+            assert!(!own(true, each, true, true, true));
+        }
+        assert_eq!(kept(true, 0, true, false, false).0, 0);
     }
 
     #[test]

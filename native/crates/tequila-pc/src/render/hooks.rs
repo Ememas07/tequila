@@ -808,6 +808,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
 extern "system" fn heaps_turn() {
     let Some(s) = STATE.get() else { return };
     super::reflex::frame_built();
+    larp_wide::frame();
     listening("the frame heaps' turn", |s| {
         // SAFETY: the engine's image.
         let all = s.r.space.cached().map_or(Vec::new(), |c| unsafe { s.stock.unsaid(c) });
@@ -979,6 +980,33 @@ pub(super) fn streamed_out(address: usize, bytes: usize) {
     listening("streamed memory's end", |s| s.r.buffers.streamed_out(address as u64, bytes as u64));
 }
 
+/// VISE calls this after filling an atlas, while it holds the new texture.
+/// A short miss lets it repeat the last complete frame without a long stall.
+pub fn handset_texture(key: usize) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(s) = STATE.get() else { return 0 };
+        let files = s.device.files();
+        let limit = std::time::Duration::from_millis(2);
+        if let Some((address, desc)) = super::resources::handset_atlas(key) {
+            return files.handset_frame(address, &desc, limit);
+        }
+        // As for Says::Placed in Views, normalize a CPU arena alias first.
+        let address = s.r.space.title_address(key as u64);
+        files.placed_handset_frame(address, limit)
+    })).unwrap_or(0)
+}
+
+/// Refresh just the checked bytes of a live handset buffer. Native mode can
+/// keep a separate card copy even when both engine addresses are identical.
+pub fn handset_geometry(object: usize, cpu: usize, length: usize, upload: u32) -> bool {
+    if upload > 1 {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        STATE.get().is_some_and(|s| s.r.buffers.handset(object, cpu, length, upload == 1))
+    })).unwrap_or(false)
+}
+
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
 /// +32, and that its vertex buffer at +32.
 fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64 {
@@ -1051,6 +1079,7 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
@@ -1121,7 +1150,7 @@ impl State {
         let ours = |line: String| tracing::info!("PC renderer: {line}");
         let other = |line: Option<String>| line.into_iter().for_each(|line| tracing::info!("{line}"));
         match part {
-            0 => ours(r.line()),
+            0 => ours(format!("{}; {}", r.line(), super::pressure::line())),
             1 => ours(r.kept.line()),
             2 => ours(r.space.line()),
             3 => ours(r.textures.line()),

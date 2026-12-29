@@ -60,6 +60,9 @@ pub const TITLES: u8 = 82;
 /// Ours in the terms of the title's own, which has the usual form ([`theirs::instead`]), and the same for the packed form.
 pub const NATIVE: u8 = 83;
 const NATIVE_PACKED: u8 = 84;
+pub(super) const FINE_HAIR: u8 = 85;
+pub(super) const STRANDS: u64 = 0x1df9_1ec8_1a67_8fd0;
+pub(super) const HAIR_BLUR: u64 = 0x3c0e_9845_3749_9224;
 /// Pipeline keys used only by the live prover, outside the on-disk forms.
 /// Read form 0 literally for one stage and leave its partner as played.
 pub(super) const PROVE_FIRST: u8 = 254;
@@ -428,6 +431,16 @@ impl Pack {
         self.position(key).map(|i| &self.programs[i])
     }
 
+    /// Both stages must be present and use the normal layout. Never override a shader mod.
+    pub(super) fn hair_pair(&self) -> bool {
+        self.stable() && [(STRANDS, Stage::Vertex), (HAIR_BLUR, Stage::Pixel)].into_iter().all(|(hash, stage)| {
+            if theirs::wanted(hash) || self.overlay(hash, stage).is_some() { return false; }
+            let Some(base) = self.entry((hash, stage, USUAL)) else { return false };
+            let Some(fine) = self.entry((hash, stage, FINE_HAIR)) else { return false };
+            fine.code > 0 && self.binding_bytes(base) == self.binding_bytes(fine) && self.read(fine).is_ok()
+        })
+    }
+
     fn position(&self, key: (u64, Stage, u8)) -> Option<usize> {
         self.programs.binary_search_by(|e| e.key().cmp(&key)).ok()
     }
@@ -540,6 +553,9 @@ impl Pack {
             let mut read = Bindings::read(self.binding_bytes(entry))?;
             if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
                 tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
+            }
+            if (stage, entry.form) == (Stage::Compute, USUAL) {
+                super::recorder::lamp_history::add_words(entry.hash, &mut read);
             }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
@@ -906,6 +922,25 @@ pub(crate) mod tests {
         for no in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!opt_in(no), "{no:?}");
         }
+    }
+
+    #[test]
+    fn fine_hair_requires_both_programs_and_matching_bindings() {
+        let vs = Data::of(VERTEX).written();
+        let ps = Data::of(PIXEL).with_words(3).written();
+        let mut entries = vec![
+            (STRANDS, 1, USUAL, vs.clone(), vec![1]),
+            (STRANDS, 1, FINE_HAIR, vs, vec![2]),
+            (HAIR_BLUR, 2, USUAL, ps.clone(), vec![3]),
+        ];
+        assert!(!pack("hair-one", &entries).hair_pair());
+        entries.push((HAIR_BLUR, 2, FINE_HAIR, ps, vec![4]));
+        let complete = pack("hair-both", &entries);
+        assert!(complete.hair_pair());
+        assert_eq!(&complete.program(STRANDS, Stage::Vertex).unwrap().code[..], &[1]);
+        assert!(!complete.with_others(Some(PathBuf::from("swap"))).hair_pair());
+        entries[3].3 = Data::of(PIXEL).with_words(4).written();
+        assert!(!pack("hair-mismatch", &entries).hair_pair());
     }
 
     #[test]

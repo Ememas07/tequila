@@ -37,6 +37,8 @@ pub(super) const COLUMNS: u16 = 76;
 pub(super) const VISIBLE: usize = 14;
 pub(super) const LABEL_AT: u16 = 2;
 pub(super) const VALUE_AT: u16 = 34;
+/// Where the Neural Rendering resolution's value begins: its names are long, and end before [`VALUE_AT`].
+pub(super) const SCALE_AT: u16 = 18;
 pub(super) const WHEN_AT: u16 = 60;
 pub(super) const ABOUT_ROWS: usize = 2;
 pub(super) const EFFECT_ROWS: usize = 2;
@@ -121,7 +123,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
 
         // 2. Upscaling
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
-        | "fsr4_int8" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
+        | "fsr4_int8" | "frame_generation" | "frame_generator" | "amd_anti_lag2" | "reflex" | "frame_warp"
         | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
         | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
@@ -131,7 +133,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
         | "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows"
-        | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
+        | "rt_dynamic_shadows" | "steady_indirect_light" => RAY_TRACING_PAGE,
 
         // 4. HDR & FX
         "hdr" | "dolby_vision" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
@@ -201,7 +203,7 @@ const DISPLAY_ORDER: &[&str] = &[
 ];
 const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
-    "fsr4_int8", "frame_generation", "frame_generator", "reflex", "frame_warp",
+    "fsr4_int8", "frame_generation", "frame_generator", "amd_anti_lag2", "reflex", "frame_warp",
     "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
     "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
@@ -211,6 +213,7 @@ const RAY_TRACING_ORDER: &[&str] = &[
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
+    "steady_indirect_light",
 ];
 const HDR_FX_ORDER: &[&str] = &[
     "hdr", "dolby_vision", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
@@ -235,6 +238,12 @@ const INTERFACE_ORDER: &[&str] = &[
 
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
+    if page == UPSCALING_PAGE && let Some(enabled) = render::antilag::requested() {
+        let pick = Some(usize::from(enabled));
+        all.push(Shown {
+            def: &larp_game::settings::ANTI_LAG2, pick, running: pick, usual: String::new(), fixed: None,
+        });
+    }
     let order: &[&str] = match page {
         DISPLAY_PAGE => DISPLAY_ORDER,
         UPSCALING_PAGE => UPSCALING_ORDER,
@@ -266,6 +275,8 @@ fn label(def: &Setting) -> &'static str {
     }
     match def.key {
         "rr_preset" => "RR Preset",
+        // (A slider's value stands closer to its label, and this one has a name too.)
+        "neural_rendering_scale" => "NR Resolution",
         _ => def.label,
     }
 }
@@ -337,6 +348,10 @@ fn text(o: &Shown, pick: Pick) -> String {
             _ => "Off",
         }.into();
     }
+    if target == Target::NeuralRenderingScale {
+        let part = pick.map_or(o.usual.as_str(), |i| o.def.choices[i].text);
+        return larp_game::settings::nr_scale_name(part).map_or_else(|| part.into(), |name| format!("{part} {name}"));
+    }
     match pick {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
@@ -354,7 +369,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -369,7 +384,7 @@ fn track_range(def: &Setting) -> (usize, usize) {
 }
 
 fn track_index(o: &Shown, edit: usize) -> usize {
-    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -758,8 +773,8 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
-        } else if default_is_off(o.def) && act & DIRECTIONS != 0 {
-            // The default is Off. Show it just once.
+        } else if (default_is_off(o.def) || o.def.target == Target::Ours(Ours::AntiLag2)) && act & DIRECTIONS != 0 {
+            // These switches have no separate default entry.
             let count = o.def.choices.len();
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
             self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
@@ -795,6 +810,10 @@ impl Menu {
     fn keep(&mut self, o: &Shown, to: Pick) {
         let was = self.tried.take().map_or(o.pick, |(_, pick)| pick);
         (self.edit, self.dragging) = (None, false);
+        if o.def.target == Target::Ours(Ours::AntiLag2) {
+            render::antilag::request(to == Some(1));
+            return;
+        }
         if to == was {
             _ = settings::try_pick(o.def.key, was);
             return;
@@ -1043,9 +1062,14 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let (first, last) = track_range(o.def);
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
+    let value_at = match o.def.target {
+        Target::FirstPersonFov => 21,
+        Target::NeuralRenderingScale => SCALE_AT,
+        _ => 28,
+    };
     let spans = vec![
         span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text }),
-        span(if o.def.target == Target::FirstPersonFov { 21 } else { 28 }, text(o, value), Tone::Value),
+        span(value_at, text(o, value), Tone::Value),
         span(WHEN_AT, RESET, if value.is_some() { Tone::Text } else { Tone::Dim }),
         span(WHEN_AT + 10, "now", Tone::Now),
     ];

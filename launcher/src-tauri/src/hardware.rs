@@ -9,7 +9,6 @@ pub struct Hardware {
     pub display_width: Option<u32>,
     pub display_height: Option<u32>,
     pub estimated_vram_mib: Option<i64>,
-    #[serde(skip)]
     pub(crate) vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     /// DXGI local-memory budget the OS grants this process (`QueryVideoMemoryInfo`).

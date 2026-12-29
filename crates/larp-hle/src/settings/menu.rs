@@ -287,7 +287,7 @@ impl Default for Menu {
 fn category_of_key(key: &str) -> Option<usize> {
     Some(match key {
         // Display
-        "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" => DISPLAY_PAGE,
+        "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" | "hud_placement" => DISPLAY_PAGE,
         // Upscaling
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening"
         | "frame_generation" | "frame_generator" | "reflex" | "frame_warp" | "frame_warp_reach"
@@ -2858,7 +2858,6 @@ mod tests {
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_RT_GI_ULTRA", if ultra == 3 { "1" } else { "0" })
-                .env("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3064,7 +3063,11 @@ mod tests {
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 0.75);
         change(&mut s, on, Some(1));
-        change(&mut s, scale, Some(2));
+        let step = |text| s.opts[scale].def.choices.iter().position(|c| c.text == text);
+        let (sixty, half) = (step("60%"), step("50%"));
+        change(&mut s, scale, sixty);
+        assert_eq!(nr::scale(), 0.6);
+        change(&mut s, scale, half);
         assert!(nr::asked());
         assert_eq!(nr::scale(), 0.5);
         assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));
@@ -3090,7 +3093,7 @@ mod tests {
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
-        assert_eq!(nr::scale(), 1.0);
+        assert_eq!(nr::scale(), 0.7);
         std::fs::remove_file(s.path).unwrap();
     }
 

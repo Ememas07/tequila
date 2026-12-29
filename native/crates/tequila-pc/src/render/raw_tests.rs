@@ -78,10 +78,10 @@ fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
 }
 
 #[test]
-fn every_program_has_its_form_and_one_two() {
+fn every_program_has_its_form_and_material_stays_usual() {
     let all = forms();
-    assert_eq!(all.len(), 6);
-    assert_eq!(all.iter().filter(|(hash, _)| *hash == MATERIAL).map(|(_, form)| *form).collect::<Vec<_>>(), [REFLECTIONS, TITLES]);
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|&(hash, form)| hash != 0xf0c9_1b4d_2578_f5bf && form == REFLECTIONS));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn the_card_takes_every_form() {
     while !there() && began.elapsed().as_secs() < 120 {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(there() && programs.second(OPAQUE, TITLES).is_none());
+    assert!(there() && programs.second(OPAQUE, 82).is_none());
 }
 
 #[test]

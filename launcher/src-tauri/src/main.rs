@@ -25,6 +25,7 @@ mod platform {
     pub(crate) use windows::dll_search;
 }
 mod players;
+mod playtime;
 
 #[cfg(not(test))]
 mod process;
@@ -66,6 +67,7 @@ struct Launcher {
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
     discord: discord_rpc::DiscordRpcService,
+    playtime: playtime::Tracker,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -83,6 +85,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    playtime: playtime::PlaytimeSnapshot,
 }
 
 #[tauri::command]
@@ -95,6 +98,11 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
                 && let Err(error) = config.save(&state.base)
             {
                 eprintln!("launcher: the controller combination could not be saved: {error:#}");
+            }
+            if config.follow_steady_light().unwrap_or(false)
+                && let Err(error) = config.save(&state.base)
+            {
+                eprintln!("launcher: Steady Indirect Light could not be saved: {error:#}");
             }
             // (Left as it is where the settings cannot be written: the game still gets the variable.)
             let moved = config::data_dir(&config.paths.data_dir)
@@ -119,7 +127,13 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        playtime: state.playtime.snapshot(),
     }
+}
+
+#[tauri::command]
+fn get_playtime(state: State<'_, Launcher>) -> playtime::PlaytimeSnapshot {
+    state.playtime.snapshot()
 }
 
 // `(async)` = off the window's own thread, here and below. These read and write files (each save waits for the disk) or
@@ -179,6 +193,18 @@ fn sync_pad_menu(state: State<'_, Launcher>) -> Reply<Option<(bool, String)>> {
     Ok(Some((config.launch.pad_menu, config.launch.pad_menu_chord)))
 }
 
+/// Steady Indirect Light as it is now, after the game's menu may have changed it, or nothing new.
+#[tauri::command(async)]
+fn sync_steady_light(state: State<'_, Launcher>) -> Reply<Option<bool>> {
+    let _lock = state.settings_io.lock().unwrap();
+    let mut config = reply(Config::load(&state.base))?;
+    if !reply(config.follow_steady_light())? {
+        return Ok(None);
+    }
+    reply(config.save(&state.base))?;
+    Ok(Some(config.launch.steady_light))
+}
+
 #[tauri::command]
 fn discord_rpc_status(state: State<'_, Launcher>) -> discord_rpc::RpcStatus {
     state.discord.status()
@@ -199,6 +225,11 @@ fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
 #[tauri::command(async)]
 fn ps5_pro_preset_values() -> Reply<Values> {
     reply(settings::ps5_pro_preset_values())
+}
+
+#[tauri::command(async)]
+fn ps5_pro_rt_preset_values() -> Reply<Values> {
+    reply(settings::ps5_pro_rt_preset_values())
 }
 
 #[tauri::command(async)]
@@ -240,6 +271,12 @@ fn has_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<b
 fn apply_ps5_pro_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_preset(&dir)))
+}
+
+#[tauri::command(async)]
+fn apply_ps5_pro_rt_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_rt_preset(&dir)))
 }
 
 #[tauri::command(async)]
@@ -609,6 +646,7 @@ fn save_replacement_excludes_launch_and_scan_until_rollback_finishes() {
         settings_io: Arc::default(),
         runner: process::Runner::default(),
         discord: discord_rpc::DiscordRpcService::inert(),
+        playtime: playtime::Tracker::load(PathBuf::new()),
     };
     let result: Result<()> = with_saves(&state, SaveAccess::Replace, || {
         assert!(state.operations.try_lock().is_err());
@@ -1030,6 +1068,7 @@ fn main() {
                 base.clone(),
                 initial_discord,
             );
+            let playtime = playtime::Tracker::load(base.clone());
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
             app.manage(Launcher {
                 base,
@@ -1037,6 +1076,7 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
                 discord,
+                playtime,
             });
             if play {
                 let app = app.handle().clone();
@@ -1068,25 +1108,30 @@ fn main() {
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let state = window.state::<Launcher>();
+                state.playtime.end(None);
                 state.discord.shutdown();
                 let _ = state.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            get_playtime,
             hardware_info,
             audio::audio_outputs,
             check_path,
             read_debug_vars,
             save_config,
             sync_pad_menu,
+            sync_steady_light,
             load_settings,
             save_settings,
             export_settings,
             ps5_pro_preset_values,
+            ps5_pro_rt_preset_values,
             import_settings,
             has_settings_backup,
             apply_ps5_pro_preset,
+            apply_ps5_pro_rt_preset,
             apply_console_preset,
             reset_settings,
             restore_settings_backup,

@@ -116,6 +116,7 @@ pub(crate) struct Program {
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
     whole: Arc<Made>,
     quad: OnceLock<Arc<Made>>,
+    hair: OnceLock<Option<Arc<Made>>>,
     no_depth: OnceLock<Box<Program>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
@@ -252,6 +253,12 @@ pub(crate) struct Counts {
     waited_us: AtomicU64,
     /// Threads whose draw waits now.
     standing: AtomicU64,
+}
+
+fn fine_candidate(of: &Pipeline, quad: bool) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    !quad && (of.vertex == Some(super::pack::STRANDS) || of.pixel == Some(super::pack::HAIR_BLUR))
+        && of.form == 0 && *ENABLED.get_or_init(|| std::env::var("LARP_PC_RENDER_HAIR").as_deref() == Ok("1"))
 }
 
 impl Program {
@@ -480,7 +487,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), hair: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -502,7 +509,7 @@ impl Programs {
         p.no_depth.get_or_init(|| {
             let of = without_depth(&p.of).unwrap_or_else(|| p.of.clone());
             Box::new(Program {
-                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
+                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(), hair: OnceLock::new(),
                 no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, role: p.role,
             })
         })
@@ -513,7 +520,7 @@ impl Programs {
     /// that first use. Recheck the published state once, without changing its age.
     pub(super) fn on_list<'a>(&self, p: &'a Program, quad: bool, previous: usize) -> Option<(&'a Arc<Made>, Option<usize>)> {
         use windows::core::Interface;
-        if previous != 0 && super::hooks::opt2()
+        if previous != 0 && !fine_candidate(&p.of, quad) && super::hooks::opt2()
             && let Some(made) = if quad { p.quad.get() } else { Some(&p.whole) }
             && Arc::as_ptr(made) as usize == previous
             && !light::left_out(p.light)
@@ -532,6 +539,20 @@ impl Programs {
     fn ready_at<'a>(&self, p: &'a Program, quad: bool, frame: u64, world_drawn: bool) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
             return None;
+        }
+        // Keep the stock pipeline ready for live upscaler changes, old packs, compilation or failure.
+        if fine_candidate(&p.of, quad) && super::upscaler::who() == super::upscaler::Who::Dlss {
+            let alternative = || Pipeline { form: super::pack::FINE_HAIR, ..p.of.clone() };
+            if let Some(fine) = p.hair.get_or_init(|| {
+                if !self.pipelines.has_hair_pair() {
+                    tracing::warn!("Native: fine hair needs both matching programs. Prepare shaders with LARP_PC_RENDER_HAIR=1");
+                    return None;
+                }
+                Some(self.pipelines.get(&alternative(), false))
+            }) {
+                if self.pipelines.want(fine) { return Some(fine); }
+                if fine.failed().is_none() { self.pipelines.request_again(fine, &alternative(), false); }
+            }
         }
         let with_mask = || {
             self.note(&p.of, true, &p.words);
@@ -942,7 +963,7 @@ fn ready_at_defers_in_world_graphics_when_budget_is_spent() {
         of,
         words,
         whole: whole.clone(),
-        quad: OnceLock::new(),
+        quad: OnceLock::new(), hair: OnceLock::new(),
         no_depth: OnceLock::new(),
         samples: 1,
         sample_mask: 1,

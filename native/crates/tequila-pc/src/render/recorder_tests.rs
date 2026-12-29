@@ -622,6 +622,50 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
     d.quiet();
 }
 
+/// What a ray hit is shaded with one row of the engine's, and the program asks for the row of the instance that was hit: behind the first there
+/// have to be noughts. So a dispatch's row is a view of its own, by either way to write a table's words; draws and longer lists keep the short word.
+#[test]
+fn a_row_that_a_dispatch_reads_ends_with_its_view() {
+    let Some(mut d) = Desk::new("row-ends", &[], &[]) else { return };
+    let mut rows = |slot: usize, address: u64, count: u32| {
+        let mut desc = [0u32; 16];
+        (desc[1], desc[2], desc[6], desc[7]) = (1, 0x1688, count, 64);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let none = super::super::records::Numbers::<[u32; 14]>::new(1);
+        let record = d.m.of(super::super::records::placed(&none, false, &[1; 14], &desc, 0).expect("a record"));
+        d.bind(0, slot, record);
+    };
+    let places = [ARENA + 0x400, ARENA + 0x800, ARENA + 0x100];
+    rows(2, places[0], 1);
+    rows(4, places[1], 2);
+    d.constants(2, places[2], 64);
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(3, &[(2, 0), (4, 1)], &[], &[(2, 2)]), TABLE_A);
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let short = places.map(|at| short_word(d.r.space.short(at, 64).expect("a short address")));
+    for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+        for (opt, packed) in [(false, false), (false, true), (true, false), (true, true)] {
+            (d.rec.recorder_opt, d.rec.record_opt) = (opt, opt);
+            d.rec.tables[n][0].dirty = true;
+            // SAFETY: the desk owns the layout, the records and what the views show.
+            let words = unsafe {
+                d.rec.table(pipe, n, 0, &roots);
+                let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                get::<[u32; 3]>(d.r.views.tables.cpu + at as usize)
+            };
+            assert_eq!(words[1..], short[1..], "two rows and constants have short addresses");
+            let slot = d.rec.tables[n][0].cells[0].slot;
+            if pipe == Pipe::Graphics {
+                assert_eq!((words[0], slot), (short[0], NONE));
+            } else {
+                assert_eq!(words[0], d.r.views.slot_word(slot, packed));
+                assert_eq!(d.r.views.bytes_in(slot), (d.r.space.va(places[0]), 64, false));
+            }
+        }
+    }
+    d.quiet();
+}
+
 #[test]
 fn overread_copies_keep_zeroes_and_count_only_new_uploads() {
     if std::env::var("LARP_CBV_PAD").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
@@ -2545,4 +2589,72 @@ fn raw_exposure_uses_the_bound_view_after_release_and_never_reuses_it_for_null()
         assert!(d.rec.exposure_for_test(pipe).is_err());
         assert_eq!(super::super::objects::tests::call!(object, 0x10), 0);
     }
+}
+
+/// The lamps' shadows: each atlas keeps its history whichever way round the engine binds it, and none is read that was never written, is written in
+/// the same dispatch, or while the rays go raw.
+#[test]
+fn the_history_of_the_lamps_shadows_follows_their_atlases() {
+    use super::lamp_history::Word::{self, *};
+    let Some(mut d) = Desk::new("lamp-history", &[], &[]) else { return };
+    let layout = d.layout(21, &[], &[], &[]);
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8, 0xff, 0xff, TABLE_B]);
+    put(program + 0xe8 + 24, layout);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().0 + 24, d.record(30) as u64 + 0x7000_0000_0000);
+    let [a, b, c, cells] = [62, 62, 62, 42].map(|format| {
+        let (_, object, shape) = d.texture(format, UNORDERED, 1, false, 0);
+        (object, shape, d.r.textures.of(object, &shape).unwrap())
+    });
+    let show = |d: &Desk, entry: u32, written: bool, (object, shape, _): &(usize, [u32; 14], Arc<Tex>)| {
+        put(d.record(30 + entry), records::of_object(written, Name::of(*object), None, records::NOWHERE).unwrap());
+        d.r.views.own(30 + entry, *object, shape, None, written);
+    };
+    for (entry, written, atlas) in [(7, false, &a), (18, true, &b), (19, true, &c), (20, true, &cells), (4, false, &c), (9, true, &b)] {
+        show(&d, entry, written, atlas);
+    }
+    let before = d.r.textures.bytes_there();
+    // SAFETY: the context and the records are this test's.
+    unsafe {
+        assert!(d.rec.begin());
+        let roots = Pipe::Compute.roots(d.ctx).unwrap();
+        d.rec.table(Pipe::Compute, 1, 3, &roots);
+        let next = |d: &mut Desk, raw: bool, words: &[Word]| -> Vec<u32> {
+            d.rec.lamps = Default::default();
+            d.rec.lamps.raw = raw;
+            words.iter().map(|&w| d.rec.lamp_word(None, Pipe::Compute, w)).collect()
+        };
+        assert_eq!(next(&mut d, true, &[Raw, Source, Target, Twin, TableTarget]), [0x5252_3173, 0, 0, 0, 0]);
+        assert!(b.2.lamp_history().is_none());
+        // Nobody wrote the first yet.
+        let first = next(&mut d, false, &[Raw, Source, Target, Twin, TableSource, TableTarget, Target]);
+        assert_eq!((first[0], first[1], first[4]), (0, 0, 0));
+        assert!(first[2] != 0 && first[3] != 0 && first[5] != 0 && first[2] != first[3] && first[2] == first[6]);
+        assert!(a.2.lamp_history().is_none());
+        let history = |t: &Tex| t.lamp_history().unwrap().as_raw();
+        assert_ne!(history(&b.2), history(&c.2));
+        assert!(next(&mut d, false, &[BlurSource, BlurTarget]).iter().all(|&at| at != 0));
+        show(&d, 4, false, &b);
+        let same = next(&mut d, false, &[BlurSource, BlurTarget]);
+        assert!(same[0] == 0 && same[1] != 0);
+        // The next frame has them the other way round.
+        let was = history(&b.2);
+        show(&d, 7, false, &b);
+        show(&d, 18, true, &a);
+        assert!(next(&mut d, false, &[Source, Target, Twin]).iter().all(|&at| at != 0));
+        assert_eq!(history(&b.2), was);
+        d.rec.worked = true;
+        d.rec.end();
+    }
+    let histories: u64 = [&a, &b, &c, &cells].iter().map(|t| t.2.bytes() - d.r.textures.make(t.2.title).unwrap().bytes()).sum();
+    assert!(histories > 0);
+    assert_eq!(d.r.textures.bytes_there(), before + histories);
+    // Once the engine gave an atlas up, nothing is added to it.
+    let (object, _, atlas) = d.r.textures.get(cells.0).map(|_| cells).unwrap();
+    d.r.textures.let_go(object, 0);
+    let bytes = atlas.bytes();
+    assert!(d.r.textures.lamp_history(&atlas).is_some());
+    assert_eq!(atlas.bytes(), bytes);
+    d.quiet();
 }

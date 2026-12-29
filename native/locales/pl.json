@@ -2026,6 +2026,8 @@
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
         "setting.start_reason.reset_can_freeze": "zmiana podczas gry może zawiesić komputer z tym sterownikiem",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
+        "setting.steady_indirect_light.about": "Utrzymuje stabilne światło odbite od ścian i podłóg, aby miękkie plamy i kropki nie migały z DLSS ani przy obracaniu kamery. Wyłącz, jeśli migoczą drzewa albo za pojazdami ciągnie się światło lub cień.",
+        "setting.steady_indirect_light.label": "Stabilne światło pośrednie",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",
         "setting.subsurface_scatter_quality.label": "Rozpraszanie podpowierzchniowe",
         "setting.sync_interval.about": "Liczba odświeżeń ekranu na klatkę; ustala liczbę klatek tylko wtedy, gdy limit klatek wynosi 0.",

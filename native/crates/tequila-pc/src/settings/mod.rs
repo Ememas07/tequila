@@ -87,7 +87,12 @@ pub(crate) fn when_of(def: &Setting) -> When {
 
 /// Why a change of a setting that counts at once otherwise waits for the next start in this run.
 pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
-    if key == "async_compute_enabled" { held::async_waits() } else { None }
+    match key {
+        "async_compute_enabled" => held::async_waits(),
+        // (An interface as wide as the picture is laid out by it. One of 16:9 has only its radar moved, at once.)
+        "hud_placement" if engine::wide::plane().is_some() => Some("the interface is laid out for one place, before the game begins"),
+        _ => None,
+    }
 }
 
 struct State {
@@ -297,6 +302,10 @@ fn environment(of: &Setting) -> Option<f64> {
     }
     // (The launcher's switch, which it always says: only what the overlay starts with until the player has chosen something in the game.)
     if of.target == Target::OverlayMode && matches!(text.trim(), "" | "0" | "1") {
+        return None;
+    }
+    // (The launcher's switch too. It keeps the choice in the file, and what was chosen there in the game counts: `render::renewed`.)
+    if of.target == Target::Ours(Ours::SteadyLight) {
         return None;
     }
     let value = meant(of, &text);
@@ -614,7 +623,7 @@ fn tell(o: &Opt) {
             crate::render::neural::ask_force(value == Some(2.0));
             crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
         }
-        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.map_or(crate::render::neural::USUAL_PART, |part| part as f32)),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::NrPreset => crate::render::neural::ask_preset(value.map(|v| v as u32)),
         Target::NrStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
@@ -689,6 +698,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::Adapter => crate::render::choose_card(value.map(|v| v as usize)),
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
+        Ours::AntiLag2 => crate::render::antilag::request(value == Some(1.0)),
         Ours::KeepAwake => crate::system::comfort::keep_awake(value != Some(0.0)),
         Ours::PauseIdle => crate::render::idle::set(Duration::from_secs(value.unwrap_or(0.0) as u64)),
         Ours::RecordSide => crate::system::hold_render_threads(value != Some(0.0)),
@@ -706,7 +716,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
+        Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores | Ours::SteadyLight => {}
     }
 }
 
@@ -832,8 +842,8 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
-        // (The interface is as wide as such a picture, and as any other that it is laid out for: the radar is as far out as it can be.)
-        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16 || engine::wide::plane().is_some(),
+        // (Both are the same place then.)
+        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
         _ => false,
@@ -1463,8 +1473,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if wide {
-                engine::hud_width::install(base, w, h);
+            if let Some(interface) = engine::wide::plane().filter(|_| wide) {
+                let edges = wanted(Target::HudPlacement) == Some(1.0);
+                engine::wide_interface::install(base, (w, h), interface, edges);
             } else {
                 engine::shapes::fit(base, w, h)?;
             }
@@ -1996,6 +2007,9 @@ mod tests {
         let off = [("ray_reconstruction", "off"), ("beer_rr", "off")];
         let of_card = |brand| with(&[off[0], off[1], ("upscaler", brand), ("frame_generator", brand), ("reflex", "off"), ("texture_streaming_quality", "medium")]);
         let mut presets = vec![("PS5 Pro", pro.clone()), ("PS5 Pro, 8 GB", with(&[off[0], off[1], ("texture_streaming_quality", "medium")])), ("PS5 Pro, AMD", of_card("fsr")), ("PS5 Pro, Intel", of_card("xess"))];
+        let mut rt = list("PS5_PRO_RT");
+        rt.extend(pro.iter().filter(|(key, _)| !list("PS5_PRO_RT").iter().any(|(own, _)| own == key)));
+        presets.push(("PS5 Pro RT", rt));
         for (name, mut own) in [("Series X", list("SERIES_X_TEXTURES")), ("Series S", vec![("ray_reconstruction", "off")])] {
             own.push(("upscaler_mode", if name == "Series X" { "quality" } else { "balanced" }));
             let rest: Vec<_> = pro.iter().filter(|(k, _)| *k != "upscaler" && !own.iter().any(|(o, _)| o == k)).map(|&(k, _)| (k, "default")).collect();

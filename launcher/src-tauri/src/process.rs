@@ -169,7 +169,7 @@ pub fn show_in_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ps_single_quote(text: &str) -> String {
+pub(crate) fn ps_single_quote(text: &str) -> String {
     // PowerShell also ends a '...' string at the typographic quotes, which are
     // legal in Windows folder names. Doubling any of them keeps it literal.
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -688,6 +688,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
     "LARP_KILLS_GO_ON",
+    "LARP_FSR_FG_MOTION",
     "LARP_RDNA2_BENT_CONES",
     "LARP_RDNA2_NIGHT_SHADOWS",
     "LARP_DSTORAGE_CACHE_GB",
@@ -724,6 +725,16 @@ fn apply_truekeys_compat(child: &mut Command, kind: Kind, game_dir: &Path, user_
     }
     child.env(RAW_MOUSE_THREAD, "0");
     true
+}
+
+const LANGUAGE: &str = "LARP_LANGUAGE";
+
+/// The language chosen for the launcher is the one of the game's own menu too, unless the player picked another there.
+/// A value the player gave the variable (`user_value`) is kept; without a choice the game asks Windows itself.
+fn pass_language(child: &mut Command, language: &str, user_value: Option<&std::ffi::OsStr>) {
+    if user_value.is_none() && !language.is_empty() {
+        child.env(LANGUAGE, language);
+    }
 }
 
 // Older runtimes accept these Full and Fast spellings too. Balanced needs
@@ -831,6 +842,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_ENGINE", &launch.engine)
             .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+        if launch.water_sparkles {
+            child.env("LARP_ASYNC_COMPUTE", "0");
+        }
         if !launch.rdna2_shadow_fix {
             child
                 .env("LARP_RDNA2_BENT_CONES", "0")
@@ -884,6 +898,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env("LARP_MNK_BINDINGS", bindings);
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+        pass_language(&mut child, &config.language, crate::debug_vars::given(&debug, LANGUAGE).as_deref());
     }
 
     // Balanced looks up the warm manifest using the same runtime paths and
@@ -1117,6 +1132,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
+    // Apply after resolving the CPU profile. Keep the saved async preference intact.
+    let async_compute = async_compute && !(native::chosen(config) && launch.water_sparkles);
     if !async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
@@ -1136,6 +1153,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
             .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
+        if launch.fsr_fg_motion {
+            child.env("LARP_FSR_FG_MOTION", "1");
+        }
         if !launch.rdna2_shadow_fix {
             child
                 .env("LARP_RDNA2_BENT_CONES", "0")
@@ -1491,7 +1511,9 @@ struct Output {
     log: File,
     status: Status,
     /// A game is there, not only what is made before it.
-    playing: bool,
+    game_pid: Option<u32>,
+    track_playtime: bool,
+    launcher_minimized: bool,
     held: Held,
 }
 
@@ -1501,9 +1523,44 @@ impl Output {
         let _ = self.app.emit("process-status", &self.status);
     }
 
-    fn game_runs(&mut self, message: &str) {
-        self.playing = true;
+    fn game_runs(&mut self, pid: u32, message: &str) {
+        self.game_pid = Some(pid);
+        if self.track_playtime {
+            self.app.state::<crate::Launcher>().playtime.begin(&self.app);
+        }
         self.message(message);
+    }
+
+    fn hand_off_to_game(&mut self) {
+        if self.track_playtime && self.game_pid.is_some() {
+            self.app
+                .state::<crate::Launcher>()
+                .playtime
+                .checkpoint(&self.app);
+        }
+        if !self.launcher_minimized
+            && let Some(pid) = self.game_pid
+            && let Some(window) = self.app.get_webview_window("main")
+            && foreground::show_game(pid)
+        {
+            self.launcher_minimized = window.minimize().is_ok();
+        }
+    }
+
+    fn game_ended(&mut self) {
+        self.game_pid = None;
+        if self.track_playtime {
+            self.app
+                .state::<crate::Launcher>()
+                .playtime
+                .end(Some(&self.app));
+        }
+        if self.launcher_minimized
+            && let Some(window) = self.app.get_webview_window("main")
+        {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
     }
 
     fn lines(&mut self, lines: Vec<Line>) {
@@ -1518,7 +1575,7 @@ impl Output {
     /// Gives the page the lines it lacks: at once, or, while a game runs, when the launcher is in front. Each batch
     /// wakes the page, which nobody sees behind a game.
     fn show(&mut self) {
-        if !self.held.0.is_empty() && (!self.playing || foreground::is_ours()) {
+        if !self.held.0.is_empty() && (self.game_pid.is_none() || foreground::is_ours()) {
             let _ = self.app.emit("process-log", self.held.take());
         }
     }
@@ -1691,7 +1748,9 @@ impl Runner {
                 total: None,
                 failed: false,
             },
-            playing: false,
+            game_pid: None,
+            track_playtime: kind == Kind::Play && !benchmark,
+            launcher_minimized: false,
             held: Held::default(),
         };
         *active = Active {
@@ -1754,7 +1813,7 @@ impl Runner {
                 clear_embed_files(dir);
             }
             let _ = output.app.emit("native-progress", Option::<NativeProgress>::None);
-            output.playing = false;
+            output.game_ended();
             if kind == Kind::Play
                 && let Ok(report) = &result
                 && (report.lost || lost_device(report.removal_reason, report.exit.code()))
@@ -1924,6 +1983,7 @@ impl Runner {
             // one began anew as.
             follow.ended = Some(ended);
             active.native = None;
+            output.game_pid = None;
         }
         let pid = match native::game(Some(&follow.folder)) {
             Some(game) => {
@@ -1950,7 +2010,7 @@ impl Runner {
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.game_runs(&follow.message());
+        output.game_runs(pid, &follow.message());
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
@@ -1984,8 +2044,10 @@ impl Runner {
                 };
                 if let Some(ended) = ended {
                     (last, follow.ended) = (Some(ended), Some(ended));
+                    output.game_pid = None;
                     break;
                 }
+                output.hand_off_to_game();
                 output.lines(follow.read());
                 thread::sleep(PLAY_PACE);
             }
@@ -2013,7 +2075,7 @@ impl Runner {
         if follow.is_some() {
             output.message("Starting the native version");
         } else if output.status.kind == Kind::Play {
-            output.game_runs("Game running");
+            output.game_runs(child_pid, "Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {
@@ -2090,6 +2152,7 @@ impl Runner {
                 }
             }
             if exit.is_none() {
+                output.hand_off_to_game();
                 exit = self
                     .active
                     .lock()
@@ -3398,7 +3461,7 @@ mod tests {
     }
 
     #[test]
-    fn native_rdna2_shadow_fix_disables_both_env_vars_only_when_off_in_native() {
+    fn native_radeon_options_follow_engine_and_launch_kind() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
@@ -3423,19 +3486,28 @@ mod tests {
         assert!(is_managed_larp_env("LARP_RDNA2_BENT_CONES"));
         assert!(is_managed_larp_env("LARP_RDNA2_NIGHT_SHADOWS"));
         assert!(config.launch.rdna2_shadow_fix, "on by default");
+        config.launch.cpu_profile = "custom".into();
+        config.launch.async_compute = true;
 
         for enabled in [true, false] {
             config.launch.rdna2_shadow_fix = enabled;
+            config.launch.fsr_fg_motion = enabled;
+            config.launch.water_sparkles = enabled;
             let expected = (!enabled).then_some("0");
             config.launch.engine = config::ENGINE_NATIVE.into();
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(env_val(&cmd, "LARP_FSR_FG_MOTION").as_deref(), (enabled && kind == Kind::Play).then_some("1"));
+                assert_eq!(env_val(&cmd, "LARP_ASYNC_COMPUTE").as_deref(), enabled.then_some("0"));
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES").as_deref(), expected, "native {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS").as_deref(), expected, "native {kind:?} enabled={enabled}");
             }
             config.launch.engine = config::ENGINE_CLASSIC.into();
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
+                for key in ["LARP_FSR_FG_MOTION", "LARP_ASYNC_COMPUTE"] {
+                    assert_eq!(env_val(&cmd, key), None);
+                }
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES"), None, "classic {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS"), None, "classic {kind:?} enabled={enabled}");
             }
@@ -3477,6 +3549,41 @@ mod tests {
         }
         let read = debug_vars(&config.launch.debug_vars);
         assert_eq!(read.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn the_launchers_language_reaches_the_game_and_the_debug_tab_has_the_last_word() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let language = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == "LARP_LANGUAGE").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+            config.launch.engine = engine.into();
+            // Follow system language: the game asks Windows itself.
+            config.language.clear();
+            config.launch.debug_vars.clear();
+            assert_eq!(language(&config), None, "{engine}");
+            config.language = "de".into();
+            assert_eq!(language(&config).as_deref(), Some("de"), "{engine}");
+            config.launch.debug_vars = "LARP_LANGUAGE=fr".into();
+            assert_eq!(language(&config).as_deref(), Some("fr"), "{engine}");
+        }
     }
 
     #[test]

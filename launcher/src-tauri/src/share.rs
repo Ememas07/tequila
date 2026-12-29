@@ -26,6 +26,8 @@ const LOCAL_LAUNCH: &[&str] = &[
     "ultrawide",
     "amdFoliageFix",
     "rdna2ShadowFix",
+    "fsrFgMotion",
+    "waterSparkles",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",

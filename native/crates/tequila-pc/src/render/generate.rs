@@ -158,6 +158,12 @@ pub(super) fn unlocked() -> bool {
     count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), super::streamline::most(BY_ITSELF.load(Relaxed)))
 }
 
+/// DLSS's pictures are asked for, and the player's library makes them with Intel's XeSS instead.
+pub(super) fn by_xemfg() -> bool {
+    let (count, who) = asked();
+    count > 0 && who == Generator::Dlss && super::unlock::xemfg_makes()
+}
+
 /// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
 pub(super) fn offered_by_amd(versions: Result<String, String>) {
     if FSR.offered.get().is_some() {

@@ -2,8 +2,35 @@
 
 ## Unreleased
 
-- **Map markers go where the cursor is** (from VK 0.9.2), on Classic and Native, with mouse and controller: a marker or destination could land on a place picked a few presses before, because the game read the GPU's answer before it was there. The place is now worked out at the press itself.
-- **Saved map points (stars) with the keyboard**, on Classic and Native: with the mouse on the map, Space (or any key that only presses a button) now acts where the mouse points. The cursor went back to the middle of the screen first, so a point could not be set or removed there. The arrows and WASD still take the cursor from the mouse.
+### Fixes
+- **DualSense over Bluetooth (classic and native):** the haptics thread sleeps for more of the time between two reports, and all of it while feedback is off. It kept about 7% of one processor core busy with waiting, now about 1%. `LARP_DS_BT_WAIT_OPT=0` brings the old wait back.
+- **Ray Reconstruction (classic and native):** it gathers its picture over at least 32 jitter positions, also at Quality, Ultra Quality and Native / DLAA (8 to 18 before), and is no longer made with auto exposure. DLSS Super Resolution is as before. (From Darner #1229.)
+- **Trees in the native version:** `tree_quality` and `imposter_quality` above the engine's own level take effect. The change that keeps such trees from vanishing was in, but the settings were never told of it.
+- **Power cables with an upscaler (classic and native):** a thin cable keeps its own width, so DLSS, FSR and XeSS draw a clean line in place of a frayed, crawling rope. (`recompdev/tequila #359` by dd-drs, after PengVIn.)
+- **Far trees and water at dusk (classic):** patches of light no longer drop dark and build up again every 32 frames. (`Ememas07/tequila #26` by nbidal18.)
+- **Map markers go where the cursor is (classic and native):** with the mouse and with a controller, a marker or destination could land on a place picked a few presses before, because the game read the GPU's answer before it was there. The place is now worked out at the press itself. (From VK 0.9.2.)
+- **Saved points on the map with the keyboard (classic and native):** with the mouse on the map, Space, or any key that only presses a button, acts where the mouse points. The cursor went back to the middle of the screen first, so a star could not be set or removed where it pointed. The arrows and WASD still take the cursor from the mouse.
+
+### Ultrawide
+- **HUD, menus, films, scopes and mini-games keep their 16:9 place and shape (classic and native):** on a wider picture the HUD and menus stand in the 16:9 middle, whole pages, films and titles are no longer stretched or cut off, and cutscenes have no black bars at the sides. (`recompdev/tequila #314` by sikrohytv125, first made for larp-more-better by UnknownSafe.)
+- **HUD placement:** its default, `centered`, now takes effect on a wide picture. Choose `screen edges` (`hud_placement`, also in the classic version and the launcher now) to keep the HUD where it was. It counts from the next start.
+
+### Diagnostics
+- **CPU use in reports (native version):** every 15 seconds the log says how busy the processor is, with the game and with everything, and names the busiest threads, as in the classic version. `LARP_PC_BUSY_THREADS=0` turns it off.
+
+### Ray Tracing
+- **Steady Indirect Light, leaves (native version, opt-in):** with `LARP_STEADY_LEAVES=1` leaves and whatever else sways keep a few frames of the light from other surfaces too, so foliage shimmers less. They are still not held as long as walls are. Off by default, and nothing changes without it; with the launcher's or F10's Steady Indirect Light off it does nothing.
+- **Steady Indirect Light, far ceilings (native version):** no more dots of light on balconies and ceilings beside small lamps, and a patch that a lamp lights by chance no longer jumps. A lamp that really goes on is followed as before. It stays off by default; the switch is in the launcher under Settings → Graphics, and now in F10 → Ray Tracing too (from the next start). (From Darner #1273 by nandakoin.)
+- **Shader compatibility:** nothing has to be installed again. The native version makes its `render.pack` anew once at the next start, which takes a few minutes.
+- **Ray-traced local shadows work, in the classic and the native version:** `rt_local_shadows` above Low no longer shows dark 8×8 and 16×16 blocks around lamps, and moving shadows leave no trail. The setting was held at Low until now and does what it says again, also where a higher level was already saved; `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL` is gone. It takes effect at the next start. (From Fidelity by 808squigg and larp-more-better by r3d.)
+- **No dark boxes on roads with many headlights:** a 16×16 tile takes more than 16 lamps with ray-traced shadows. (Found by Fidelity.)
+- **Ray-traced sun shadows are no longer held at Low:** `rt_directional_shadows` does what it says again, also where a higher level was already saved. It was held because hair glowed in the sun, which hair in the sun's hair tiles (v0.8.0) is there for; `LARP_RT_SUN_ABOVE_LOW` is gone.
+- **Trees, palms and fences have shadows of their own shape with ray-traced sun shadows:** a card of leaves was a solid triangle to the sun, so trees threw angular blocks, and chain-link fences and gratings threw no shadow at all. All twenty programs of the sun now look at the texture of what a ray meets, as those of the lamps do. A block of leaves is no longer traced with fewer rays than its surroundings. (After VODKA PRO and Fidelity by 808squigg.)
+- **No 16×16 steps along the sun's shadow maps on NVIDIA cards:** the last four of the tiled sun shadow writers decide for a whole tile, as on the console, and not for each half. `LARP_PAIRED_SHADOWS=0` is the way back, for all six. (From larp-more-better by r3d.)
+
+### Launcher
+- **PS5 Pro RT preset:** beside PS5 Pro, which stays as it was. The shadows of the sun and of lamps are ray traced (`rt_directional_shadows` and `rt_local_shadows = high`) and the shadow maps beside them small (`directional_shadow_quality` and `local_shadow_quality = low`), as on the console. It costs more FPS.
+- **3840×1200 (32:10):** a new Resolution in both versions, listed under its own 32:10 shape in Aspect ratio.
 
 ## v0.8.3-rc2 (2026-12-29) — Unified RC2: OptiScaler 2×–6× MFG, Shader & Streaming Stutter Fixes, Full PT Foliage/Weather, Translation Mod Support & Marketplace Defaults
 

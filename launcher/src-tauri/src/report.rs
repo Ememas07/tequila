@@ -5,9 +5,9 @@
 //! dump, no screenshot and nothing made from the game's files ever goes in.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,9 +33,47 @@ const FORMAT: u32 = 1;
 const MOST_CRASHES: usize = 8;
 const STALL_LINES: usize = 300;
 const MOST_NATIVE_LOGS: usize = 4;
+/// Tail cap per extra runtime/mod log (OptiScaler, MFG-Unlocker, VISE, ReShade, etc.).
+const EXTRA_LOG_MAX_BYTES: u64 = 512 * 1024;
 /// So many reports are kept.
 const MOST_REPORTS: usize = 10;
 const PREFIX: &str = "tequila-report-";
+
+/// Allowlisted external runtime & mod logs/configs useful for diagnosing graphics, frame-gen, and mod issues.
+/// Checked case-insensitively across Tequila, Native, MFG, Mods/Plugins, Logs, and Game directories.
+const EXTRA_DIAGNOSTIC_FILES: &[&str] = &[
+    // OptiScaler, dlssg-to-xefg / dlssg-to-fsr3, FakeNvapi
+    "optiscaler.log",
+    "optiscaler.ini",
+    "dlssg_to_xefg.log",
+    "dlssg_to_fsr3.log",
+    "nvngx.log",
+    "fakenvapi.log",
+    "fakenvapi.ini",
+    // MFG-Unlocker & XeMFG
+    "mfg-unlocker.log",
+    "mfgunlocker.log",
+    "rtxmfg-universal.log",
+    "rtxmfg-universal.json",
+    "rtx40mfg-ui.ini",
+    "xemfg.log",
+    // Streamline & DLSS INT8
+    "sl.log",
+    "streamline.log",
+    "dlssg_sm86.log",
+    "nvngx_dlss.log",
+    // Mod loaders & common gameplay/graphics mods
+    "vise.log",
+    "vise.ini",
+    "vicehook.log",
+    "dinput8.log",
+    "winmm.log",
+    "reshade.log",
+    "dynamicweatherseasons.log",
+    "rain-fix.log",
+    "variableweather.log",
+    "truekeys.log",
+];
 
 /// What a report is made from.
 pub struct Request<'a> {
@@ -82,6 +120,78 @@ fn changed(path: &Path) -> Option<u64> {
 
 fn text_of(path: &Path) -> Option<String> {
     fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads a UTF-8 diagnostic text file, keeping at most the last `EXTRA_LOG_MAX_BYTES` bytes so huge
+/// third-party logs (OptiScaler, ReShade, VISE) stay fast and compact in the report zip.
+fn tail_text_of(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len <= EXTRA_LOG_MAX_BYTES {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    file.seek(SeekFrom::End(-(EXTRA_LOG_MAX_BYTES as i64))).ok()?;
+    let mut bytes = Vec::with_capacity(EXTRA_LOG_MAX_BYTES as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    let lossy = String::from_utf8_lossy(&bytes);
+    let body = lossy.split_once('\n').map_or(lossy.as_ref(), |(_, rest)| rest);
+    Some(format!("[truncated to last {} KiB of {} KiB]\n{body}", EXTRA_LOG_MAX_BYTES / 1024, len / 1024))
+}
+
+fn is_extra_diagnostic_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    EXTRA_DIAGNOSTIC_FILES.iter().any(|allowed| *allowed == lower)
+}
+
+/// Collects allowlisted external runtime/mod logs & configs (OptiScaler, MFG-Unlocker, XeMFG,
+/// Streamline, VISE, ViceHook, ReShade, etc.) into `extras/<place>/<filename>`, anonymized.
+fn collect_extra_logs(files: &mut Files, base: &Path, config: Option<&Config>, anonymizer: &Anonymizer) {
+    let mut places: Vec<(&'static str, PathBuf)> = Vec::new();
+    let root = config
+        .and_then(|c| c.paths.larp_exe.parent().filter(|p| p.is_absolute()).map(Path::to_path_buf))
+        .unwrap_or_else(|| base.to_path_buf());
+    places.push(("root", root.clone()));
+    if base != root {
+        places.push(("launcher", base.to_path_buf()));
+    }
+    places.push(("native", root.join(native::FOLDER)));
+    places.push(("mfg", root.join("mfg")));
+    places.push(("mods", root.join("mods")));
+    places.push(("plugins", root.join("plugins")));
+    places.push(("logs", base.join("logs")));
+    if let Some(game) = config.map(|c| &c.paths.game_dir).filter(|p| p.is_absolute()) {
+        places.push(("game", game.clone()));
+        places.push(("game-bin", game.join("bin")));
+    }
+
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for (place, dir) in places {
+        if !dir.is_dir() {
+            continue;
+        }
+        let canon_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(canon_dir) {
+            continue;
+        }
+        let mut found = pcinfo::files(&dir, is_extra_diagnostic_file);
+        found.sort();
+        for path in found {
+            let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_files.insert(canon_file) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(text) = tail_text_of(&path) else { continue };
+            let safe_name = anonymizer.clean(name);
+            files.text(format!("extras/{place}/{safe_name}"), &text, anonymizer);
+        }
+    }
 }
 
 /// The strings of `value` without what names the player. (Not its text as a whole: names of fields such as `token`
@@ -355,6 +465,7 @@ pub fn make(request: &Request) -> Result<Report> {
     }
     let (summary, _) = support::collect(request.base, request.hardware, request.launch_env, request.build_id)?;
     files.text("summary.txt", &summary, anonymizer);
+    collect_extra_logs(&mut files, request.base, config.as_ref(), anonymizer);
 
     let (mods, proxies) = config.as_ref().map(modules).unwrap_or_default();
     let time = now();
@@ -646,6 +757,42 @@ mod tests {
         assert!(String::from_utf8_lossy(&files["settings/launch.json"]).contains("<path>"));
         // What it was made from is as it was.
         assert_eq!(fs::read(base.join("data").join(saves::TITLE).join("saves").join("SGTA50000")).unwrap(), b"THE-SAVE");
+    }
+
+    #[test]
+    fn extra_runtime_and_mod_logs_are_collected_and_anonymized() {
+        let (temp, anonymizer) = player();
+        let base = temp.path();
+        let native_dir = base.join("bin").join("native");
+        let mfg_dir = base.join("bin").join("mfg");
+        let game_dir = base.join("game");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::create_dir_all(&mfg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(native_dir.join("OptiScaler.log"), "OptiScaler v10 loaded for Jane Doe on JANES-RIG\n").unwrap();
+        fs::write(native_dir.join("OptiScaler.ini"), "[FrameGen]\nFGInput=nvngxfg\n").unwrap();
+        fs::write(mfg_dir.join("RTXMFG-Universal.json"), r#"{"multiplier":3,"xemfgStandalone":1}"#).unwrap();
+        fs::write(mfg_dir.join("MFGUnlocker.log"), "MFG initialized\n").unwrap();
+        fs::write(game_dir.join("vise.log"), "VISE started in C:\\Users\\Jane Doe\\game\n").unwrap();
+        // Non-allowlisted file must never be included.
+        fs::write(native_dir.join("secret-notes.txt"), "private secret\n").unwrap();
+
+        let report = make_for(base, &anonymizer).unwrap();
+        let files = opened(&path_of(base, &report.name).unwrap());
+        for expected in [
+            "extras/native/OptiScaler.log",
+            "extras/native/OptiScaler.ini",
+            "extras/mfg/RTXMFG-Universal.json",
+            "extras/mfg/MFGUnlocker.log",
+            "extras/game/vise.log",
+        ] {
+            assert!(files.contains_key(expected), "missing {expected}; got {:?}", files.keys().collect::<Vec<_>>());
+        }
+        assert!(!files.keys().any(|k| k.contains("secret-notes")));
+        let opti = String::from_utf8_lossy(&files["extras/native/OptiScaler.log"]).to_lowercase();
+        assert!(!opti.contains("jane") && !opti.contains("janes-rig"), "{opti}");
+        let vise = String::from_utf8_lossy(&files["extras/game/vise.log"]).to_lowercase();
+        assert!(!vise.contains("jane"), "{vise}");
     }
 
     #[test]

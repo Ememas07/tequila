@@ -1503,6 +1503,41 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   text-wrap: pretty;
 }
 
+.hero-playtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: color-mix(in srgb, var(--fg) 84%, transparent);
+  font: 500 clamp(12.5px, 0.88vw, 15px)/1.35 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-playtime svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--accent, var(--fg));
+  opacity: 0.9;
+}
+
+.hero-playtime strong {
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.hero-playtime-sep {
+  opacity: 0.5;
+}
+
+.hero-playtime-live {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.teq-shell:not([data-tab="Play"]) .hero-playtime {
+  display: none;
+}
+
 /* Status: one line, shown only when it adds something to the title */
 .hero-status-pill {
   display: none;

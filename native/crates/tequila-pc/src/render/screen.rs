@@ -138,6 +138,7 @@ pub(crate) struct Shot {
 pub(crate) struct Screen(Arc<Mutex<State>>);
 
 struct State {
+    _antilag: Option<Arc<super::antilag::Driver>>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// The one the window's buffers belong to, if that is not the engine's: a present waits for all that its queue was given before, and with pictures
@@ -199,6 +200,7 @@ impl Screen {
             over,
             sheets: Sheets::default(),
             pass: Pass::new(device)?,
+            _antilag: super::antilag::attach(device),
             air: Air::new(device)?,
             chain: None,
             turn: Arc::default(),
@@ -679,6 +681,7 @@ impl State {
         if let Some(through) = &mut chain.streamline {
             through.asks(told.as_mut());
         }
+        super::antilag::rendered();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
             Some(told) => {
@@ -694,8 +697,8 @@ impl State {
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {
-            Some(intel) => intel.proxy.presenting(|| out.present(paced)),
-            None => (out.present(paced), 0),
+            Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
+            None => (out.present(paced, false), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -1445,13 +1448,14 @@ impl Out {
     }
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
-    fn present(&self, paced: bool) -> Result<(), String> {
+    fn present(&self, paced: bool, generated: bool) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
         let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
         let held = vblanks::held(self.window, alone);
+        super::antilag::present(generated);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
         vblanks::drain_window(&self.swap, held);

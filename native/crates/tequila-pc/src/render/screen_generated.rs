@@ -390,7 +390,7 @@ impl Ready {
     /// The present itself. The window's turn is the caller's; its lock need not be.
     fn goes(self) -> Result<(), String> {
         let began = Instant::now();
-        let done = self.out.present(!self.alone);
+        let done = self.out.present(!self.alone, self.one != One::Real);
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(self.marked, took);
         reflex::present_end(self.marked, took);
@@ -628,6 +628,7 @@ impl State {
         }
         let set = self.generated.set;
         let g = &mut self.generated;
+        super::super::antilag::rendered();
         g.worked = worked.filter(|_| !beside);
         match maker {
             Ok(maker) => g.maker = Some(maker),
@@ -695,6 +696,7 @@ impl State {
         keeps.push(Box::new((pictures.clone(), copies)));
         self.goes_beside(n, keeps)?;
         let set = self.generated.set;
+        super::super::antilag::rendered();
         self.generated.frame = Some(Frame { pictures, set, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number, marked: None });
         self.put(One::Real).map(|()| true)
     }

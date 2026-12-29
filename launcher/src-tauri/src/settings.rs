@@ -208,7 +208,7 @@ fn native_upscaling() -> [FileSetting; 4] {
 }
 
 /// Ray tracing & fallback lighting rows that only the native version keeps.
-fn native_ray_tracing() -> [FileSetting; 11] {
+fn native_ray_tracing() -> [FileSetting; 12] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -303,6 +303,8 @@ fn native_ray_tracing() -> [FileSetting; 11] {
             MIRROR_LIGHT,
             "1",
         ),
+        // (Not shown: the launcher's own switch stands for it, `Config::follow_steady_light`.)
+        native("steady_indirect_light", "", "", SWITCH, "off"),
     ]
 }
 
@@ -779,6 +781,16 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("timecycle_quality", "medium"),
 ];
 
+/// PS5 Pro RT: these in the place of the PS5 Pro preset's. Rays cast the shadows of the sun and
+/// of the local lights, so the shadow maps are only for what the rays leave out, and small ones do.
+/// As on the console, and as Fidelity has it.
+const PS5_PRO_RT: &[(&str, &str)] = &[
+    ("rt_directional_shadows", "high"),
+    ("rt_local_shadows", "high"),
+    ("directional_shadow_quality", "low"),
+    ("local_shadow_quality", "low"),
+];
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -893,31 +905,48 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+fn last_value(text: &str, name: &str) -> Option<String> {
+    let lines = text.trim_start_matches('\u{feff}').lines().filter_map(entry);
+    lines.filter(|(key, _)| *key == name).last().map(|(_, value)| value.to_owned())
+}
+
+/// Steady Indirect Light as settings.ini has it, where the game's menu keeps it; none without a line that says so.
+pub fn steady_light(data_dir: &Path) -> Result<Option<bool>> {
+    Ok(load(data_dir)?.get("steady_indirect_light").map(|value| value == "on"))
+}
+
+/// Writes that line; every other line stays.
+pub fn keep_steady_light(data_dir: &Path, on: bool) -> Result<()> {
+    keep_lines(data_dir, "[picture]", &[("steady_indirect_light", if on { "on" } else { "off" })])
+}
+
 /// The controller combination for the game's menu as settings.ini has it (`pad_menu`, `pad_menu_chord`); none without a `pad_menu` line.
 pub fn pad_menu(data_dir: &Path) -> Result<Option<(bool, String)>> {
     let text = read_optional(&path(data_dir))?;
-    let last = |name: &str| {
-        let lines = text.trim_start_matches('\u{feff}').lines().filter_map(entry);
-        lines.filter(|(key, _)| *key == name).last().map(|(_, value)| value.to_owned())
-    };
+    let last = |name: &str| last_value(&text, name);
     Ok(last("pad_menu").map(|on| (on.eq_ignore_ascii_case("on"), last("pad_menu_chord").unwrap_or_default())))
 }
 
 /// Writes those two lines; every other line stays.
 pub fn keep_pad_menu(data_dir: &Path, on: bool, chord: &str) -> Result<()> {
+    keep_lines(data_dir, "[controls]", &[("pad_menu", if on { "on" } else { "off" }), ("pad_menu_chord", chord)])
+}
+
+/// Writes these lines, new ones at the head of `section`.
+fn keep_lines(data_dir: &Path, section: &str, new: &[(&str, &str)]) -> Result<()> {
     let file = path(data_dir);
     let before = read_optional(&file)?;
     let newline = if before.contains("\r\n") || before.is_empty() { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = before.lines().map(str::to_owned).collect();
-    for (name, value) in [("pad_menu", if on { "on" } else { "off" }), ("pad_menu_chord", chord)] {
+    for &(name, value) in new {
         let line = format!("{name} = {value}");
         let is = |line: &str| entry(line.trim_start_matches('\u{feff}')).is_some_and(|(key, _)| key == name);
         if let Some(at) = lines.iter().rposition(|line| is(line)) {
             lines[at] = line;
-        } else if let Some(at) = lines.iter().position(|line| line.trim_start_matches('\u{feff}').trim() == "[controls]") {
+        } else if let Some(at) = lines.iter().position(|line| line.trim_start_matches('\u{feff}').trim() == section) {
             lines.insert(at + 1, line);
         } else {
-            lines.extend(["[controls]".to_owned(), line]);
+            lines.extend([section.to_owned(), line]);
         }
     }
     atomic_write(&file, (lines.join(newline) + newline).as_bytes())
@@ -1035,6 +1064,11 @@ fn find_gpu() -> Option<GpuPresetProfile> {
     None
 }
 
+/// Use the same high-performance adapter as the launcher's graphics presets.
+pub(crate) fn amd_gpu() -> bool {
+    detect_gpu().is_some_and(|gpu| gpu.vendor_id == VENDOR_AMD)
+}
+
 fn ps5_pro_values() -> Values {
     PS5_PRO_PRESET
         .iter()
@@ -1088,6 +1122,12 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
+fn ps5_pro_rt_values_for(gpu: Option<GpuPresetProfile>) -> Values {
+    let mut values = ps5_pro_values_for(gpu);
+    values.extend(PS5_PRO_RT.iter().map(|&(key, value)| (key.into(), value.into())));
+    values
+}
+
 /// Keys of the preset that are no graphics quality but the player's own choice. PS5 Pro gives
 /// them a value only where the player has none; the console presets leave them alone.
 const PLAYERS_OWN: &[&str] = &[
@@ -1137,17 +1177,21 @@ fn without_native_quality(text: &str) -> String {
         .collect()
 }
 
+fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+    apply_tuned_preset(data_dir, ps5_pro_values_for(gpu))
+}
+
 /// Saves the current settings.ini to settings-old.ini, then sets the graphics options: each
 /// one the preset does not name goes back to the title's own, so none stays from another
 /// preset or card. Every other line of the file is the player's and is kept.
-fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+fn apply_tuned_preset(data_dir: &Path, preset: Values) -> Result<Values> {
     let own = load(data_dir)?;
     let mut values: Values = file_settings()
         .filter(|def| !def.at_launch)
         .filter(|def| def.page == Page::Untested || PICTURE_QUALITY.contains(&def.key))
         .map(|def| (def.key.into(), DEFAULT.into()))
         .collect();
-    values.extend(ps5_pro_values_for(gpu));
+    values.extend(preset);
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()) || !own.contains_key(key));
     // "Force on" is on too, and the player's own word on what a small card may do.
     if let Some(rr) = values.get_mut("ray_reconstruction").filter(|rr| *rr == "on")
@@ -1257,13 +1301,25 @@ pub fn detected_vram() -> u64 {
 /// The graphics options the PS5 Pro preset sets on this PC, as `load` reads them back: the
 /// launcher shows the preset as the active one while the settings have them all.
 pub fn ps5_pro_preset_values() -> Result<Values> {
-    let mut values = ps5_pro_values_for(detect_gpu());
+    as_read_back(ps5_pro_values_for(detect_gpu()))
+}
+
+/// The same of PS5 Pro RT.
+pub fn ps5_pro_rt_preset_values() -> Result<Values> {
+    as_read_back(ps5_pro_rt_values_for(detect_gpu()))
+}
+
+fn as_read_back(mut values: Values) -> Result<Values> {
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()));
     Ok(parse(&rewrite("", &values)?))
 }
 
 pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
     apply_ps5_pro_preset_for(data_dir, detect_gpu())
+}
+
+pub fn apply_ps5_pro_rt_preset(data_dir: &Path) -> Result<Values> {
+    apply_tuned_preset(data_dir, ps5_pro_rt_values_for(detect_gpu()))
 }
 
 pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
@@ -1568,6 +1624,31 @@ mod tests {
             );
         }
         assert_eq!(parse(&rewrite("", &changes).unwrap()), changes);
+    }
+
+    #[test]
+    fn ps5_pro_rt_is_ps5_pro_with_ray_traced_shadows() {
+        let temp = tempfile::tempdir().unwrap();
+        for vram_bytes in [12 << 30, 16 << 30] {
+            let gpu = Some(GpuPresetProfile { vendor_id: VENDOR_NVIDIA, vram_bytes });
+            let (rt, pro) = (ps5_pro_rt_values_for(gpu), ps5_pro_values_for(gpu));
+            assert!(rt.iter().all(|(key, value)| valid_choice(key, value)), "{rt:?}");
+            for &(key, value) in PS5_PRO_RT {
+                assert_eq!(rt[key], value);
+                assert_ne!(pro.get(key).map(String::as_str), Some(value), "{key}");
+            }
+            for (key, value) in &pro {
+                assert!(PS5_PRO_RT.iter().any(|(own, _)| own == key) || rt[key] == *value, "{key}");
+            }
+            // One after the other: nothing of the first stays, and both keep the player's own lines.
+            atomic_write(&path(temp.path()), b"[picture]\nhdr = on\n").unwrap();
+            let applied = apply_tuned_preset(temp.path(), rt).unwrap();
+            assert_eq!((applied["rt_local_shadows"].as_str(), applied["hdr"].as_str()), ("high", "on"));
+            let mut applied = apply_ps5_pro_preset_for(temp.path(), gpu).unwrap();
+            assert_eq!(applied.remove("hdr").as_deref(), Some("on"));
+            assert_eq!(applied, pro);
+        }
+        assert_ne!(ps5_pro_rt_preset_values().unwrap(), ps5_pro_preset_values().unwrap());
     }
 
     #[test]

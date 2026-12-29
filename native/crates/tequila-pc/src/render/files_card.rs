@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -84,6 +84,8 @@ const FINER_A_FRAME: u64 = 48 << 20;
 /// Prevents looking-back / camera-flip hitches (e.g. 600–800 new textures = 45 ms in a single frame) while leaving initial
 /// loading screens unlimited. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore unlimited behavior.
 const NEW_A_FRAME_MS: u64 = 4;
+/// The least and the most MiB either of the two byte budgets can be set to.
+const BUDGET_MIB: (u64, u64) = (4, 256);
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);
 /// Where the card wants a level's rows to begin.
@@ -120,8 +122,43 @@ struct Options {
     heap_trace: bool,
     /// Per-frame creation budget for brand-new streamed textures once in-world (`LARP_PC_FILE_NEW_MS`, `0`/`off` disables).
     new_budget: Option<Duration>,
+    budgets: Budgets,
     #[cfg(test)]
     in_world_override: Option<bool>,
+}
+
+/// Bytes of rows for one list, and of those for finer levels in one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Budgets {
+    /// `LARP_PC_FILE_AT_ONCE_MIB=96`: up to so many MiB of rows in one copy list instead of 64, while nothing presses.
+    at_once: u64,
+    /// `LARP_PC_FILE_FINER_MIB=96`: up to so many MiB of finer levels in one frame instead of 48, while nothing presses.
+    finer: u64,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Budgets { at_once: AT_ONCE, finer: FINER_A_FRAME }
+    }
+}
+
+/// Parses one of [`Budgets`], in whole MiB, into bytes. Unset, empty and anything but a whole number above zero leave
+/// `usual`; a number outside [`BUDGET_MIB`] counts as the nearer end of it.
+fn parse_budget(name: &str, value: Option<&str>, usual: u64) -> u64 {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else { return usual };
+    match raw.parse::<u64>() {
+        Ok(mib) if mib > 0 => mib.clamp(BUDGET_MIB.0, BUDGET_MIB.1) << 20,
+        _ => {
+            tracing::warn!("PC renderer: {name}={raw:?} is invalid; using {} MiB", usual >> 20);
+            usual
+        }
+    }
+}
+
+/// For the places that do not scale a budget by pressure: a lowered one holds as it is, and a raised one only as far
+/// as `scaled` (what [`super::pressure`] makes of it now) lets it.
+fn unscaled(asked: u64, usual: u64, scaled: u64) -> u64 {
+    asked.min(usual).max(scaled)
 }
 
 /// Parses `LARP_PC_FILE_NEW_MS`: unset/empty uses [`NEW_A_FRAME_MS`], `0`/`off`/`false`/`no` disables pacing.
@@ -162,9 +199,24 @@ impl Options {
             normal_heap: normal_heap(std::env::var("LARP_PC_FILES_CARD_HEAP_MIB").ok().as_deref()),
             heap_trace: std::env::var("LARP_PC_FILES_CARD_HEAP_TRACE").as_deref() == Ok("1"),
             new_budget: parse_new_budget(std::env::var("LARP_PC_FILE_NEW_MS").ok().as_deref()),
+            budgets: Budgets {
+                at_once: parse_budget("LARP_PC_FILE_AT_ONCE_MIB", std::env::var("LARP_PC_FILE_AT_ONCE_MIB").ok().as_deref(), AT_ONCE),
+                finer: parse_budget("LARP_PC_FILE_FINER_MIB", std::env::var("LARP_PC_FILE_FINER_MIB").ok().as_deref(), FINER_A_FRAME),
+            },
             #[cfg(test)]
             in_world_override: None,
         }
+    }
+
+    /// The streaming knobs as they count, for the log.
+    fn streaming(&self) -> String {
+        format!(
+            "LARP_PC_STUTTER_GUARD={}, LARP_PC_FILE_NEW_MS={}, LARP_PC_FILE_FINER_MIB={}, LARP_PC_FILE_AT_ONCE_MIB={}",
+            u8::from(self.stutter_guard),
+            self.new_budget.map_or(0.0, |budget| budget.as_secs_f64() * 1000.0),
+            self.budgets.finer >> 20,
+            self.budgets.at_once >> 20,
+        )
     }
 }
 
@@ -888,7 +940,10 @@ impl Drop for Card {
 
 impl Card {
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
-        Self::with(device, Options::new())
+        static SAID: Once = Once::new();
+        let options = Options::new();
+        SAID.call_once(|| tracing::info!("PC renderer: file streaming: {}", options.streaming()));
+        Self::with(device, options)
     }
 
     fn with(device: &ID3D12Device, options: Options) -> Result<Arc<Card>, String> {
@@ -1555,6 +1610,7 @@ impl Card {
     fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) {
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.new_budget = self.new_budget();
+        pace.budgets = self.options.budgets;
         pace.hurried.clone_from(&lock(&self.hurried));
         if self.options.skip_empty && !pace.hurried.is_empty() {
             // A waiter for a cache hit also waits for its producer, possibly on another handle.
@@ -1589,8 +1645,10 @@ impl Card {
         let (mut waiting, mut unfilled) = (HashSet::default(), HashSet::default());
         let (mut bytes, mut before, mut gains, mut new_picked) = (0, 0, false, 0usize);
         let mut goes = Vec::with_capacity(jobs.len());
+        let at_once = pace.budgets.at_once;
+        let list_most = unscaled(at_once, AT_ONCE, super::pressure::list_budget(at_once));
         for j in &*jobs {
-            if bytes >= AT_ONCE {
+            if bytes >= list_most {
                 break;
             }
             let hit = j.cache_hit();
@@ -1650,6 +1708,7 @@ impl Card {
             return Vec::new();
         }
         self.look(pace, jobs);
+        let list_most = super::pressure::list_budget(pace.budgets.at_once);
         let mut batch = Batch::default();
         let mut deferred = HashSet::default();
         let pick = |j: &Job| {
@@ -1659,7 +1718,7 @@ impl Card {
                 return false;
             }
             let goes = batch.pick_job(pace, j.handle, j.kept.is_some(), j.cache_hit(), j.bytes());
-            if self.options.skip_empty && !goes && !j.cache_hit() && batch.bytes < AT_ONCE {
+            if self.options.skip_empty && !goes && !j.cache_hit() && batch.bytes < list_most {
                 deferred.insert(Arc::as_ptr(&j.into));
             }
             goes
@@ -1670,7 +1729,7 @@ impl Card {
             let mut go = Vec::new();
             let (mut bytes, mut waiting) = (0, 0);
             for _ in 0..jobs.len() {
-                if self.options.opt2 && bytes >= AT_ONCE {
+                if self.options.opt2 && bytes >= list_most {
                     // The list is full: nothing behind goes. Those left for later get their place in front of it again.
                     jobs.rotate_right(waiting);
                     break;
@@ -1718,7 +1777,10 @@ impl Card {
         if !hurried.is_empty() {
             return;
         }
-        let mut room = AT_ONCE.saturating_sub(jobs.iter().map(Job::bytes).sum()).min(1 << 20);
+        let Budgets { at_once, finer: finer_bytes } = self.options.budgets;
+        let list_most = unscaled(at_once, AT_ONCE, super::pressure::list_budget(at_once));
+        let finer_most = unscaled(finer_bytes, FINER_A_FRAME, super::pressure::finer_budget(finer_bytes));
+        let mut room = list_most.saturating_sub(jobs.iter().map(Job::bytes).sum()).min(1 << 20);
         let was = jobs.len();
         let limit = if self.options.stutter_guard { UPLOADS_PER_LIST } else { usize::MAX };
         while room > 0 && jobs.len() - was < 8 && jobs.len() < limit {
@@ -1727,7 +1789,7 @@ impl Card {
                 let hit = next.cache_hit();
                 let finer = next.kept.is_some();
                 let new_ok = finer || hit || !pace.new_full();
-                bytes <= room && new_ok && (!finer || bytes == 0 || pace.spent + bytes <= FINER_A_FRAME)
+                bytes <= room && new_ok && (!finer || bytes == 0 || pace.spent + bytes <= finer_most)
             };
             let Some(next) = pending.jobs.pop_front_if(fits) else { break };
             let bytes = next.bytes();
@@ -2000,7 +2062,7 @@ impl Drop for Hurry<'_> {
     }
 }
 
-/// How many of a frame's bytes for finer levels are spent ([`FINER_A_FRAME`]), and how much time went into
+/// How many of a frame's bytes for finer levels are spent ([`Budgets::finer`]), and how much time went into
 /// brand-new streamed texture creation ([`NEW_A_FRAME_MS`]).
 #[derive(Default)]
 struct Pace {
@@ -2012,6 +2074,7 @@ struct Pace {
     new_made: usize,
     /// Per-frame creation budget for brand-new textures (`None` when disabled or while loading).
     new_budget: Option<Duration>,
+    budgets: Budgets,
     /// Handles nothing is held of ([`Card::hurry`]).
     hurried: Vec<u64>,
 }
@@ -2073,7 +2136,7 @@ struct Batch {
 
 impl Batch {
     /// A first view goes unless an earlier job for its handle waits or the in-world brand-new creation budget
-    /// (`LARP_PC_FILE_NEW_MS`) is spent. Finer levels share [`FINER_A_FRAME`]. Handles somebody waits for
+    /// (`LARP_PC_FILE_NEW_MS`) is spent. Finer levels share [`Budgets::finer`]. Handles somebody waits for
     /// ([`Card::hurry`]) bypass both budgets immediately.
     #[cfg(test)]
     fn pick(&mut self, pace: &mut Pace, handle: u64, finer: bool, bytes: u64) -> bool {
@@ -2081,11 +2144,13 @@ impl Batch {
     }
 
     fn pick_job(&mut self, pace: &mut Pace, handle: u64, finer: bool, hit: bool, bytes: u64) -> bool {
-        if self.bytes >= AT_ONCE || self.waiting.contains(&handle) {
+        let list_most = super::pressure::list_budget(pace.budgets.at_once);
+        let finer_most = super::pressure::finer_budget(pace.budgets.finer);
+        if self.bytes >= list_most || self.waiting.contains(&handle) {
             return false;
         }
         let hurried = pace.hurried.contains(&handle);
-        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > FINER_A_FRAME && !hurried {
+        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > finer_most && !hurried {
             self.waiting.insert(handle);
             return false;
         }
@@ -3315,6 +3380,52 @@ mod tests {
         assert_eq!(parse_new_budget(Some("2")), Some(Duration::from_millis(2)));
         assert_eq!(parse_new_budget(Some("2.5")), Some(Duration::from_micros(2500)));
         assert_eq!(parse_new_budget(Some("bogus")), Some(Duration::from_millis(NEW_A_FRAME_MS)));
+    }
+
+    #[test]
+    fn parse_budget_keeps_the_default_unless_given_whole_mib() {
+        for usual in [FINER_A_FRAME, AT_ONCE] {
+            for kept in [None, Some(""), Some("  "), Some("0"), Some("-8"), Some("96.5"), Some("96MiB"), Some("off"), Some("99999999999999999999")] {
+                assert_eq!(parse_budget("TEST", kept, usual), usual, "{kept:?}");
+            }
+        }
+        assert_eq!(parse_budget("TEST", Some("96"), AT_ONCE), 96 << 20);
+        assert_eq!(parse_budget("TEST", Some(" 16 "), FINER_A_FRAME), 16 << 20);
+    }
+
+    #[test]
+    fn parse_budget_clamps_to_its_ends() {
+        let (least, most) = BUDGET_MIB;
+        assert_eq!(parse_budget("TEST", Some("1"), AT_ONCE), least << 20);
+        assert_eq!(parse_budget("TEST", Some("4"), AT_ONCE), 4 << 20);
+        assert_eq!(parse_budget("TEST", Some("256"), AT_ONCE), 256 << 20);
+        assert_eq!(parse_budget("TEST", Some("257"), AT_ONCE), most << 20);
+        assert_eq!(parse_budget("TEST", Some(&u64::MAX.to_string()), AT_ONCE), most << 20);
+    }
+
+    #[test]
+    fn budgets_are_48_and_64_mib_unless_set() {
+        assert_eq!(Budgets::default(), Budgets { at_once: 64 << 20, finer: 48 << 20 });
+        assert_eq!(Pace::default().budgets, Budgets::default());
+    }
+
+    #[test]
+    fn a_budget_that_is_not_scaled_holds_when_lowered_and_gives_way_to_pressure_when_raised() {
+        let mib = 1 << 20;
+        // The usual one is not scaled here, whatever presses.
+        assert_eq!(unscaled(64 * mib, 64 * mib, 16 * mib), 64 * mib);
+        assert_eq!(unscaled(32 * mib, 64 * mib, 16 * mib), 32 * mib);
+        assert_eq!(unscaled(128 * mib, 64 * mib, 128 * mib), 128 * mib);
+        assert_eq!(unscaled(128 * mib, 64 * mib, 16 * mib), 64 * mib);
+    }
+
+    #[test]
+    fn a_frame_and_a_list_take_the_budgets_they_were_given() {
+        // (Both are below what any pressure leaves, so this holds whatever other tests made of the pressure.)
+        let mut pace = Pace { budgets: Budgets { at_once: 8 << 20, finer: 4 << 20 }, ..Pace::default() };
+        pace.turn(1, Instant::now());
+        let jobs = [(1, true, 3 << 20), (2, true, 2 << 20), (3, false, 6 << 20), (4, false, 1 << 20)];
+        assert_eq!(pace.picks(jobs.into_iter()), [true, false, true, false]);
     }
 
     #[test]

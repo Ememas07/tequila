@@ -551,6 +551,8 @@ pub fn import_from_vk(
         }
         launch.drop_idle_card_budget(crate::settings::detected_vram);
         current_config.launch = launch;
+        // VODKA can store presets that this launcher cannot select. Repair before save validates them.
+        current_config.repair_values();
         // Note: current_config.paths.larp_exe, current_config.paths.shader_replace,
         // current_config.paths.data_dir, current_config.paths.cache_dir and
         // current_config.theme are intentionally untouched!
@@ -1666,6 +1668,22 @@ mod tests {
         assert_eq!(import(), ours);
         game(&theirs, &all);
         assert_eq!(import(), theirs);
+    }
+
+    #[test]
+    fn vk_import_repairs_unsupported_presets_independently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vk = tmp.path().join("vk");
+        fs::create_dir_all(&vk).unwrap();
+        let options = VkImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
+        for (dlss, rr, expected) in [("K", "M", ("K", "default")), ("F", "E", ("default", "E")), ("auto", "", ("default", "default"))] {
+            let base = tmp.path().join(dlss);
+            let config = serde_json::json!({"launch":{"dlssPreset":dlss,"rrPreset":rr}});
+            fs::write(vk.join("launcher-config.json"), config.to_string()).unwrap();
+            import_from_vk(&base, Config::initial(&base), &vk, &options).unwrap();
+            let saved = Config::parse_saved(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
+            assert_eq!((saved.launch.dlss_preset.as_str(), saved.launch.rr_preset.as_str()), expected);
+        }
     }
 
     #[test]

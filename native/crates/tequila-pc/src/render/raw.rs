@@ -4,14 +4,16 @@
 //! The title is changed for it before it runs ([`super::raw_title`]), so the choice counts at the next start. Then, while Ray Reconstruction makes the
 //! pictures:
 //!
-//! * the five programs that say which rays are traced, and for what surfaces ([`PROGRAMS`]), run in another form ([`REFLECTIONS`]);
+//! * the four programs that say which rays are traced and which random numbers they use ([`PROGRAMS`]) run in another form ([`REFLECTIONS`]);
+//!   the material mask program (`f0c91b4d2578f5bf`) stays in its usual form so worn, rough and skin surfaces keep their stochastic IGN probe blend
+//!   instead of breaking into hard-edged flakes and raw-ray speckles (Darner PR #1300 / #1161, GPL-3.0-or-later);
 //! * behind the engine's pass that lays the reflections of solid things over those before, a program of ours writes this frame's rays in the place of
 //!   its result, weighed as its own passes would have on average (`shaders/raw_energy.hlsl`); behind those of water and glass, plainly
 //!   (`shaders/raw_layers.hlsl`);
 //! * how far each ray went is copied where it is traced, and is what Ray Reconstruction is told of that (`shaders/raw_distance.hlsl`).
 //!
-//! In between (a menu, Ray Reconstruction switched off) the engine's programs run as they are, but for the one that writes which surfaces are smooth
-//! enough: that one is in the form that goes beside ours ([`TITLES`]). If something is missing the title stays as it is, and the log says what.
+//! In between (a menu, Ray Reconstruction switched off) the engine's programs run as they are. If something is missing the title stays as it is,
+//! and the log says what.
 //!
 //! From Tequila's `crates/larp-gpu/src/rrraw.rs` and `rrraw/` and `crates/larp-hle/src/rrtitle.rs`, after larp-more-better v0.8.1 (Beer) and
 //! Foxhound's beer (GPL-3.0-or-later). (That the engine frees two of its lists twice when nothing is made larger, see `engine/ultra.rs`, and that water
@@ -26,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::desc::Stage;
 use super::dlss::{GONE, held};
 use super::engine::Pipe;
-use super::pack::{Pack, REFLECTIONS, TITLES};
+use super::pack::{Pack, REFLECTIONS};
 use super::passes::{Batch, Is, Pass, Seen, texture, turn_batch, turn_pair};
 use super::programs::Programs;
 use super::raw_title::{self, Refused};
@@ -135,15 +137,17 @@ fn rough() -> f32 {
     })
 }
 
-/// The programs that say which rays are traced, and for what surfaces. The last writes how smooth surfaces are.
+/// The programs that say which rays are traced and which random numbers they use.
+/// `f0c9_1b4d_2578_f5bf` (material masks) intentionally stays in its usual form (0): its `REFLECTIONS` form replaced the eight IGN dither
+/// comparisons (`max(t2, t1) > ign`) with `>= 1.0`, forcing rough, worn and skin pixels that should blend with probes to trace single raw RT rays
+/// and sparkle. Its matching probe-history guard lives in `shaders/programs/34fb51b8a0312e82.compute.hlsl` (Darner PR #1300 / #1161, GPL-3.0-or-later).
 const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
 const CULL: u64 = 0x03e3_e267_83a5_799b;
-const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
-const PROGRAMS: [u64; 5] = [OPAQUE, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, CULL, MATERIAL];
+const PROGRAMS: [u64; 4] = [OPAQUE, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, CULL];
 
 /// The pipelines it takes, by hash and form.
 pub(super) fn forms() -> Vec<(u64, u8)> {
-    PROGRAMS.into_iter().map(|hash| (hash, REFLECTIONS)).chain([(MATERIAL, TITLES)]).collect()
+    PROGRAMS.into_iter().map(|hash| (hash, REFLECTIONS)).collect()
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -334,11 +338,7 @@ pub(super) fn form(hash: u64, programs: &Programs) -> u8 {
             }
         }
     }
-    match (goes(), hash) {
-        (true, _) => REFLECTIONS,
-        (false, MATERIAL) => TITLES,
-        _ => 0,
-    }
+    if goes() { REFLECTIONS } else { 0 }
 }
 
 /// Of the last picture Ray Reconstruction made: 1 its rays were smoothed, 2 raw; nought: it made none.
@@ -726,9 +726,9 @@ const TRACE: [Place; 2] = [(1, 2), (1, 4)];
 const TRACE_DRAWN: [Place; 2] = [(1, 1), (1, 4)];
 
 /// What a view of the engine's shows.
-struct Shown {
-    tex: Arc<Tex>,
-    format: DXGI_FORMAT,
+pub(super) struct Shown {
+    pub(super) tex: Arc<Tex>,
+    pub(super) format: DXGI_FORMAT,
 }
 
 /// Entry 86 is a texture SRV, distinct from the scales buffer at entry 22.
@@ -780,7 +780,7 @@ impl Recorder {
         self.shown_record(says, what)
     }
 
-    fn shown_record(&self, says: Option<Says>, what: &str) -> Result<Option<Shown>, String> {
+    pub(super) fn shown_record(&self, says: Option<Says>, what: &str) -> Result<Option<Shown>, String> {
         let textures = &self.shared().textures;
         let (object, words, unordered) = match says {
             Some(Says::Shader { resource, desc }) => (Some(resource.object), desc, false),

@@ -42,6 +42,17 @@ impl Radeon {
     }
 }
 
+// Keep scheduling and acceleration structure workarounds independent of shader eligibility.
+// Later includes unrelated devices. Only opt in the two RX 9000 PCI IDs.
+pub(super) fn shadow_gpu() -> bool {
+    shadow_card(radeon(), get().map(|card| card.pci_device))
+}
+
+fn shadow_card(kind: Option<Radeon>, device: Option<u32>) -> bool {
+    matches!(kind, Some(Radeon::Rdna2 | Radeon::Rdna3))
+        || (kind == Some(Radeon::Later) && matches!(device, Some(0x7550 | 0x7590)))
+}
+
 #[cfg(test)]
 thread_local! {
     /// What [`radeon`] says on this thread (tests).
@@ -76,6 +87,7 @@ pub(super) struct Card {
     pub(super) memory: u64,
     /// Who made it (PCI's number).
     pub(super) vendor: u32,
+    pci_device: u32,
     radeon: Option<Radeon>,
     traces: bool,
     /// (Kept, so that the samplers keep their places.)
@@ -501,7 +513,7 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = radeon {
             tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, radeon, traces: can.traces(), _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, pci_device: said.DeviceId, radeon, traces: can.traces(), _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -511,6 +523,17 @@ pub(super) fn make() -> Result<(), String> {
 mod tests {
     use super::*;
     use cvv::probe::{order, tests::adapter};
+
+    #[test]
+    fn shadow_devices_are_explicit() {
+        for id in [0x73bf, 0x744c, 0x747e, 0x7480, 0x7550, 0x7590] {
+            assert!(super::shadow_card(Radeon::of(0x1002, id), Some(id)));
+            assert!(!super::shadow_card(Radeon::of(0x10de, id), Some(id)));
+        }
+        for id in [0x15bf, 0x7551, 0xffff] {
+            assert!(!super::shadow_card(Radeon::of(0x1002, id), Some(id)));
+        }
+    }
 
     #[test]
     fn a_device_that_is_gone_is_told_of_with_its_exact_code() {

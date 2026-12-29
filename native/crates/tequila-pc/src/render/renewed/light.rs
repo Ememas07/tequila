@@ -241,8 +241,14 @@ impl<'a> Wall<'a> {
         for i in [4, 14, 16] {
             fill(self.gpu, self.size, &self.read[i], false, light);
         }
-        let turn = (self.frame % 2) as usize;
         self.frame += 1;
+        self.again(1);
+        LIGHTS.map(|i| self.seen(i))
+    }
+
+    /// The last frame `times` over, from the same history.
+    fn again(&self, times: u32) {
+        let turn = ((self.frame - 1) % 2) as usize;
         let user = [0u32; 8];
         // SAFETY: a list that runs to its end before what it uses goes.
         self.gpu.run(|l| unsafe {
@@ -256,9 +262,8 @@ impl<'a> Wall<'a> {
             }
             let table = self.heap.GetGPUDescriptorHandleForHeapStart().ptr + (turn * (READS + WRITES) * self.stride) as u64;
             l.SetComputeRootDescriptorTable(8, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
-            l.Dispatch(self.size[0] / 8, self.groups, 1);
+            (0..times).for_each(|_| l.Dispatch(self.size[0] / 8, self.groups, 1));
         });
-        LIGHTS.map(|i| self.seen(i))
     }
 
     /// The red of a picture's pixels.
@@ -331,13 +336,14 @@ fn grain_does_not_come_through_at_rest_or_while_the_view_moves() {
 #[test]
 fn light_that_goes_on_or_off_is_followed_within_a_few_frames() {
     let Some(gpu) = card() else { return };
-    let mut wall = Wall::new(&gpu, ours(), 4, 0.0);
+    // (Large enough to have like pixels further off, as a wall in a room has.)
+    let mut wall = Wall::seen_from(&gpu, ours(), 4, CEILING, REACH, [0.0; 2], 0.0);
     let mut n = 0;
     let mut run = |level: f32, frames: u32| {
         let mut last = [0.0; 3];
         for _ in 0..frames {
             n += 1;
-            last = wall.draw(&grain(SIZE, n, level)).map(|l| mean(&l));
+            last = wall.draw(&grain(CEILING, n, level)).map(|l| spotted(&l)[1]);
         }
         last
     };
@@ -372,6 +378,36 @@ fn packed_light() -> Vec<u8> {
     let old = if *code == *ours() { pack.alternate(LIGHT, super::Stage::Compute, &code).unwrap() } else { code };
     assert!(super::of_with(LIGHT, super::Stage::Compute, &old, false) == Some(ours()));
     old.to_vec()
+}
+
+/// The material's words, the same for every pixel: the sway's bit, the class of leaves, both, or neither.
+const SWAYS: u32 = 8;
+const LEAF: u32 = 3;
+
+/// The matte light of thin cover of that material that the view rests on, as foliage is: every square of 2 x 2 pixels at another depth than those two
+/// pixels off. Its change from frame to frame as a share of it, its level, and all of it.
+fn of_cover(gpu: &Gpu, code: &[u8], material: u32) -> (f32, f32, Vec<Vec<f32>>) {
+    let mut wall = Wall::new(gpu, code, 4, 0.0);
+    fill(gpu, SIZE, &wall.read[5], true, &vec![[0, material, 0, 0]; (SIZE[0] * SIZE[1]) as usize]);
+    fill(gpu, SIZE, &wall.read[0], false, &lit(SIZE, |x, y| [0.5, 0.6, 0.7, 0.8][(x / 2 % 2 + 2 * (y / 2 % 2)) as usize]));
+    let all: Vec<Vec<f32>> = (0..60).map(|n| wall.draw(&grain(SIZE, n, 1.0))[0].clone()).collect();
+    let steps: Vec<f32> = all[20..].windows(2).map(|w| inner(&w[0]).zip(inner(&w[1])).map(|(a, b)| (a - b).abs()).sum::<f32>() / inner(&w[0]).count() as f32).collect();
+    let level = all[20..].iter().map(|now| mean(now)).sum::<f32>() / (all.len() - 20) as f32;
+    (steps.iter().sum::<f32>() / steps.len() as f32 / level, level, all)
+}
+
+/// (A solid surface whose like pixels share their grain gains next to nothing: there the floor's own guard takes it for a change of light.)
+#[test]
+fn steadier_leaves_calm_what_sways_without_holding_it_and_nothing_else() {
+    let Some(gpu) = card() else { return };
+    let (held, ..) = of_cover(&gpu, ours(), 0);
+    for material in [SWAYS, LEAF, LEAF | SWAYS] {
+        let (title, ..) = of_cover(&gpu, ours(), material);
+        let (steadier, level, _) = of_cover(&gpu, super::LIGHT_LEAVES, material);
+        println!("material {material}: as the title has it {title:.4}, steadier {steadier:.4}, held {held:.4}");
+        assert!(steadier < title * 0.4 && steadier > held * 2.0 && (0.9..1.1).contains(&level), "material {material}: {title} {steadier} {held} {level}");
+    }
+    assert!(of_cover(&gpu, super::LIGHT_LEAVES, 0).2 == of_cover(&gpu, ours(), 0).2, "what does not sway is as before");
 }
 
 /// The same with the program the pack has.
@@ -485,6 +521,99 @@ fn a_shade_that_went_beside_somebody_who_hardly_moves_goes_within_a_few_frames()
     }
 }
 
+// ---- A far ceiling beside a small lamp ------------------------------------------------------------------------------------------------------------
+
+const CEILING: [u32; 2] = [256, 128];
+/// The jitter comes round after so many frames, and with it the same chance for the same pixel.
+const ROUND: u32 = 18;
+
+/// One pixel's light there: most find little of the lamp and a few much of it, each in its own frames of a round.
+fn dots(n: u32, x: u32, y: u32) -> f32 {
+    let mut h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca77) ^ (n % ROUND).wrapping_mul(0xc2b2_ae3d);
+    for _ in 0..3 {
+        h = (h ^ h >> 15).wrapping_mul(0x2c1b_3c6d);
+    }
+    if h >> 8 & 7 == 0 { 4.5 } else { 0.5 }
+}
+
+/// A rough ceiling, lit by `light`, in the frame after so many: its matte and its glossy light.
+fn ceiling(gpu: &Gpu, code: &[u8], step: f32, frames: u32, light: impl Fn(u32, u32, u32) -> f32) -> [Vec<f32>; 2] {
+    let mut wall = Wall::seen_from(gpu, code, 4, CEILING, REACH, [2.0 * step / CEILING[0] as f32, 0.0], step);
+    fill(gpu, CEILING, &wall.read[3], true, &vec![[0x0c; 4]; (CEILING[0] * CEILING[1]) as usize]);
+    let mut last = Default::default();
+    for n in 0..frames {
+        let [matte, glossy, _] = wall.draw(&lit(CEILING, |x, y| light(n, x, y)));
+        last = [matte, glossy];
+    }
+    last
+}
+
+/// How much its pixels differ, as a share of their mean, and that mean.
+fn spotted(all: &[f32]) -> [f32; 2] {
+    let some: Vec<f32> = (32..96).flat_map(|y| (32..128).map(move |x| all[y * CEILING[0] as usize + x])).collect();
+    let mean = some.iter().sum::<f32>() / some.len() as f32;
+    [(some.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / some.len() as f32).sqrt() / mean, mean]
+}
+
+#[test]
+fn a_far_ceiling_beside_a_lamp_is_not_full_of_dots() {
+    let Some(gpu) = card() else { return };
+    for step in [0.0, 1.0] {
+        let [matte, glossy] = ceiling(&gpu, ours(), step, 60, dots).map(|l| spotted(&l));
+        println!("{step} pixels a frame: matte {matte:.3?}, glossy {glossy:.3?}");
+        assert!(matte[0] < 0.12 && glossy[0] < 0.12, "{step} pixels a frame: {matte:?}, {glossy:?}");
+        // (The blend's space is not that of the light, so many bright pixels come out somewhat darker.)
+        assert!(matte[1] > 0.6 && glossy[1] > 0.5, "{step} pixels a frame: {matte:?}, {glossy:?}");
+    }
+}
+
+/// The probes of one patch find the lamp for some frames by chance: the ceiling stays as it was. All of it brighter is a lamp that went on.
+#[test]
+fn one_patch_that_is_brighter_is_chance_and_all_of_it_is_not() {
+    let Some(gpu) = card() else { return };
+    let middle = (64 * CEILING[0] + 64) as usize;
+    let patch = |x: u32, y: u32| x.abs_diff(64) <= 6 && y.abs_diff(64) <= 6;
+    let alone = ceiling(&gpu, ours(), 0.0, 68, |n, x, y| grain_at(n, x, y) * if n >= 60 && patch(x, y) { 5.0 } else { 1.0 }).map(|l| l[middle]);
+    let all = ceiling(&gpu, ours(), 0.0, 68, |n, x, y| grain_at(n, x, y) * if n >= 60 { 5.0 } else { 1.0 }).map(|l| l[middle]);
+    println!("one patch: {alone:.3?}, all: {all:.3?}");
+    assert!(alone.iter().all(|v| *v < 1.6), "{alone:?}");
+    assert!(all.iter().all(|v| *v > 3.5), "{all:?}");
+}
+
+/// How it does with a ceiling (with `TEQUILA_LIGHT_PROGRAMS`: a list of files too), and with `TEQUILA_LIGHT_COST` what it costs on this card.
+#[test]
+#[ignore = "a measurement"]
+fn what_the_ceiling_costs() {
+    let Some(gpu) = card() else { return };
+    let mut all = vec![("ours".to_owned(), ours().to_vec())];
+    for file in std::env::var("TEQUILA_LIGHT_PROGRAMS").unwrap_or_default().split(';').filter(|f| !f.is_empty()) {
+        all.push((file.to_owned(), std::fs::read(file).unwrap()));
+    }
+    for (name, code) in &all {
+        let said = [0.0, 1.0].map(|step| ceiling(&gpu, code, step, 60, dots).map(|l| spotted(&l)));
+        println!("{name}: {said:.3?}");
+    }
+    const SHOWN: [u32; 2] = [2560, 1440];
+    const TIMES: u32 = 100;
+    for turn in 0..if std::env::var_os("TEQUILA_LIGHT_COST").is_some() { 2 } else { 0 } {
+        for (name, code) in &all {
+            for (what, light) in [("dots", dots as fn(u32, u32, u32) -> f32), ("even", |_, _, _| 1.0)] {
+                let mut wall = Wall::seen_from(&gpu, code, 4, SHOWN, REACH, [0.0; 2], 0.0);
+                fill(&gpu, SHOWN, &wall.read[3], true, &vec![[0x0c; 4]; (SHOWN[0] * SHOWN[1]) as usize]);
+                (0..2).for_each(|n| drop(wall.draw(&lit(SHOWN, |x, y| light(n, x, y)))));
+                // (Whole histories everywhere, as in a view at rest.)
+                fill(&gpu, SHOWN, &wall.written[0][1], true, &vec![[7; 4]; (SHOWN[0] * SHOWN[1]) as usize]);
+                let took = [1, 1 + TIMES].map(|times| {
+                    let start = std::time::Instant::now();
+                    wall.again(times);
+                    start.elapsed().as_secs_f32() * 1000.0
+                });
+                println!("{turn}, {what}, {name}: {:.3} ms", (took[1] - took[0]) / TIMES as f32);
+            }
+        }
+    }
+}
+
 // ---- A vehicle ------------------------------------------------------------------------------------------------------------------------------------
 
 const ROAD: [u32; 2] = [640, 16];
@@ -556,6 +685,49 @@ fn left_behind(gpu: &Gpu, code: &[u8], group: u32, speed: f32, step: f32, times:
             })
         })
         .collect()
+}
+
+/// Darner #1161 / Fidelity `cb003eb0`: a probe pixel (`hasSpec`) must never inherit compensated ray color
+/// from a previous frame's ray pixel (`prevDepth > 0`). Valid probe taps (`prevDepth < 0`) still blend.
+#[test]
+fn probe_specular_history_ignores_previous_ray_pixels() {
+    let Some(gpu) = card() else { return };
+    for (name, code) in [("steady", ours()), ("short", super::LIGHT_SHORT), ("leaves", super::LIGHT_LEAVES)] {
+        let mut wall = Wall::new(&gpu, code, 4, 0.0);
+        let pixels = (SIZE[0] * SIZE[1]) as usize;
+        // Frame 0: establish valid normal/meta/history state at level 1.0.
+        let base = lit(SIZE, |_, _| 1.0);
+        let _ = wall.draw(&base);
+        // Frame 1 reads written[0]: mark left half as RT ray pixels (+FAR, bright 100.0 specular),
+        // right half as probe pixels (-FAR, 4.0 specular).
+        let signed_depth: Vec<Texel> = (0..SIZE[1])
+            .flat_map(|_| (0..SIZE[0]).map(|x| f([if x < SIZE[0] / 2 { FAR } else { -FAR }; 4])))
+            .collect();
+        let prev_spec: Vec<Texel> = (0..SIZE[1])
+            .flat_map(|_| (0..SIZE[0]).map(|x| f([if x < SIZE[0] / 2 { 100.0 } else { 4.0 }; 4])))
+            .collect();
+        let prev_turn = ((wall.frame - 1) % 2) as usize;
+        fill(&gpu, SIZE, &wall.written[prev_turn][0], WHOLE_WRITES.contains(&0), &signed_depth);
+        fill(&gpu, SIZE, &wall.written[prev_turn][9], WHOLE_WRITES.contains(&9), &prev_spec);
+        assert_eq!(pixels, signed_depth.len());
+        let lights = wall.draw(&base);
+        let spec = &lights[1]; // LIGHTS[1] = 9 (prevSpec/outSpec)
+        let w = SIZE[0] as usize;
+        let h = SIZE[1] as usize;
+        let ray_side_max = (4..h - 4)
+            .flat_map(|y| (4..w / 2 - 4).map(move |x| spec[y * w + x]))
+            .fold(0.0f32, f32::max);
+        let edge_max = (4..h - 4)
+            .flat_map(|y| (w / 2 - 4..w / 2 + 4).map(move |x| spec[y * w + x]))
+            .fold(0.0f32, f32::max);
+        let probe_side_mean: f32 = (4..h - 4)
+            .flat_map(|y| (w / 2 + 4..w - 4).map(move |x| spec[y * w + x]))
+            .sum::<f32>()
+            / ((h - 8) * (w / 2 - 8)) as f32;
+        assert!(ray_side_max <= 1.01, "{name}: ray pixel leaked into probe history: max={ray_side_max}");
+        assert!(edge_max <= 4.01, "{name}: boundary leaked ray color into probe history: max={edge_max}");
+        assert!(probe_side_mean > 1.05, "{name}: valid probe history was dropped: mean={probe_side_mean}");
+    }
 }
 
 /// The pack's own leaves 0.05 of it after four frames, 0.003 after eight and nothing after sixteen (`what_a_vehicle_leaves_beside_the_packs_own`).

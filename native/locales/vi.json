@@ -2026,6 +2026,8 @@
         "setting.start_reason.no_upscaler_or_reset": "không có cả DLSS lẫn FSR, hoặc không có hook vào reset khung hình của game",
         "setting.start_reason.reset_can_freeze": "đổi trong khi chơi có thể làm treo PC với driver này",
         "setting.start_reason.resolution": "game chỉ tạo cửa sổ và back buffer ở kích thước này một lần, lúc khởi động",
+        "setting.steady_indirect_light.about": "Giữ ánh sáng phản chiếu từ tường và sàn ổn định, để các đốm mờ và chấm sáng không nhấp nháy khi dùng DLSS hoặc khi xoay camera. Hãy tắt nếu cây cối nhấp nháy hoặc ánh sáng hay bóng kéo vệt sau xe.",
+        "setting.steady_indirect_light.label": "Ánh sáng gián tiếp ổn định",
         "setting.subsurface_scatter_quality.about": "Chất lượng tán xạ dưới bề mặt (da và tương tự).",
         "setting.subsurface_scatter_quality.label": "Tán xạ dưới bề mặt",
         "setting.sync_interval.about": "Số lần làm mới màn hình cho mỗi khung hình; chỉ quyết định tốc độ khung hình khi giới hạn FPS là 0.",

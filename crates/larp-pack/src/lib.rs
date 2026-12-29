@@ -16,6 +16,7 @@ use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 
 mod ballots;
+mod strands;
 pub mod bindings;
 mod handed;
 mod ours;
@@ -204,9 +205,36 @@ fn wide_pixels(amd: bool, lanes: u32) -> bool {
     amd && lanes > 32
 }
 
+/// The game's programs whose own code has another stretch in it since packs were made (`larp-shader`'s `emit/by_hash/code.rs`, which is data and not
+/// among its [`larp_shader::sources`]), each with how many times that changed. A pack from before is used on, and only these are made again. Whoever
+/// adds a stretch there, or changes one, says so here.
+const STRETCHES: [(u64, u64); 14] = [
+    // The pictures of a lens, the blur around it, and "PAUSE", on a screen wider than 16:9.
+    (0x4feb_144b_5ca8_0b1f, 1),
+    (0xc5ed_13ea_331f_b787, 1),
+    (0x768b_3b09_838c_cf17, 1),
+    (0xd775_4b8e_1866_57c7, 1),
+    (0x9932_994f_a054_f8b4, 1),
+    (0x67f5_88b1_9deb_97a1, 1),
+    (0xd70e_c263_638e_7cc4, 1),
+    (0x640b_1ce3_f47f_acfe, 1),
+    (0x4875_3c13_d394_68a0, 1),
+    (0x0fe2_a2b5_0c7f_cd19, 1),
+    (0xa8c1_5d25_bd53_72b5, 1),
+    (0x467e_87cc_8691_a377, 1),
+    (0x46cb_8297_277a_177f, 1),
+    // The interface's alpha in the opening credits.
+    (0x4763_1473_3171_7b20, 1),
+];
+
+/// The lines of [`STRETCHES`] in a recipe.
+fn stretches() -> String {
+    STRETCHES.iter().map(|(hash, times)| format!("\n{hash:016x} {times:016x}")).collect()
+}
+
 /// What the programs of a pack come from but the game's files. The first line is of all of them: the card, the translator, its switches (`LARP_*`
-/// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it. Kept beside a pack, it
-/// tells the next maker what of that pack is as it would make it ([`Before`]).
+/// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it; and one of each of
+/// [`STRETCHES`]. Kept beside a pack, it tells the next maker what of that pack is as it would make it ([`Before`]).
 pub fn recipe(card: Card) -> String {
     set_card(card);
     let mut all = blake3::Hasher::new();
@@ -222,7 +250,15 @@ pub fn recipe(card: Card) -> String {
     }
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
     let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-    format!("all {}{ours}", all.finalize().to_hex())
+    let mut recipe = format!("all {}{ours}{}", all.finalize().to_hex(), stretches());
+    // Separate recipe entries allow incremental rebuilds of just these two programs.
+    if strands::enabled() {
+        let version = of(blake3::hash(include_bytes!("strands.rs")).as_bytes());
+        for hash in strands::HASHES {
+            recipe.push_str(&format!("\n{hash:016x} {version:016x}"));
+        }
+    }
+    recipe
 }
 
 /// A pack another version made of the same game for the same card, and its [`recipe`].
@@ -360,6 +396,14 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     if stage == Stage::Pixel {
         // (With the quad mask it is the translation's: ours leave no pixels out.)
         out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
+    }
+    if strands::HASHES.contains(&hash) && strands::enabled()
+        && let Some(base) = out.iter().flatten().find(|m| m.stage == stage && m.form == USUAL && !m.ours)
+    {
+        match guarded(|| strands::variant(hash, container, native.clone(), base)) {
+            Ok(variant) => out.push(Ok(variant)),
+            Err(why) => eprintln!("Native: fine hair unavailable for {hash:016x}: {why}"),
+        }
     }
     if tight.has(container, stage) {
         out.extend(packed(hash, stage, container, &native, &out));
@@ -912,13 +956,14 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "49b9ce9d1b6f4dc2";
+        const LOOKED_AT: &str = "fa04bff2ae3c24ad";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
     }
 
-    /// Only the packs of AMD's cards with waves of 64 lanes are made again for [`ballots`]: all others have the recipe of cb7343ea, with rays and without.
+    /// Only the packs of AMD's cards with waves of 64 lanes are made again for [`ballots`]: all others have the recipe of cb7343ea, with rays and without,
+    /// but for [`STRETCHES`], which came later and are made again alone.
     #[test]
     fn only_wide_amd_cards_have_another_digest() {
         let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -939,7 +984,7 @@ mod tests {
             if card.no_rays { MADE_WITHOUT_RAYS } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
             let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
             let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-            *blake3::hash(format!("all {}{ours}", all.finalize().to_hex()).as_bytes()).as_bytes()
+            *blake3::hash(format!("all {}{ours}{}", all.finalize().to_hex(), stretches()).as_bytes()).as_bytes()
         };
         for (word, same) in [
             ("nvidia-32+half", true),
@@ -1131,6 +1176,10 @@ mod tests {
         assert_eq!(before(&lines.join("\n")), Some(HashSet::from([other, new])));
         assert!(recipe(Card { lanes: 64, ..CARD }).lines().next() != now.lines().next());
         assert_eq!(identity(CARD), *blake3::hash(now.as_bytes()).as_bytes());
+        // A pack from before there were stretches has them made again, and nothing else.
+        let of_old = before(now.strip_suffix(&stretches()).unwrap()).unwrap();
+        assert_eq!(of_old, STRETCHES.iter().map(|s| s.0).collect());
+        assert!(ours::digests(false).iter().all(|(hash, _)| !of_old.contains(hash)));
     }
 
     #[test]

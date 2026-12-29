@@ -2030,6 +2030,8 @@
         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 均不可用，或未挂钩游戏帧重置",
         "setting.start_reason.reset_can_freeze": "使用此驱动程序时，在游戏过程中更改可能导致电脑死机",
         "setting.start_reason.resolution": "游戏仅在启动时按此尺寸创建窗口与后台缓冲区",
+        "setting.steady_indirect_light.about": "让墙面和地面反射的光保持稳定，使用 DLSS 或转动镜头时，柔和的光斑和亮点不会闪烁。如果树木闪烁，或车辆后面拖着光影，请关闭。",
+        "setting.steady_indirect_light.label": "稳定的间接光照",
         "setting.subsurface_scatter_quality.about": "次表面散射品质（皮肤等材质）。",
         "setting.subsurface_scatter_quality.label": "次表面散射",
         "setting.sync_interval.about": "每帧等待屏幕刷新的次数；仅在帧率上限为 0 时生效。",

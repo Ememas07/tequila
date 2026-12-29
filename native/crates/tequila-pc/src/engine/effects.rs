@@ -171,6 +171,11 @@ mod focus {
     pub(super) const MADE_FOR: usize = 0xA4;
 }
 
+/// The way was set to nought for the player, and not set back since.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Without the player's word the way is left as it is: a mod may have set it for its own camera. (Found by TheBen, Darner issue 1315.)
+///
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
 unsafe fn focus(kept: usize) {
@@ -181,7 +186,12 @@ unsafe fn focus(kept: usize) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) { 0 } else { ((object + focus::MADE_FOR) as *const u32).read() };
+        let wanted = match left_out(FOCUS) {
+            true => 0,
+            false if TAKEN.load(Relaxed) => ((object + focus::MADE_FOR) as *const u32).read(),
+            false => return,
+        };
+        TAKEN.store(left_out(FOCUS), Relaxed);
         if way.read() != wanted {
             way.write(wanted);
         }
@@ -313,6 +323,14 @@ mod tests {
         assert_eq!(now(), 4);
         without(ScreenEffect::DepthOfField, turn);
         assert_eq!(now(), 0);
+        turn();
+        assert_eq!(now(), 4);
+        // Somebody else's choice, as a mod's for its own camera, stays: only what was taken away here comes back.
+        // SAFETY: this test's own.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        turn();
+        assert_eq!(now(), 0);
+        without(ScreenEffect::DepthOfField, turn);
         turn();
         assert_eq!(now(), 4);
         // There is none yet.

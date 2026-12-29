@@ -396,7 +396,7 @@ fn how_long(left: Option<Duration>) -> String {
         None => "working out how long it takes".into(),
         Some(0..60) => "less than a minute left".into(),
         Some(seconds) => {
-            let minutes = seconds.div_ceil(60);
+            let minutes = seconds.div_ceil(60).min(30);
             format!("about {minutes} minute{} left", if minutes == 1 { "" } else { "s" })
         }
     }
@@ -570,6 +570,7 @@ mod tests {
         }
         let long = |s| how_long(Some(Duration::from_secs(s)));
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
+        assert_eq!([long(1800), long(5400)], ["about 30 minutes left", "about 30 minutes left"]);
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");

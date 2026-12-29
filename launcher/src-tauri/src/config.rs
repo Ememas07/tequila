@@ -85,9 +85,13 @@ pub struct LaunchOptions {
     /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
     /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
     pub amd_foliage_fix: bool,
-    /// Native AMD RX 6000 (RDNA 2) ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`, by zadyma).
+    /// Native AMD RX 6000, 7000 and selected 9000 ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`).
     /// On by default; when off, passes `=0` for both variables so Native runs the unpatched pack shaders.
     pub rdna2_shadow_fix: bool,
+    /// Experimental Native features, validated only on a Radeon RX 6800.
+    pub fsr_fg_motion: bool,
+    /// Off by default: it turns off async compute, which can cost frames.
+    pub water_sparkles: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -284,6 +288,7 @@ pub(crate) fn host_ram() -> u64 {
 
 impl Default for LaunchOptions {
     fn default() -> Self {
+        let amd = crate::settings::amd_gpu();
         Self {
             engine: DEFAULT_ENGINE.into(),
             console: default_console().into(),
@@ -299,6 +304,8 @@ impl Default for LaunchOptions {
             rain_barriers: None,
             amd_foliage_fix: false,
             rdna2_shadow_fix: true,
+            fsr_fg_motion: amd,
+            water_sparkles: false,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -407,6 +414,8 @@ pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    /// The language chosen for the launcher, for the game's own menu (`LARP_LANGUAGE`). Empty: the one of Windows.
+    pub language: String,
     pub discord: DiscordRpc,
 }
 
@@ -606,6 +615,7 @@ impl Config {
             backup_unreadable(&path, &original)?;
         }
         self.keep_pad_menu(&path)?;
+        self.keep_steady_light(&path)?;
         settings::atomic_write(&path, &bytes)
     }
 
@@ -632,6 +642,33 @@ impl Config {
         let changed = self.pad_menu_choice() != (on, chord.clone());
         (self.launch.pad_menu, self.launch.pad_menu_chord) = (on, chord);
         Ok(changed)
+    }
+
+    /// Steady Indirect Light likewise: a change made here goes into settings.ini, where the game's menu has it.
+    fn keep_steady_light(&self, saved: &Path) -> Result<()> {
+        let before = fs::read(saved).ok().and_then(|bytes| Self::parse_saved(&bytes).ok());
+        let on = self.launch.steady_light;
+        if before.is_some_and(|before| before.launch.steady_light != on)
+            && !self.paths.data_dir.as_os_str().is_empty()
+            && settings::steady_light(&self.paths.data_dir)? != Some(on)
+        {
+            settings::keep_steady_light(&self.paths.data_dir, on)?;
+        }
+        Ok(())
+    }
+
+    /// Takes over what settings.ini says of it. One that was on before the game's menu had it is written there. Whether anything changed here.
+    pub fn follow_steady_light(&mut self) -> Result<bool> {
+        if self.paths.data_dir.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        let Some(on) = settings::steady_light(&self.paths.data_dir)? else {
+            if self.launch.steady_light {
+                settings::keep_steady_light(&self.paths.data_dir, true)?;
+            }
+            return Ok(false);
+        };
+        Ok(std::mem::replace(&mut self.launch.steady_light, on) != on)
     }
 
     pub(crate) fn parse_saved(bytes: &[u8]) -> Result<Self> {
@@ -710,6 +747,9 @@ impl Config {
             self.theme.preset = Theme::default().preset;
         }
         self.theme.colors.retain(|key, value| theme_color_supported(key, value));
+        if !language_supported(&self.language) {
+            self.language.clear();
+        }
         *self != before
     }
 
@@ -773,6 +813,7 @@ impl Config {
         for (key, value) in &self.theme.colors {
             ensure!(theme_color_supported(key, value), "Invalid theme color {key}");
         }
+        ensure!(language_supported(&self.language), "Unknown language");
         let client_id = self.discord.client_id.trim();
         ensure!(
             client_id.is_empty()
@@ -888,6 +929,11 @@ fn theme_preset_supported(value: &str) -> bool {
 fn theme_color_supported(key: &str, value: &str) -> bool {
     let digits = value.strip_prefix('#').unwrap_or("");
     THEME_TOKENS.contains(&key) && digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+}
+
+/// A language tag as the page's list has them ("de", "zh-CN"), or none.
+fn language_supported(value: &str) -> bool {
+    value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
@@ -1577,6 +1623,15 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_32_10_resolution_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("launcher-config.json"), r#"{"launch":{"resolution":"3840x1200"}}"#).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.launch.resolution, "3840x1200");
+    }
+
+    #[test]
     fn invalid_saved_values_are_repaired_before_they_block_saves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launcher-config.json");
@@ -1585,7 +1640,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x"}"##
             ),
         )
         .unwrap();
@@ -1607,6 +1662,7 @@ mod tests {
         assert_eq!((launch.kept_mips_mb, launch.skip_intro), (Some(512), false));
         assert_eq!(loaded.theme.preset, "sunset");
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
+        assert_eq!(loaded.language, "");
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
         for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
@@ -1814,6 +1870,21 @@ mod tests {
     }
 
     #[test]
+    fn experimental_native_defaults_and_independent_opt_out() {
+        let amd = crate::settings::amd_gpu();
+        let old = Config::parse_saved(br#"{"launch":{}}"#).unwrap();
+        assert_eq!((old.launch.fsr_fg_motion, old.launch.water_sparkles), (amd, false));
+        for (motion, water) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut cfg = Config::default();
+            cfg.launch.fsr_fg_motion = motion;
+            cfg.launch.water_sparkles = water;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let saved = Config::parse_saved(json.as_bytes()).unwrap();
+            assert_eq!((saved.launch.fsr_fg_motion, saved.launch.water_sparkles), (motion, water));
+        }
+    }
+
+    #[test]
     fn dev_updates_default_on_and_round_trip() {
         assert!(Config::default().launch.allow_dev_updates);
         // Files from before the option, and from the old fork, whose switch does not carry over.
@@ -1841,6 +1912,57 @@ mod tests {
 #[cfg(test)]
 mod pad_menu_tests {
     use super::*;
+
+    #[test]
+    fn steady_light_is_one_choice_in_the_launcher_and_in_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = || settings::steady_light(dir.path()).unwrap();
+        let file = settings::path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "[picture]\nhdr = on # keep\n").unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().to_owned();
+        config.save(dir.path()).unwrap();
+        assert!(!config.follow_steady_light().unwrap());
+        assert_eq!(said(), None);
+
+        // On since before the file had it: it is written there once.
+        config.launch.steady_light = true;
+        assert!(!config.follow_steady_light().unwrap());
+        assert_eq!(said(), Some(true));
+        config.save(dir.path()).unwrap();
+
+        // Off in the game: an unrelated save of the launcher's older values leaves it, and the launcher follows.
+        settings::keep_steady_light(dir.path(), false).unwrap();
+        config.launch.skip_intro = !config.launch.skip_intro;
+        config.save(dir.path()).unwrap();
+        assert_eq!(said(), Some(false));
+        assert!(config.follow_steady_light().unwrap() && !config.launch.steady_light);
+        config.save(dir.path()).unwrap();
+
+        config.launch.steady_light = true;
+        config.save(dir.path()).unwrap();
+        assert_eq!(said(), Some(true));
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("hdr = on # keep") && text.matches("steady_indirect_light").count() == 1);
+    }
+
+    #[test]
+    fn steady_light_follows_numeric_settings_without_rewriting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings::path(dir.path());
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().to_owned();
+        config.launch.steady_light = true;
+        config.save(dir.path()).unwrap();
+
+        let original = b"[picture]\nsteady_indirect_light = 0.0 # off\nsteady_indirect_light = invalid\n";
+        settings::atomic_write(&file, original).unwrap();
+        assert!(config.follow_steady_light().unwrap());
+        assert!(!config.launch.steady_light);
+        config.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
 
     #[test]
     fn a_change_in_the_launcher_or_in_the_game_is_not_undone_by_the_other() {

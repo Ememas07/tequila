@@ -657,6 +657,7 @@ impl Renderer {
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
+        super::pressure::frame();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
@@ -755,6 +756,28 @@ struct Cell {
 }
 
 const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, cbv_va: 0, size: 0, len: 0, known: true };
+
+/// The longest view of bytes that a dispatch reads through a view of its own: one row of what the engine keeps for its instances.
+const ONE_ROW: u32 = 64;
+
+impl Cell {
+    /// The word with the short address of the entry's bytes; 0: it has none, or the program has to have a view.
+    ///
+    /// A short address says where bytes begin, but not where they end. Behind the end of a view the console reads noughts, and there it is
+    /// whatever lies next in memory. The programs that shade what a ray hit read there all the time: the engine gives them a single row, where a
+    /// draw has one for each of its instances, and they ask for the row of the instance that was hit. What they found decided whether a prop
+    /// in a window was lit or black in that frame. So a row a dispatch reads is a view, which ends where the engine says.
+    #[inline]
+    fn short_for(&self, dispatch: bool) -> u32 {
+        if dispatch && (1..=ONE_ROW).contains(&self.len) && rows_end() { 0 } else { self.short }
+    }
+}
+
+/// `LARP_PC_ROWS_END=0`: dispatches read such a row by its short address, with whatever lies behind it.
+fn rows_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_ROWS_END").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
 
 /// One of the engine's tables as it is bound now.
 #[derive(Default)]
@@ -1152,6 +1175,8 @@ pub(crate) struct Recorder {
     led: u64,
     /// The first word of the engine's constants for the dispatch that is recorded now, where it is told something there.
     first_word: Option<u32>,
+    /// What the lamps' shadows are told for it.
+    lamps: lamp_history::Dispatch,
     /// How the chains of shadows go ([`raw_shadows`]).
     shadows: raw_shadows::Chains,
     /// What builds of structures work in.
@@ -1285,6 +1310,8 @@ pub(crate) mod prove {
 }
 #[path = "keep_draws.rs"]
 mod keep_draws;
+#[path = "lamp_history.rs"]
+pub(super) mod lamp_history;
 
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
@@ -1343,6 +1370,7 @@ impl Recorder {
             first_group: 0,
             led: 0,
             first_word: None,
+            lamps: Default::default(),
             shadows: Default::default(),
             bench: None,
             batch: Default::default(),
@@ -1438,6 +1466,7 @@ impl Recorder {
 
     #[cold]
     unsafe fn open_list(&mut self) -> bool {
+        super::busy::here(super::busy::Role::Records);
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -1684,7 +1713,10 @@ impl Recorder {
             unsafe { self.traces() };
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::ASIDE, || "lists of our own".into());
+        let at = Location::caller();
+        // (Without the clock the kind stays the one it always was: nothing is worked out for it.)
+        let kind = if clock::running().is_some() { clock::ours_kind(at) } else { clock::ASIDE };
+        self.mark(kind, || clock::ours_name(at));
         if let Some(open) = &self.open {
             trail::aside(open, Location::caller());
         }
@@ -1739,7 +1771,8 @@ impl Recorder {
         open.touch = Some(touch);
         work::begins(&open);
         if let Some(clock) = clock::running() {
-            clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
+            let at = Location::caller();
+            clock.mark(&mut open, clock::ours_kind(at), || clock::ours_name(at));
         }
         trail::aside(&open, Location::caller());
         f(&open.list);
@@ -2298,6 +2331,7 @@ impl Recorder {
                 return;
             };
             self.first_word = None;
+            self.lamps = Default::default();
             if (raw::armed() || raw_shadows::asked())
                 && let Some(hash) = self.hashes()[0]
             {
@@ -2306,6 +2340,7 @@ impl Recorder {
                     match self.shadows.does(hash, &r.programs, r.space.frames()) {
                         Does::AsBefore => {}
                         Does::Nothing => return self.write_down(pipe, "LEFT OUT (raw shadows)", None, None, None),
+                        Does::Told => self.lamps.raw = true,
                         Does::Raw(word) => (form, self.first_word) = (pack::RAW_SHADOWS, word),
                     }
                 }
@@ -3736,11 +3771,12 @@ impl Recorder {
             unsafe {
                 for (e, word) in words[..count].iter_mut().enumerate() {
                     let c = self.transient_cell(n, i, e as u32);
-                    *word = if c.short != 0 {
-                        c.short
-                    } else {
-                        let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
-                        r.views.word(slot, packed)
+                    *word = match c.short_for(n == 1) {
+                        0 => {
+                            let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
+                            r.views.word(slot, packed)
+                        }
+                        short => short,
                     };
                 }
                 return self.upload_words(n, i, packed, Some(whose), &words[..count]);
@@ -3795,8 +3831,8 @@ impl Recorder {
                     } else {
                         r.views.slot_word(slot(self), packed)
                     }
-                } else if let Some(c) = cell && c.short != 0 {
-                    c.short
+                } else if let Some(short @ 1..) = cell.map(|c| c.short_for(n == 1)) {
+                    short
                 } else {
                     r.views.word(slot(self), packed)
                 };
@@ -3948,6 +3984,8 @@ impl Recorder {
                     },
                     Source::Zero => 0,
                     Source::FirstGroupX => self.first_group,
+                    Source::Lamps(word) if pipe != Pipe::Graphics => self.lamp_word(list, pipe, word),
+                    Source::Lamps(_) => 0,
                     Source::Address { slot, entry, high } => {
                         let at = slots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
                         if high { (at >> 32) as u32 } else { at as u32 }

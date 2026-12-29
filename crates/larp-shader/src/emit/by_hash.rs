@@ -1094,6 +1094,8 @@ const HAIR_SHADOWS: &[u64] = include!("by_hash/hair_shadows.rs");
 /// ([`crate::paired_shadows`]) decides ([`rule_of`]).
 const CASCADES_ALPHA_CB: u64 = include!("by_hash/cascades_alpha_cb.rs");
 const CASCADES_CB: u64 = 0xbe6c_e5d8_49d5_1127;
+/// The other four of the sun's tiled shadow writers (`whole.rs`), under the same switch.
+const CASCADES_PAIRS: [u64; 4] = [0xf133_e35e_fed2_a48a, 0x20b7_8ee1_2ecd_b57d, 0xce79_e9eb_a7ae_0348, 0xfa0b_d10a_35bf_ef3c];
 /// The constant-cost RT local shadow classifier, wave-wide when the #432 routes are unpaired.
 const RT_LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
 
@@ -1366,6 +1368,7 @@ fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rul
     if let Some(mode) = tune.and_then(|t| t.wave_mode)
         && !matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER | SHADOW_RENDER_TILED_CASCADES)
         && !TILED_SHADOW_PAIRS.contains(&h)
+        && !CASCADES_PAIRS.contains(&h)
     {
         return mode.to_rule();
     }
@@ -1377,6 +1380,9 @@ fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rul
 fn rule_with(h: u64, paired: bool, stripped: bool, hair: HairShadows) -> Option<Rule> {
     if matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER) && !paired {
         return (h == RT_LOCAL_SHADOW_CLASSIFIER).then_some(Rule::WaveWide);
+    }
+    if CASCADES_PAIRS.contains(&h) && !paired {
+        return None;
     }
     if HAIR_SHADOWS.contains(&h) {
         match hair {
@@ -2171,7 +2177,9 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
+            // the six #432 routes, paired by default
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0xf133e35efed2a48a,
+            0x20b78ee12ecdb57d, 0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c,
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
@@ -2182,10 +2190,10 @@ mod tiled_shadow_tests {
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
         );
-        // The four other #432 routes, plus the translated fallback for plain Cascades.
-        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
-            assert_eq!(super::rule_of(h), None, "{h:016x}");
+        // The translated fallback for plain Cascades, and the way back for the four.
+        assert_eq!(super::rule_of(0x191ecaed66eea3b1), None);
+        for h in super::CASCADES_PAIRS.into_iter().chain([0x191ecaed66eea3b1]) {
+            assert_eq!(super::rule_with(h, false, false, super::HairShadows::Default), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
     }
@@ -2848,6 +2856,40 @@ mod rr_raw_tests {
             assert_eq!(raw_digest(h), NO_RULES);
             for keep in [0x444, 0x744, 0x440] {
                 assert_eq!(with_rr_raw(RrRaw { keep }, || raw_digest(h)), NO_RULES, "{h:016x}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::{CODE, Code};
+
+    /// A power cable keeps its own width in this frame and in the last, and its coverage counts twice: one word each, on
+    /// every host, and nothing else of these programs is touched.
+    #[test]
+    fn cables_keep_their_width_and_most_of_their_pixels() {
+        const S_WAITCNT_LGKMCNT: u32 = 0xbf8c_c07f;
+        // The length and the key of the code; where the word stands, the title's, and ours.
+        const PROGRAMS: [(usize, u64, &[(usize, u32, u32)]); 4] = [
+            (2240, 0x9843_5f7c_a605_b139, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x563e_2c80), (0x724, 0x5624_3ef0, 0x5624_3e80)]),
+            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x5640_2680), (0x768, 0x5668_34f0, 0x5668_3480)]),
+        ];
+        for (len, fnv, words) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            assert_eq!(rules.len(), words.len(), "{fnv:#018x}");
+            for (rule, &(at, title, ours)) in rules.iter().zip(words) {
+                assert_eq!((rule.from, rule.to, rule.words, rule.every_host), (at, at + 4, &[ours][..], true), "{fnv:#018x}");
+                if title == S_WAITCNT_LGKMCNT {
+                    // v_add_f32 of one register (the coverage) to itself, right behind where it is interpolated.
+                    let register = ours >> 17 & 0xff;
+                    assert_eq!((ours >> 25, ours & 0x1ff, ours >> 9 & 0xff), (3, 0x100 | register, register), "{fnv:#018x}");
+                } else {
+                    // v_fmac_f32: 0 in the place of 0.5; what it adds to stays as it is.
+                    assert_eq!((title >> 9, title & 0x1ff, ours & 0x1ff), (ours >> 9, 0xf0, 0x80), "{fnv:#018x}");
+                }
             }
         }
     }

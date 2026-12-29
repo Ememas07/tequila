@@ -44,7 +44,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
 | Allow Tearing | `LARP_NO_TEARING` | yes | |
 | VSync | `LARP_VSYNC` | yes | |
-| Steady Indirect Light | none | yes, `LARP_STEADY_INDIRECT_LIGHT` | native alone, off by default from 0.8.1: the launcher sets it only with the native engine, because a variable Classic does not know gives its warm pipeline list another name |
+| Steady Indirect Light | none | yes, `LARP_STEADY_INDIRECT_LIGHT`; `steady_indirect_light` in settings.ini (F10) counts first | native alone, off by default from 0.8.1: the launcher sets it only with the native engine, because a variable Classic does not know gives its warm pipeline list another name |
 | Far RT Reflections | none | yes, `LARP_RT_FAR_OBJECTS` | native alone, off by default from 0.8.1 (`1` enables 1-degree moving-object RT inclusion at every quality level) |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |

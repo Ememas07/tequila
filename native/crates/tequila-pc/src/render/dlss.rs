@@ -583,9 +583,13 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
-/// How many such places there are for a width drawn and a width shown.
-fn phases(render: u32, output: u32) -> i32 {
-    (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32
+/// Ray Reconstruction gathers its picture over at least so many of them, also where few pixels or none are left out (Darner #1229).
+const RAYS_PHASES: i32 = 32;
+
+/// How many such places there are for a width drawn and a width shown; `rays`: Ray Reconstruction makes the picture.
+fn phases(render: u32, output: u32, rays: bool) -> i32 {
+    let places = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
+    if rays { places.max(RAYS_PHASES) } else { places }
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
@@ -593,10 +597,13 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
         return WRONG;
     }
     let desc = desc.cast_const();
+    // (Whether another than DLSS makes the pictures of what is asked about.)
+    let mut other = false;
     if !context.is_null() {
         // SAFETY: the engine's place for what `create` gave it.
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
+        other = all.as_ref().and_then(|all| all.get(&name)).is_some_and(|asked| asked.other.is_some());
         // SAFETY: a description of the engine's.
         let said = all.as_mut().and_then(|all| unsafe { match all.get_mut(&name)?.other.as_mut()? { Other::Fsr(context) => context.query(desc), Other::Xess(_) => None } });
         if let Some(DONE) = said {
@@ -611,7 +618,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
                 if out.is_null() {
                     return WRONG;
                 }
-                out.write(phases(field(desc, 0x10), field(desc, 0x14)));
+                out.write(phases(field(desc, 0x10), field(desc, 0x14), !other && rr::on()));
             }
             0x1_0005 => {
                 let (index, count) = (field::<i32>(desc, 0x10), field::<i32>(desc, 0x14));
@@ -810,8 +817,21 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
+/// The marks a feature is made with. Ray Reconstruction is never left to find the exposure itself (Darner #1229).
+fn creation_flags(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
+    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure && !rays, 64)];
+    marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum()
+}
+
+/// Whether a feature serves a picture as to its exposure. One that finds it itself takes every picture; Ray Reconstruction never does, and takes them
+/// too: with the engine's where there is one.
+fn exposure_fits(made_auto: bool, rays: bool, wanted_auto: bool) -> bool {
+    rays || made_auto || !wanted_auto
+}
+
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
+    let auto_exposure = auto_exposure && !rays;
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -819,12 +839,11 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
-    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure, 64)];
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
     map.i32(c"PerfQualityValue", quality);
-    map.i32(c"DLSS.Feature.Create.Flags", marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum());
+    map.i32(c"DLSS.Feature.Create.Flags", creation_flags(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
     let names = if rays {
@@ -1360,7 +1379,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         rr::shows(request.render, output);
     }
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && exposure_fits(f.auto_exposure, f.rays, auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
@@ -2105,10 +2124,31 @@ mod tests {
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
-        assert_eq!([phases(2560, 2560), phases(1280, 2560), phases(1707, 2560)], [8, 32, 18]);
+        assert_eq!([phases(2560, 2560, false), phases(1280, 2560, false), phases(1707, 2560, false)], [8, 32, 18]);
         let all: Vec<[f32; 2]> = (1..=8).map(|i| [halton(i, 2) - 0.5, halton(i, 3) - 0.5]).collect();
         assert!(all.iter().flatten().all(|v| (-0.5..0.5).contains(v)));
         assert_eq!(all[0][0], 0.0);
+    }
+
+    #[test]
+    fn ray_reconstruction_has_at_least_32_places_at_every_size() {
+        // Quality, Ultra Quality, full size (DLAA).
+        for drawn in [1707, 1971, 2560] {
+            assert_eq!(phases(drawn, 2560, true), 32, "{drawn}");
+            assert!(phases(drawn, 2560, false) < 32, "{drawn}");
+        }
+        // Where there are more, they stay.
+        assert_eq!([phases(853, 2560, true), phases(853, 2560, false)], [73, 73]);
+    }
+
+    #[test]
+    fn ray_reconstruction_is_never_left_to_find_the_exposure_and_super_resolution_is_as_before() {
+        let flags = HDR | DEPTH_INVERTED;
+        assert_eq!([creation_flags(flags, true, false), creation_flags(flags, false, false)], [1 | 2 | 8 | 64, 1 | 2 | 8]);
+        assert_eq!([creation_flags(flags, true, true), creation_flags(flags, false, true)], [1 | 2 | 8; 2]);
+        // Super Resolution made without it is made anew for a picture that needs it; Ray Reconstruction is not, or it would be at every picture.
+        assert!(!exposure_fits(false, false, true) && exposure_fits(true, false, true) && exposure_fits(false, false, false));
+        assert!(exposure_fits(false, true, true) && exposure_fits(false, true, false));
     }
 
     #[test]
@@ -2349,7 +2389,7 @@ mod tests {
                     let light = light(frame);
                     fill(&given[0].1, wide, 16, &|i| floats(&[light[i], light[i], light[i], 1.0]));
                     fill(&given[3].1, DXGI_FORMAT_R8_UNORM, 1, &|_| vec![mask]);
-                    let count = phases(RENDER[0], OUTPUT[0]);
+                    let count = phases(RENDER[0], OUTPUT[0], rays);
                     let place = frame as i32 % count + 1;
                     map.f32(c"Jitter.Offset.X", halton(place, 2) - 0.5);
                     map.f32(c"Jitter.Offset.Y", halton(place, 3) - 0.5);

@@ -181,6 +181,10 @@ def others():
         "programs/0e90505eff274aa4.compute")
     add("programs/34fb51b8a0312e82", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis",
         "programs/34fb51b8a0312e82.compute")
+    add("programs/34fb51b8a0312e82_short", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1",
+        "programs/34fb51b8a0312e82.compute")
+    add("programs/34fb51b8a0312e82_leaves", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1",
+        "programs/34fb51b8a0312e82.compute")
     # As programs/build_bent_cones.py makes it, from the source of the classic version.
     programs.append(Program(f"{SHADERS}/programs/117143a278e9a631.dxil", "shaders/replace/117143a278e9a631.compute.hlsl",
                             "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),

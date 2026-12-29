@@ -2030,6 +2030,8 @@
         "setting.start_reason.no_upscaler_or_reset": "ni DLSS ni FSR actif, ou aucun hook de réinitialisation d'image",
         "setting.start_reason.reset_can_freeze": "un changement en pleine partie peut bloquer le PC avec ce pilote",
         "setting.start_reason.resolution": "le titre crée sa fenêtre et ses tampons arrière à cette taille une fois au démarrage",
+        "setting.steady_indirect_light.about": "Garde stable la lumière réfléchie par les murs et les sols, pour que les taches douces et les points ne clignotent pas avec le DLSS ou quand la caméra tourne. Désactivez-la si les arbres scintillent ou si de la lumière ou de l’ombre traîne derrière les véhicules.",
+        "setting.steady_indirect_light.label": "Lumière indirecte stable",
         "setting.subsurface_scatter_quality.about": "Qualité de la diffusion sous-surfacique (peau, etc.).",
         "setting.subsurface_scatter_quality.label": "Diffusion sous-surf.",
         "setting.sync_interval.about": "Rafraîchissements par image ; n'agit sur les IPS que si la limite est à 0.",

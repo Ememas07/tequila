@@ -28,6 +28,8 @@ pub enum Source {
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },
+    /// A word of ours for the programs of the lamps' ray-traced shadows.
+    Lamps(super::recorder::lamp_history::Word),
     /// A word none of the finished programs asked for when this was written (its number, for the log).
     Other(u32),
 }

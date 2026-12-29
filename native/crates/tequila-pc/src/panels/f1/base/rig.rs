@@ -1209,6 +1209,7 @@ mod monitor_tests {
     fn a_monitor_that_is_not_16_9_gets_a_picture_of_its_shape() {
         for (monitor, is) in [
             ((3840, 1080), "3840x1080"),
+            ((3840, 1200), "3840x1200"),
             ((5120, 1440), "5120x1440"),
             ((3440, 1440), "3440x1440"),
             ((2560, 1080), "2560x1080"),

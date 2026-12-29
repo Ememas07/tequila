@@ -473,6 +473,59 @@ fn tracing_cycles_from_off_without_duplicate_defaults() {
 }
 
 #[test]
+fn the_resolution_of_dlss_5_is_a_slider_in_steps_of_5_percent() {
+    let _one = settings::alone();
+    let folder = folder("nr-resolution");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    press(&mut m, menu::NEXT_PAGE);
+    let (page, key) = (menu::UPSCALING_PAGE, "neural_rendering_scale");
+    assert_eq!(m.page, page);
+    m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
+    m.scroll();
+    m.show();
+    // The default is what the renderer takes, and its place is on the track.
+    let usual = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+    let part = usual.choices.iter().find(|c| Some(c.text) == usual.target.layer_default()).unwrap().value;
+    assert_eq!(part as f32, crate::render::neural::USUAL_PART);
+    press(&mut m, menu::CONFIRM);
+    press(&mut m, menu::LEFT);
+    assert_eq!(pick(key), settings::named(key, "65%").unwrap());
+    press(&mut m, menu::BACK);
+    assert_eq!(pick(key), None);
+    // Its marks have names that fit before the track, and exist among the steps.
+    let named: Vec<_> = usual.choices.iter().filter_map(|c| larp_game::settings::nr_scale_name(c.text).map(|name| (c.text, name))).collect();
+    assert_eq!(named, [("50%", "Performance"), ("60%", "Balanced"), ("70%", "Quality")]);
+    assert!(named.iter().all(|(text, name)| usize::from(menu::SCALE_AT) + text.len() + 1 + name.len() <= usize::from(menu::VALUE_AT)));
+    press(&mut m, menu::CONFIRM);
+    for _ in 0..2 {
+        press(&mut m, menu::LEFT);
+    }
+    press(&mut m, menu::CONFIRM);
+    assert_eq!(pick(key), settings::named(key, "60%").unwrap());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("neural_rendering_scale = 60%"));
+    // It goes no lower than 25%.
+    press(&mut m, menu::CONFIRM);
+    for _ in 0..12 {
+        press(&mut m, menu::LEFT);
+    }
+    press(&mut m, menu::CONFIRM);
+    assert_eq!(pick(key), settings::named(key, "25%").unwrap());
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn native_visual_controls_preview_cancel_and_save_independently() {
     let _one = settings::alone();
     let folder = folder("native-visuals");
@@ -603,6 +656,48 @@ fn the_mouse_turns_pages_and_changes_rows() {
     own.input(0, &[]);
     assert!(!overlay::menu_shown());
     std::fs::remove_dir_all(folder).ok();
+}
+
+#[test]
+#[ignore = "requires a supported Radeon and driver"]
+fn anti_lag_session_switch_in_upscaling() {
+    let _one = settings::alone();
+    let folder = folder("anti-lag");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    let page = menu::UPSCALING_PAGE;
+    m.page = page;
+    assert!(!m.rows().contains(&"amd_anti_lag2"));
+    let driver = render::antilag::menu_test_driver();
+    let i = m.rows().iter().position(|&k| k == "amd_anti_lag2").unwrap();
+    assert_eq!(m.rows()[i - 1], "frame_generator");
+    m.cursor[page] = i;
+    m.scroll();
+    m.show();
+    let original_state = render::antilag::requested().unwrap();
+    for (key, confirm, expected) in [
+        (menu::RIGHT, menu::BACK, original_state),
+        (menu::RIGHT, menu::CONFIRM, !original_state),
+        (menu::LEFT, menu::CONFIRM, original_state),
+    ] {
+        press(&mut m, menu::CONFIRM);
+        press(&mut m, key);
+        press(&mut m, confirm);
+        assert_eq!(render::antilag::requested(), Some(expected));
+    }
+    press(&mut m, f1::TOGGLE);
+    drop(driver);
+    assert!(!m.rows().contains(&"amd_anti_lag2"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

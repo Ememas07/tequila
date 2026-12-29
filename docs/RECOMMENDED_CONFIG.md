@@ -37,6 +37,7 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 - **Console Profile:** **Series X** (or **Series S** on 6–8 GB VRAM GPUs)
 - **PS5 Pro Preset:** safe on all tiers — automatically picks **medium** texture streaming below 14 GiB VRAM and keeps broken `[untested]` shadow/VRS/foliage options off
+- **PS5 Pro RT Preset:** the same with the shadows of the sun and of lamps ray traced: a better picture for fewer FPS
 - **VRAM Mip Cache:** **`Auto`** on 8–12 GB GPUs, up to **`2048` MB** on 16 GB+ GPUs
 - **Subrender Workers:** **`Auto`**
 - **Ray Tracing:** **`Hardware`**
@@ -46,9 +47,10 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 ## 4. Recommended `settings.ini` Highlights
 
-- **Keep `rt_directional_shadows = low` and `rt_local_shadows = low`:** clean shadows without hair halos or 8×8/16×16 local shadow blocks.
+- **Ray-traced sun shadows:** `rt_directional_shadows = high` with `directional_shadow_quality = low`, as in the PS5 Pro RT preset. `low` costs less: the shadow maps do all the work then, so use `directional_shadow_quality = high` with it.
+- **Ray-traced lamp shadows:** `rt_local_shadows = high` with `local_shadow_quality = low`, as in the PS5 Pro RT preset. With `rt_local_shadows = low` the shadow maps do all the work: leave `local_shadow_quality` at `high`.
 - **Keep `directional_screen_space_shadow_quality = 0`, `vrs_enabled = off`, `tree_tessellation_enabled = off`:** enforced safely by default in v0.4.0 to prevent shadow clipping, coarse 2×2 edges, and tree flicker.
-- **Leave `local_shadow_quality` and `directional_shadow_quality` at `high`:** raising `local_shadow_quality` to `ultra` consumes ~1.8 GB extra static VRAM.
+- **Leave `directional_shadow_quality` at `high`:** raising `local_shadow_quality` to `ultra` consumes ~1.8 GB extra static VRAM.
 - **Texture streaming:** `medium` on 8–12 GB GPUs, `high` or `ultra` on 16 GB+ GPUs.
 
 ---

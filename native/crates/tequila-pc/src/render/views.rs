@@ -1203,6 +1203,12 @@ impl Views {
         self.texture(slot, copy, Some(&words), false);
         Some(words)
     }
+    /// Shows what lies behind an atlas of the lamps' shadows ([`Textures::lamp_history`]) in a slot of the ring, to be read and written.
+    pub(super) fn lamp_history(&self, slot: u32, history: &ID3D12Resource) {
+        self.turn(slot, None);
+        // SAFETY: a slot nobody reads yet, and a texture that lives as long as the one it lies behind.
+        unsafe { self.device.CreateUnorderedAccessView(history, None, None, self.place(slot)) };
+    }
     /// CPU-only partner of a ring UAV used with ClearUnorderedAccessView.
     pub(super) fn pt_plain(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         self.plain.at(slot)
@@ -1589,58 +1595,68 @@ impl Views {
         let structure = scenes::on() && records::structure_of(&w).is_some();
         // A self-originating record cannot borrow. Go straight to the normal
         // record path, which takes making(place) when rebuilding its own view.
-        if place < TITLE && !structure && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
-            let sum = sum.unwrap_or_else(|| records::sum(&w));
-            // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
-            // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
-            if self.options.opt2 && self.places.still_borrows(place, lender, sum) {
-                return true;
+        if place < TITLE && !structure && let Some(lender) = records::origin(&w) {
+            if let Some(id) = self.texture_of.get(lender as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0) {
+                self.textures.touch_id(id);
             }
-            let mut making = self.places.making(place);
-            if let Some(anew) = self.places.borrow(place, lender, sum) {
-                if anew {
-                    self.tell(place);
-                    // Its record is no longer of a structure: a later build must not write into the place's slot.
-                    self.scenes.forget(place);
-                    // making -> lent is the normal lock order. Keep making across the common case of no borrowers.
-                    // Never hold it while rebuilding another place, which can even belong to this same shard.
-                    let borrowers = if self.options.borrow { Some(self.places.written(place, 0)) } else { None };
-                    if borrowers.as_ref().is_none_or(|b| !b.is_empty()) {
-                        drop(making);
-                        let borrowers = borrowers.unwrap_or_else(|| self.places.written(place, 0));
-                        // SAFETY: the caller's.
-                        unsafe { self.give_views(place, borrowers, record) };
-                        making = self.places.making(place);
-                    }
-                    // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
-                    if self.of(place) != place {
-                        if self.guards.as_ref().is_some_and(|g| g.has(place))
-                            || self.kept.as_ref().map_or_else(
-                                || self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place),
-                                |kept| kept[place as usize].load(Acquire),
-                            )
-                        {
-                            // Programs can still find the old slot by number. Keep its texture or
-                            // writable range until no list reads it and vacate clears both heaps.
-                            // (It may stand there from an earlier time it borrowed: lists have read it since.)
-                            let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
-                            vacant.retain(|&(_, other)| other != place);
-                            vacant.push_back((self.frame.load(Relaxed), place));
-                        } else if self.options.borrow {
-                            // No keep to remove, and making excludes a new one. Invalidate delayed arrivals as turn(None) does.
-                            self.texture_of[place as usize].store(0, Relaxed);
-                            self.advance_turn(place);
-                        } else {
-                            self.turn(place, None);
-                        }
-                    }
-                    drop(making);
+            if !self.options.opt3 || lender != place {
+                let sum = sum.unwrap_or_else(|| records::sum(&w));
+                // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
+                // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
+                if self.options.opt2 && self.places.still_borrows(place, lender, sum) {
+                    return true;
                 }
-                return true;
+                let mut making = self.places.making(place);
+                if let Some(anew) = self.places.borrow(place, lender, sum) {
+                    if anew {
+                        self.tell(place);
+                        // Its record is no longer of a structure: a later build must not write into the place's slot.
+                        self.scenes.forget(place);
+                        // making -> lent is the normal lock order. Keep making across the common case of no borrowers.
+                        // Never hold it while rebuilding another place, which can even belong to this same shard.
+                        let borrowers = if self.options.borrow { Some(self.places.written(place, 0)) } else { None };
+                        if borrowers.as_ref().is_none_or(|b| !b.is_empty()) {
+                            drop(making);
+                            let borrowers = borrowers.unwrap_or_else(|| self.places.written(place, 0));
+                            // SAFETY: the caller's.
+                            unsafe { self.give_views(place, borrowers, record) };
+                            making = self.places.making(place);
+                        }
+                        // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
+                        if self.of(place) != place {
+                            if self.guards.as_ref().is_some_and(|g| g.has(place))
+                                || self.kept.as_ref().map_or_else(
+                                    || self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place),
+                                    |kept| kept[place as usize].load(Acquire),
+                                )
+                            {
+                                // Programs can still find the old slot by number. Keep its texture or
+                                // writable range until no list reads it and vacate clears both heaps.
+                                // (It may stand there from an earlier time it borrowed: lists have read it since.)
+                                let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
+                                vacant.retain(|&(_, other)| other != place);
+                                vacant.push_back((self.frame.load(Relaxed), place));
+                            } else if self.options.borrow {
+                                // No keep to remove, and making excludes a new one. Invalidate delayed arrivals as turn(None) does.
+                                self.texture_of[place as usize].store(0, Relaxed);
+                                self.advance_turn(place);
+                            } else {
+                                self.turn(place, None);
+                            }
+                        }
+                        drop(making);
+                    }
+                    return true;
+                }
             }
         }
         // SAFETY: the caller's.
         unsafe { self.record_with(place, record, sum.map(|s| (&w, s))) };
+        if place < TITLE
+            && let Some(id) = self.texture_of.get(place as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0)
+        {
+            self.textures.touch_id(id);
+        }
         false
     }
 
@@ -2044,8 +2060,15 @@ impl Views {
 
     /// The object's texture was given back: the slots that show it show nothing until there is another, like those of one nothing was done with.
     pub(crate) fn rested(&self, object: usize) {
-        let Some(all) = self.large().remove(&object) else { return };
+        let mut all = self.large().remove(&object).unwrap_or_default();
+        if let Some(beside) = self.beside().remove(&object) {
+            all.extend(beside);
+        }
+        if all.is_empty() {
+            return;
+        }
         self.anew(object, all);
+        self.went.fetch_add(1, Release);
     }
 
     fn large(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
@@ -4994,6 +5017,90 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn cold_alias_pool_targets_demote_rebirth_with_backoff_and_pin_on_recurrence() {
+        use super::super::textures::{COLD_REST_ROOMY, COLD_REST_TIGHT};
+        let Some(gpu) = Gpu::get() else { return };
+        if super::super::textures::cold_mode() == super::super::textures::ColdMode::Off {
+            return;
+        }
+        let (textures, v) = running(&gpu, false);
+        // 1024x1024 RGBA8 target (~4 MiB >= COLD_MIN_BYTES).
+        let shape = target(1024, 1024);
+        let object = 0xb000usize;
+        textures.mark_alias_object_for_test(object);
+        let tex = textures.of(object, &shape).expect("alias target");
+        let first_id = tex.id;
+        drop(tex);
+        v.own(200, object, &shape, None, false);
+        assert_eq!(v.shown(200), Some(format!("tex{first_id}")));
+
+        // On < 10 GiB cards, base rest window is COLD_REST_TIGHT (1,200 active world frames).
+        textures.advance_play_frame(COLD_REST_TIGHT - 1);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+        assert_eq!(there(&textures, object), None);
+        assert_eq!(v.shown(200), None);
+        assert!(!v.is_stale(200));
+
+        // A late return (>= 2 * COLD_REST_TIGHT) is not classified as a soon-return, so it doubles
+        // the required rest window (2 * COLD_REST_TIGHT) before pinning on a second return.
+        textures.advance_play_frame(COLD_REST_TIGHT * 2);
+        let second_id = textures.of(object, &shape).expect("reborn target").id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(v.shown(200), Some(format!("tex{second_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 1);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 0);
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "backoff holds reborn target for 2x rest");
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+
+        // Second total return pins the recurring target so steady-state play stops churning it.
+        textures.advance_play_frame(COLD_REST_TIGHT * 2);
+        let third_id = textures.of(object, &shape).expect("pinned target").id;
+        assert_eq!(v.shown(200), Some(format!("tex{third_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 2);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 1);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "pinned recurring target no longer churns");
+        assert_eq!(there(&textures, object), Some(third_id));
+
+        // An immediate soon-return (< 2 * COLD_REST_TIGHT) on < 10 GiB pins on the very first rebirth.
+        let tight_soon_obj = 0xb800usize;
+        textures.mark_alias_object_for_test(tight_soon_obj);
+        let ts1 = textures.of(tight_soon_obj, &shape).expect("tight soon alias target").id;
+        v.own(202, tight_soon_obj, &shape, None, false);
+        assert_eq!(v.shown(202), Some(format!("tex{ts1}")));
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+        textures.advance_play_frame(10);
+        let ts2 = textures.of(tight_soon_obj, &shape).expect("tight soon reborn").id;
+        assert_eq!(v.shown(202), Some(format!("tex{ts2}")));
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 2);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0);
+
+        // On >= 10 GiB cards, a single soon-return also pins the recurring pass immediately.
+        let roomy_obj = 0xc000usize;
+        textures.mark_alias_object_for_test(roomy_obj);
+        let r1 = textures.of(roomy_obj, &shape).expect("roomy alias target").id;
+        v.own(201, roomy_obj, &shape, None, false);
+        assert_eq!(v.shown(201), Some(format!("tex{r1}")));
+        textures.advance_play_frame(COLD_REST_ROOMY - 1);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(false) >= 4 << 20);
+        textures.advance_play_frame(30);
+        let r2 = textures.of(roomy_obj, &shape).expect("roomy reborn").id;
+        assert_eq!(v.shown(201), Some(format!("tex{r2}")));
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 3);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
 

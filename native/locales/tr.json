@@ -2027,6 +2027,8 @@
         "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
         "setting.start_reason.reset_can_freeze": "oyun sırasında yapılan bir değişiklik bu sürücüyle bilgisayarı dondurabilir",
         "setting.start_reason.resolution": "oyun penceresini ve arka tamponlarını başlangıçta bir kez bu boyutta oluşturur",
+        "setting.steady_indirect_light.about": "Duvarlardan ve zeminlerden yansıyan ışığı sabit tutar; böylece yumuşak lekeler ve noktalar DLSS ile veya kamera dönerken yanıp sönmez. Ağaçlar titrerse ya da araçların arkasında ışık veya gölge izi kalırsa kapatın.",
+        "setting.steady_indirect_light.label": "Sabit dolaylı ışık",
         "setting.subsurface_scatter_quality.about": "Yüzey altı saçılım kalitesi (cilt vb.).",
         "setting.subsurface_scatter_quality.label": "Yüzey altı saçılım",
         "setting.sync_interval.about": "Kare başına ekran yenileme sayısı; yalnızca FPS sınırı 0 iken çalışır.",

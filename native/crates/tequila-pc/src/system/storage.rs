@@ -380,23 +380,29 @@ unsafe fn client(host: &Provider, entry: usize) -> Option<(usize, Client)> {
 /// Initialization is complete. Both sides retain the interfaces through exit.
 pub(crate) unsafe fn connect() {
     let Some(host) = HOST.get() else { return };
-    let entry = unsafe { host.entry() };
-    if entry == 0 || entry == host.get {
-        return;
-    }
-    let Some((view, client)) = (unsafe { client(host, entry) }) else {
-        return;
-    };
-    if view == host.public.factory || view == host.early.factory {
-        tracing::warn!("mods: texture client did not return a factory view");
-        return;
-    }
-    if CLIENT.set(client).is_ok() {
-        tracing::info!("mods: Native texture request client connected");
-    }
+    unsafe { connect_client(host, &CLIENT) };
 }
 
-/// From here on a change of the factory import is a title watcher's.
+unsafe fn connect_client(host: &Provider, slot: &OnceLock<Client>) -> bool {
+    let entry = unsafe { host.entry() };
+    if entry == 0 || entry == host.get {
+        return false;
+    }
+    let Some((view, client)) = (unsafe { client(host, entry) }) else {
+        return false;
+    };
+    if view == host.public.factory || view == host.early.factory {
+        tracing::info!("mods: factory wrapper edits tables in place; leaving it for the data.rpf watcher");
+        return false;
+    }
+    if slot.set(client).is_ok() {
+        tracing::info!("mods: Native texture request client connected");
+    }
+    true
+}
+
+/// From here on a change of the factory import (or an in-place wrapper already installed
+/// before this call without a persistent `.ttpf` client) is a title watcher's.
 ///
 /// # Safety
 /// Imports are bound, and the title has not run.
@@ -405,7 +411,21 @@ pub(crate) unsafe fn watch() {
         tracing::warn!("mods: title watcher gets no file reads, this Native program has no storage adapter");
         return;
     };
-    host.baseline.store(unsafe { host.entry() }, Ordering::Release);
+    unsafe { arm_watcher(host, CLIENT.get().is_some()) };
+}
+
+unsafe fn arm_watcher(host: &Provider, client_connected: bool) {
+    let entry = unsafe { host.entry() };
+    // Preserve an already-connected `.ttpf` client as the baseline so it is not
+    // treated as a `data.rpf` watcher, while still catching a later wrapper on top of it.
+    // Otherwise compare against Native's own `host.get` so an in-place `data.rpf` proxy
+    // that wrapped between `provide()` and `watch()` is still connected.
+    let baseline = if client_connected && entry != 0 {
+        entry
+    } else {
+        host.get
+    };
+    host.baseline.store(baseline, Ordering::Release);
 }
 
 /// Connects once the title watcher has wrapped the import. It may hand out the factory it was given, having edited its tables in place.
@@ -704,13 +724,14 @@ mod tests {
             baseline: AtomicUsize::new(0),
         };
         FIXTURE.with(|v| v.set(&host));
+        let wrapped_before = WRAPPED.load(Ordering::SeqCst);
         let slot = OnceLock::new();
         // No title watcher: a changed import is nobody's.
         import.store(wrapper as *const () as usize, Ordering::Release);
         assert!(connect_watcher(&host, &slot).is_none());
         // A watcher that has not wrapped yet is asked again later.
         import.store(get, Ordering::Release);
-        host.baseline.store(get, Ordering::Release);
+        unsafe { arm_watcher(&host, false) };
         assert!(connect_watcher(&host, &slot).is_none());
         assert!(slot.get().is_none());
         import.store(wrapper as *const () as usize, Ordering::Release);
@@ -718,7 +739,7 @@ mod tests {
         assert_eq!(client.factory, host.watcher.factory);
         assert!(!WATCHING.get());
         assert!(connect_watcher(&host, &slot).is_some());
-        assert_eq!(WRAPPED.load(Ordering::SeqCst), 1);
+        assert_eq!(WRAPPED.load(Ordering::SeqCst) - wrapped_before, 1);
         unsafe {
             for tables in [host.public, host.early] {
                 assert_eq!(method(tables.factory, 4), 4);
@@ -726,6 +747,75 @@ mod tests {
                 assert_eq!(*(tables.queues as *const usize).add(3), 3);
             }
         }
+        FIXTURE.with(|v| v.set(std::ptr::null()));
+    }
+
+    #[test]
+    fn early_wrapping_data_rpf_proxy_connects_without_clobbering_ttpf_clients() {
+        let mut layout = Box::new(Layout {
+            factory: std::array::from_fn(|i| i),
+            file: [2; 8],
+            queue: [3; 16],
+            factory_object: [0; 3],
+        });
+        layout.factory_object[0] = layout.factory.as_ptr() as usize;
+        let get = factory as *const () as usize;
+        let import = AtomicUsize::new(wrapper as *const () as usize);
+        let host = Provider {
+            slot: import.as_ptr() as usize,
+            get,
+            submit: 3,
+            early: layout.bootstrap(),
+            public: layout.tables(),
+            watcher: layout.bootstrap(),
+            ready: AtomicBool::new(true),
+            baseline: AtomicUsize::new(0),
+        };
+        FIXTURE.with(|v| v.set(&host));
+        let client_slot = OnceLock::new();
+        let watcher_slot = OnceLock::new();
+        // Proxy already wrapped the IAT slot before connect()/watch(), editing tables in place.
+        assert!(!unsafe { connect_client(&host, &client_slot) });
+        assert!(client_slot.get().is_none());
+        unsafe { arm_watcher(&host, client_slot.get().is_some()) };
+        assert_eq!(host.baseline.load(Ordering::Acquire), get);
+        let watcher = connect_watcher(&host, &watcher_slot).unwrap();
+        assert_eq!(watcher.factory, host.watcher.factory);
+        assert!(!WATCHING.get());
+
+        // A persistent `.ttpf` client that supplies its own factory object stays as the baseline.
+        let mut custom = Box::new(Layout {
+            factory: std::array::from_fn(|i| i),
+            file: [2; 8],
+            queue: [3; 16],
+            factory_object: [0; 3],
+        });
+        static CUSTOM_QUEUE_TABLE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn custom_make(_: usize, _: *const u8, _: *const u8, out: *mut usize) -> i32 {
+            unsafe { object(CUSTOM_QUEUE_TABLE.load(Ordering::Acquire), out) }
+        }
+        custom.factory[4] = open as *const () as usize;
+        custom.factory[10] = custom_make as *const () as usize;
+        custom.queue[3] = replace as *const () as usize;
+        custom.factory_object[0] = custom.factory.as_ptr() as usize;
+        CUSTOM_QUEUE_TABLE.store(custom.queue.as_ptr() as usize, Ordering::Release);
+        static CUSTOM_FACTORY: AtomicUsize = AtomicUsize::new(0);
+        CUSTOM_FACTORY.store(custom.factory_object.as_ptr() as usize, Ordering::Release);
+        unsafe extern "system" fn custom_get(_: *const u128, out: *mut usize) -> i32 {
+            unsafe { out.write(CUSTOM_FACTORY.load(Ordering::Acquire)) };
+            0
+        }
+        import.store(custom_get as *const () as usize, Ordering::Release);
+        let ttpf_slot = OnceLock::new();
+        let watcher_slot_2 = OnceLock::new();
+        assert!(unsafe { connect_client(&host, &ttpf_slot) });
+        assert!(ttpf_slot.get().is_some());
+        unsafe { arm_watcher(&host, ttpf_slot.get().is_some()) };
+        assert_eq!(host.baseline.load(Ordering::Acquire), custom_get as *const () as usize);
+        assert!(connect_watcher(&host, &watcher_slot_2).is_none());
+        // A later `data.rpf` wrapper installed on top of the `.ttpf` client still connects.
+        import.store(wrapper as *const () as usize, Ordering::Release);
+        assert_eq!(connect_watcher(&host, &watcher_slot_2).unwrap().factory, host.watcher.factory);
         FIXTURE.with(|v| v.set(std::ptr::null()));
     }
 

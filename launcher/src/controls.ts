@@ -102,6 +102,8 @@ export const nativeOnlyFields: string[] = [
   'steadyLight',
   'rtFarObjects',
   'rdna2ShadowFix',
+  'fsrFgMotion',
+  'waterSparkles',
   'fastStartup',
   'sharper_textures',
   'padMenu',
@@ -225,8 +227,20 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'rdna2ShadowFix',
-    label: 'AMD RDNA2 shadow fix',
-    description: 'Native only, on by default. Applies to AMD Radeon RX 6000 (RDNA 2) GPUs with ray tracing: fixes daytime bent-cone tilt and nighttime shadow exposure artifacts (by zadyma). Turn off to compare against the unpatched pack shaders.',
+    label: 'AMD RT shadow fix',
+    description: 'Keeps the existing RX 6000 daytime and nighttime fixes. Support for RX 7000 and selected RX 9000 cards is experimental. Tested on RX6000 series.',
+    control: 'toggle',
+  },
+  {
+    key: 'fsrFgMotion',
+    label: 'FSR car ghosting reduction',
+    description: 'On by default on AMD. Reduces trails and shadow flicker under cars with FSR 3.1 frame generation. May soften nearby road detail. Tested on RX6000 series.',
+    control: 'toggle',
+  },
+  {
+    key: 'waterSparkles',
+    label: 'Water sparkle workaround',
+    description: 'Off by default. Disables async compute during Native play and shader preparation to prevent flashing water reflections. May reduce performance. Tested on RX6000 series.',
     control: 'toggle',
   },
   {
@@ -757,6 +771,7 @@ export const graphicsTabFields: string[] = [
   'supersampling',
   'stretch',
   'ultrawide',
+  'hud_placement',
   'allowTearing',
   'vsync',
   'frame_rate',
@@ -788,7 +803,7 @@ export const hdrColorFields: string[] = [
 
 // The Aspect ratio choice is adapted from VK (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
 // it only picks a Resolution, which is all that is saved, so it is the same in both engines.
-export const aspectRatios = ['16:9', '16:10', '21:9', '32:9', '3:2', '4:3'] as const
+export const aspectRatios = ['16:9', '16:10', '21:9', '32:10', '32:9', '3:2', '4:3'] as const
 export type Aspect = (typeof aspectRatios)[number]
 
 const sides = (size: string): [number, number] => size.split('x').map(Number) as [number, number]
@@ -1021,6 +1036,8 @@ export const advancedEngineFields: string[] = [
   'rainBarriers',
   'amdFoliageFix',
   'rdna2ShadowFix',
+  'fsrFgMotion',
+  'waterSparkles',
   'dstorageCacheGb',
 ]
 
@@ -1035,7 +1052,6 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S draws it with DLSS up to 2560x1440).',
   neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses; it can overfill the card\'s memory and cause stutter. Uses more VRAM and reduces FPS.',
-  neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   nr_preset: 'Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.',
   nr_style: 'Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
@@ -1125,12 +1141,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
     { value: 'force on', label: 'Force on' },
-  ],
-  neural_rendering_scale: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '75%', label: '75%' },
-    { value: '50%', label: '50%' },
-    { value: '25%', label: '25%' },
   ],
   nr_preset: [
     { value: 'default', label: '0', matches: ['default', '0'] },
@@ -1411,6 +1421,7 @@ export const icons = {
   download: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.8M5 7.5 8 10.6l3-3.1M3 13h10"/></svg>`,
   upload: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V2.7M5 5.6 8 2.5l3 3.1M3 13h10"/></svg>`,
   info: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.3v3.5"/><circle cx="8" cy="5.1" r=".6" fill="currentColor" stroke="none"/></svg>`,
+  clock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/></svg>`,
   arrowRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/></svg>`,
   chat: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 3.6A1.4 1.4 0 0 1 3.2 2.2h6.2a1.4 1.4 0 0 1 1.4 1.4v3.8a1.4 1.4 0 0 1-1.4 1.4H5.6L3.2 10.6V8.8A1.4 1.4 0 0 1 1.8 7.4V3.6Z"/><path d="M12.6 5.6h.2a1.4 1.4 0 0 1 1.4 1.4v3.6a1.4 1.4 0 0 1-1.4 1.4v1.8l-2.4-1.8H7.8a1.4 1.4 0 0 1-1.3-.9"/></svg>`,
   report: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.25 14.25 13.25H1.75Z" fill="#FFCC4D" stroke="#FFCC4D" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 5.45v3.5" stroke="#1F2328" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.55" r=".9" fill="#1F2328"/></svg>`,

@@ -199,12 +199,16 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+fn elevated_powershell_command(script: &str) -> String {
+    let inner = crate::process::ps_single_quote(script);
+    format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner}; exit $p.ExitCode"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
-    let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
-    );
+    let outer = elevated_powershell_command(script);
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
         .status()
@@ -1544,16 +1548,18 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
-#[cfg(windows)]
 fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+    crate::native::free(path).map(|b| b as f64 / (1u64 << 30) as f64)
 }
 
-#[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
-    None
+fn validate_system_drive(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Ok(format!("{}:", bytes[0].to_ascii_uppercase() as char))
+    } else {
+        bail!("Invalid SystemDrive environment variable.")
+    }
 }
 
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -1624,6 +1630,49 @@ fn largest_d3ds_cache_bytes(local_appdata: &Path) -> Option<u64> {
     best
 }
 
+fn dir_file_bytes(root: &Path) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+                found = true;
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+/// Combined shader cache bytes visible to the GPU driver:
+/// - Largest `*_VEN_*.dxcache` file under `%LOCALAPPDATA%\D3DSCache\*\`
+/// - On NVIDIA (`vendor == 0x10de`), also sums `%LOCALAPPDATA%\NVIDIA\DXCache`,
+///   `..\LocalLow\NVIDIA\PerDriverVersion\DXCache`, and Tequila's redirected
+///   `%LOCALAPPDATA%\larp\dxcache` (`driver_profile.rs`) when present.
+fn shader_cache_bytes(vendor: u32, local_appdata: &Path) -> Option<u64> {
+    let mut total = largest_d3ds_cache_bytes(local_appdata);
+    if vendor == 0x10de {
+        let nv_local = local_appdata.join("NVIDIA").join("DXCache");
+        let nv_locallow = local_appdata
+            .parent()
+            .map(|p| p.join("LocalLow").join("NVIDIA").join("PerDriverVersion").join("DXCache"));
+        let larp_dxcache = local_appdata.join("larp").join("dxcache");
+        for dir in [Some(nv_local), nv_locallow, Some(larp_dxcache)].into_iter().flatten() {
+            if let Some(bytes) = dir_file_bytes(&dir) {
+                total = Some(total.unwrap_or(0).saturating_add(bytes));
+            }
+        }
+    }
+    total
+}
+
 fn check_d3ds_cache(facts: &Facts, cache_dir: &Path, local_appdata: Option<&Path>) -> Option<Check> {
     if cache_dir.as_os_str().is_empty() {
         return None;
@@ -1634,29 +1683,40 @@ fn check_d3ds_cache(facts: &Facts, cache_dir: &Path, local_appdata: Option<&Path
     }
     let local = local_appdata?;
     let title = "Direct3D shader cache";
-    let nvidia_tip = if facts.vendor == 0x10de {
-        " In NVIDIA Control Panel → Manage 3D settings, set Shader Cache Size to 10 GB (or Unlimited) to prevent mid-game and cutscene shader stutters."
+    let nvidia = facts.vendor == 0x10de;
+    let nvidia_tip = if nvidia {
+        " In NVIDIA Control Panel → Manage 3D settings, set Shader Cache Size to 10 GB (or Unlimited) to prevent mid-game and cutscene shader stutters. If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."
     } else {
         " Make sure disk cleanup or driver settings are not capping or clearing Windows' Direct3D shader cache."
     };
-    let Some(cache_bytes) = largest_d3ds_cache_bytes(local) else {
+    let Some(cache_bytes) = shader_cache_bytes(facts.vendor, local) else {
+        let label = if nvidia {
+            "No Windows D3DSCache or NVIDIA DXCache files"
+        } else {
+            "No Windows D3DSCache file"
+        };
         return Some(Check::new(
             "d3dscache",
             title,
             Status::Warn,
             format!(
-                "No Windows D3DSCache file found yet for your {} pipeline cache.{nvidia_tip}",
+                "{label} found yet for your {} pipeline cache.{nvidia_tip}",
                 format_cache_size(code_bytes)
             ),
         ));
     };
     if cache_bytes < code_bytes / 4 {
+        let label = if nvidia {
+            "Shader cache (D3DSCache + NVIDIA DXCache)"
+        } else {
+            "Windows D3DSCache"
+        };
         Some(Check::new(
             "d3dscache",
             title,
             Status::Warn,
             format!(
-                "Windows D3DSCache is only {} for a {} pipeline cache — it may be capped or pruned.{nvidia_tip}",
+                "{label} is only {} for a {} pipeline cache — it may be capped or pruned.{nvidia_tip}",
                 format_cache_size(cache_bytes),
                 format_cache_size(code_bytes)
             ),
@@ -1729,7 +1789,8 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let drive = validate_system_drive(&raw_drive)?;
             elevated_powershell(&format!(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
             ))?;
@@ -2258,8 +2319,10 @@ mod tests {
         fs::create_dir_all(&own).unwrap();
 
         let found = find_saves(&tequila, Some(&larp));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].slots, 1);
+        // Other installations under LocalAppData may also have saves.
+        let mut chosen = found.iter().filter(|source| source.data_dir == larp);
+        assert_eq!(chosen.next().map(|source| source.slots), Some(1));
+        assert!(chosen.next().is_none());
 
         let message = import_saves(&larp, &tequila).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
@@ -2449,6 +2512,7 @@ mod tests {
         assert!(missing.fix.is_none());
         assert!(missing.detail.contains("NVIDIA Control Panel"));
         assert!(missing.detail.contains("Shader Cache Size"));
+        assert!(missing.detail.contains("If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."));
 
         // Capped/small D3DSCache file (< 1/4 of pipelines.bin): warns.
         let dxcache = d3ds_dir.join("card_VEN_10DE.dxcache");
@@ -2457,6 +2521,8 @@ mod tests {
         assert_eq!(capped.status, Status::Warn);
         assert!(capped.detail.contains("100 MiB"));
         assert!(capped.detail.contains("1.0 GB"));
+        assert!(capped.detail.contains("NVIDIA DXCache"));
+        assert!(capped.detail.contains("If it is already set to 10 GB or Unlimited, run Prepare Shaders once to repopulate it."));
         let amd_capped = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
         assert_eq!(amd_capped.status, Status::Warn);
         assert!(!amd_capped.detail.contains("NVIDIA Control Panel"));
@@ -2466,5 +2532,66 @@ mod tests {
         let healthy = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
         assert_eq!(healthy.status, Status::Ok);
         assert!(healthy.detail.contains("512 MiB"));
+    }
+
+    #[test]
+    fn d3ds_cache_check_counts_nvidia_dxcache_and_locallow() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let appdata = temp.path().join("AppData");
+        let local = appdata.join("Local");
+        let pc_dir = cache_dir.join("pipelines").join("pc");
+        let d3ds_dir = local.join("D3DSCache").join("abc123");
+        let nv_local_dir = local.join("NVIDIA").join("DXCache");
+        let nv_locallow_dir = appdata.join("LocalLow").join("NVIDIA").join("PerDriverVersion").join("DXCache").join("v572");
+        fs::create_dir_all(&pc_dir).unwrap();
+        fs::create_dir_all(&d3ds_dir).unwrap();
+        fs::create_dir_all(&nv_local_dir).unwrap();
+        fs::create_dir_all(&nv_locallow_dir).unwrap();
+
+        fs::File::create(pc_dir.join("pipelines.bin")).unwrap().set_len(1024 << 20).unwrap();
+        fs::File::create(d3ds_dir.join("card_VEN_10DE.dxcache")).unwrap().set_len(64 << 20).unwrap();
+        fs::File::create(nv_local_dir.join("shader.nvph")).unwrap().set_len(128 << 20).unwrap();
+        fs::File::create(nv_locallow_dir.join("driver.nvph")).unwrap().set_len(128 << 20).unwrap();
+
+        let nvidia = Facts { vendor: 0x10de, ..Facts::default() };
+        let amd = Facts { vendor: 0x1002, ..Facts::default() };
+
+        // NVIDIA combines D3DSCache (64) + NVIDIA\DXCache (128) + LocalLow (128) = 320 MiB >= 256 MiB.
+        let nv = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(nv.status, Status::Ok);
+        assert!(nv.detail.contains("320 MiB"), "{}", nv.detail);
+
+        // AMD ignores NVIDIA cache directories (64 MiB < 256 MiB).
+        let amd_res = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(amd_res.status, Status::Warn);
+        assert!(amd_res.detail.contains("64 MiB"), "{}", amd_res.detail);
+    }
+
+    #[test]
+    fn system_drive_validation_rejects_invalid_values() {
+        assert_eq!(validate_system_drive("C:").unwrap(), "C:");
+        assert_eq!(validate_system_drive(" d: ").unwrap(), "D:");
+        for bad in ["", "C:\\", "C:'; calc; #", "\\\\host\\share", "1:"] {
+            assert!(validate_system_drive(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn elevated_powershell_command_quotes_ascii_and_typographic_quotes() {
+        let cmd = elevated_powershell_command("Write-Output 'a\u{2019}b'");
+        assert!(cmd.contains("'-Command','Write-Output ''a\u{2019}\u{2019}b'''"), "{cmd}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_gb_reads_valid_paths_and_rejects_crafted_unc_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("marker.txt");
+        fs::write(&file, b"ok").unwrap();
+        assert!(free_gb(temp.path()).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(&temp.path().join("nonexistent-sub")).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(&file).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(Path::new(r"\\invalid'; calc; '\share\cache")).is_none());
     }
 }

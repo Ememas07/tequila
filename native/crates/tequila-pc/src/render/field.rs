@@ -133,13 +133,13 @@ fn supply<B, H, E>(
 }
 
 impl Books {
-    /// Addresses for a piece: the first place that is long enough and has memory already, else the first one.
+    /// Addresses for a piece: the tightest place that is long enough and has memory already, else the first one.
     fn addresses(&mut self, bytes: u64) -> Option<u64> {
         let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
         let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(**at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
         // (Some thousands at the most, and few are taken in a frame.)
         let mut first = None;
-        let found = self.free.iter().filter(fits).inspect(|&place| _ = first.get_or_insert(place)).find(ready);
+        let found = self.free.iter().filter(fits).inspect(|&place| _ = first.get_or_insert(place)).filter(ready).min_by_key(|(at, len)| (**len, **at));
         let (&at, &len) = found.or(first)?;
         self.free.remove(&at);
         if len > bytes {
@@ -575,5 +575,22 @@ mod tests {
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn already_backed_ranges_prefer_the_tightest_fit() {
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 16 << 20, false).expect("a field");
+        let a = f.take(65_536).unwrap();
+        let _pin1 = f.take(1024).unwrap();
+        let b = f.take(16_384).unwrap();
+        let _pin2 = f.take(1024).unwrap();
+        f.leave(a, 65_536, 1);
+        f.leave(b, 16_384, 1);
+        f.frame(1 + FRAMES);
+        // Both `a` (64 KiB) and `b` (16 KiB) lie inside the backed first block; 8 KiB chooses `b` instead of splitting `a`.
+        assert_eq!(f.take(8192).unwrap(), b);
+        assert_eq!(f.take(65_536).unwrap(), a);
+        assert!(gpu.complaints().is_empty());
     }
 }

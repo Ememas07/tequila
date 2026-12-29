@@ -194,6 +194,7 @@ mod stall;
 mod busythreads;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
+pub(crate) mod stream6;
 pub mod streamed;
 #[allow(dead_code)]
 pub(crate) mod keptagain;

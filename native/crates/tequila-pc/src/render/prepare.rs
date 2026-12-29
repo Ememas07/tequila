@@ -580,6 +580,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let id = card::luid(unsafe { device.GetAdapterLuid() });
     other.env(COMPILES, threads).env(card::ADAPTER_LUID, format!("{id:016x}"));
     other.env(SECONDS, seconds);
+    let (light, chosen) = super::renewed::told();
+    other.env(light, chosen);
     // (Each empties the file it writes to. With one for both, this process would write on in the middle of the other one's lines, and nobody who reads
     // along would see what became of the start.)
     if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| own_log(Path::new(&log))) {

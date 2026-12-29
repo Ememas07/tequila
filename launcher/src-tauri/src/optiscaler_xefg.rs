@@ -79,13 +79,37 @@ pub fn find_sources(root: &Path, game_dir: &Path) -> Option<Sources> {
     })
 }
 
+/// Resolves the relative path from `target_dir` to Tequila's `dlss` folder (`..\dlss` for `native\`, `.\dlss` for root).
+pub fn dlss_rel_path(target_dir: &Path) -> &'static str {
+    if target_dir.join("dlss").is_dir() {
+        ".\\dlss"
+    } else if target_dir.parent().is_some_and(|p| p.join("dlss").is_dir())
+        || target_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("native"))
+    {
+        "..\\dlss"
+    } else {
+        ".\\dlss"
+    }
+}
+
 /// Generates `OptiScaler.ini` for OptiScaler v10 + `dlssg-to-xefg` at the requested multiplier (2x–6x).
-pub fn render_ini(multiplier: u32) -> String {
+/// Points `NvngxDlssPath` / `NvngxFeaturePath` at Tequila's `dlss` folder so OptiScaler keeps DLSS SR + RR
+/// active instead of falling back to FSR 2.1.2 when `nvngx_dlss.dll` is not beside `dxgi.dll`.
+pub fn render_ini(multiplier: u32, dlss_rel: &str) -> String {
     let clamped = multiplier.clamp(MIN_MULTIPLIER, MAX_MULTIPLIER);
     let interp = clamped - 1;
     [
         "; Written by TEQUILA for OptiScaler + dlssg-to-xefg Multi-Frame Generation (RTX 20/30).",
         "; Turning this mode off in the launcher removes these files and restores the folder.",
+        "[Upscalers]",
+        "Dx12Upscaler=dlss",
+        "RRUpscaler=dlssd",
+        "",
+        "[DLSS]",
+        "Enabled=true",
+        "",
         "[FrameGen]",
         "Enabled=true",
         "FGInput=nvngxfg",
@@ -106,6 +130,8 @@ pub fn render_ini(multiplier: u32) -> String {
         "",
         "[Libraries]",
         "OptiDllPath=.\\OptiScaler",
+        &format!("NvngxDlssPath={dlss_rel}"),
+        &format!("NvngxFeaturePath={dlss_rel}"),
         "XeFGPath=.\\OptiScaler\\libxess_fg.dll",
         "XeLLPath=.\\OptiScaler\\libxell.dll",
         "",
@@ -256,7 +282,7 @@ pub fn install(target_dir: &Path, sources: &Sources, multiplier: u32) -> Result<
         }
     }
 
-    let ini = render_ini(multiplier);
+    let ini = render_ini(multiplier, dlss_rel_path(target_dir));
     let ini_path = target_dir.join(CONFIG_FILE);
     let current = fs::read_to_string(&ini_path).ok();
     if current.as_deref() != Some(ini.as_str()) {
@@ -343,18 +369,22 @@ mod tests {
     fn render_ini_writes_expected_keys_for_2x_through_6x() {
         for mult in 2..=6u32 {
             let interp = mult - 1;
-            let ini = render_ini(mult);
+            let ini = render_ini(mult, "..\\dlss");
+            assert!(ini.contains("[Upscalers]\r\nDx12Upscaler=dlss\r\nRRUpscaler=dlssd\r\n"), "{ini}");
+            assert!(ini.contains("[DLSS]\r\nEnabled=true\r\n"), "{ini}");
             assert!(ini.contains("[FrameGen]\r\nEnabled=true\r\nFGInput=nvngxfg\r\nFGOutput=auto\r\nFGNvngxReplacement=dlssg-to-xefg\r\n"), "{ini}");
             assert!(ini.contains(&format!("[DLSSG]\r\nInterpolationCount={interp}\r\nOverrideInterpolationCount={interp}\r\n")), "{ini}");
             assert!(ini.contains(&format!("[XeFG]\r\nInterpolationCount={interp}\r\nOverrideInterpolationCount={interp}\r\n")), "{ini}");
             assert!(ini.contains("[Spoofing]\r\nDxgi=false\r\nSpoofHAGS=true\r\n"), "{ini}");
             assert!(ini.contains("OptiDllPath=.\\OptiScaler\r\n"), "{ini}");
+            assert!(ini.contains("NvngxDlssPath=..\\dlss\r\n"), "{ini}");
+            assert!(ini.contains("NvngxFeaturePath=..\\dlss\r\n"), "{ini}");
             assert!(ini.contains("XeFGPath=.\\OptiScaler\\libxess_fg.dll\r\n"), "{ini}");
             assert!(ini.contains("XeLLPath=.\\OptiScaler\\libxell.dll\r\n"), "{ini}");
         }
         // Out-of-range inputs clamp cleanly.
-        assert!(render_ini(1).contains("InterpolationCount=1\r\n"));
-        assert!(render_ini(9).contains("InterpolationCount=5\r\n"));
+        assert!(render_ini(1, ".\\dlss").contains("InterpolationCount=1\r\n"));
+        assert!(render_ini(9, ".\\dlss").contains("InterpolationCount=5\r\n"));
     }
 
     #[test]

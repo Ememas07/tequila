@@ -73,8 +73,10 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-/// 1 MiB heaps (vodka-continued 0c36716, GPL-3.0-or-later) cut internal waste on 8-12 GiB cards without losing frame rate.
-const HEAP: u64 = 1 << 20;
+/// Not under 2 MiB, though: vkd3d-proton cuts smaller heaps for buffers out of blocks of 16 MiB (`vkd3d_memory_info_allow_suballocate`), and such a
+/// block goes back only when nothing at all is left in it. With heaps of 1 MiB (vodka-continued 0c36716, GPL-3.0-or-later) those that went back
+/// left holes on the card under Linux that no count of ours shows.
+const HEAP: u64 = 2 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
@@ -92,12 +94,11 @@ struct Reserve {
 
 impl Reserve {
     fn for_budget(pressure: Pressure, enabled: bool, trim_empty: bool, prompt: bool, tune: bool) -> Self {
-        let tiles = (HEAP / GRANULE) as usize;
         // SPARE_TUNE=0 still requests prompt trimming, always respecting the burst reserve.
         let immediate = enabled && trim_empty && prompt && !tune;
         match (enabled, pressure) {
-            (true, Pressure::Tight) => Self { spare: (16 << 20) / HEAP as usize, low: 8 * tiles, immediate: true },
-            (true, Pressure::Small) => Self { spare: (24 << 20) / HEAP as usize, low: 16 * tiles, immediate },
+            (true, Pressure::Tight) => Self { spare: (16 << 20) / HEAP as usize, low: (8 << 20) / GRANULE as usize, immediate: true },
+            (true, Pressure::Small) => Self { spare: (24 << 20) / HEAP as usize, low: (16 << 20) / GRANULE as usize, immediate },
             _ => Self { spare: SPARE, low: LOW, immediate },
         }
     }
@@ -489,6 +490,109 @@ struct Second {
     free: ShortRanges,
 }
 
+const TILES_PER_HEAP: usize = (HEAP / GRANULE) as usize;
+const _: () = assert!(TILES_PER_HEAP > 0 && TILES_PER_HEAP <= u32::BITS as usize);
+
+/// O(1) 32-bit mask tile sub-allocator (supporting 1 MiB / 16-tile and 2 MiB / 32-tile heaps)
+/// packing into the fullest partially-used heap first (ported from Prosecco v6.5 `poolheap`,
+/// GPL-3.0-or-later) so sparse heaps drain completely instead of stranding single 64 KiB tiles
+/// across many otherwise-idle heaps.
+struct TilePool<const N: usize = TILES_PER_HEAP> {
+    /// Heaps bucketed by `free_count - 1` (`0`: 1 free — fullest; `N - 1`: `N` free / empty stock).
+    by_free: [BTreeSet<u32>; N],
+    masks: Vec<u32>,
+    len: usize,
+}
+
+impl<const N: usize> Default for TilePool<N> {
+    fn default() -> Self {
+        const { assert!(N > 0 && N <= u32::BITS as usize) };
+        Self {
+            by_free: std::array::from_fn(|_| BTreeSet::new()),
+            masks: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> TilePool<N> {
+    const FULL_MASK: u32 = if N == u32::BITS as usize { u32::MAX } else { (1u32 << N) - 1 };
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn ensure(&mut self, heap: u32) {
+        let idx = heap as usize;
+        if idx >= self.masks.len() {
+            self.masks.resize(idx + 1, 0);
+        }
+    }
+
+    fn insert(&mut self, (heap, tile): (u32, u32)) -> bool {
+        debug_assert!((tile as usize) < N);
+        self.ensure(heap);
+        let bit = 1u32 << tile;
+        let old = self.masks[heap as usize];
+        if old & bit != 0 {
+            return false;
+        }
+        if old != 0 {
+            self.by_free[old.count_ones() as usize - 1].remove(&heap);
+        }
+        let next = old | bit;
+        self.masks[heap as usize] = next;
+        self.by_free[next.count_ones() as usize - 1].insert(heap);
+        self.len += 1;
+        true
+    }
+
+    fn deal_heap(&mut self, heap: u32) {
+        self.ensure(heap);
+        let old = self.masks[heap as usize];
+        if old != 0 {
+            let count = old.count_ones() as usize;
+            self.by_free[count - 1].remove(&heap);
+            self.len -= count;
+        }
+        self.masks[heap as usize] = Self::FULL_MASK;
+        self.by_free[N - 1].insert(heap);
+        self.len += N;
+    }
+
+    fn drop_heap(&mut self, heap: u32) {
+        if let Some(mask) = self.masks.get_mut(heap as usize)
+            && *mask != 0
+        {
+            let count = mask.count_ones() as usize;
+            self.by_free[count - 1].remove(&heap);
+            self.len -= count;
+            *mask = 0;
+        }
+    }
+
+    fn pop_fullest(&mut self) -> Option<(u32, u32)> {
+        let bucket = self.by_free.iter().position(|set| !set.is_empty())?;
+        let &heap = self.by_free[bucket].first()?;
+        self.by_free[bucket].remove(&heap);
+        let old = self.masks[heap as usize];
+        let tile = old.trailing_zeros();
+        let next = old & !(1u32 << tile);
+        self.masks[heap as usize] = next;
+        if next != 0 {
+            self.by_free[bucket - 1].insert(heap);
+        }
+        self.len -= 1;
+        Some((heap, tile))
+    }
+}
+
 #[derive(Default)]
 struct Backing {
     second: Option<Second>,
@@ -501,10 +605,10 @@ struct Backing {
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
     shown: HashMap<Place, (u32, u32)>,
-    /// Tiles with nothing in them: heap and number.
-    free: BTreeSet<(u32, u32)>,
+    /// Tiles with nothing in them: packed fullest-heap-first so sparse heaps drain completely.
+    free: TilePool,
     /// Do not give out old spill tiles when pressure returns to Normal.
-    beside: BTreeSet<(u32, u32)>,
+    beside: TilePool,
     /// Bytes of active, individually dealt heaps requested on the card.
     local: u64,
     /// Where each granule's memory lies.
@@ -531,7 +635,7 @@ impl Backing {
         self.heaps.get(n as usize).and_then(|t| t.heap.as_ref()).ok_or_else(|| format!("buffer tile refers to missing heap {n}"))
     }
 
-    fn free_in(&mut self, spill: bool) -> &mut BTreeSet<(u32, u32)> {
+    fn free_in(&mut self, spill: bool) -> &mut TilePool {
         if spill { &mut self.beside } else { &mut self.free }
     }
 
@@ -2152,7 +2256,7 @@ impl Space {
             Some(t) => *t = Tiles::dealt(heap),
             None => b.heaps.push(Tiles::dealt(heap)),
         }
-        b.free_in(spill).extend((0..(HEAP / GRANULE) as u32).map(|t| (n, t)));
+        b.free_in(spill).deal_heap(n);
         n
     }
 
@@ -2196,9 +2300,9 @@ impl Space {
             b.local -= HEAP;
         }
         let free = if heap.spill { &mut b.beside } else { &mut b.free };
+        free.drop_heap(n);
         let mut places: Vec<Place> = Vec::new();
         for (t, shows) in std::mem::take(&mut tiles.shows).into_iter().enumerate() {
-            free.remove(&(n, t as u32));
             places.extend(shows.into_iter().filter(|p| b.shown.get(p) == Some(&(n, t as u32)) && b.shown.remove(p).is_some()));
         }
         b.vacant.insert(n);
@@ -2270,8 +2374,8 @@ impl Space {
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free_in(spill).pop_first().ok_or_else(|| undo(b, &fresh, "no tile".into()))?;
+                    // (The fullest partially-used heaps first: sparse and empty heaps behind them drain completely.)
+                    let tile = b.free_in(spill).pop_fullest().ok_or_else(|| undo(b, &fresh, "no tile".into()))?;
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -3575,18 +3679,24 @@ mod tests {
         assert!(said.is_empty(), "{said:?}");
     }
 
+    /// vkd3d-proton cuts heaps for buffers under 2 MiB out of blocks of 16 MiB, which one heap that is still there keeps on the card.
+    #[test]
+    fn a_heap_is_large_enough_to_be_memory_of_its_own_under_linux() {
+        const { assert!(HEAP >= 2 << 20) };
+    }
+
     #[test]
     fn normal_pressure_keeps_the_stock_burst_reserve() {
-        assert_eq!((SPARE, LOW), (48, 512));
+        assert_eq!((SPARE, LOW), (24, 512));
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 48, low: 512, immediate: false });
+        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 24, low: 512, immediate: false });
     }
 
     #[test]
     fn spare_and_refill_respect_the_floors_with_every_trim_setting() {
         let original = Reserve { spare: SPARE, low: LOW, immediate: false };
         let tiles = (HEAP / GRANULE) as usize;
-        for (pressure, spare, low) in [(Pressure::Normal, 48, 32), (Pressure::Small, 24, 16), (Pressure::Tight, 16, 8)] {
+        for (pressure, spare, low) in [(Pressure::Normal, 24, 16), (Pressure::Small, 12, 8), (Pressure::Tight, 8, 4)] {
             for trim in [false, true] {
                 for prompt in [false, true] {
                     for tune in [false, true] {
@@ -3773,7 +3883,7 @@ mod tests {
         it.look(now + Duration::from_secs(1), card, 0, true, || used(950 * MIB));
         it.look(now + Duration::from_secs(3), card, 0, true, || used(500 * MIB));
         assert_eq!(it.margin(room), 450 * MIB);
-        assert!(it.fits(49 * MIB) && !it.fits(50 * MIB));
+        assert!(it.fits(50 * MIB - HEAP) && !it.fits(50 * MIB));
         // More than what makes the card short is never asked for.
         it.look(now + Duration::from_secs(4), card, 0, true, || used(4000 * MIB));
         it.look(now + Duration::from_secs(5), card, 0, true, || used(768 * MIB + HEAP));
@@ -4124,7 +4234,8 @@ mod tests {
             println!("stock kept: {on}; {at_once} heaps made by the frames, the worst frame {:.2} ms in it", worst.as_secs_f64() * 1e3);
             at_once
         };
-        assert_eq!((play(false), play(true)), (78 - 16, 0));
+        let tight_spare = (16 << 20) / HEAP;
+        assert_eq!((play(false), play(true)), (78 - tight_spare, 0));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -5080,5 +5191,47 @@ mod tests {
         let shifted = split_window_runs(start, 2, 3, 11);
         assert_eq!(shifted.len(), 1);
         assert_eq!((shifted[0].window, shifted[0].to, shifted[0].from, shifted[0].tiles, shifted[0].heap), (boundary / STEP, 0, 0, 3, 11));
+    }
+
+    #[test]
+    fn tile_pool_packs_partially_used_heaps_before_empty_stock_heaps() {
+        let per = (HEAP / GRANULE) as usize;
+        let mut pool: TilePool = TilePool::default();
+        pool.deal_heap(0);
+        pool.deal_heap(1);
+        pool.deal_heap(2);
+        // Drain heap 2 down to 1 free tile and heap 1 down to 15 free tiles; leave heap 0 untouched (full empty stock).
+        pool.drop_heap(2);
+        assert!(pool.insert((2, 7)));
+        pool.drop_heap(1);
+        for t in 1..16 {
+            assert!(pool.insert((1, t)));
+        }
+        assert_eq!(pool.len(), per + 15 + 1);
+        // Fullest-fit fills heap 2's single hole before touching heap 1 (sparse) or heap 0 (empty stock).
+        assert_eq!(pool.pop_fullest(), Some((2, 7)));
+        // Next allocations fill heap 1 completely while heap 0 stays completely empty.
+        for expected in 1..16 {
+            assert_eq!(pool.pop_fullest(), Some((1, expected)));
+        }
+        assert_eq!(pool.len(), per);
+        pool.drop_heap(0);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn tile_pool_supports_32_tile_2mib_heaps() {
+        let mut pool = TilePool::<32>::default();
+        pool.deal_heap(0);
+        pool.deal_heap(1);
+        assert_eq!(pool.len(), 64);
+        // Leave only tile 31 (MSB) free in heap 1 so fullest-fit picks bit 31 first without overflow.
+        pool.drop_heap(1);
+        assert!(pool.insert((1, 31)));
+        assert_eq!(pool.pop_fullest(), Some((1, 31)));
+        for expected in 0..32 {
+            assert_eq!(pool.pop_fullest(), Some((0, expected)));
+        }
+        assert!(pool.is_empty());
     }
 }

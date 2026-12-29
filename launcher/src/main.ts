@@ -12,6 +12,7 @@ import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
+import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
@@ -98,6 +99,7 @@ import type {
   Package,
   PathCheckState,
   Paths,
+  Playtime,
   PresetId,
   ProblemReport,
   ProcessKind,
@@ -158,6 +160,8 @@ const TITLE_CASE: Values = {
   default: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
+  centered: 'Centered',
+  'screen edges': 'Screen edges',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
@@ -192,6 +196,15 @@ const app = document.querySelector<HTMLDivElement>('#app')!
 /* Application State */
 let boot: Bootstrap
 let config: Config
+let playtime: Playtime = {
+  totalSeconds: 0,
+  sessions: 0,
+  lastPlayedAt: null,
+  lastSessionSeconds: 0,
+  activeSessionSeconds: null,
+  sessionStartedAtMs: null,
+}
+let playtimeTimer: number | undefined
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let values: Values = {}
@@ -221,6 +234,7 @@ let hasSettingsBackup = false
 let launchBeforeReset: LaunchOptions | null = null
 let presetBusy = false
 let ps5PresetValues: Values | null = null
+let ps5RtPresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<boolean> = Promise.resolve(true)
 let pendingSettingWrites: Values = {}
@@ -522,6 +536,9 @@ function getFieldDimState(key: string): DimState {
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
+  }
+  if (key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles) {
+    return { disabled: true, offHint: 'Off while the water sparkle workaround is active. Your saved preference is preserved.' }
   }
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
@@ -1369,6 +1386,7 @@ const SLIDER_KEYS = new Set([
   'nr_structure',
   'nr_tone',
   'nr_color_tone',
+  'neural_rendering_scale',
 ])
 
 function formatSliderReadout(
@@ -1421,6 +1439,13 @@ function formatSliderReadout(
     const parsed = Number.parseInt(val, 10)
     const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : defPct
     return { text: `${clamped}%`, isDefault: false, index: Math.round(clamped / 5), min: 0, max: 20, pct: clamped }
+  }
+  if (key === 'neural_rendering_scale') {
+    // As the game reads it: 75% or 0.75, and its default for anything but 25% to 100% in steps of 5%.
+    const parsed = val.endsWith('%') ? Number.parseFloat(val) : Math.round(Number.parseFloat(val) * 100)
+    const percent = parsed >= 25 && parsed <= 100 && parsed % 5 === 0 ? parsed : 70
+    const name = { 50: 'Performance', 60: 'Balanced', 70: 'Quality' }[percent]
+    return { text: name ? `${percent}% ${t(name)}` : `${percent}%`, isDefault: percent === 70, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -1541,14 +1566,63 @@ function updateHeroLiveReadout(): void {
     ].join(' · ')
   }
   const sinceEl = el('telemetry-since')
+  const sessionEl = el('telemetry-session')
+  const totalEl = el('telemetry-total-playtime')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
+  const live = livePlaytime(playtime)
   if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
+  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
   if (fpsEl) {
     fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
   if (msEl) {
     msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
+  }
+}
+
+function playtimeTooltip(data: Playtime, sessionSeconds: number | null): string {
+  const parts: string[] = []
+  if (data.sessions > 0) {
+    parts.push(`${data.sessions} ${data.sessions === 1 ? 'session' : 'sessions'}`)
+  }
+  if (sessionSeconds != null) {
+    parts.push(`Current session: ${formatSessionElapsed(sessionSeconds)}`)
+  } else if (data.lastSessionSeconds > 0) {
+    parts.push(`Last session: ${formatPlaytime(data.lastSessionSeconds)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Tracks time spent in-game (excludes shader prep and benchmarks)'
+}
+
+function updatePlaytimeUi(): void {
+  const live = livePlaytime(playtime)
+  const hero = el('hero-playtime')
+  if (hero) {
+    const val = el('hero-playtime-val')
+    const liveWrap = el('hero-playtime-live-wrap')
+    const liveVal = el('hero-playtime-live')
+    if (val) val.textContent = formatPlaytime(live.totalSeconds)
+    if (liveWrap && liveVal) {
+      const running = live.sessionSeconds != null
+      liveWrap.hidden = !running
+      if (running) liveVal.textContent = formatSessionElapsed(live.sessionSeconds!)
+    }
+    hero.title = playtimeTooltip(playtime, live.sessionSeconds)
+  }
+  const sessionEl = el('telemetry-session')
+  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  const totalEl = el('telemetry-total-playtime')
+  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
+}
+
+function syncPlaytimeTicker(): void {
+  const active = playtime.sessionStartedAtMs != null
+  if (active && playtimeTimer === undefined) {
+    playtimeTimer = window.setInterval(updatePlaytimeUi, 1000)
+  } else if (!active && playtimeTimer !== undefined) {
+    window.clearInterval(playtimeTimer)
+    playtimeTimer = undefined
   }
 }
 
@@ -1868,7 +1942,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
-        ]) + renderPs5ProPill(),
+        ]) + renderPs5ProPills(),
       )}
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
@@ -1973,6 +2047,14 @@ function renderPlay(): string {
         <div class="live-stat">
           <span class="live-stat-label">Playing since</span>
           <span class="live-stat-val" id="telemetry-since">—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Session</span>
+          <span class="live-stat-val" id="telemetry-session" data-no-i18n>—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Total played</span>
+          <span class="live-stat-val" id="telemetry-total-playtime" data-no-i18n>—</span>
         </div>
         <div class="live-runtime" id="telemetry-runtime" hidden></div>
       </section>
@@ -2175,7 +2257,9 @@ function nativeMfgNote(): string {
 function cpuProfileNotes(): string {
   const id = config.launch.cpuProfile
   let detail: string
-  if (id === 'custom') {
+  if (config.launch.engine === 'native' && config.launch.waterSparkles) {
+    detail = 'The water sparkle workaround keeps async compute off for this profile.'
+  } else if (id === 'custom') {
     detail = 'Uses your manual Subrender Workers and Async Compute settings.'
   } else if (id === 'auto') {
     detail = hardware
@@ -2192,7 +2276,8 @@ function cpuProfileNotes(): string {
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
-  const val = config.launch[field.key]
+  const waterOverride = field.key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles
+  const val = waterOverride ? false : config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
@@ -2285,7 +2370,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       field.choices.map(([v, l]) => ({ value: v, label: l })),
       dim.disabled,
     )
-    if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPill()}</div>`
+    if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPills()}</div>`
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
     controlHtml = `
@@ -2329,7 +2414,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
           ${nativeBadgeKeys.has(field.key) ? '<span class="native-badge">Native</span>' : ''}
-          ${field.key === 'cpuProfile' ? '<span class="exp-badge">Experimental</span>' : ''}
+          ${['cpuProfile', 'rdna2ShadowFix', 'fsrFgMotion', 'waterSparkles'].includes(field.key) ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
@@ -2406,13 +2491,18 @@ function presetActive(presetValues: Values | null): boolean {
     (['beer_rr', 'path_tracing', 'standalone_rtao', 'sharper_textures'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
-function renderPs5ProPill(): string {
+function renderPs5ProPills(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
-  const active = presetActive(ps5PresetValues)
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
     : ''
-  return `<span class="ps5-sep" aria-hidden="true"></span><button type="button" class="ps5-pill" data-action="apply-ps5-pro-preset" aria-pressed="${active}" title="Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">PS5 Pro</span></button>${undo}`
+  const pill = (action: string, name: string, presetValues: Values | null, title: string) =>
+    `<button type="button" class="ps5-pill" data-action="${action}" aria-pressed="${presetActive(presetValues)}" title="${title}"${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">${name}</span></button>`
+  return `<span class="ps5-sep" aria-hidden="true"></span>${
+    pill('apply-ps5-pro-preset', 'PS5 Pro', ps5PresetValues, 'Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.')
+  }${
+    pill('apply-ps5-pro-rt-preset', 'PS5 Pro RT', ps5RtPresetValues, 'The PS5 Pro preset with ray-traced sun and local shadows, matching the picture of a real PS5 Pro. Costs more FPS. Your current settings are saved first.')
+  }${undo}`
 }
 
 function renderShareSettings(): string {
@@ -2872,7 +2962,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Language</span>
             </div>
-            <p class="setting-desc">Language of the launcher. The game keeps its own language setting.</p>
+            <p class="setting-desc">Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.</p>
           </div>
           <div class="setting-control-cell">${renderLanguageControl()}</div>
         </div>
@@ -2919,11 +3009,23 @@ function syncPadMenu(): Promise<void> {
   return configQueue
 }
 
+/** The same for Steady Indirect Light, which the game's menu has too. */
+function syncSteadyLight(): Promise<void> {
+  configQueue = configQueue.then(async () => {
+    const chosen = await invoke<boolean | null>('sync_steady_light')
+    if (chosen === null) return
+    config.launch.steadyLight = chosen
+    if (tab === 'Settings') refreshSettingsViewPreservingFocus()
+  }).catch(error => setNotice(error, true))
+  return configQueue
+}
+
 /** A capture of the menu's combination from a controller is under way. */
 let padCapturing = false
 let padCaptureFailed = false
 
-function setPadChord(chord: string): void {
+function setPadChord(chord: string, enable = false): void {
+  if (enable) config.launch.padMenu = true
   config.launch.padMenuChord = chord
   void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
@@ -2969,7 +3071,8 @@ function renderPadChordRow(): string {
   const actions = padCapturing
     ? `<span role="status">Press the buttons on your controller together, then let go.</span>
        <button type="button" class="btn sm" id="pad-capture" data-pad-capture="stop">Cancel</button>`
-    : `<button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
+    : `<button type="button" class="btn sm" id="pad-select-start" data-pad-select-start="1"${off}>Select + Start (View + Menu)</button>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
        <button type="button" class="btn sm ghost" id="pad-clear" data-pad-clear="1"${off || (chord.length ? '' : ' disabled')}>Clear</button>`
   const warning =
     problem === 'empty'
@@ -3326,10 +3429,28 @@ function drawSettingsTabContent(): void {
   if (settingsTab === 'debug') debugTab.drawn()
 }
 
+/** Water sparkles on AMD cannot be told from here, and the workaround costs frames: AMD cards are told of it, nobody is switched. */
+function renderWaterSparkleCallout(): string {
+  if (hardware?.vendorId !== 0x1002 || config.launch.waterSparkles || getFieldDimState('waterSparkles').disabled) return ''
+  return `
+    <div class="callout" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text">
+          <strong>Sparkling or flashing water on your Radeon?</strong> <span>Turn on the Water sparkle workaround. It may reduce performance, and you can turn it off again in Settings &gt; Advanced.</span>
+        </p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-action="water-sparkles-on">Turn on workaround</button>
+      </div>
+    </div>`
+}
+
 /** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
 function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'graphics') {
     return `
+      ${renderWaterSparkleCallout()}
       ${renderShareSettings()}
       <div class="adv-section">
         <h3 class="adv-section-title">Display &amp; Window</h3>
@@ -4793,7 +4914,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_rt_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
   if (presetDisabled()) return false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
@@ -4813,6 +4934,8 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_
       ? (target === 'series-x'
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
+      : command === 'apply_ps5_pro_rt_preset'
+        ? 'PS5 Pro RT Preset applied (previous settings backed up to settings-old.ini)'
       : applying
         ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
         : 'Previous settings.ini restored')
@@ -4871,10 +4994,13 @@ type ImportedSettings = { config: Config; values: Values; launchCount: number; s
 async function loadPs5PresetValues(): Promise<void> {
   if (ps5PresetValues) return
   try {
-    ps5PresetValues = await invoke<Values>('ps5_pro_preset_values')
+    ;[ps5PresetValues, ps5RtPresetValues] = await Promise.all([
+      invoke<Values>('ps5_pro_preset_values'),
+      invoke<Values>('ps5_pro_rt_preset_values'),
+    ])
     updateQuickGraphics()
   } catch {
-    ps5PresetValues = null
+    ps5PresetValues = ps5RtPresetValues = null
   }
 }
 
@@ -5678,6 +5804,7 @@ function renderSetup(): string {
           </button>
         </div>
       </section>
+      ${renderWaterSparkleCallout()}
       <section class="card" aria-label="PC checks">${list}</section>
       ${renderNative()}
       ${renderTequilaMigration()}
@@ -5839,9 +5966,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
+    case 'water-sparkles-on':
+      setLaunchOptionValue('waterSparkles', true)
+      if (tab === 'Setup') renderPane()
+      break
     case 'apply-ps5-pro-preset':
-      await replaceSettings('apply_ps5_pro_preset')
-      // PS5 Pro runs as Series X (its texture pool), as in VK and LMB.
+    case 'apply-ps5-pro-rt-preset':
+      await replaceSettings(name === 'apply-ps5-pro-preset' ? 'apply_ps5_pro_preset' : 'apply_ps5_pro_rt_preset')
+      // Both run as Series X (its texture pool), as in VK and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
         void saveConfig('Console: Series X').catch(() => undefined)
@@ -6392,6 +6524,10 @@ function wireEvents(): void {
         }
         await applyUiScale()
         return
+      } else if (button.dataset.padSelectStart) {
+        padCaptureFailed = false
+        setPadChord('View+Menu', true)
+        return
       } else if (button.dataset.padButton) {
         padCapturing = false
         padCaptureFailed = false
@@ -6523,7 +6659,7 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
     if (target.dataset.language !== undefined) {
-      void setLanguage(target.value)
+      void setLanguage(target.value).then(shareLanguage)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {
@@ -6607,8 +6743,9 @@ function wireEvents(): void {
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'audio_volume') {
-        saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
+      } else if (key === 'audio_volume' || key === 'neural_rendering_scale') {
+        const usual = key === 'audio_volume' ? 20 : 14
+        saveTitleSetting(key, idx === usual ? 'default' : `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'color_temperature') {
         const pct = idx - 100
@@ -6779,6 +6916,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     void refreshSettings()
     void syncPadMenu()
+    void syncSteadyLight()
     void refreshMfgStatus()
     void refreshDevModeTip()
     void lookForGame()
@@ -6850,6 +6988,15 @@ async function applyUiScale(): Promise<void> {
     // outside Tauri (vite dev in a browser): CSS zoom is close enough
     document.documentElement.style.zoom = String(zoom)
   }
+}
+
+/** The game cannot read the page's own storage: the choice is in the settings file too, for the F10 menu of the next start. */
+function shareLanguage(): void {
+  const chosen = getLanguagePreference()
+  const language = chosen === 'auto' ? '' : chosen
+  if ((config.language ?? '') === language) return
+  config.language = language
+  void saveConfig().catch(() => undefined)
 }
 
 function renderLanguageControl(): string {
@@ -6988,6 +7135,12 @@ function mountShell(): void {
                     <h1 class="page-title" id="topbar-title">Play</h1>
                     <p class="page-meta" id="topbar-meta"></p>
                   </div>
+                  <div class="hero-playtime" id="hero-playtime" aria-label="Time played">
+                    ${icons.clock}
+                    <span>Time played</span>
+                    <strong id="hero-playtime-val" data-no-i18n>0m</strong>
+                    <span id="hero-playtime-live-wrap" hidden><span class="hero-playtime-sep">·</span> <span class="hero-playtime-live" id="hero-playtime-live" data-no-i18n>00:00</span></span>
+                  </div>
                   <button type="button" class="hero-status-pill" data-action="rail-status" title="Open Console / Show details">
                     <span class="dot" id="rail-status-dot"></span>
                     <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
@@ -7088,9 +7241,13 @@ async function main(): Promise<void> {
   ])
   boot = started
   config = boot.config
+  shareLanguage()
+  playtime = boot.playtime
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true
   benchmarkAvailable = benchmark === true
+  syncPlaytimeTicker()
+  updatePlaytimeUi()
   void refreshBenchmark()
   syncGameRunning()
 
@@ -7179,6 +7336,11 @@ async function main(): Promise<void> {
       discordStatus = payload
       updateDiscordStatusLine()
       if (payload.gameRunning !== gameRuns()) void lookForGame()
+    }),
+    listen<Playtime>('playtime-updated', ({ payload }) => {
+      playtime = payload
+      syncPlaytimeTicker()
+      updatePlaytimeUi()
     }),
   ])
 

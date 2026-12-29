@@ -60,14 +60,28 @@ fn steady_light_key() -> &'static str {
     if off { "steady=0" } else { "steady=1" }
 }
 
+/// Whether `LARP_STEADY_LEAVES` asks for the steady light's build for leaves, as
+/// `tequila_pc::render::renewed::leaves_asked` reads it.
+fn steady_leaves_asked(said: Option<&str>) -> bool {
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// What the pipelines are made for.
 fn name(card: &str, folder: &Path) -> String {
+    name_with(card, folder, steady_leaves_asked(std::env::var("LARP_STEADY_LEAVES").ok().as_deref()))
+}
+
+/// [`name`]; `leaves`: with the build for leaves. Without it the name is what it was before there was one.
+fn name_with(card: &str, folder: &Path, leaves: bool) -> String {
     let file = |name: &str| {
         let is = std::fs::metadata(folder.join(name)).ok();
         let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
-    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+    let mut of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+    if leaves {
+        of.push_str("\nleaves=1");
+    }
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
 
@@ -497,6 +511,23 @@ mod tests {
         assert_ne!(before, name("card, driver 2", &folder));
         std::fs::write(folder.join("render.pack"), b"x").unwrap();
         assert_ne!(before, name("card", &folder));
+    }
+
+    #[test]
+    fn steadier_leaves_are_part_of_what_the_pipelines_are_made_for() {
+        assert!(!steady_leaves_asked(None));
+        assert!(!["", "0", "off", "false", "2"].iter().any(|said| steady_leaves_asked(Some(said))));
+        assert!(["1", " On ", "true", "yes"].iter().all(|said| steady_leaves_asked(Some(said))));
+        let at = Scratch::new("leaves");
+        let [off, on] = [false, true].map(|leaves| name_with("card", &at.0, leaves));
+        assert_ne!(off, on);
+        // Nobody who did not ask for them prepares anew.
+        let file = |name: &str| {
+            let is = std::fs::metadata(at.0.join(name)).ok();
+            format!("{} 0", is.map_or(0, |m| m.len()))
+        };
+        let before = ["card", &at.0.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+        assert_eq!(off, blake3::hash(before.as_bytes()).to_hex().to_string());
     }
 
     /// The other process of the test below: this test program once more, which does what the game's does with the page.

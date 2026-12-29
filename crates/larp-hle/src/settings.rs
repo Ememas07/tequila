@@ -115,6 +115,11 @@ impl Opt {
                 "renodx" => "RenoDX HDR".to_owned(),
                 _ => "Off".to_owned(),
             },
+            pick if self.def.target == Target::NeuralRenderingScale => {
+                let text = pick.map_or_else(|| self.def.target.layer_default().unwrap_or_default(), |i| self.def.choices[i].text);
+                let named = larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"));
+                if pick.is_some() { named } else { format!("default ({named})") }
+            }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -371,7 +376,9 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::OutputSize { .. } | Target::HudPlacement => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -520,6 +527,8 @@ fn ours(target: Target, value: Option<f64>) {
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
         Target::F10Style => larp_gpu::overlay::ask_menu_style(larp_gpu::overlay::MenuStyle::from_setting(value)),
+        // (Asked for once, before the title runs: [`hud_at_the_edges`].)
+        Target::HudPlacement => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -565,6 +574,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::PanelScale
         | Target::PanelOpacity
         | Target::F10Style
+        | Target::HudPlacement
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -853,6 +863,14 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// (`high`; medium on the Series X, low on the Series S).
 const TREES_ABOVE: f64 = 2.0;
 
+/// Whether this run has the HUD and the menus at the edges of a picture wider than 16:9, and not in
+/// its 16:9 middle: for `apps/larp`'s `wide_interface`, before the title runs.
+pub fn hud_at_the_edges() -> bool {
+    let guard = state();
+    let at = |s: &State| s.opts.iter().find(|o| o.def.target == Target::HudPlacement).and_then(Opt::written);
+    guard.as_ref().and_then(at) == Some(1.0)
+}
+
 /// Whether this run's settings ask for better trees than the title's own: for
 /// `apps/larp`'s patch before the title runs, without which they vanish.
 pub fn trees_asked() -> bool {
@@ -1056,6 +1074,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
             | Target::F10Style => None,
@@ -1108,6 +1127,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
             | Target::F10Style => {}
@@ -1185,7 +1205,7 @@ fn soft_shadows_clamped(hold_low: Option<&str>, above_low: Option<&str>) -> bool
 }
 
 /// Safety clamps preventing broken retail Ultra / `[untested]` settings from corrupting visuals
-/// (glowing hair, vanishing trees, magenta face noise, blocky lamp tiles, white GI fog,
+/// (vanishing trees, magenta face noise, white GI fog,
 /// screen-space shadow clipping, VRS 2x2 shadow blockiness, flickering tessellated trees,
 /// misaligned unclamped volumetric raymarch under DLSS), plus opt-in shadow clamps
 /// (`LARP_SOFT_SHADOWS_LOW=1`, `LARP_SUN_SHADOWS_MEDIUM=1`).
@@ -1194,21 +1214,12 @@ fn clamp_ultra_setting(
     key: &str,
     written: Option<f64>,
     title: Option<f64>,
-    sun_free: bool,
     sun_shadows_clamp: bool,
     soft_shadows_clamp: bool,
     trees_free: bool,
     thin_free: bool,
-    local_free: bool,
     gi_ultra_free: bool,
 ) -> Option<f64> {
-    if !sun_free && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            println!("settings       rt_directional_shadows held at Low: above it hair glows in sunlight (LARP_RT_SUN_ABOVE_LOW=1 lets it run)");
-        });
-        return Some(0.0);
-    }
     if sun_shadows_clamp && key == "directional_shadow_quality" && written.or(title).is_some_and(|v| v > 1.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1245,17 +1256,6 @@ fn clamp_ultra_setting(
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             println!("settings       alpha_transmission held at the title's own ({t}): faces fill with coloured noise above it (LARP_THIN_LIGHT_ABOVE_RETAIL=1 lets it run)");
-        });
-        return Some(t);
-    }
-    if !local_free
-        && key == "rt_local_shadows"
-        && let (Some(w), Some(t)) = (written, title)
-        && w > t
-    {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            println!("settings       rt_local_shadows held at the title's own ({t}): local lights cast blocky tiles above it (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1 lets it run)");
         });
         return Some(t);
     }
@@ -1414,18 +1414,15 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         SAID.call_once(|| tracing::info!("settings: reflection_quality held at Ultra: Beer RR raw reflections run only at that level"));
         return Some(3.0);
     }
-    static SUN_FREE: OnceLock<bool> = OnceLock::new();
     static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static SOFT_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static TREES_FREE: OnceLock<bool> = OnceLock::new();
     static THIN_FREE: OnceLock<bool> = OnceLock::new();
-    static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
     static GI_ULTRA_FREE: OnceLock<bool> = OnceLock::new();
     static SSS_FREE: OnceLock<bool> = OnceLock::new();
     static VRS_FREE: OnceLock<bool> = OnceLock::new();
     static TREE_TESS_FREE: OnceLock<bool> = OnceLock::new();
     static VOL_UNCLAMPED_FREE: OnceLock<bool> = OnceLock::new();
-    let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
     let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
         sun_shadows_clamped(
             std::env::var("LARP_SUN_SHADOWS_MEDIUM").ok().as_deref(),
@@ -1441,7 +1438,6 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     let trees_free = TREES_FIXED.load(Ordering::Acquire)
         || *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
-    let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
     let sss_free = *SSS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_SSS_ABOVE_OFF").ok().as_deref()));
     let vrs_free = *VRS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_VRS_ALLOW").ok().as_deref()));
@@ -1460,12 +1456,10 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         key,
         clamped,
         title,
-        sun_free,
         sun_shadows_clamp,
         soft_shadows_clamp,
         trees_free,
         thin_free,
-        local_free,
         gi_ultra_free,
     )
 }
@@ -3064,17 +3058,21 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_resolution_defaults_to_full() {
+    fn neural_rendering_resolution_defaults_to_70_percent() {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
         assert_eq!(def.key, "neural_rendering_scale");
-        assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
+        assert_eq!(def.target.layer_default(), Some("70%"));
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("60%", 0.6), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
-        assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
-        assert_eq!(parse(def, "0.25"), Some(Some(3)));
+        assert_eq!(parse(def, "0.75"), parse(def, "75%"), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(0)));
+        assert_eq!([parse(def, "20%"), parse(def, "62%")], [None, None]);
+        let opts = options(Path::new("settings.ini"), &file::File::parse(""));
+        let opt = opts.iter().find(|o| o.def.target == Target::NeuralRenderingScale).unwrap();
+        let text = |percent| opt.text(parse(def, percent).unwrap());
+        assert_eq!([opt.text(None), text("70%"), text("65%")], ["default (70% Quality)", "70% Quality", "65%"]);
     }
 
     #[test]
@@ -3097,30 +3095,28 @@ mod tests {
 
     #[test]
     fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
-        // rt_directional_shadows held at Low (0.0) by default
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", None, Some(2.0), false, false, false, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), true, false, false, false, false, false, false), Some(3.0));
+        // Hair is shadowed in the sun (`apps/larp` `hair.rs`): every level goes through
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false), Some(3.0));
         // shadow_soft_shadows and directional_shadow_quality pass through by default
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, false, false, false, false, false), None);
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, false, false, false, false, false, false), None);
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), false, false, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), false, false, false, false, false), Some(3.0));
         // Opt-in clamps hold shadow_soft_shadows at Low (0.0) and directional_shadow_quality at Medium (1.0)
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, true, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(0.0), false, false, true, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, true, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(1.0), false, true, false, false, false, false, false), Some(1.0));
-        // tree_quality, imposter_quality, alpha_transmission, rt_local_shadows held at retail title value
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, true, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(0.0), false, true, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), true, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(1.0), true, false, false, false, false), Some(1.0));
+        // tree_quality, imposter_quality, alpha_transmission held at retail title value
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, false), Some(2.0));
+        // rt_local_shadows is mended (issue #2806): every level goes through
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false), Some(3.0));
         // Opt-outs release each clamp
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, true, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, true, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, true, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, true, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, true, false), Some(3.0));
     }
 
     #[test]
@@ -3201,9 +3197,9 @@ mod tests {
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), false), Some(2.0));
         assert_eq!(clamp_gi_ultra(None, Some(3.0), false), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false), Some(2.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true), Some(3.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, true), Some(3.0));
     }
 
     #[test]

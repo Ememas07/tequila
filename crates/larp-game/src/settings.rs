@@ -57,7 +57,7 @@ pub enum Target {
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
     /// The size its model works at, each side as a part of the picture's
-    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
+    /// (`larp_gpu::dlss::nr::ask_scale`): 0.25 to 1 in steps of 0.05.
     NeuralRenderingScale,
     /// How DLSS 5's model works on the picture, each 0 to 1.
     NrLevel(NrLevel),
@@ -109,6 +109,8 @@ pub enum Target {
     PanelScale,
     /// F9 performance overlay background opacity (how much of the game shows through).
     PanelOpacity,
+    /// Where the HUD and the menus are on a picture wider than 16:9 (`larp-wide`): 0 in its 16:9 middle, 1 at its edges.
+    HudPlacement,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -132,7 +134,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::BeerRr => Some("off"),
             Target::NeuralRendering => Some("off"),
-            Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingScale => Some("70%"),
             Target::NrLevel(of) => Some(of.usual()),
             Target::NrPreset => Some("0"),
             Target::NrStyle => Some("standard"),
@@ -151,6 +153,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::HudPlacement => Some("centered"),
             Target::PerfAlerts => Some("auto"),
             Target::F10Style => Some("tequila"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
@@ -192,6 +195,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
             | Target::F10Style => false,
@@ -663,6 +667,20 @@ const NR_LEVELS: &[Choice] = &[
     c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
     c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
 ];
+/// The model's working size, each side as a part of the picture's.
+const NR_SCALES: &[Choice] = &[
+    c("25%", 0.25), c("30%", 0.30), c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60),
+    c("65%", 0.65), c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
+/// What Neural Rendering's resolution is called at its three marks, as DLSS names its modes. The other steps have no name.
+pub fn nr_scale_name(text: &str) -> Option<&'static str> {
+    match text {
+        "70%" => Some("Quality"),
+        "60%" => Some("Balanced"),
+        "50%" => Some("Performance"),
+        _ => None,
+    }
+}
 const NR_SKIN: &[Choice] = &[
     c("auto", -1.0),
     c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
@@ -742,6 +760,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1200", size(3840, 1200)),
             c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
             c("2880x1920", size(2880, 1920)),
@@ -962,9 +981,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering_scale",
         page: Page::Picture,
         label: "Neural Rendering resolution",
-        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
+        about: "Default 70% (Quality) looks close to 100% for just over half its GPU cost. For more speed: 60% (Balanced) or 50% (Performance).",
         target: Target::NeuralRenderingScale,
-        choices: TitleChoices::Fixed(&[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]),
+        choices: TitleChoices::Fixed(NR_SCALES),
         when: When::Now,
         env: None,
     },
@@ -1322,6 +1341,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "On a picture wider than 16:9: the HUD and the menus in its 16:9 middle or at the screen's edges.",
+        target: Target::HudPlacement,
+        choices: TitleChoices::Fixed(&[c("centered", 0.0), c("screen edges", 1.0)]),
+        when: When::Start("the interface is laid out for one place, before the game begins"),
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1511,7 +1540,7 @@ mod tests {
 
     /// The launcher's Aspect ratio of a size (`aspectGroup` in `controls.ts`), within 3 %.
     fn aspect_name(w: u32, h: u32) -> Option<&'static str> {
-        [("16:9", 16, 9), ("16:10", 16, 10), ("21:9", 21, 9), ("32:9", 32, 9), ("3:2", 3, 2), ("4:3", 4, 3)].into_iter().find_map(|(name, x, y)| {
+        [("16:9", 16, 9), ("16:10", 16, 10), ("21:9", 21, 9), ("32:10", 32, 10), ("32:9", 32, 9), ("3:2", 3, 2), ("4:3", 4, 3)].into_iter().find_map(|(name, x, y)| {
             let (a, b) = (w * y, h * x);
             (a.max(b) * 100 <= a.min(b) * 103).then_some(name)
         })
@@ -1599,15 +1628,17 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_is_opt_in_and_defaults_to_full_resolution() {
+    fn neural_rendering_is_opt_in_and_its_resolution_has_a_default() {
         assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
         let nr = SETTINGS.iter().find(|s| s.key == "neural_rendering").unwrap();
         assert_eq!(nr.choices.all(), &[c("off", 0.0), c("on", 1.0), c(NR_FORCE, 2.0)]);
         assert_eq!(nr.env, Some("LARP_NEURAL_RENDERING"));
         let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
         assert_eq!(def.target, Target::NeuralRenderingScale);
-        assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices.all(), &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
+        assert_eq!(def.target.layer_default(), Some("70%"));
+        assert!(lines(def.about, 74) <= 2, "{}", def.about);
+        let steps: Vec<_> = def.choices.all().iter().map(|c| (c.text.to_owned(), (c.value * 100.0).round() as u32)).collect();
+        assert_eq!(steps, (5..=20).map(|n| (format!("{}%", n * 5), n * 5)).collect::<Vec<_>>());
     }
 
     #[test]
