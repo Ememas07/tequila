@@ -441,7 +441,7 @@ export function createModsPage(host: ModsHost): ModsPage {
       const why=lost.length?fill(strings.filesDeletedDetail,[...new Set(lost)].join(', ')):!p.enabled&&lib.broken.includes(p.id)?strings.filesDeletedOff:''
       const state=!p.enabled?'Disabled':off?'Paused':lost.length?strings.filesDeleted:missingFiles.length?'Missing files':inside?strings.internallyDisabled:'Enabled'
         const settings=lib.configurable.includes(p.id)?action('ini',p.id,editor?.id===p.id?strings.iniClose:strings.iniOpen):''
-        const tools=(lost.length?action('repair',p.id,strings.repair):'')+settings+(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
+        const tools=(lost.length?action('repair',p.id,strings.repair):'')+settings+(p.manual?action('adopt',p.id,'Import'):'')+(p.manual&&p.enabled?'':action('remove',p.id,'Remove'))+toggle
         return line(p.title,why||(missingFiles.length?'Needs '+missingFiles.join(', '):detail),tools,state,!p.enabled||off?'idle':lost.length||missingFiles.length||inside?'warn':'on',rowWarnings(lib,p.id,lock)+rowSettings(p.id,lock))
       }).join('')
       body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')

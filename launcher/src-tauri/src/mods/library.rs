@@ -1291,9 +1291,14 @@ fn admit(
     p: &Package,
 ) -> Result<()> {
     if let Some(prev) = old.packages.get(&p.id) {
+        let way = if prev.enabled {
+            "Import it, or turn it off and remove it"
+        } else {
+            "Remove the original first"
+        };
         ensure!(
             !prev.manual,
-            "{} is installed manually. Disable or remove the original first. No files replaced.",
+            "{} is installed manually. {way}. No files replaced.",
             p.title
         );
     }
@@ -1357,7 +1362,8 @@ pub(crate) fn add(
                 keep_settings(root, prev, &mut p, &mut merged)?;
                 new.previous.insert(p.id.clone(), prev.clone());
             }
-        } else {
+        } else if !new.previous.get(&p.id).is_some_and(|x| x.manual) {
+            // (A removed manual mod may have no other copy, so it stays restorable.)
             new.previous.remove(&p.id);
         }
         drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
@@ -2058,7 +2064,8 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             let good = old.good.clone().context("No successful session yet")?;
             for (id, p) in &mut next.packages {
                 if let Some(g) = good.get(id) {
-                    if p.manual {
+                    // A package installed since in place of a manual mod stays.
+                    if p.manual || g.manual {
                         p.enabled = g.enabled
                     } else {
                         *p = g.clone()
@@ -2088,7 +2095,8 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         }
         "remove" => {
             let p = next.packages.remove(id).context("Not installed")?;
-            ensure!(!p.manual, "Manual files can only be switched off here");
+            // One that is on is a live file, placed by hand.
+            ensure!(!p.manual || !p.enabled, "Turn this mod off before removing it");
             next.previous.insert(id.into(), p);
         }
         "rollback" => {
@@ -2748,6 +2756,150 @@ mod tests {
         assert!(current(root)?.packages.is_empty());
         action(root, "tidy", "", "")?;
         play(root)?;
+        Ok(())
+    }
+
+    /// A plugin placed by hand, then switched off.
+    fn manual_off(root: &Path) -> Result<Vec<u8>> {
+        fs::create_dir_all(root.join("plugins"))?;
+        let mut bytes = pe::sample::dll(&[]);
+        bytes.extend(b"by hand");
+        fs::write(root.join(PLUGIN), &bytes)?;
+        action(root, "toggle", "sample.asi", "")?;
+        Ok(bytes)
+    }
+    /// A package with the id and file of that plugin.
+    fn same_id(root: &Path) -> Result<PathBuf> {
+        let dir = root.join("new");
+        fs::create_dir_all(dir.join("bin/plugins"))?;
+        fs::write(dir.join("bin/plugins/sample.asi"), pe::sample::dll(&[]))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_manual_mod_that_is_off_can_be_removed_restored_and_undone() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let bytes = manual_off(root)?;
+        action(root, "remove", "sample.asi", "")?;
+        assert!(!root.join(PLUGIN).exists());
+        assert!(current(root)?.packages.is_empty());
+        let view = describe(&root.join("mods"))?;
+        assert_eq!(view.rollback, ["sample.asi"]);
+        // Restore brings it back switched off, and it switches on as it was.
+        action(root, "rollback", "sample.asi", "")?;
+        assert!(!current(root)?.packages["sample.asi"].enabled);
+        assert!(!root.join(PLUGIN).exists());
+        action(root, "toggle", "sample.asi", "")?;
+        assert_eq!(fs::read(root.join(PLUGIN))?, bytes);
+        action(root, "toggle", "sample.asi", "")?;
+        action(root, "remove", "sample.asi", "")?;
+        action(root, "undo", "", "")?;
+        let lib = current(root)?;
+        assert!(!lib.packages["sample.asi"].enabled && lib.previous.is_empty());
+        assert!(!root.join(PLUGIN).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_manual_mod_lets_the_same_mod_be_installed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let bytes = manual_off(root)?;
+        let new = same_id(root)?;
+        let error = add(root, &[new.clone()], true, None).unwrap_err().to_string();
+        assert!(error.contains("Remove the original first"), "{error}");
+        assert!(preview(root, &[new.clone()])?.blockers[0].contains("installed manually"));
+        action(root, "remove", "sample.asi", "")?;
+        let shown = preview(root, &[new.clone()])?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert!(shown.packages[0].installed.is_none() && shown.packages[0].enabled);
+        add(root, &[new.clone()], false, None)?;
+        let lib = current(root)?;
+        let p = &lib.packages["sample.asi"];
+        assert!(p.enabled && !p.manual);
+        assert_eq!(fs::read(root.join(PLUGIN))?, pe::sample::dll(&[]));
+        // The hand-placed copy can still be had, and swapped back.
+        assert!(lib.previous["sample.asi"].manual);
+        action(root, "rollback", "sample.asi", "")?;
+        assert!(!root.join(PLUGIN).exists());
+        action(root, "toggle", "sample.asi", "")?;
+        assert_eq!(fs::read(root.join(PLUGIN))?, bytes);
+        // Undo walks back to before the install.
+        for _ in 0..3 {
+            action(root, "undo", "", "")?;
+        }
+        let lib = current(root)?;
+        assert!(lib.packages.is_empty() && lib.previous["sample.asi"].manual);
+        assert!(!root.join(PLUGIN).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_mod_that_is_on_cannot_be_removed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("plugins"))?;
+        fs::write(root.join(PLUGIN), pe::sample::dll(&[]))?;
+        let error = action(root, "remove", "sample.asi", "").unwrap_err().to_string();
+        assert!(error.contains("Turn this mod off"), "{error}");
+        assert!(root.join(PLUGIN).is_file() && !root.join(STATE).exists());
+        let new = same_id(root)?;
+        let error = add(root, &[new], true, None).unwrap_err().to_string();
+        assert!(error.contains("turn it off and remove it"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_manual_mod_never_touches_a_file_put_back_by_hand() -> Result<()> {
+        for objects in [true, false] {
+            let t = tempfile::tempdir()?;
+            let root = t.path();
+            manual_off(root)?;
+            fs::write(root.join(PLUGIN), b"put back")?;
+            if !objects {
+                fs::remove_dir_all(root.join("ModLibrary/objects"))?;
+            }
+            action(root, "remove", "sample.asi", "")?;
+            assert_eq!(fs::read(root.join(PLUGIN))?, b"put back");
+            // It is on disk, so it is listed again, as on.
+            assert!(current(root)?.packages["sample.asi"].enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_mod_without_its_copy_has_nothing_to_remove() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        manual_off(root)?;
+        fs::remove_dir_all(root.join("ModLibrary/objects"))?;
+        assert!(action(root, "remove", "sample.asi", "").is_err());
+        add(root, &[same_id(root)?], false, None)?;
+        assert!(root.join(PLUGIN).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn last_good_session_keeps_a_package_that_replaced_a_manual_mod() -> Result<()> {
+        for on in [false, true] {
+            let t = tempfile::tempdir()?;
+            let root = t.path();
+            manual_off(root)?;
+            if on {
+                action(root, "toggle", "sample.asi", "")?;
+            }
+            session(root, true)?;
+            if on {
+                action(root, "toggle", "sample.asi", "")?;
+            }
+            action(root, "remove", "sample.asi", "")?;
+            add(root, &[same_id(root)?], false, None)?;
+            action(root, "good", "", "")?;
+            let p = &current(root)?.packages["sample.asi"];
+            assert!(!p.manual && p.enabled == on);
+            assert_eq!(root.join(PLUGIN).is_file(), on);
+        }
         Ok(())
     }
 
