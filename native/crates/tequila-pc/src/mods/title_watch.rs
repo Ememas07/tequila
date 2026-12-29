@@ -3,13 +3,15 @@
 //!
 //! Such a mod is recognised by its file naming both the registration and `larp-image-`. While it loads, its own import of `GetProcAddress` (nobody
 //! else's) is pointed at ours, which hands it a registration that also remembers the callback. Once `LoadLibrary` has returned, the callback is told of
-//! the title once. `LARP_MODS_TITLE_WATCH=0` loads such a mod like the others.
+//! the title once. `LARP_MODS_TITLE_WATCH=0` loads such a mod like the others. A text lookup that another mod hooked first is shared with it ([`lookup`]).
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+
+pub(crate) mod lookup;
 
 /// The name the title's image goes by for such mods.
 const TITLE_IMAGE: &str = "game_scarlett_master.exe";

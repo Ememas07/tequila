@@ -329,6 +329,11 @@ fn set_up() -> Result<Option<usize>, String> {
     // The title imports are complete now, including Native sound and video.
     mods::late_plugins::start(&image);
     system::ends_with_its_start();
+    if watched {
+        // (After every mod that starts before the title, so that the watcher finds the title's own text lookup.)
+        // SAFETY: the program of this build; nothing of it has run.
+        unsafe { mods::title_watch::lookup::stand_aside(base) };
+    }
     // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");
     larp_core::logging::write_behind();
