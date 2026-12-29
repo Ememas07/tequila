@@ -996,3 +996,82 @@ fn f10_controls_turn_the_pad_hotkey_on_capture_clear_and_keep_it() {
     tequila_input::set_menu_chord(None);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// How strongly the controller vibrates and how hard keys press the triggers: the F1 menu's rows, without the F1 menu.
+#[test]
+fn f10_controls_set_vibration_and_key_strength_and_keep_them() {
+    use controls::{Control, Strength};
+    use tequila_input::{strength, vibration};
+    let _one = settings::alone();
+    let folder = folder("strengths");
+    std::fs::write(folder.join("settings.ini"), "[controls]\n").unwrap();
+    settings::load(folder.join("settings.ini"));
+    let file = folder.join("controls.ini");
+    std::fs::write(&file, "; the player's\nsensitivity = 1.5\nvibration_strength = 62\n").unwrap();
+    // SAFETY: Windows guards its environment, and nothing else here reads this name meanwhile.
+    unsafe { std::env::set_var("LARP_CONTROLS_INI", &file) };
+    let read = || std::fs::read_to_string(&file).unwrap();
+    vibration::set_strength(vibration::STRENGTH_KEY, 62.0);
+
+    let mut menu = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::CONTROLS_PAGE;
+    let list = controls::all();
+    let row = |s: Strength| list.iter().position(|&c| c == Control::Strength(s)).unwrap();
+    let shown = |m: &mut menu::Menu| format!("{:?}", m.controls_panel());
+    let go_to = |m: &mut menu::Menu, s: Strength| {
+        m.cursor[menu::CONTROLS_PAGE] = row(s);
+        m.top[menu::CONTROLS_PAGE] = row(s);
+    };
+
+    // A number between two steps is shown as it is; a choice begins at the nearest.
+    go_to(&mut menu, Strength::Vibration);
+    assert!(shown(&mut menu).contains("62%"));
+    press(&mut menu, menu::CONFIRM);
+    assert!(shown(&mut menu).contains("< 60% >"));
+    press(&mut menu, menu::LEFT);
+    assert_eq!(vibration::strength(), 62.0, "nothing before it is confirmed");
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(vibration::strength(), 55.0);
+    assert!(read().contains("vibration_strength = 55"));
+
+    go_to(&mut menu, Strength::TriggerVibration);
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::RIGHT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!((vibration::trigger_strength(), vibration::strength()), (0.0, 55.0), "from 100% on to 0%, and only the triggers");
+    assert!(read().contains("trigger_vibration_strength = 0"));
+
+    // Keys always press a little: at 0% they would be unbound.
+    assert_eq!(Control::Strength(Strength::LeftKeys).choices().0.first().unwrap(), "5%");
+    for (which, now, line) in [
+        (Strength::LeftKeys, strength::lt as fn() -> f32, "lt_strength = 95"),
+        (Strength::RightKeys, strength::rt, "rt_strength = 95"),
+    ] {
+        let said = Control::Strength(which).choose(18);
+        assert!(said.contains("95%") && said.contains("controls.ini"), "{said}");
+        assert_eq!(now(), 95.0);
+        assert!(read().contains(line), "{}", read());
+    }
+    assert!(read().contains("; the player's") && read().contains("sensitivity = 1.5"), "the rest stays");
+
+    // Without mouse and keyboard the controller's rows still work; those of the keys say why they do not.
+    if !tequila_input::mnk::enabled() {
+        go_to(&mut menu, Strength::LeftKeys);
+        press(&mut menu, menu::CONFIRM);
+        assert!(menu.edit.is_none() && menu.note.is_some());
+    }
+
+    for key in [vibration::STRENGTH_KEY, vibration::TRIGGER_KEY] {
+        vibration::set_strength(key, vibration::FULL);
+    }
+    for key in [strength::LT_KEY, strength::RT_KEY] {
+        strength::set(key, strength::FULL);
+    }
+    unsafe { std::env::remove_var("LARP_CONTROLS_INI") };
+    std::fs::remove_dir_all(folder).unwrap();
+}

@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use tequila_input::{AutoCenterMode, mnk};
+use tequila_input::{AutoCenterMode, mnk, strength, vibration};
 use tequila_overlay::overlay::{Band, Panel, Tone};
 
 use super::menu::*;
+use crate::panels::f1::base::mouse;
 use crate::settings::pad_menu;
 
 const AIM: &[f32] = &[0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050, 0.0060];
@@ -29,6 +30,7 @@ pub(super) enum Control {
     /// The controller combination for this menu: on or off, and which.
     PadMenu,
     PadMenuKey,
+    Strength(Strength),
     Pad(Pad),
     Bind(usize),
     Reset,
@@ -37,7 +39,60 @@ pub(super) enum Control {
 pub(super) fn all() -> Vec<Control> {
     use Control::*;
     let binds = (0..mnk::CONTROLS.len()).map(Bind);
-    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts, PadMenu, PadMenuKey].into_iter().chain(self::Pad::ALL.map(Pad)).chain(binds).chain([Reset]).collect()
+    [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts, PadMenu, PadMenuKey]
+        .into_iter()
+        .chain(self::Strength::ALL.map(Strength))
+        .chain(self::Pad::ALL.map(Pad))
+        .chain(binds)
+        .chain([Reset])
+        .collect()
+}
+
+/// How strongly the controller vibrates and how hard keys press its triggers, in percent. Live, and kept in `controls.ini` where the F1 menu
+/// keeps them too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Strength {
+    LeftKeys,
+    RightKeys,
+    Vibration,
+    TriggerVibration,
+}
+
+impl Strength {
+    const ALL: [Self; 4] = [Self::LeftKeys, Self::RightKeys, Self::Vibration, Self::TriggerVibration];
+
+    /// A key's strength: nothing without mouse and keyboard.
+    fn of_keys(self) -> bool {
+        matches!(self, Self::LeftKeys | Self::RightKeys)
+    }
+
+    /// Its line in `controls.ini`.
+    fn row(self) -> &'static str {
+        match self {
+            Self::LeftKeys => strength::LT_KEY,
+            Self::RightKeys => strength::RT_KEY,
+            Self::Vibration => vibration::STRENGTH_KEY,
+            Self::TriggerVibration => vibration::TRIGGER_KEY,
+        }
+    }
+
+    fn now(self) -> f32 {
+        match self {
+            Self::LeftKeys => strength::lt(),
+            Self::RightKeys => strength::rt(),
+            Self::Vibration => vibration::strength(),
+            Self::TriggerVibration => vibration::trigger_strength(),
+        }
+    }
+
+    /// Every 5%. (A key at 0% would press nothing.)
+    fn steps(self) -> Vec<f32> {
+        (u8::from(self.of_keys())..=20).map(|n| f32::from(n) * 5.0).collect()
+    }
+
+    fn set(self, percent: f32) -> Result<PathBuf, String> {
+        if self.of_keys() { mouse::set_strength_option(self.row(), percent) } else { mouse::set_vibration_option(self.row(), &vibration::text(percent)) }
+    }
 }
 
 /// What a pad does, for as long as the game runs: the launcher keeps these. (`larp-hle` `gameinput.rs`, `PadControl`, there from VODKA and
@@ -252,7 +307,7 @@ fn file(path: &Path) -> &str {
 
 impl Control {
     /// Its choices as the menu says them, and which it is at.
-    fn choices(self) -> (Vec<String>, usize) {
+    pub(super) fn choices(self) -> (Vec<String>, usize) {
         let switch = |on: bool| (vec!["off".into(), "on".into()], usize::from(on));
         let steps = |steps: &[f32], digits: usize, is: f32| (steps.iter().map(|v| format!("{v:.digits$}")).collect(), nearest(steps, is));
         match self {
@@ -273,13 +328,17 @@ impl Control {
                 (mnk::PromptMode::ALL.iter().map(|m| m.as_str().into()).collect(), mnk::PromptMode::ALL.iter().position(|&m| m == is).unwrap_or(0))
             }
             Self::PadMenu => switch(pad_menu::now().0),
+            Self::Strength(of) => {
+                let steps = of.steps();
+                (steps.iter().map(|&n| strength::shown(n)).collect(), nearest(&steps, of.now()))
+            }
             Self::Pad(pad) => (pad.words().iter().map(|&w| pad.said(w)).collect(), pad.at()),
             Self::PadMenuKey | Self::Bind(_) | Self::Reset => (Vec::new(), 0),
         }
     }
 
     /// Chooses the `n`th: what to say of it.
-    fn choose(self, n: usize) -> String {
+    pub(super) fn choose(self, n: usize) -> String {
         let said = |name: &str, value: &str, done: Result<PathBuf, String>| match done {
             Ok(path) => format!("{name} -> {value} ({})", file(&path)),
             Err(e) => format!("Could not save bindings.ini ({e})."),
@@ -304,6 +363,11 @@ impl Control {
                     Err(e) => e,
                 }
             }
+            Self::Strength(of) => match of.steps().get(n).map(|&percent| (percent, of.set(percent))) {
+                Some((percent, Ok(path))) => format!("{} -> {} ({})", of.row(), strength::shown(percent), file(&path)),
+                Some((_, Err(e))) => format!("Could not save controls.ini ({e})."),
+                None => String::new(),
+            },
             Self::Pad(pad) => {
                 pad.choose(n);
                 String::new()
@@ -319,6 +383,7 @@ impl Control {
             // (As they are: a file may have any number.)
             Self::Aim => format!("{:.4}", mnk::aim_sensitivity()),
             Self::Stick => format!("{:.3}", mnk::stick_sensitivity()),
+            Self::Strength(of) => strength::shown(of.now()),
             Self::Bind(i) => mnk::format_binding(mnk::CONTROLS[i].key),
             Self::Reset => larp_core::i18n::text("menu.f10.mods.press_enter").into(),
             Self::PadMenuKey => match pad_menu::now().1 {
@@ -350,6 +415,26 @@ impl Control {
                 t("menu.f10.ctrl.pad_menu_key.label", "Menu hotkey"),
                 "now",
                 t("menu.f10.ctrl.pad_menu_key.about", "Enter/A, then press the buttons together and let go. Delete, Backspace or X clears. Two or more avoid clashes with play."),
+            ),
+            Self::Strength(Strength::LeftKeys) => (
+                t("menu.f10.ctrl.lt_strength.label", "Left trigger key strength"),
+                "now",
+                t("menu.f10.ctrl.lt_strength.about", "How hard keys and mouse buttons press the left trigger (aim, brake). 100% is a full press. Controllers are not changed."),
+            ),
+            Self::Strength(Strength::RightKeys) => (
+                t("menu.f10.ctrl.rt_strength.label", "Right trigger key strength"),
+                "now",
+                t("menu.f10.ctrl.rt_strength.about", "How hard keys and mouse buttons press the right trigger (shoot, gas). 100% is a full press. Controllers are not changed."),
+            ),
+            Self::Strength(Strength::Vibration) => (
+                t("menu.f10.ctrl.vibration_strength.label", "Vibration strength"),
+                "now",
+                t("menu.f10.ctrl.vibration_strength.about", "How strongly any controller's grips vibrate, a DualSense's haptics too. 100% is the full strength; 0% turns it off."),
+            ),
+            Self::Strength(Strength::TriggerVibration) => (
+                t("menu.f10.ctrl.trigger_vibration_strength.label", "Trigger vibration strength"),
+                "now",
+                t("menu.f10.ctrl.trigger_vibration_strength.about", "How strongly Xbox impulse triggers and a DualSense's triggers vibrate. 0% turns it off. DualSense resistance has its own row."),
             ),
             Self::Pad(Pad::OtherLight) => (
                 t("menu.f10.ctrl.other_light.label", "Other controllers LED"),
@@ -412,7 +497,12 @@ impl Menu {
         if act & crate::panels::f1::RESET != 0 && control == Control::PadMenuKey {
             self.clear_hotkey();
         } else if act & CONFIRM != 0 {
-            if !mnk::enabled() && !matches!(control, Control::Pad(_) | Control::PadMenu | Control::PadMenuKey) {
+            let of_the_pad = match control {
+                Control::Pad(_) | Control::PadMenu | Control::PadMenuKey => true,
+                Control::Strength(of) => !of.of_keys(),
+                _ => false,
+            };
+            if !mnk::enabled() && !of_the_pad {
                 self.note = Some(if tequila_input::truekeys() {
                     "TrueKeys has the mouse and the keyboard: change its keys in truekeys.ini.".into()
                 } else {
@@ -568,6 +658,7 @@ impl Menu {
             _ if self.rebind.is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.rebind").to_owned(), Tone::Later),
             _ if self.capture.is_some() => (larp_core::i18n::lookup("menu.f10.ctrl.effect.capture").unwrap_or("Press the controller buttons together, then let go. Esc cancels; Delete clears.").to_owned(), Tone::Later),
             Control::PadMenu | Control::PadMenuKey => (larp_core::i18n::lookup("menu.f10.ctrl.effect.pad_menu").unwrap_or("Applies immediately and is kept in settings.ini, which the launcher reads too.").to_owned(), Tone::Now),
+            Control::Strength(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.controls_ini").to_owned(), Tone::Now),
             Control::Pad(pad) if pad.row().is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_saved").to_owned(), Tone::Now),
             Control::Pad(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_session").to_owned(), Tone::Now),
             Control::Bind(i) => (larp_core::i18n::format("menu.f10.ctrl.effect.bind", &[&mnk::CONTROLS[i].default_text]), Tone::Now),
