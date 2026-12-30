@@ -107,7 +107,7 @@ const REST_MS: u64 = 30_000;
 /// The shortest frame of the title's whose half is taken for a lock ([`Hold::halved`]), in microseconds: at its own 30 a second. (At 60, half is what
 /// a card that is the limit does as well.)
 const SLOW: i64 = 30_000;
-/// Held ticks at half that rate, less twice the others, after which DLSS 2x is the driver's to pace: some ten seconds of them.
+/// Held ticks at half that rate, less twice the others, after which DLSS's pictures are the driver's to pace: some ten seconds of them.
 const HALVES: u32 = 120;
 
 /// How much sooner and how much later than a frame's time after the one before
@@ -1091,7 +1091,7 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     USEFUL.store(state.useful(look), Relaxed);
     LENDS.store(state.lend.tick(look), Relaxed);
     state.began(frame, now, held);
-    if each == 1 && focused && world && state.halved(held) {
+    if super::reflex::held_like_2x(each) && focused && world && state.halved(held) {
         super::reflex::halved();
     }
     if let Some(way) = state.ways.back_mut().filter(|way| way.frame == frame) {

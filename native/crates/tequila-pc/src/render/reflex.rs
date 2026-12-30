@@ -16,7 +16,7 @@
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
 //! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. When the flip clock regularly holds frames
 //! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold), and for the rest of the session once held ticks have left the
-//! title at half its own 30 frames a second ([`halved`]). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
+//! title at half its own 30 frames a second ([`halved`]), also in 3x and 4x where they are held like 2x ([`held_like_2x`]). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
 //! driver in auto mode. Where MFG Unlocker makes the pictures with Intel's XeSS the ticks stay ours whatever their number and however the presents
 //! stand ([`xemfg`]). The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
@@ -150,14 +150,23 @@ fn held_by(value: &str) -> Holder {
 /// Streamline must keep Reflex on for DLSS-G. If the driver won't separately turn its own hold off, leave the ticks to it for this session.
 static FG_REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Held ticks left DLSS 2x at half the title's frame rate ([`super::tickhold`]): the driver paces it for the rest of the session.
+/// Held ticks left DLSS at half the title's frame rate ([`super::tickhold`]): the driver paces it for the rest of the session.
 static HALVED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn halved() {
     let dlss = super::generate::asked().1 == super::generate::Generator::Dlss && super::streamline::active();
     if dlss && holder() == Holder::Auto && !xemfg() && !HALVED.swap(true, Relaxed) {
-        tracing::warn!("Reflex: held ticks left DLSS 2x at half the title's frame rate, leaving 2x pacing to the driver");
+        tracing::warn!("Reflex: held ticks left DLSS frame generation at half the title's frame rate, leaving its pacing to the driver");
     }
+}
+
+/// Whether ticks with `each` pictures to a frame are held as in 2x, so that they too can be left at half the title's rate ([`halved`]).
+pub(super) fn held_like_2x(each: u32) -> bool {
+    like_2x(each, super::generate::by_itself(), super::unlock::proxy())
+}
+
+const fn like_2x(each: u32, itself: u32, proxy: bool) -> bool {
+    paced_as(each, itself, proxy) == 1
 }
 
 fn fg_fix() -> bool {
@@ -890,6 +899,30 @@ pub(super) mod tests {
         // An RTX 50 makes 3x and 4x itself, a card before the RTX 40 none.
         assert!((2..=3).all(|each| !auto(each, 5, false, true, false) && !auto(each, 0, false, true, false)));
         assert_eq!([paced_as(0, 1, false), paced_as(2, 1, false), paced_as(2, 5, false), paced_as(2, 1, true)], [0, 1, 2, 2]);
+    }
+
+    #[test]
+    fn what_is_held_like_2x_goes_to_the_driver_too_once_it_is_halved() {
+        // (`left`: held ticks left the title at half its rate.)
+        let ours = |each, itself, proxy, left| {
+            let alike = paced_as(each, itself, proxy);
+            own_hold(Holder::Auto, alike, true, false, false, driver_paces(alike, true, left, false, || proxy))
+        };
+        for itself in [0, 1, 5] {
+            for proxy in [false, true] {
+                for each in 0..=3 {
+                    // Whoever has the ticks with pictures generated is who has to look for the lock.
+                    let looks = like_2x(each, itself, proxy);
+                    assert!(looks || each == 0 || !ours(each, itself, proxy, false), "{each} of {itself}, {proxy}");
+                    assert!(!looks || !ours(each, itself, proxy, true), "{each} of {itself}, {proxy}");
+                }
+            }
+        }
+        // An unlocked RTX 40 in 2x, 3x and 4x; an RTX 50 and the INT8 proxy in 2x only; never without generation.
+        assert_eq!([1, 2, 3].map(|each| like_2x(each, 1, false)), [true; 3]);
+        assert_eq!([1, 2, 3].map(|each| like_2x(each, 5, false)), [true, false, false]);
+        assert_eq!([1, 2, 3].map(|each| like_2x(each, 1, true)), [true, false, false]);
+        assert!(!like_2x(0, 1, false));
     }
 
     #[test]
