@@ -155,6 +155,29 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Redirects the `call rel32` at `site` to a thunk that runs `before`,
+/// then whatever target the call currently reaches. Returns `Ok(existing)`
+/// so callers can log when chaining in front of another mod's hook.
+/// Refuses (and changes nothing) unless the byte at `site` is `0xE8`.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn redirect_call_chain(site: usize, before: Before) -> Result<usize> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if found[0] != 0xE8 {
+        bail!("bytes at {site:#x} are {found:02x?}, not a relative call (E8 rel32)");
+    }
+    let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
+    let existing = (site + 5).wrapping_add_signed(rel as isize);
+    let thunk = place(site, &before_thunk(before as usize, &[], existing))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call)? };
+    Ok(existing)
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -311,5 +334,42 @@ mod tests {
             assert!(hook_existing_jmp(entry_bad, first_before).is_err());
         }
         cleanup();
+    }
+
+    #[test]
+    fn redirect_call_chain_wraps_existing_e8_target() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: allocate an RWX page within rel32 reach of `existing_target` (we place a relay on the page if needed).
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(buf, 0);
+        let site = buf;
+        let relay = buf + 64;
+        let target_addr = existing_target as *const () as usize as u64;
+        unsafe {
+            // relay: FF 25 00 00 00 00 <abs64 existing_target>
+            let r = relay as *mut u8;
+            r.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            r.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            // site: E8 <rel32 to relay>; C3 (ret)
+            let p = site as *mut u8;
+            let rel = (relay as i64 - (site + 5) as i64) as i32;
+            p.write(0xE8);
+            p.add(1).copy_from_nonoverlapping(rel.to_le_bytes().as_ptr(), 4);
+            p.add(5).write(0xC3);
+
+            let prev = redirect_call_chain(site, first_before).unwrap();
+            assert_eq!(prev, relay);
+            ORDER.store(0, Ordering::SeqCst);
+            let f: extern "system" fn() -> u64 = std::mem::transmute(site);
+            assert_eq!(f(), 42);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
+
+            // Non-call bytes are rejected cleanly.
+            let bad = buf + 128;
+            (bad as *mut u8).write_bytes(0x90, 8);
+            assert!(redirect_call_chain(bad, first_before).is_err());
+
+            let _ = VirtualFree(buf as _, 0, MEM_RELEASE);
+        }
     }
 }

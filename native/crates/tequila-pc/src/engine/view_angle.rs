@@ -230,10 +230,17 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
 
-    // SAFETY: verified idle image. redirect_call also checks the original
-    // call target and preserves the publisher's ABI and registers.
-    unsafe { callhook::redirect_call(base + PUBLISH_CALL, base + PUBLISH, before_publish) }
+    // SAFETY: verified idle image. Chain onto whatever relative call stands
+    // at PUBLISH_CALL so an earlier camera hook (such as a mod's) still runs.
+    let target = unsafe { callhook::redirect_call_chain(base + PUBLISH_CALL, before_publish) }
         .map_err(|e| format!("the engine: the view's angle at +{PUBLISH_CALL:#x}: {e}"))?;
+    if target != base + PUBLISH {
+        tracing::info!(
+            site = format_args!("+{PUBLISH_CALL:#x}"),
+            existing = format_args!("{target:#x}"),
+            "the engine: the view's angle chained onto an existing call hook"
+        );
+    }
     BASE.store(base, Ordering::Release);
     Ok(())
 }
