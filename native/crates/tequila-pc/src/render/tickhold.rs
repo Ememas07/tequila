@@ -105,8 +105,9 @@ const STUCK: u32 = 300;
 /// each time after.
 const REST_MS: u64 = 30_000;
 /// The shortest frame of the title's whose half is taken for a lock ([`Hold::halved`]), in microseconds: at its own 30 a second. (At 60, half is what
-/// a card that is the limit does as well.)
+/// a card that is the limit does as well.) A shorter one is taken for [`THIRTIETH`]: with a limit above 30 the lock is at 15 a second too.
 const SLOW: i64 = 30_000;
+const THIRTIETH: i64 = 33_333;
 /// Held ticks at half that rate, less twice the others, after which DLSS's pictures are the driver's to pace: some ten seconds of them.
 const HALVES: u32 = 120;
 
@@ -712,11 +713,11 @@ impl Hold {
         stuck
     }
 
-    /// A tick was held `held` microseconds: whether held ticks have left the title at half its rate or less for long. What the card is waited for is
-    /// taken for its work, also where it only stands behind the pacing of generated pictures: a hold that goes by that keeps itself up.
+    /// A tick was held `held` microseconds: whether held ticks have left the title at half its rate (of 30 at most) or less for long. What the card is
+    /// waited for is taken for its work, also where it only stands behind the pacing of generated pictures: a hold that goes by that keeps itself up.
     fn halved(&mut self, held: i64) -> bool {
-        let interval = i64::from(self.interval);
-        let locked = interval >= SLOW && self.pace().is_some_and(|pace| pace * 10 >= interval * 19 && held * 3 >= pace);
+        let interval = if (1..SLOW).contains(&i64::from(self.interval)) { THIRTIETH } else { i64::from(self.interval) };
+        let locked = interval != 0 && self.pace().is_some_and(|pace| pace * 10 >= interval * 19 && held * 3 >= pace);
         self.half = if locked { self.half + 1 } else { self.half.saturating_sub(2) };
         let halved = self.half >= HALVES;
         if halved {
@@ -1677,6 +1678,17 @@ mod tests {
         assert_eq!(h.half, 0);
         // At the title's rate, above half of it, with nothing held, and half of 60: never.
         for (interval, period, held) in [(33_333, 33_333, 11_000), (33_333, 50_000, 30_000), (33_333, 66_700, 0), (16_667, 33_333, 20_000)] {
+            let mut h = of(interval, period);
+            assert!((0..20 * HALVES).all(|_| !h.halved(held)), "{interval} {period} {held}");
+        }
+        // With a limit above 30 it is the same lock: 15 frames a second, most ticks held some 45 ms.
+        for interval in [16_667, 25_000, 8_333] {
+            let mut h = of(interval, 65_500);
+            let told = (1..=4 * HALVES).find(|i| h.halved(if i % 16 == 0 { 0 } else { 45_000 }));
+            assert!(told.is_some_and(|n| (HALVES..2 * HALVES).contains(&n)), "{interval} {told:?}");
+        }
+        // A card that is the limit at 17 or 20 a second (as in the reports), and a limit nobody has said: never.
+        for (interval, period, held) in [(16_667, 57_000, 40_000), (16_667, 50_000, 30_000), (0, 66_700, 45_000)] {
             let mut h = of(interval, period);
             assert!((0..20 * HALVES).all(|_| !h.halved(held)), "{interval} {period} {held}");
         }
