@@ -18,6 +18,8 @@
 //! - When VISE is NOT present and non-VISE classic mods are about to load, `LARP_MOD_PE_COMPAT` (default `auto`) restores the
 //!   original title `OptionalHeader.SizeOfImage` and `AddressOfEntryPoint` in memory so classic 1.0.2.1 scanners match the native process.
 //!   (`LARP_MOD_PE_COMPAT=1` forces; `LARP_MOD_PE_COMPAT=0` disables.)
+//! - `OptionalHeader.SizeOfImage` stays the original title's from the program's load on, VISE or not, for plugins and mods that check it
+//!   ([`title_size`]; `LARP_MOD_TITLE_SIZE=0` keeps the mapped size).
 //! - Before the first library is loaded, the headers' import directory is the original's again, so mods find `GameInputCreate` there
 //!   (`LARP_MOD_PE_COMPAT=0` disables).
 //!
@@ -58,6 +60,8 @@ mod job_code;
 pub(crate) mod truekeys;
 pub(crate) mod truekeys_mod;
 pub(crate) mod title_watch;
+mod title_size;
+pub use title_size::at_load as title_size_at_load;
 
 /// What was loaded, by the files' names.
 #[derive(Default)]
@@ -259,6 +263,15 @@ fn expose_import_directory(base: usize, rva: u32, size: u32) -> Result<(), Strin
     }
 }
 
+#[cfg(windows)]
+fn prepare_gameinput_once() {
+    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
+    GAMEINPUT.call_once(prepare_gameinput);
+}
+
+#[cfg(not(windows))]
+fn prepare_gameinput_once() {}
+
 /// A mod can chain GameInputCreate in its DLL initializer, before system::install.
 /// Resolve and bind it once, without touching the IAT when no library is loaded.
 #[cfg(windows)]
@@ -307,8 +320,7 @@ fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
 #[cfg(windows)]
 fn load_library_handle(path: &Path, compat: bool) -> Result<*mut std::ffi::c_void, u32> {
     use std::os::windows::ffi::OsStrExt;
-    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
-    GAMEINPUT.call_once(prepare_gameinput);
+    prepare_gameinput_once();
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
@@ -513,6 +525,9 @@ struct PeSizeRestore {
 
 impl Drop for PeSizeRestore {
     fn drop(&mut self) {
+        if title_size::holds(self.base) {
+            return;
+        }
         match patch_pe_size_of_image(self.base, self.mapped_size) {
             Ok(()) => tracing::info!(
                 size_of_image = format_args!("{:#x}", self.mapped_size),
@@ -1163,6 +1178,8 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         report(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+        // (VISE and its own plugins are there all the same.)
+        title_size::hold(process_base(), original_size_of_image, title_size::wanted());
         return Default::default();
     }
     let pair_dir = folder("TEQUILA_FMP_PAIR").filter(|p| {
@@ -1177,14 +1194,19 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     let base = process_base();
     let job_code = job_code::Before::read(base);
-    // Windows' own size of the image, before the compatibility header changes it for a while.
-    let title_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
     let title_watch = compat && title_watch::enabled();
     // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
     let initial = pair_dir.as_deref().map_or_else(Vec::new, |dir| {
         start_fmp(dir, compat, base, original_size_of_image, original_entry_rva)
     });
     let early_pair = pair_dir.as_ref().map(|_| initial.len());
+    // After the pair: a Native-aware host checks the mapped size first.
+    if title_size::hold(base, original_size_of_image, title_size::wanted()) {
+        // The mapped import directory lies above the title's size. Mods find the original's inside it.
+        prepare_gameinput_once();
+    }
+    // The size the header says now, before the compatibility header changes it for a while.
+    let mapped_size = (base != 0).then(|| mapped_image_size(base)).flatten().map_or(0, |size| size as u32);
     let _name = host_name::apply();
     let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
     if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
@@ -1244,7 +1266,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         });
         if let Some(watch) = watch {
             // SAFETY: the title's mapping, and a mod that stays loaded until the process ends.
-            unsafe { watch.after(path, result.is_ok(), base, title_size) };
+            unsafe { watch.after(path, result.is_ok(), base, mapped_size) };
         }
         if homestead::is(path)
             && let Some(start) = start.take()
