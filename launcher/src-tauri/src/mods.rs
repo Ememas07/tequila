@@ -327,7 +327,7 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
   install::check_writable(dir)?;
   let root=dir.parent().context("No installation")?;
   library::recover(root)?;
-  if op=="add" { library::add(root,&sources,overwrite,None) }
+  if op=="add" { library::add_for(root,&sources,overwrite,None,Some(&config.paths.game_dir)) }
   else { Ok(install::Outcome{notes:library::action(root,&op,&id,&value)?,..Default::default()}) }
  })?;
  Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
@@ -350,7 +350,7 @@ pub fn preview_mods(config: Config, sources: Vec<PathBuf>) -> Reply<library::Pre
     reply(
         exclusive(&config, |dir| {
             install::check_writable(dir)?;
-            library::preview(dir.parent().context("No installation")?, &sources)
+            library::preview_for(dir.parent().context("No installation")?, &sources, Some(&config.paths.game_dir))
         })
         .map(|(preview, _)| preview),
     )
