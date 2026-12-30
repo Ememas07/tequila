@@ -580,8 +580,8 @@ fn config_file(rel: &str) -> bool {
     install::has_extension(rel, install::SETTINGS)
 }
 /// `merged` are settings whose new content is to be written over the player's
-/// file, which every other settings file is safe from, and deleted files to put
-/// back. A file that was deleted by hand stops no change.
+/// file, which every other settings file is safe from, deleted files to put
+/// back, and files no one has that the player agreed to replace. A file that was deleted by hand stops no change.
 /// Returns the hashes of the files it changed, before and after.
 fn apply(
     root: &Path,
@@ -611,6 +611,7 @@ fn apply(
         }
     }
     let after = placements(&new.packages)?;
+    let claimed = claimed(&installer::claims(root));
     let mut j = Journal {
         old: old.clone(),
         before: Files::new(),
@@ -648,7 +649,11 @@ fn apply(
             if actual.is_empty() && h.is_empty() {
                 bail!("Manual file missing: {rel}")
             }
-        } else if !actual.is_empty() && !b.is_some_and(|(_, h)| assets::copied_by_hand(rel, h, &actual)) {
+        } else if !actual.is_empty()
+            && !merge
+            // A file no one has, with the very content wanted, is taken over.
+            && !b.is_some_and(|(_, h)| *h == actual && !claimed.contains_key(key))
+        {
             bail!("Existing file {rel} belongs to another installation. Kept in place.")
         }
         let mut wanted = b.map(|(_, h)| h.clone()).unwrap_or_default();
@@ -1511,8 +1516,43 @@ fn edited(root: &Path, owner: &Package, rel: &str) -> Result<bool> {
     let shipped = owner.defaults.get(rel).or_else(|| owner.files.get(rel));
     Ok(shipped != Some(&digest(&path)?))
 }
+/// The files `p` would place where a file that no one has is already: those with
+/// the same content, and those with another.
+fn untracked(
+    root: &Path,
+    old: &Library,
+    new: &Library,
+    claimed: &Map<String, String>,
+    taken: &Set<String>,
+    p: &Package,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let had = |o: &Package, rel: &str| o.files.keys().any(|n| install::same(n, rel));
+    let (mut same, mut other) = (Vec::new(), Vec::new());
+    for (key, (rel, h)) in placements(&Map::from([(p.id.clone(), p.clone())]))? {
+        if claimed.contains_key(&key)
+            || taken.contains(&key)
+            || old.packages.get(&p.id).is_some_and(|x| had(x, &rel))
+            || new.packages.values().any(|o| o.id != p.id && had(o, &rel))
+        {
+            continue;
+        }
+        let path = check(root, &rel)?;
+        if !path.is_file() {
+            continue;
+        }
+        if digest(&path)? == h {
+            same.push(rel);
+        } else {
+            other.push(rel);
+        }
+    }
+    Ok((same, other))
+}
+fn adopted_note(n: usize, title: &str) -> String {
+    format!("{n} file(s) already in the folder match and become part of {title}.")
+}
 /// Why `p` may not take its place among `new`. `taken` are the files it was
-/// given by other mods.
+/// given by other mods. With `replace`, files that no one has may be replaced.
 fn admit(
     root: &Path,
     old: &Library,
@@ -1520,6 +1560,7 @@ fn admit(
     claimed: &Map<String, String>,
     taken: &Set<String>,
     p: &Package,
+    replace: bool,
 ) -> Result<()> {
     if let Some(prev) = old.packages.get(&p.id) {
         let way = if prev.enabled {
@@ -1556,7 +1597,7 @@ fn admit(
         })
         .collect();
     ensure!(owned.is_empty(), "{}", owned.join("; "));
-    for rel in p.files.keys() {
+    for (rel, h) in &p.files {
         if let Some(title) = claimed.get(&filekey(rel)) {
             let had = old.packages.get(&p.id);
             ensure!(
@@ -1564,11 +1605,14 @@ fn admit(
                 "{rel} belongs to {title} from Marketplace. Remove it there first."
             );
         }
-        if old.packages.get(&p.id).is_none()
-            && !taken.contains(&filekey(rel))
-            && check(root, rel)?.exists()
-        {
-            bail!("Existing {rel} was left untouched. Resolve the duplicate first.")
+        if old.packages.get(&p.id).is_none() && !taken.contains(&filekey(rel)) {
+            let path = check(root, rel)?;
+            if path.exists() {
+                ensure!(
+                    path.is_file() && (replace || digest(&path)? == *h),
+                    "Existing {rel} was left untouched. Resolve the duplicate first."
+                );
+            }
         }
     }
     Ok(())
@@ -1641,7 +1685,18 @@ pub(crate) fn add_with_replace(
                 }
             }
         }
-        admit(root, &old, &new, &claimed, &taken, &p)?;
+        admit(root, &old, &new, &claimed, &taken, &p, replace_owned)?;
+        let (same, other) = untracked(root, &old, &new, &claimed, &taken, &p)?;
+        if !same.is_empty() {
+            out.notes.push(adopted_note(same.len(), &p.title));
+        }
+        if replace_owned && !other.is_empty() {
+            out.notes.push(format!(
+                "Replaced {} file(s) that were already in the folder. Undo brings them back.",
+                other.len()
+            ));
+            merged.extend(other.iter().map(|r| filekey(r)));
+        }
         // Installing again also puts back what was deleted.
         merged.extend(deleted(root, &p).iter().map(|r| filekey(r)));
         new.broken.remove(&p.id);
@@ -1748,7 +1803,27 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
             }
         }
         let keys_taken: Set<String> = owners.keys().cloned().collect();
-        let refused = admit(root, &old, &new, &claimed, &keys_taken, &p).err();
+        let refused = admit(root, &old, &new, &claimed, &keys_taken, &p, true).err();
+        let (same, other) = untracked(root, &old, &new, &claimed, &keys_taken, &p)?;
+        if !same.is_empty() {
+            out.notes.push(adopted_note(same.len(), &p.title));
+        }
+        if refused.is_none() && !other.is_empty() {
+            let line = match other.len() {
+                1 => format!("{} will replace a file already in the folder", other[0]),
+                n => format!(
+                    "{} and {} more will replace files already in the folder",
+                    other[0],
+                    n - 1
+                ),
+            };
+            out.overlaps.push(if several {
+                format!("{}: {line}", p.title)
+            } else {
+                line
+            });
+        }
+        let replaceable: Set<String> = other.iter().map(|r| filekey(r)).collect();
         let prev = prev.filter(|prev| !prev.manual);
         let mut files = Vec::new();
         for (rel, h) in &p.files {
@@ -1829,7 +1904,8 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
                     "{rel} changed outside Mod Manager. No files replaced."
                 )),
                 None if !actual.is_empty()
-                    && !b.is_some_and(|(_, h)| assets::copied_by_hand(rel, h, &actual)) =>
+                    && !replaceable.contains(key)
+                    && !b.is_some_and(|(_, h)| *h == actual && !claimed.contains_key(key)) =>
                 {
                     out.blockers.push(format!(
                         "Existing file {rel} belongs to another installation. Kept in place."
@@ -3046,8 +3122,14 @@ mod tests {
         let other = tempfile::tempdir()?;
         fs::create_dir_all(other.path().join("plugins"))?;
         fs::write(other.path().join("plugins/sample.ini"), "theirs")?;
-        let blocked = preview(other.path(), &[sample(root, "v3")])?;
-        assert!(blocked.blockers[0].contains("left untouched"));
+        let shown = preview(other.path(), &[sample(root, "v3")])?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert_eq!(
+            shown.overlaps,
+            ["plugins/sample.ini will replace a file already in the folder"]
+        );
+        let error = add(other.path(), &[sample(root, "v3")], false, None).unwrap_err();
+        assert!(error.to_string().contains("left untouched"), "{error}");
         Ok(())
     }
     #[test]
@@ -3809,7 +3891,89 @@ mod tests {
         p.id = "second.luau".into();
         p.files.retain(|rel, _| rel == "mods/t/1.panim");
         assert!(take_over(&lib, &mut new, &claimed, &Set::new(), &mut p).is_empty());
-        assert!(admit(root, &lib, &new, &claimed, &Set::new(), &p).is_err());
+        assert!(admit(root, &lib, &new, &claimed, &Set::new(), &p, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_files_nobody_has_are_taken_over() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let data = folder(root, "mods/t", &["1.panim"], b"same")?.join("1.panim");
+        let source = folder(
+            &root.join("in"),
+            "pack",
+            &["scripts/pack.luau", "mods/t/1.panim"],
+            b"same",
+        )?;
+        let shown = preview(root, std::slice::from_ref(&source))?;
+        assert!(shown.blockers.is_empty() && shown.overlaps.is_empty());
+        assert!(shown.packages[0]
+            .files
+            .contains(&("mods/t/1.panim".into(), "same")));
+        let out = add(root, &[source], false, None)?;
+        assert_eq!(out.notes, shown.notes);
+        assert!(out.notes.iter().any(|n| n.starts_with("1 file(s) already")));
+        // Undo leaves what was there before the install.
+        action(root, "undo", "", "")?;
+        assert!(read(root)?.packages.is_empty());
+        assert_eq!(fs::read(&data)?, b"same");
+        assert!(!root.join("scripts/pack.luau").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn different_files_nobody_has_are_replaced_only_on_request() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let there = ["1.panim", "a.json"];
+        folder(root, "mods/t", &there, b"mine")?;
+        let files = ["scripts/pack.luau", "mods/t/1.panim", "mods/t/a.json"];
+        let source = folder(&root.join("in"), "pack", &files, b"new")?;
+        let shown = preview(root, std::slice::from_ref(&source))?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert_eq!(
+            shown.overlaps,
+            ["mods/t/1.panim and 1 more will replace files already in the folder"]
+        );
+        assert!(add(root, std::slice::from_ref(&source), true, None).is_err());
+        assert_eq!(fs::read(root.join("mods/t/1.panim"))?, b"mine");
+        replace(root, &source)?;
+        for file in there {
+            assert_eq!(fs::read(root.join("mods/t").join(file))?, b"new");
+        }
+        action(root, "undo", "", "")?;
+        for file in there {
+            assert_eq!(fs::read(root.join("mods/t").join(file))?, b"mine");
+        }
+        assert!(!root.join("scripts/pack.luau").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn untracked_files_of_marketplace_and_manual_mods_stay() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        folder(root, "mods", &["foo.asi"], b"mine")?;
+        let source = folder(
+            &root.join("in"),
+            "pack",
+            &["mods/foo.asi", "mods/bar.asi"],
+            &pe::sample::dll(&[]),
+        )?;
+        assert!(!preview(root, std::slice::from_ref(&source))?.blockers.is_empty());
+        assert!(replace(root, &source).is_err());
+        assert_eq!(fs::read(root.join("mods/foo.asi"))?, b"mine");
+
+        let lib = Library::default();
+        let p = Package {
+            id: "p".into(),
+            enabled: true,
+            files: Map::from([("mods/foo.asi".into(), "0".repeat(64))]),
+            ..Default::default()
+        };
+        let claimed = Map::from([("mods/foo.asi".to_owned(), "Shop".to_owned())]);
+        assert!(admit(root, &lib, &lib, &claimed, &Set::new(), &p, true).is_err());
         Ok(())
     }
 

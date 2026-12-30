@@ -75,7 +75,7 @@
   "previewMissing": "Missing dependencies: {0}",
   "previewDestinations": "Destinations",
   "previewConfirm": "Install",
-  "previewReplaces": "Replaces files from installed mods",
+  "previewReplaces": "Replaces existing files",
   "previewReplaceConfirm": "Replace & install",
   "fileAdd": "New",
   "fileReplace": "Replaced",

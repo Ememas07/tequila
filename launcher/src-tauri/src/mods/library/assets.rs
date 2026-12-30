@@ -26,12 +26,6 @@ pub(super) fn active_file(rel: &str) -> bool {
     recognized(rel.strip_prefix("native/").unwrap_or(rel))
 }
 
-/// Players copied the files beside the Native executable themselves while the
-/// launcher did not. One that is the package's own, byte for byte, is taken over.
-pub(super) fn copied_by_hand(rel: &str, wanted: &str, actual: &str) -> bool {
-    wanted == actual && rel.strip_prefix("native/").is_some_and(recognized)
-}
-
 pub(super) fn mirror(root: &Path, lib: &mut Library) -> Result<bool> {
     if !root.join("native/vise_core.dll").is_file()
         && !lib

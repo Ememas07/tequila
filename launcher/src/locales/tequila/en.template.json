@@ -1132,7 +1132,7 @@
   "Replace? The old copy is moved to mods\\removed.": "",
   "Replaced": "",
   "Replaced or removed: {0}": "",
-  "Replaces files from installed mods": "",
+  "Replaces existing files": "",
   "Replaces settings.ini and automatically saves the previous version to settings-old.ini. Check your resolution after applying.": "",
   "Replay intro": "",
   "Report a problem": "",
