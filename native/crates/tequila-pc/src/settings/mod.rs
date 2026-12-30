@@ -678,6 +678,7 @@ fn tell(o: &Opt) {
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::ThirdPersonFov => engine::view_angle::set_third_person(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),

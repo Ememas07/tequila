@@ -1887,6 +1887,8 @@
         "setting.first_person.label": "Vue à la première personne",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Champ de vision horizontal en 16:9, à pied et en véhicule. Environ 84 correspond au jeu. Le zoom fonctionne toujours.",
+        "setting.third_person_fov.label": "FOV à la troisième personne",
         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
         "setting.frame_generation.label": "Génération d'images",
         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",

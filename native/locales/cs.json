@@ -1883,6 +1883,8 @@
         "setting.first_person.label": "Pohled z první osoby",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Vodorovné zorné pole při 16:9, pěšky i ve vozidlech. Kolem 84 je pohled hry. Přiblížení funguje dál.",
+        "setting.third_person_fov.label": "FOV z třetí osoby",
         "setting.frame_generation.about": "Mezi dva vykreslené snímky hry vloží jeden až pět dopočítaných snímků (2× až 6×). FSR a DittoSR vkládají jeden snímek. Vyžaduje škálování přes DLSS, FSR nebo DittoSR.",
         "setting.frame_generation.label": "Generování snímků",
         "setting.frame_generator.about": "Technologie, která vkládá snímky mezi snímky hry: NVIDIA DLSS, AMD FSR, MVFG, vlastní generování Tequilau (na každé kartě, až 6×) nebo DittoSR (frame_gen=1 v jeho souboru INI). Každou lze kombinovat s libovolnou technologií škálování.",

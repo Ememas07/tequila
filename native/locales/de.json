@@ -1887,6 +1887,8 @@
         "setting.first_person.label": "Ego-Perspektive",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Horizontales Sichtfeld bei 16:9, zu Fuß und in Fahrzeugen. Etwa 84 ist das des Spiels. Zoom geht weiterhin.",
+        "setting.third_person_fov.label": "Sichtfeld (dritte Person)",
         "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",

@@ -1886,6 +1886,8 @@
         "setting.first_person.label": "Вид от 1-го лица",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Горизонтальный угол обзора при 16:9, пешком и в транспорте. Около 84 — как в самой игре. Приближение работает.",
+        "setting.third_person_fov.label": "Угол обзора от третьего лица",
         "setting.frame_generation.about": "Дополнительные кадры между реальными: от 1 до 5 на каждый кадр (от 2x до 6x; FSR и DittoSR делают 1). Требует DLSS, FSR или DittoSR.",
         "setting.frame_generation.label": "Генерация кадров",
         "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером.",

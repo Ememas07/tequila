@@ -310,7 +310,7 @@ fn category_of_key(key: &str) -> Option<usize> {
         | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
         | "rain_fix" => HDR_FX_PAGE,
         // Camera & World
-        "first_person" | "first_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
+        "first_person" | "first_person_fov" | "third_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
         | "texture_detail" => CAMERA_WORLD_PAGE,
         // Quality
         "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
@@ -1366,7 +1366,7 @@ fn act_on(s: &mut State, act: u32) {
             Entry::Saved(o) => o,
         };
         let def = s.opts[o].def;
-        if def.target == Target::FirstPersonFov {
+        if fov::is(def.target) {
             fov::adjust(s, o, e, act);
             return;
         }
@@ -1554,7 +1554,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // Restore live previews on a failed save so retry stays possible.
         s.menu.vignette.cancel();
-        if matches!(def.target, Target::FirstPersonFov | Target::HdrUiNits | Target::Reno4(_)) {
+        if matches!(def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)) {
             super::ours(def.target, opt.written());
         }
         s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
@@ -1965,7 +1965,7 @@ fn show(s: &mut State) {
         UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
         RAY_TRACING_PAGE => "Ray reconstruction, full reflections, and ray-traced shadows.",
         HDR_FX_PAGE => "HDR tone mapping, gamma, and screen effects.",
-        CAMERA_WORLD_PAGE => "First-person camera, draw distance, and world density.",
+        CAMERA_WORLD_PAGE => "Camera views, draw distance, and world density.",
         QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
         TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
         INTERFACE_PAGE => "F10 menu style, panel scale, opacity, and perf alerts.",
@@ -1979,6 +1979,9 @@ fn show(s: &mut State) {
         ],
     ));
     rows.push(rule());
+    // One of the angles is a slider at a time, for there is one mouse: the selected one, or the first that is seen. The other is a row like any.
+    let is_angle = |row: usize| matches!(list.get(row), Some(Entry::Saved(o)) if fov::is(s.opts[*o].def.target));
+    let slider = Some(at).filter(|&row| is_angle(row)).or_else(|| (top..top + VISIBLE).find(|&row| is_angle(row)));
     for slot in 0..VISIBLE {
         let selected = top + slot == at;
         let o = match list.get(top + slot) {
@@ -2003,11 +2006,11 @@ fn show(s: &mut State) {
             }
         };
         let opt = &s.opts[o];
-        if opt.def.target == Target::FirstPersonFov {
+        if slider == Some(top + slot) {
             let edit = s.menu.edit.filter(|_| selected);
             rows.push(fov::row(opt, selected, edit));
             if selected || s.menu.edit.is_none() {
-                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                s.menu.slider = Some(previous.take().filter(|slider| slider.is_of(o)).unwrap_or_else(|| fov::Slider::new(top + slot, o)));
             }
             continue;
         }
@@ -2168,7 +2171,7 @@ fn show(s: &mut State) {
     } else if s.menu.edit.is_some() && live_preview {
         "Left/Right preview   A/Enter keep   B/Esc cancel"
     } else if s.menu.edit.is_some()
-        && selected.is_some_and(|o| matches!(o.def.target, Target::FirstPersonFov | Target::HdrUiNits | Target::Reno4(_)))
+        && selected.is_some_and(|o| matches!(o.def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)))
     {
         "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
     } else if s.menu.edit.is_some() {
@@ -2264,7 +2267,7 @@ mod tests {
         ]));
         let reno4 = larp_game::settings::SETTINGS.iter().filter(|def| matches!(def.target, Target::Reno4(_)));
         assert!(reno4.clone().count() == 20 && reno4.clone().all(|def| category_page(def.key) == HDR_FX_PAGE));
-        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov"));
+        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov") && keys(CAMERA_WORLD_PAGE).contains(&"third_person_fov"));
         assert!(keys(QUALITY_PAGE).contains(&"lighting_quality"));
         assert!(keys(TEXTURES_LOD_PAGE).contains(&"texture_streaming_quality"));
         assert!(keys(INTERFACE_PAGE).contains(&"f10_style"));
@@ -2557,6 +2560,35 @@ mod tests {
                 assert_eq!((s.menu.cursor, s.menu.top), positions);
             }
         }
+    }
+
+    #[test]
+    fn the_selected_angle_is_the_slider_and_the_other_a_row() {
+        let mut s = menu_with_options();
+        s.menu.page = CAMERA_WORLD_PAGE;
+        let list = on_page(&s, CAMERA_WORLD_PAGE);
+        let row = |target| list.iter().position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == target)).unwrap();
+        let (first, third, other) = (row(Target::FirstPersonFov), row(Target::ThirdPersonFov), row(Target::DrawScale));
+        let option = |row: usize| match list[row] {
+            Entry::Saved(o) => o,
+            _ => unreachable!(),
+        };
+        for (cursor, slider) in [(other, first), (first, first), (third, third), (other, first)] {
+            s.menu.cursor[CAMERA_WORLD_PAGE] = cursor;
+            show(&mut s);
+            let shown = s.menu.slider.as_ref().unwrap();
+            assert!(shown.row == slider && shown.is_of(option(slider)), "at {cursor}");
+        }
+        // What is tried out on one leaves the other alone, and goes again.
+        s.menu.cursor[CAMERA_WORLD_PAGE] = third;
+        show(&mut s);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert!(crate::settings::third_person_fov().is_some());
+        act_on(&mut s, BACK);
+        assert_eq!(crate::settings::third_person_fov(), None);
+        overlay::hide();
     }
 
     #[test]

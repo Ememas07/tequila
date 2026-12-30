@@ -1883,6 +1883,8 @@
         "setting.first_person.label": "Góc nhìn thứ nhất",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Trường nhìn ngang ở 16:9, khi đi bộ và trên xe. Khoảng 84 là của trò chơi. Thu phóng vẫn hoạt động.",
+        "setting.third_person_fov.label": "FOV góc nhìn thứ ba",
         "setting.frame_generation.about": "Hình được tạo giữa các khung hình của game: một đến năm hình cho mỗi khung (2x đến 6x; FSR và DittoSR tạo một). Cần upscaling DLSS, FSR hoặc DittoSR.",
         "setting.frame_generation.label": "Tạo khung hình",
         "setting.frame_generator.about": "Thứ tạo hình giữa các khung hình của game: tạo khung hình NVIDIA DLSS, AMD FSR, MVFG của chính Tequila (mọi card, tối đa 6x), hoặc DittoSR (frame_gen=1 trong ini của nó). Loại nào cũng chạy với mọi bộ nâng cấp.",

@@ -148,7 +148,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
         // 5. Camera & World
-        "first_person" | "first_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
+        "first_person" | "first_person_fov" | "third_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
         | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
@@ -234,7 +234,7 @@ const HDR_FX_ORDER: &[&str] = &[
     "motion_blur_scale", "taa", "rain_fix", "weather",
 ];
 const CAMERA_WORLD_ORDER: &[&str] = &[
-    "first_person", "first_person_fov", "pad_first_person", "first_person_key", "first_person_prompt",
+    "first_person", "first_person_fov", "third_person_fov", "pad_first_person", "first_person_key", "first_person_prompt",
     "camera_notice", "draw_scale", "crowd_density", "traffic_density", "texture_detail",
     "sharper_textures", "mip_bias", "leave_out", "nvapi_cvv",
 ];
@@ -393,8 +393,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         None if target == Target::UpscalerScale && o.usual.parse::<f32>().is_ok() => format!("custom ({:.0}%)", o.usual.parse().unwrap_or(1.0_f32) * 100.0),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
-        None if target == Target::FirstPersonFov => "Game default".into(),
-        Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
+        None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
+        Some(i) if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
         Some(i) if target == Target::Reno4(12) => ["Auto", "DCI-P3", "BT.2020"][i].into(),
@@ -411,14 +411,14 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
 /// The percentage tracks reserve reset for the default (custom for darkening).
 fn track_range(def: &Setting) -> (usize, usize) {
     let first = match def.target {
-        Target::FirstPersonFov => 0,
+        Target::FirstPersonFov | Target::ThirdPersonFov => 0,
         Target::Darkening => 2, // default, custom, 0%, ...
         _ => 1,
     };
@@ -1147,7 +1147,7 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let value_at = match o.def.target {
-        Target::FirstPersonFov => 21,
+        Target::FirstPersonFov | Target::ThirdPersonFov => 21,
         Target::NeuralRenderingScale => SCALE_AT,
         _ => 28,
     };

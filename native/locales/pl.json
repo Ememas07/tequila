@@ -1883,6 +1883,8 @@
         "setting.first_person.label": "Widok z pierwszej osoby",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "Poziome pole widzenia przy 16:9, pieszo i w pojazdach. Około 84 to widok z gry. Zbliżenie nadal działa.",
+        "setting.third_person_fov.label": "FOV z trzeciej osoby",
         "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",
         "setting.frame_generation.label": "Generowanie klatek",
         "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 6x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",

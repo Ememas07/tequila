@@ -80,6 +80,8 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
+    /// The same for the camera behind the player, on foot and in vehicles.
+    ThirdPersonFov,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -151,7 +153,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov => Some("game"),
+            Target::FirstPersonFov | Target::ThirdPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -192,6 +194,7 @@ impl Target {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -1196,6 +1199,21 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
+        choices: TitleChoices::Fixed(numbers![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ]),
+        when: When::Now,
+        env: None,
+    },    Setting {
+        key: "third_person_fov",
+        page: Page::Picture,
+        label: "Third-person FOV",
+        about: "Horizontal view at 16:9, on foot and in vehicles. 84 is about the game's own. Zoom still works.",
+        target: Target::ThirdPersonFov,
         choices: TitleChoices::Fixed(numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,

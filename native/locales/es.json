@@ -1896,6 +1896,8 @@
     "setting.first_person.label": "Vista en primera persona",
     "setting.first_person_fov.about": "Campo de visión horizontal base en 16:9. El zoom sigue funcionando.",
     "setting.first_person_fov.label": "FOV en primera persona",
+    "setting.third_person_fov.about": "Campo de visión horizontal en 16:9, a pie y en vehículos. 84 es más o menos el del juego. El zoom sigue funcionando.",
+    "setting.third_person_fov.label": "FOV en tercera persona",
     "setting.frame_generation.about": "Genera de uno a cinco fotogramas adicionales por cada fotograma del juego (de 2× a 6×). FSR y DittoSR solo generan uno (2×). Requiere DLSS, FSR o DittoSR como escalador.",
     "setting.frame_generation.label": "Generación de fotogramas",
     "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de TEQUILA (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",

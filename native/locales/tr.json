@@ -1884,6 +1884,8 @@
         "setting.first_person.label": "Birinci şahıs görünümü",
         "setting.first_person_fov.about": "Base horizontal field of view at 16:9. Zoom still works.",
         "setting.first_person_fov.label": "First-person FOV",
+        "setting.third_person_fov.about": "16:9 için yatay görüş açısı, yaya ve araçlarda. Yaklaşık 84 oyunun kendi açısıdır. Yakınlaştırma çalışmaya devam eder.",
+        "setting.third_person_fov.label": "Üçüncü şahıs FOV",
         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: 1 ila 3 (2x–4x; FSR 1 kare üretir). DLSS veya FSR gerekir.",
         "setting.frame_generation.label": "Kare üretimi",
         "setting.frame_generator.about": "Ara kare üreteci: NVIDIA DLSS veya AMD FSR. Her iki ölçekleyiciyle de çalışır.",

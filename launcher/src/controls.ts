@@ -913,6 +913,7 @@ export const worldFields: string[] = [
 export const cameraFields: string[] = [
   'first_person',
   'first_person_fov',
+  'third_person_fov',
   'first_person_key',
   'pad_first_person',
   'first_person_prompt',

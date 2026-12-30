@@ -1883,6 +1883,8 @@
         "setting.first_person.label": "Visão em primeira pessoa",
         "setting.first_person_fov.about": "Campo de visão horizontal base em 16:9. O zoom continua funcionando.",
         "setting.first_person_fov.label": "FOV em primeira pessoa",
+        "setting.third_person_fov.about": "Campo de visão horizontal em 16:9, a pé e em veículos. Cerca de 84 é o do jogo. O zoom continua funcionando.",
+        "setting.third_person_fov.label": "FOV em terceira pessoa",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: de um a cinco para cada um (2x a 6x; FSR e DittoSR criam um). Requer upscaling DLSS, FSR ou DittoSR.",
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: a geração de quadros NVIDIA DLSS, a do AMD FSR, a MVFG, da própria camada (qualquer placa, até 6x), ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler.",

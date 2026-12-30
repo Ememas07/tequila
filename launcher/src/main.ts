@@ -1404,6 +1404,7 @@ const SLIDER_KEYS = new Set([
   'color_temperature',
   'yellow_filter',
   'first_person_fov',
+  'third_person_fov',
   'nr_intensity',
   'nr_structure',
   'nr_tone',
@@ -1447,10 +1448,12 @@ function formatSliderReadout(
       pct: ((clamped + 100) / 200) * 100,
     }
   }
-  if (key === 'first_person_fov') {
-    if (val === 'default') return { text: 'Auto (Game)', isDefault: true, index: 90, min: 70, max: 120, pct: 40 }
+  if (key === 'first_person_fov' || key === 'third_person_fov') {
+    // Where the mark stands while the game's own angle is kept; behind the player that is about 84.
+    const usual = key === 'third_person_fov' ? 84 : 90
+    if (val === 'default') return { text: 'Auto (Game)', isDefault: true, index: usual, min: 70, max: 120, pct: ((usual - 70) / 50) * 100 }
     const parsed = Number.parseInt(val, 10)
-    const clamped = Number.isFinite(parsed) ? Math.min(120, Math.max(70, parsed)) : 90
+    const clamped = Number.isFinite(parsed) ? Math.min(120, Math.max(70, parsed)) : usual
     return { text: `${clamped}°`, isDefault: false, index: clamped, min: 70, max: 120, pct: ((clamped - 70) / 50) * 100 }
   }
   if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {
@@ -7366,7 +7369,7 @@ function wireEvents(): void {
         const pct = idx - 100
         saveTitleSetting(key, pct === 0 ? 'default' : pct > 0 ? `+${pct}%` : `${pct}%`, undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'first_person_fov') {
+      } else if (key === 'first_person_fov' || key === 'third_person_fov') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {

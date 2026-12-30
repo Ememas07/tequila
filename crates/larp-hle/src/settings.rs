@@ -104,8 +104,8 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
-            Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            None if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".to_owned(),
+            Some(i) if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -234,10 +234,17 @@ fn join_status(xess: Option<String>, fell_back: bool, layer: impl FnOnce() -> St
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+static THIRD_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
+/// The same for the camera behind the player.
+pub fn third_person_fov() -> Option<f32> {
+    let degrees = THIRD_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
 }
 
@@ -425,6 +432,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
         | Target::NrPreset
@@ -510,6 +518,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::ThirdPersonFov => THIRD_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -592,6 +601,7 @@ fn ours_status(def: &Setting) -> String {
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::ScreenEffect(_)
         | Target::FullReflections
         | Target::DrawScale
@@ -1104,6 +1114,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -1159,6 +1170,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -2739,22 +2751,31 @@ mod tests {
     }
 
     #[test]
-    fn first_person_fov_has_a_native_default_and_whole_degree_choices() {
-        let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
-        assert_eq!(def.target, Target::FirstPersonFov);
-        assert!(!def.target.in_block());
-        assert_eq!(def.when, When::Now);
-        assert_eq!(parse(def, "default"), Some(None));
-        assert!(file::default_text().contains("first_person_fov = default\n"));
-        assert_eq!(file::values(def), "default, 70 to 120");
-        for (i, value) in (70..=120).enumerate() {
-            assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
-            assert_eq!(def.choices[i].value, f64::from(value));
+    fn both_angles_have_a_native_default_and_whole_degree_choices() {
+        for (key, target) in [("first_person_fov", Target::FirstPersonFov), ("third_person_fov", Target::ThirdPersonFov)] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.target, target);
+            assert!(!def.target.in_block());
+            assert_eq!(def.when, When::Now);
+            assert_eq!(parse(def, "default"), Some(None));
+            assert!(file::default_text().contains(&format!("{key} = default\n")));
+            assert_eq!(file::values(def), "default, 70 to 120");
+            for (i, value) in (70..=120).enumerate() {
+                assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
+                assert_eq!(def.choices[i].value, f64::from(value));
+            }
+            assert_eq!(parse(def, "90.0"), parse(def, "90"));
+            for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
+                assert_eq!(parse(def, invalid), None);
+            }
         }
-        assert_eq!(parse(def, "90.0"), parse(def, "90"));
-        for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
-            assert_eq!(parse(def, invalid), None);
-        }
+        // Each one has its own.
+        let def = |key| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        ours(def("third_person_fov").target, Some(100.0));
+        assert_eq!(third_person_fov(), Some(100.0));
+        assert_ne!(first_person_fov(), Some(100.0));
+        ours(def("third_person_fov").target, None);
+        assert_eq!(third_person_fov(), None);
     }
 
     fn frame_generator() -> &'static Setting {
