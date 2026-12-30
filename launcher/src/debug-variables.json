@@ -108,7 +108,7 @@
 {"name": "LARP_BUFFER_AHEAD_LEAD_MS", "in": "classic", "about": "Resource placement, streaming and command recording."},
 {"name": "LARP_BUFFER_AHEAD_SKIP_MADE", "in": "classic", "about": "Ranges with nothing left to make do not wake it (LARP_BUFFER_AHEAD_SKIP_MADE)."},
 {"name": "LARP_BUFFER_COPY_UNGATED", "in": "classic", "about": "# Safety Closed copy-queue lists containing buffer copies only."},
-{"name": "LARP_BUFFER_DEADLINE", "in": "native", "about": "# Safety The image of this build is mapped at base and no title thread has started."},
+{"name": "LARP_BUFFER_DEADLINE", "in": "native+classic", "about": "A save gets its full time to find a buffer at any frame rate. The game counts that time in frames of 30 fps, so above 30 fps it gave up too early. 0: as the game has it.", "value": "0"},
 {"name": "LARP_BUFFER_SEQ_ISOLATE", "in": "classic", "about": "For pure caches of crate::shadow's find answers only (a buffer's host copy by address), never as a cursor into the history (changes_in): the count of buffer changes, which placed texture changes do not move; with LARP_BUFFER_SEQ_ISOLATE=0, seq as before.", "value": "0"},
 {"name": "LARP_BUNDLE_RECORD_CACHE", "in": "classic", "about": "Raw SRV holds, L1 fed-table SRV cache, flat bundle cache and bundle record cache (LARP_BUNDLE_RECORD_CACHE, default on), ported from VODKA v0.7.7 Wave 2 (GPL-3.0-or-later)."},
 {"name": "LARP_BUNDLE_RUNS", "in": "classic", "about": "Resource placement, streaming and command recording."},

@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod buffer_deadline;
 mod census;
 mod copyback;
 mod csm_tuning;
@@ -16,10 +17,13 @@ mod jobpool;
 mod mips;
 mod mods;
 mod native;
+mod patch_pair;
 mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
+#[cfg(test)]
+mod real;
 #[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
 mod record_room;
 mod run;
