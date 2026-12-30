@@ -1414,7 +1414,7 @@ fn in_play(bulk: bool, presented: u64) -> bool {
     !bulk && presented >= IN_PLAY_AFTER_PRESENTS
 }
 
-fn in_play_now() -> bool {
+pub(super) fn in_play_now() -> bool {
     in_play(bulk_building(), crate::queue::presented())
 }
 

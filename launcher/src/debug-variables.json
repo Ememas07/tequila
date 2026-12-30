@@ -616,7 +616,7 @@
 {"name": "LARP_MESH_EXACT", "in": "classic", "about": "LARP_MESH_EXACT=1 with a plan: the call and the culls go at the plan's block exit, with the program's own counts (mesh_counts_at).", "value": "verify"},
 {"name": "LARP_MESH_FOLD", "in": "classic", "about": "Native 4K FPS Wave 1 compiler passes (ports from larp-more-better v0.6.1, GPL-3.0-or-later)"},
 {"name": "LARP_MESH_GUARD_MERGE", "in": "classic", "about": "LARP_MESH_GUARD_MERGE (LMB v0.6.3, standalone form): a run of diamonds that each store outputs at one index behind the same guard, joined by empty blocks, becomes one diamond holding every store in order."},
-{"name": "LARP_MESH_PACK", "in": "native", "about": "Whether a pair has so little room that its packed form is worth a look. LARP_MESH_PACK has the values of LARP_MESH_TRIM (below)."},
+{"name": "LARP_MESH_PACK", "in": "native+classic", "about": "On NVIDIA cards 3D models hand their 16-bit values to the pixel program two to a word, so the card works on more of them at once. 0: off, all: wherever it gives more room.", "value": "0"},
 {"name": "LARP_MESH_THREAD_BOUNDS", "in": "classic", "about": "Even below 32 KiB, a larger declaration reserves output storage and forces extra emitIndices passes."},
 {"name": "LARP_MESH_TRIM", "in": "native+classic", "about": "Pairs that hold fewer groups at a time than this take part. LARP_MESH_TRIM: none unset, those below ENOUGH with 1, every pair that gets more of them with all."},
 {"name": "LARP_MFG_STREAMLINE_MOST", "in": "native+classic", "about": "A count Streamline refuses is still stepped down (stepped_down_max). LARP_MFG_STREAMLINE_MOST=1 holds to Streamline's most anyway (#198).", "value": "1"},

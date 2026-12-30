@@ -1713,6 +1713,7 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
+        let mut fitted = false;
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
@@ -1722,6 +1723,7 @@ impl HostPipeline {
                 match linked {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
+                        fitted = true;
                         let bytes = std::mem::take(&mut linked.dxil);
                         if linked != original.host {
                             return refuse("linked mesh binding ABI changed", shaders);
@@ -1750,9 +1752,32 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
-        // The pair as it was, should the host refuse the one without its unread outputs.
+        // The pair as it was, should the host refuse the packed one or the one without its unread
+        // outputs.
         let mut whole = None;
-        if mesh.is_some()
+        // Both programs in the form that hands 16-bit values on two to a dword, where the card then
+        // holds more groups of the mesh program.
+        let packed = || {
+            let ms = dxils[0].as_deref()?;
+            if mesh.is_none() || dxils.len() != 2 || fitted || !super::meshtrim::packs(host, ms) {
+                return None;
+            }
+            let make = !super::make::in_play_now();
+            let of = |i: usize| {
+                let (s, _, masked) = stages[i];
+                let t = translation(s, masked, fallback, lean.of(i))?;
+                let own = t.replaced || s.container.is_empty() || crate::shader_cache::postfx_strips(&s.container).any();
+                if own { None } else { crate::shader_links::packed(&s.container, masked, lean.of(i), &t.host, make) }
+            };
+            let pair = [of(0)?, of(1)?];
+            (super::meshtrim::room(&pair[0])? > super::meshtrim::room(ms)?).then_some(pair)
+        };
+        let packed = packed();
+        let is_packed = packed.is_some();
+        if let Some(pair) = packed {
+            super::meshtrim::packed();
+            whole = Some(std::mem::replace(&mut dxils, pair.map(|bytes| Some(Arc::from(bytes))).to_vec()));
+        } else if mesh.is_some()
             && let [Some(ms), Some(ps)] = &dxils[..]
             && let Some(pair) = super::meshtrim::trim(host, ms, ps)
         {
@@ -2468,7 +2493,8 @@ impl HostPipeline {
             if let (Err(e), Some(whole)) = (&made, &whole)
                 && !super::blobs::passed_over()
             {
-                super::meshtrim::refused(e, &shader_name);
+                let refused = if is_packed { super::meshtrim::packed_refused } else { super::meshtrim::refused };
+                refused(e, &shader_name);
                 made = make(bytecode(&whole[0]), bytecode(&whole[1]));
             }
             let (name, pso) = match made {

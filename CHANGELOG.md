@@ -31,6 +31,7 @@
 ### CPU Performance
 - **Less card and processor work in many places (native version):** shaders for vehicles, people, foliage, water, fog, hair, shadows and reflections skip work without effect and start their reads earlier, and several loops of the game's jobs take fewer cycles. The Debug tab lists a switch for each of those loops (`LARP_TICK_…=0`). (By **thefrizzynero**.)
 - **Less processor work per draw (native version, #398, #399, #404, #406):** looks up a draw's bindings directly in the place of a binary search, hashes short keys in place, and compares buffers with AVX-512 on processors that have it (`LARP_PC_AVX512=0` goes back to AVX2). Threads that record at the same time no longer share one lock for the table of textures (#406, `LARP_PC_TEX_SHARD_OPT=0` goes back to one). The picture is the same. (By **Sebastiannnnnnnnnnnnnnnn**.)
+- **Lighter 3D model data on NVIDIA cards (Classic and Native):** models hand their 16-bit values to the pixel program two to a word, so the card works on more of them at a time. Native had this until December 25 and has it again; Classic has it for the first time. `LARP_MESH_PACK=0` turns this off.
 
 ### Memory
 - **12 GB cards keep more textures ready (native version, `tequila-dev#350`):** the VRAM governor emptied the texture cache as soon as less than 1.5 GB was free. It starts at 1 GB now, and memory that Windows moved out counts only while the card is nearly full. `LARP_MEMORY_GOVERNOR_FIX=0` goes back. (By **thefrizzynero**.)
