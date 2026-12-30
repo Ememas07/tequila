@@ -20,10 +20,13 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
+#[cfg(test)]
+mod real;
 #[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
 mod record_room;
 mod run;
 mod shader;
+mod street_lamps;
 mod subrender;
 mod thread_policy;
 mod title_opt;

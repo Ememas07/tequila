@@ -166,6 +166,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         for (option, sites) in [
             ("LARP_AUDIO_RING_8", &[0x5CC_ABB0, 0x3A_80B0, 0x3E_1500, 0x4DC_BC10, 0x43A_6B40, 0x43A_F57B][..]),
             ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
+            ("LARP_STREET_LAMPS", &[0x3D7_5FA4, 0xB0_C9BD]),
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
             ("LARP_PC_HAND_OVER", &[0x2A_451D]),
         ] {

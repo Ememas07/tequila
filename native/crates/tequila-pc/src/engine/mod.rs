@@ -118,6 +118,9 @@ mod tick_63cd0;
 mod title_code;
 mod tree_change;
 mod title_perf_eh;
+mod street_lamps;
+#[cfg(test)]
+mod real;
 mod tree_fade;
 mod tick_2628;
 mod tree_keys;
@@ -345,6 +348,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     tick_4da0::install(base);
     addon_records::install(base);
     uploads::install(base);
+    // (The streets' globe lamps light the road from afar as well, on unless `LARP_STREET_LAMPS=0`.)
+    let clock = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather).map_or(0, |w| base + w.globals.clock);
+    // SAFETY: by contract.
+    unsafe { street_lamps::install(base, clock) };
     // SAFETY: still idle. Tree quality checks the original selector before gradient wraps it.
     unsafe {
         gradient::install(crate::title::BUILD, base)?;

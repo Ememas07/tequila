@@ -531,6 +531,9 @@ pub fn run(
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The streets' globe lamps light the road from afar as well (`LARP_STREET_LAMPS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::street_lamps::install(&hash, image.base()) };
     // The ripples and foam of small waters against their turn of every frame
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
