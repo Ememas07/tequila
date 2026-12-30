@@ -63,7 +63,7 @@ alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders f
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (301)
+## Programs new or changed since `207a096c` (302)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -364,6 +364,7 @@ alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders f
 | `rr_objects_reset.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `reset` | - | - | `dxc -T cs_6_0 -E reset -Fo rr_objects_reset.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
 | `rr_objects_take.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `take` | - | - | `dxc -T cs_6_0 -E take -Fo rr_objects_take.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
 | `screen_corner.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `vs_6_6` | `corner` | - | - | `dxc -T vs_6_6 -E corner -Qstrip_reflect -Fo screen_corner.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
+| `screen_laid_corner.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `vs_6_6` | `laid_corner` | - | - | `dxc -T vs_6_6 -E laid_corner -Qstrip_reflect -Fo screen_laid_corner.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `screen_pane.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `pane` | - | - | `dxc -T ps_6_6 -E pane -Qstrip_reflect -Fo screen_pane.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `screen_texel.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `texel` | - | - | `dxc -T ps_6_6 -E texel -Fo screen_texel.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `screen_ui_alpha.dxil` | `native/crates/tequila-pc/shaders/screen_ui.hlsl` | `ps_6_6` | `ui_alpha` | - | - | `dxc -T ps_6_6 -E ui_alpha -O3 -WX -Fo screen_ui_alpha.dxil native/crates/tequila-pc/shaders/screen_ui.hlsl` |

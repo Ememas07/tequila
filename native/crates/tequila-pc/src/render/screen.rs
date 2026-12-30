@@ -89,6 +89,8 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
+/// For what has the interface in it: it finds where the radar and what stands on it begin.
+const LAID_CORNER: &[u8] = include_bytes!("../../shaders/screen_laid_corner.dxil");
 const TEXEL_WORDS: usize = 23;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
@@ -1689,7 +1691,7 @@ impl Pass {
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: TEXEL_WORDS as u32, ..Default::default() } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
             // A panel's texels.
             D3D12_ROOT_PARAMETER1 {
@@ -1770,7 +1772,7 @@ impl Pass {
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(signature.clone())),
-            VS: code(CORNER),
+            VS: code(if pane { CORNER } else { LAID_CORNER }),
             PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },

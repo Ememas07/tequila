@@ -51,7 +51,7 @@ CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_pl
            "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
-           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
+           "screen_corner", "screen_laid_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
            "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
@@ -184,6 +184,7 @@ def others():
                           ("t4", "-D FIRST=float4"), ("t4_t4", "-D FIRST=float4 -D SECOND=float4")):
         add(f"rectangles_{name}", f"-T gs_6_0 -E main {defines}", "rectangles")
     add("screen_corner", "-T vs_6_6 -E corner -Qstrip_reflect", "screen")  # As for wake.
+    add("screen_laid_corner", "-T vs_6_6 -E laid_corner -Qstrip_reflect", "screen")
     add("screen_texel", "-T ps_6_6 -E texel", "screen")
     add("screen_pane", "-T ps_6_6 -E pane -Qstrip_reflect", "screen")
     add("screen_ui_alpha", "-T ps_6_6 -E ui_alpha -O3 -WX", "screen_ui")
