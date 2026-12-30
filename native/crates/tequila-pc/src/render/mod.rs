@@ -299,6 +299,11 @@ pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
 }
 
+/// By what the card says of itself (`false` while none is chosen, and for one that another library passes off as NVIDIA's).
+pub(crate) fn is_radeon() -> bool {
+    card::radeon().is_some()
+}
+
 /// The card runs programs that trace rays (`true` while none is chosen).
 pub(crate) fn card_traces() -> bool {
     card::traces()

@@ -41,6 +41,15 @@ const RULES: &[Rule] = &[
     Rule { key: "alpha_transmission", free: "LARP_THIN_LIGHT_ABOVE_RETAIL", held: Held::AtItsOwn, why: "faces fill with coloured noise above it" },
 ];
 
+/// Above the engine's own level (Low) a Radeon stops answering, most likely in the trace of the lamps' shadows: RX 7900 XT and RX 9070 XT in v1.0.0, always
+/// at `96ccb14ef981fd85` and `0e64f14fae060d04`, the first two programs of it. Held until that is mended. (Every other card traces them.)
+const LAMPS_ON_RADEON: Rule = Rule {
+    key: "rt_local_shadows",
+    free: "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL",
+    held: Held::AtItsOwn,
+    why: "above it Radeon cards can stop answering",
+};
+
 /// Trees above the engine's own level are safe: whoever mends the engine's code for that says so ([`trees_mended`]).
 static TREES: AtomicBool = AtomicBool::new(false);
 
@@ -57,7 +66,7 @@ fn yes(name: &str) -> bool {
 fn opted_in(name: &str, value: &str) -> bool {
     match name {
         "LARP_RT_GI_ULTRA" | "LARP_TREES_ABOVE_RETAIL"
-        | "LARP_THIN_LIGHT_ABOVE_RETAIL" => value.trim() == "1",
+        | "LARP_THIN_LIGHT_ABOVE_RETAIL" | "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" => value.trim() == "1",
         _ => ["1", "true", "on", "yes"].contains(&value.trim().to_ascii_lowercase().as_str()),
     }
 }
@@ -89,6 +98,10 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     // (The engine without its own anti-aliasing does not shake its camera, and an upscaler of ours needs that.)
     if key == "taa" && chosen == Some(0.0) && ours_makes_it_large() && !switch("LARP_ALLOW_TAA_OFF", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1")) {
         return Some(1.0);
+    }
+    // (The card is chosen long before the engine makes its first settings current, and this one only counts then.)
+    if key == LAMPS_ON_RADEON.key {
+        return lamps(crate::render::is_radeon(), chosen, own, |free| switch(free, yes));
     }
     let trees = TREES.load(Acquire) && matches!(key, "tree_quality" | "imposter_quality");
     let now = by_rules(key, chosen, own, |free| trees || switch(free, yes));
@@ -196,7 +209,15 @@ fn at_most(chosen: Option<f64>, own: Option<f64>, most: f64) -> Option<f64> {
 }
 
 fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
-    let Some(rule) = RULES.iter().find(|rule| rule.key == key) else { return chosen };
+    RULES.iter().find(|rule| rule.key == key).map_or(chosen, |rule| by_rule(rule, chosen, own, free))
+}
+
+/// How far the lamps' shadows are traced ([`LAMPS_ON_RADEON`]).
+fn lamps(radeon: bool, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+    if radeon { by_rule(&LAMPS_ON_RADEON, chosen, own, free) } else { chosen }
+}
+
+fn by_rule(rule: &Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
     let now = match rule.held {
         Held::AtMost(most) => at_most(chosen, own, most),
         Held::Always(most) => at_most(chosen, own, most).or(Some(most)),
@@ -214,7 +235,7 @@ fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'st
         let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
         if !said.contains(&rule.key) {
             said.push(rule.key);
-            tracing::info!("settings: {key} is held at {}: {} ({}=1 lets it run)", now.unwrap_or_default(), rule.why, rule.free);
+            tracing::info!("settings: {} is held at {}: {} ({}=1 lets it run)", rule.key, now.unwrap_or_default(), rule.why, rule.free);
         }
     }
     now
@@ -375,6 +396,22 @@ mod tests {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == rule.key), "{}", rule.key);
         }
         assert!(BY_UPSCALER.iter().all(|key| larp_game::settings::SETTINGS.iter().any(|s| s.key == *key)));
+    }
+
+    #[test]
+    fn the_lamps_shadows_stay_at_the_engine_s_own_on_a_radeon_only() {
+        let key = "rt_local_shadows";
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key) && LAMPS_ON_RADEON.key == key);
+        for level in [1.0, 2.0, 3.0] {
+            assert_eq!(lamps(true, Some(level), Some(0.0), |_| false), Some(0.0), "{level}");
+            assert_eq!(lamps(false, Some(level), Some(0.0), |_| false), Some(level), "{level}");
+            // The switch lets them run, and only its own.
+            assert_eq!(lamps(true, Some(level), Some(0.0), |free| free == "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), Some(level), "{level}");
+            assert_eq!(lamps(true, Some(level), Some(0.0), |free| free != "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), Some(0.0), "{level}");
+        }
+        // What the engine has by itself, or the player leaves alone, stays.
+        assert_eq!([lamps(true, Some(0.0), Some(0.0), |_| false), lamps(true, None, Some(0.0), |_| false)], [Some(0.0), None]);
+        assert!(opted_in(LAMPS_ON_RADEON.free, "1") && ["0", "on", "yes", "true"].iter().all(|v| !opted_in(LAMPS_ON_RADEON.free, v)));
     }
 
     #[test]
