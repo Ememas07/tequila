@@ -562,6 +562,9 @@ pub fn run(
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
     deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
+    // After the mods: one may have the title's script update already.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::gameinput::install_impulse_triggers(&hash, image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
