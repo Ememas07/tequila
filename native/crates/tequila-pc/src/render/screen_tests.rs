@@ -1606,6 +1606,47 @@ fn streamline_makes_pictures_between_those_of_a_window() {
 }
 
 #[test]
+fn a_photo_capture_excludes_overlay_panes() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    #[derive(Clone, Default)]
+    struct PhotoShots(Arc<Mutex<Vec<Shot>>>);
+    impl Shots for PhotoShots {
+        fn wants(&self, _: u64) -> bool {
+            true
+        }
+        fn photo(&self, _: u64) -> bool {
+            true
+        }
+        fn take(&self, _: u64, shot: Shot) {
+            lock(&self.0).push(shot);
+        }
+    }
+
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let photos = PhotoShots::default();
+    let green_pane = |_| vec![Arc::new(Pane { at: [0, 0], size: [4, 4], texels: vec![0xff00_ff00; 16] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(photos.clone()), hidden, green_pane).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let object = 0x555usize;
+    let _held = texture(&gpu, &textures, object, [16, 8], 28, |_, _| 0xff00_0000);
+    let planes = [plane(&object, 0)];
+    assert!(s.show(&planes, None).unwrap());
+    let shots = lock(&photos.0);
+    assert_eq!(shots.len(), 1);
+    assert_eq!(at(&shots[0], 0, 0), 0xff00_0000, "overlay pane must not be baked into Photo Mode PNG");
+    assert_eq!(at(&shots[0], 3, 3), 0xff00_0000);
+    let window = s.chain.as_ref().unwrap().window;
+    drop(s);
+    drop(screen);
+    // SAFETY: this thread created the window and the chain has retired.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
 fn a_photo_in_hdr_keeps_what_is_brighter_than_white() {
     // 100, 400 and 1000 nits, as the scale has them; white is 100.
     let greys = [520u32, 668, 769].map(|c| (c << 20 | c << 10 | c).to_le_bytes()).concat();

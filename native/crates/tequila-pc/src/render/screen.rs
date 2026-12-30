@@ -121,6 +121,10 @@ const BRIGHT: u32 = 12;
 /// Somebody who wants to have what the window shows.
 pub(crate) trait Shots: Send {
     fn wants(&self, frame: u64) -> bool;
+    /// Whether this capture is a Photo Mode photo and must exclude Tequila overlay panes.
+    fn photo(&self, _frame: u64) -> bool {
+        false
+    }
     fn take(&self, frame: u64, shot: Shot);
 }
 
@@ -633,6 +637,19 @@ impl State {
                 shines: hdr::laid_as_light(chain.bright, picture_is),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            let want_shot = self.shots.wants(frame);
+            let clean_photo = want_shot && self.shots.photo(frame);
+            let mut now = Use::Target;
+            let mut read = None;
+            if clean_photo {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                read = Some(read_back(&self.device, &list, buffer)?);
+                if !panes.is_empty() {
+                    barrier(&list, buffer, now, Use::Target);
+                    now = Use::Target;
+                }
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -641,14 +658,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
+            if want_shot && !clean_photo {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
-            };
+                read = Some(read_back(&self.device, &list, buffer)?);
+            }
             barrier(&list, buffer, now, Use::Shown);
             read
         };
@@ -1949,6 +1963,10 @@ impl Shots for Asked {
     fn wants(&self, frame: u64) -> bool {
         super::capture::look(frame);
         pictures::wanted(frame)
+    }
+
+    fn photo(&self, frame: u64) -> bool {
+        pictures::photo(frame)
     }
 
     fn take(&self, frame: u64, shot: Shot) {

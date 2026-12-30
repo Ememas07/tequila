@@ -202,12 +202,24 @@ pub(crate) fn asked(what: Asked) {
     }
 }
 
+fn hide_overlay_in_photo_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PHOTO_MODE_HIDE_OVERLAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn should_hide_panes(photo_mode: bool, menu_open: bool, hide_enabled: bool) -> bool {
+    hide_enabled && photo_mode && !menu_open
+}
+
 /// What lies over a picture of this size.
 pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
     let picture = u64::from(size[0]) << 32 | u64::from(size[1]);
     if PICTURE.load(Relaxed) != picture {
         PICTURE.store(picture, Relaxed);
         tell(Event::Changed);
+    }
+    if should_hide_panes(tequila_input::photo_mode(), open(), hide_overlay_in_photo_mode()) {
+        return Vec::new();
     }
     if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
 }
@@ -758,6 +770,14 @@ mod tests {
         assert!(!first_person_key());
         tequila::settings_are(Target::FirstPersonKey, None);
         assert!(first_person_key());
+    }
+
+    #[test]
+    fn hides_passive_overlay_in_photo_mode_only_when_no_menu_is_open() {
+        assert!(should_hide_panes(true, false, true));
+        assert!(!should_hide_panes(true, true, true));
+        assert!(!should_hide_panes(false, false, true));
+        assert!(!should_hide_panes(true, false, false));
     }
 
     #[test]

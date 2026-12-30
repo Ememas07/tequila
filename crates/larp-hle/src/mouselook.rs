@@ -234,6 +234,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    larp_gpu::overlay::set_photo_mode_query(photo_mode);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
