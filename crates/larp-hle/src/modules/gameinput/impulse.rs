@@ -10,6 +10,8 @@
 //! exactly one Xbox pad is there; otherwise the grips stay with whoever reads the pads ([`super::Hub::rumble`]). Bluetooth pads may not show
 //! Windows their trigger motors. What the vehicle does is read on the game's script thread ([`install`]).
 //!
+//! The mod Impulse VI has the triggers to itself when it is loaded ([`left_to_mod`]).
+//!
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
 //! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over. `LARP_IMPULSE_COMFORT=1`: strong levels are held back, the
 //! quick pulses are slower and the faintest hum rests ([`felt`], [`Config::gentle`]); without it all go to the triggers as the model has them.
@@ -71,6 +73,24 @@ fn asked(name: &str) -> Option<String> {
 pub(super) fn enabled() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| asked("LARP_IMPULSE_TRIGGERS").is_none_or(|v| v != "0"));
     *ON
+}
+
+/// Whether the mod Impulse VI (Kertadz) is loaded, by the name it is shipped under. It turns the trigger motors itself, through SDL.
+fn mod_loaded() -> bool {
+    // SAFETY: asks for a loaded module by its name and changes nothing.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!("impulse_vi.asi")) }.is_null()
+}
+
+/// Whether the triggers are that mod's. Asked once, when the first pad for them is there: the mods are loaded by then.
+fn left_to_mod() -> bool {
+    static MODS: LazyLock<bool> = LazyLock::new(|| {
+        let there = mod_loaded();
+        if there {
+            tracing::info!("impulse triggers: left to the mod Impulse VI (impulse_vi.asi)");
+        }
+        there
+    });
+    *MODS
 }
 
 fn test_mode() -> bool {
@@ -198,9 +218,14 @@ fn rest(now: u64) {
     VEHICLE_AT.store(now, Ordering::Relaxed);
 }
 
+/// Whether the only pad is one whose motors are for us to turn.
+fn wants_pad() -> bool {
+    ALONE.load(Ordering::Acquire) && !left_to_mod()
+}
+
 /// The one Xbox pad there is: ours in the first place, and the only one of Windows.Gaming.Input's (the same, then).
 fn find_pad() -> Option<Gamepad> {
-    if !ALONE.load(Ordering::Acquire) {
+    if !wants_pad() {
         return None;
     }
     let pads = Gamepad::Gamepads().ok()?;
@@ -236,7 +261,7 @@ const NATIVES: [Native; 6] =
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs yet.
 pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
-    if !enabled() {
+    if !enabled() || mod_loaded() {
         return;
     }
     // SAFETY: the caller's promise.
@@ -776,6 +801,47 @@ mod tests {
         HOST_RESTS.store(true, Ordering::Release);
         OVER.store(true, Ordering::Release);
         assert_eq!(handover(), None);
+    }
+
+    /// Does `then` while a library named as the mod is loaded. Any will do: it is known by its name.
+    fn with_impulse_vi(then: impl FnOnce()) {
+        use std::os::windows::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("tequila-impulse-vi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("impulse_vi.asi");
+        std::fs::copy(std::path::Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/version.dll"), &file).unwrap();
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a system library under another name; it is let go again below.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null());
+        then();
+        // SAFETY: loaded above, and nothing of it is used.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn impulse_vi_keeps_the_triggers_when_it_is_loaded() {
+        if !alone() {
+            return;
+        }
+        // Before there is a pad nothing is decided: the mods may still be loading.
+        assert!(!wants_pad());
+        with_impulse_vi(|| {
+            pads(true, 0.0, 0.0);
+            assert!(!wants_pad(), "the mod's");
+        });
+        assert!(!wants_pad(), "asked once");
+    }
+
+    #[test]
+    fn the_triggers_are_ours_without_impulse_vi() {
+        if !alone() {
+            return;
+        }
+        pads(true, 0.0, 0.0);
+        assert!(wants_pad());
+        with_impulse_vi(|| assert!(wants_pad(), "asked once"));
     }
 
     fn car(ms: u64, speed: f32, forward: f32, lateral: f32, throttle: f32, brake: f32) -> Sample {
