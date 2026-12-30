@@ -4,6 +4,7 @@
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -254,6 +255,8 @@ pub(crate) struct Programs {
     wait_budget: WaitBudget,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
+    /// Who hears what nobody ever drew with ([`Self::follow`]).
+    news: OnceLock<Sender<Pipeline>>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
 }
@@ -271,6 +274,8 @@ pub(crate) struct Counts {
     kept: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
+    /// Pipelines nobody drew with that were taken from disk because of what stands beside them ([`super::kin`]).
+    guesses: AtomicU64,
     /// Threads whose draw waits now.
     standing: AtomicU64,
 }
@@ -315,7 +320,7 @@ impl Programs {
 
     fn with_cache(pipelines: Pipelines, describe: Describe, wait: Duration, optimized: bool) -> Programs {
         let by_object = object_sets(if optimized { 1 << SET_BITS } else { 1 });
-        Programs { pipelines, describe, by_object, seconds: Map::default(), wait, wait_budget: WaitBudget::new(None), drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, describe, by_object, seconds: Map::default(), wait, wait_budget: WaitBudget::new(None), drawn: None, news: OnceLock::new(), counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Sets the shared per-frame wait budget for in-world graphics pipelines (`None` blocks up to `wait` as before).
@@ -494,9 +499,41 @@ impl Programs {
     }
 
     fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
-        if let Some(d) = &self.drawn {
-            d.note(of, quad, words);
+        if let Some(d) = &self.drawn
+            && d.note(of, quad, words)
+            && !quad
+            && super::frames::world_drawn()
+            && let Some(news) = self.news.get()
+        {
+            let _ = news.send(of.clone());
         }
+    }
+
+    /// Has made what is likely now, whenever play draws with something nobody drew with before ([`super::kin`]). For a thread of its own; `kin` takes its
+    /// time.
+    pub(super) fn follow(&self, kin: impl FnOnce() -> super::kin::Listed) {
+        let (tell, hears) = channel();
+        let mut kin = kin();
+        if self.news.set(tell).is_err() {
+            return;
+        }
+        for of in hears {
+            for likely in kin.met(&of) {
+                if self.counts.guesses.load(Relaxed) < super::kin::MOST && self.guess(&likely) {
+                    self.counts.guesses.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Takes a pipeline from disk that is only likely to be drawn with. (Compiling one takes a hundred times as long: that waits until somebody draws with
+    /// it.) Whether it did: not without memory to spare.
+    fn guess(&self, of: &Pipeline) -> bool {
+        let kept = has_headroom(super::prepare::Headroom::now()) && self.pipelines.missing(of, false).is_ok_and(|(m, _)| matches!(m, Missing::Nothing));
+        if kept {
+            drop(self.pipelines.prepare_next(of, false));
+        }
+        kept
     }
 
     /// What an API object of the engine's draws with. `None`: nobody knows it.
@@ -704,7 +741,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there ({} deferred by wait budget), {} for good; waited {} ms; {} waited past the budget (may be drawn only once); {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}; {}",
+             {} draws left out until theirs is there ({} deferred by wait budget), {} for good; waited {} ms; {} waited past the budget (may be drawn only once); {} guessed from what is beside them; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -721,6 +758,7 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             n(&c.kept),
+            n(&c.guesses),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),

@@ -102,6 +102,7 @@ pub use hooks::{handset_geometry, handset_texture};
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
+mod kin;
 pub(crate) mod light;
 mod layouts;
 mod list_bias;

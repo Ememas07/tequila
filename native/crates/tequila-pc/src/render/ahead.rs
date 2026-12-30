@@ -505,22 +505,23 @@ impl Drawn {
         }
     }
 
-    /// Something is drawn with a pipeline. `words`: how the engine described it.
-    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
+    /// Something is drawn with a pipeline. `words`: how the engine described it. Whether nobody ever drew with it.
+    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) -> bool {
         let name = name_of(of, quad);
         if super::frames::world_drawn() && super::preload::knows() {
             self.asks(of, quad, name);
         }
         if self.known.read().unwrap_or_else(PoisonError::into_inner).contains(&name) {
-            return;
+            return false;
         }
         if !self.known.write().unwrap_or_else(PoisonError::into_inner).insert(name) {
-            return;
+            return false;
         }
         if !self.append(Entry::Pipeline(words.into(), u32::from(quad))) {
             // Allow a subsequent observation to retry after a burst.
             self.known.write().unwrap_or_else(PoisonError::into_inner).remove(&name);
         }
+        true
     }
 
     /// Somebody plays, and one of the engine's objects is drawn with for the first time, or with the quad mask for the first time. With the whole form
@@ -1394,7 +1395,7 @@ mod tests {
             let (mut drawn, before) = Drawn::open(&at).unwrap();
             // (Each is on its way to the file before the next: how full the queue may be is another test's.)
             drawn.asynchronous = false;
-            hashes.for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            hashes.for_each(|hash| _ = drawn.note(&of(&compute(hash)), false, &compute(hash)));
             before
         };
         assert!(drive(1..20).is_empty());
@@ -1470,7 +1471,7 @@ mod tests {
             let (drawn, all) = Drawn::open(&at).expect("a list");
             (drawn, all.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>())
         };
-        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| d.note(&of(&compute(h)), false, &compute(h)));
+        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| _ = d.note(&of(&compute(h)), false, &compute(h)));
         let (drawn, _) = open();
         note(&drawn, &[1, 2, 3, 4, 5]);
         drawn.lately(&[]);

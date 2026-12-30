@@ -388,6 +388,15 @@ fn list_with(data: &[u8], counted: bool) -> Result<(Vec<Pipeline>, usize), Strin
     Ok((out, whole))
 }
 
+/// The records of a list ([`pipeline`] reads one) and where each begins, as far as they are whole.
+pub(super) fn records(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut r = Reader(data.strip_prefix(TAG).unwrap_or_default());
+    std::iter::from_fn(move || {
+        let words = r.word().and_then(|len| r.take(len as usize)).ok()?;
+        Some((data.len() - r.0.len() - words.len(), words))
+    })
+}
+
 /// The pipeline one of the list's records describes (what stands behind its length).
 pub(crate) fn pipeline(record: &[u8]) -> Result<Pipeline, String> {
     let mut r = Reader(record);
