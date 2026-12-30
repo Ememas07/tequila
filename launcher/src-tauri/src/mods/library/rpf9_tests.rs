@@ -67,7 +67,7 @@ fn a_stream_is_filled_to_its_exact_size_and_still_unpacks() {
 
 /// Converts a real package's members against a real game folder, which is only read:
 /// `TQ_REAL=a.zip TQ_GAME=dir cargo test real_members -- --ignored --nocapture`
-/// With `TQ_COPY=1` it also has `or-io` itself write a patched copy of each archive to the temporary folder and compares.
+/// `TQ_OUT=dir` keeps the patches there. With `TQ_COPY=1` it also has `or-io` itself write a patched copy of each archive to the temporary folder and compares.
 #[test]
 #[ignore]
 fn real_members() -> Result<()> {
@@ -113,6 +113,12 @@ fn real_members() -> Result<()> {
             ranges.len(),
             one.patch.len()
         );
+        if let Some(out) = std::env::var_os("TQ_OUT") {
+            std::fs::write(
+                PathBuf::from(out).join(format!("{}.patch", one.archive)),
+                &one.patch,
+            )?;
+        }
         if std::env::var_os("TQ_COPY").is_none() {
             continue;
         }
