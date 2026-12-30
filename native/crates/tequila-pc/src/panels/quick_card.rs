@@ -241,7 +241,7 @@ fn taken(vk: u8) -> bool {
         || (matches!(vk, 0x77 | 0x78) && tequila_input::fastermp_keys())
         || super::is_overlay_key(key)
         || crate::screenshot::is_key(key)
-        || (vk == 0x76 && super::first_person_key())
+        || super::is_first_person_key(key, 0)
 }
 
 /// A key's message, while no menu is open: what the card's thread is to hear, if it is the card's. `first`: it was up before.

@@ -3347,6 +3347,10 @@ button.fact-item:hover {
   font: 450 12.5px/1.45 var(--font-sans);
 }
 
+.kb-group-desc {
+  padding: 0 20px 12px;
+}
+
 .kb-pad-tag {
   min-height: 20px;
   padding: 1px 8px;

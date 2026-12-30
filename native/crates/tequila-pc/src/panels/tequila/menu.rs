@@ -346,7 +346,7 @@ fn taken(def: &Setting, to: Pick) -> bool {
     let vk = to.map_or(0, |i| def.choices[i].value as u8);
     match def.target {
         _ if vk == 0 => false,
-        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || (vk == 0x76 && crate::panels::first_person_key()) || bound(vk),
+        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || crate::panels::is_first_person_key(vk.into(), 0) || mnk::control_on(vk),
         Target::FirstPersonKey => crate::panels::is_overlay_key(vk.into()),
         _ => false,
     }
@@ -356,12 +356,6 @@ fn taken(def: &Setting, to: Pick) -> bool {
 fn step(def: &Setting, e: usize, by: usize) -> usize {
     let n = def.choices.len() + 1;
     (1..=n).map(|i| (e + i * by) % n).find(|&to| !taken(def, pick(to))).unwrap_or(e)
-}
-
-/// Whether the player has a control on a key.
-fn bound(vk: u8) -> bool {
-    let name = mnk::vk_name(vk);
-    mnk::CONTROLS.iter().any(|control| mnk::format_binding(control.key).split(", ").any(|key| key == name))
 }
 
 fn text(o: &Shown, pick: Pick) -> String {

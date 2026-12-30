@@ -875,7 +875,7 @@ fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
     // Freed (default, F7, Off), it is to be had, and the camera's no more.
     next(&mut m, "first_person_key");
     next(&mut m, "first_person_key");
-    assert!(!crate::panels::first_person_key());
+    assert!(!crate::panels::is_first_person_key(0x76, 0));
     settings::choose("overlay_key", settings::named("overlay_key", "f6").unwrap()).unwrap();
     next(&mut m, "overlay_key");
     assert!(is(0x76));
@@ -885,7 +885,7 @@ fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
     press(&mut m, f1::TOGGLE);
     std::fs::write(&file, "[picture]\n").unwrap();
     settings::load(file);
-    assert!(is(0x78) && crate::panels::first_person_key());
+    assert!(is(0x78) && crate::panels::is_first_person_key(0x76, 0));
     std::fs::remove_dir_all(folder).unwrap();
 }
 
