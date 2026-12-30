@@ -1192,6 +1192,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.rr_force {
         child.env("LARP_RR_FORCE", "1");
     }
+    // The classic engine reads only the named upscaler modes from settings.ini: a render scale between them is its variable's.
+    // (The native one reads it from the file, where its menu can still pick another.)
+    if !native::chosen(config)
+        && let Some(scale) = saved_settings.get("upscaler_mode").filter(|mode| crate::settings::custom_scale(mode).is_some())
+    {
+        child.env("LARP_UPSCALER_SCALE", scale);
+    }
     // Off is not "0": the native engine leaves out what a Resolution the game does not list (3440x1440) needs then, which
     // the classic one has whatever this says.
     if launch.ultrawide {
@@ -4242,6 +4249,34 @@ mod tests {
                 assert!(text.lines().any(|line| line == format!("upscaler_mode = {mode}")), "{engine} {console}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_custom_render_scale_reaches_both_engines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::settings::save(&config.paths.data_dir, &Values::from([("upscaler_mode".into(), "0.75".into())])).unwrap();
+        for (engine, variable) in [(config::ENGINE_NATIVE, None), (config::ENGINE_CLASSIC, Some("0.75"))] {
+            config.launch.engine = engine.into();
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let set = child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("LARP_UPSCALER_SCALE")).and_then(|(_, value)| value);
+            assert_eq!(set.and_then(|value| value.to_str()), variable, "{engine}");
+        }
+        assert_eq!(crate::settings::load(&config.paths.data_dir).unwrap()["upscaler_mode"], "0.75");
     }
 
     #[test]

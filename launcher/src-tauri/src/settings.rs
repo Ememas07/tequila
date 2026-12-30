@@ -830,8 +830,15 @@ pub(crate) fn entry(line: &str) -> Option<(&str, &str)> {
 impl FileSetting {
     /// Whether `value` is one of its choices, as they are written.
     fn has(&self, value: &str) -> bool {
-        self.free.is_some_and(|free| free(value)) || self.choices.iter().any(|choice| choice.text == value)
+        self.free.is_some_and(|free| free(value))
+            || self.choices.iter().any(|choice| choice.text == value)
+            || (self.key == "upscaler_mode" && custom_scale(value).is_some())
     }
+}
+
+/// A part of the output's width that `upscaler_mode` takes beside its named steps.
+pub(crate) fn custom_scale(value: &str) -> Option<f64> {
+    value.parse().ok().filter(|scale| (0.33..=1.0).contains(scale))
 }
 
 fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
@@ -852,6 +859,7 @@ fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
                 .find(|choice| (choice.value - number).abs() < 1e-4)
         })
         .map(|choice| choice.text)
+        .or_else(|| Some(value).filter(|value| def.key == "upscaler_mode" && custom_scale(value).is_some()))
 }
 
 fn parse(text: &str) -> Values {
@@ -2013,6 +2021,19 @@ mod tests {
             atomic_write(&path(temp.path()), text.as_bytes()).unwrap();
             assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "native", "{line}");
         }
+    }
+
+    #[test]
+    fn a_custom_render_scale_is_saved_and_nothing_else_is() {
+        let temp = tempfile::tempdir().unwrap();
+        for scale in ["0.33", "0.75", "0.99"] {
+            save(temp.path(), &Values::from([("upscaler_mode".into(), scale.into())])).unwrap();
+            assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], scale);
+        }
+        for bad in ["0.32", "1.01", "75", "75%", "NaN", "inf"] {
+            assert!(!valid_choice("upscaler_mode", bad), "{bad}");
+        }
+        assert!(!valid_choice("draw_scale", "0.75"));
     }
 
     #[test]

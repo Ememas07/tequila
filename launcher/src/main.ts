@@ -16,7 +16,8 @@ import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
 import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
-import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
+import { allowsNative, parseResolution, recommendedPresetFor, upscalerModeChoices } from './preset'
+import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -752,7 +753,7 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push('try Frame Generation Off')
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality' || (customScale(mode) ?? 0) > 0.58) {
       tips.push('lower Upscaler Mode to Balanced or Performance')
     }
     if (config.launch.console === 'series-x') {
@@ -970,7 +971,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const valLabel = key === 'audio_device'
     ? keepAudioDeviceName(nextValue)
     : SLIDER_KEYS.has(key) ? formatSliderReadout(key, nextValue).text
-    : nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
+    : nextValue === 'default' ? 'Auto'
+    : key === 'upscaler_mode' && customScale(nextValue) !== null ? `${percentOfMode(nextValue)}%`
+    : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
   if (debounceMs > 0) {
@@ -1585,6 +1588,94 @@ function choicesFor(key: string, choices: string[]): string[] {
   return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide))
 }
 
+function customModeOption(mode: string): [string, string][] {
+  return customScale(mode) === null ? [] : [[mode, t('Custom ({0})', `${percentOfMode(mode)}%`)]]
+}
+
+/** The line above the slider: the share of the output's width, and the sizes it comes to. */
+function renderScaleReadout(mode: string): { share: string; name: string; sizes: string; note: string } {
+  const { console: profile, resolution, ultrawide } = config.launch
+  const upscaler = settingValue('upscaler')
+  if (upscaler === 'off') {
+    return { share: '—', name: '', sizes: '', note: t("Upscaler is off: the game's own upscaler sets the size. Choose DLSS, FSR or XeSS to set it here.") }
+  }
+  const preset = RENDER_SCALE_PRESETS.find(p => p.mode === mode)
+  const share = `${percentOfMode(mode)}%`
+  const name = mode === 'default' ? t('Auto (Quality)') : preset ? t(formatChoiceLabel(mode)) : t('Custom')
+  const output =
+    parseResolution(resolution) ??
+    (hardware?.displayWidth && hardware.displayHeight ? { width: hardware.displayWidth, height: hardware.displayHeight } : null)
+  if (!output) return { share, name, sizes: '', note: '' }
+  const nvidia = isNvidiaGpu()
+  const drawn = drawnSize(output, scaleOfMode(mode), {
+    dlss: nvidia && (upscaler === 'dlss' || upscaler === 'default'),
+    seriesS: profile === 'series-s',
+    nativeAllowed: allowsNative(profile, resolution, upscaler, nvidia, ultrawide),
+  })
+  const note = drawn.held
+    ? t('The game draws less than asked here: Series S or the widest size it can light.')
+    : config.launch.engine !== 'native' && customScale(mode) !== null
+      ? t('Classic takes a custom scale at launch; its in-game mode row is locked for that session.')
+      : ''
+  return { share, name, sizes: `${drawn.width}×${drawn.height} → ${output.width}×${output.height}`, note }
+}
+
+/** Fine adjustment of the upscaler's render scale, directly under its mode. */
+function renderRenderScaleRow(dim: DimState): string {
+  const mode = settingValue('upscaler_mode')
+  const off = settingValue('upscaler') === 'off'
+  const disabled = off || dim.disabled ? ' disabled' : ''
+  const percent = percentOfMode(mode)
+  const at = (value: number) => (value - MIN_PERCENT) / (MAX_PERCENT - MIN_PERCENT)
+  const view = renderScaleReadout(mode)
+  const { console: profile, resolution, ultrawide } = config.launch
+  const native = allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide)
+  const ticks = RENDER_SCALE_PRESETS.map(p => {
+    const unavailable = p.mode === 'native' && !native && mode !== 'native'
+    return `<button type="button" class="scale-tick" style="--at:${at(p.percent)}" data-seg-kind="setting" data-seg-key="upscaler_mode" data-seg-value="${esc(p.mode)}"
+      aria-pressed="${mode === p.mode}" title="${esc(`${t(formatChoiceLabel(p.mode))} ${p.percent}%`)}" aria-label="${esc(`${t(formatChoiceLabel(p.mode))} ${p.percent}%`)}"${unavailable ? ' disabled' : disabled}>${p.tick}</button>`
+  }).join('')
+  return `
+    <div class="setting-row render-scale-row ${isTitleModified('upscaler_mode') ? 'is-modified' : ''} ${off || dim.disabled ? 'is-dimmed' : ''}" data-row-key="renderScale">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="setting-render-scale">Render scale</label>
+          <span class="mod-dot" title="Modified from default"></span>
+        </div>
+        <p class="setting-desc">Share of the output width the upscaler draws from. Drag for any value, or pick a mark for a preset.</p>
+      </div>
+      <div class="setting-control-cell wide">
+        <button type="button" class="btn sm icon-only ghost revert-btn" data-revert-kind="setting" data-revert-key="upscaler_mode"
+          title="Reset Render scale" aria-label="Reset Render scale"${disabled}>${icons.revert}</button>
+        <div class="render-scale">
+          <div class="render-scale-readout" data-no-i18n>
+            <strong id="render-scale-share">${esc(view.share)}</strong>
+            <span id="render-scale-name">${esc(view.name)}</span>
+            <span class="render-scale-sizes" id="render-scale-sizes">${esc(view.sizes)}</span>
+          </div>
+          <input type="range" id="setting-render-scale" class="slider-input ${mode === 'default' ? 'is-default' : ''}" data-render-scale
+            min="${MIN_PERCENT}" max="${MAX_PERCENT}" step="1" value="${percent}" style="--fill:${at(percent) * 100}%"
+            aria-valuetext="${esc([view.share, view.name, view.sizes].filter(Boolean).join(', '))}"${disabled}>
+          <div class="scale-ticks" data-no-i18n>${ticks}</div>
+          <p class="render-scale-note" id="render-scale-note" data-no-i18n>${esc(view.note)}</p>
+        </div>
+      </div>
+    </div>`
+}
+
+/** While the slider is dragged: what it would save, shown; saved when it is let go. */
+function previewRenderScale(slider: HTMLInputElement): void {
+  const mode = modeOfPercent(Number(slider.value))
+  const view = renderScaleReadout(mode)
+  for (const part of ['share', 'name', 'sizes', 'note'] as const) {
+    const node = el(`render-scale-${part}`)
+    if (node) node.textContent = view[part]
+  }
+  slider.style.setProperty('--fill', `${((Number(slider.value) - MIN_PERCENT) / (MAX_PERCENT - MIN_PERCENT)) * 100}%`)
+  slider.classList.remove('is-default')
+  slider.setAttribute('aria-valuetext', [view.share, view.name, view.sizes].filter(Boolean).join(', '))
+}
+
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
@@ -1592,6 +1683,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const opts: [string, string][] = [
     ['default', 'Auto'],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
+    ...customModeOption(current),
   ]
   return `
     <div class="select-wrap">
@@ -2301,6 +2393,7 @@ function renderTitleSettingRow(def: Definition): string {
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
+      ...(def.key === 'upscaler_mode' ? customModeOption(current) : []),
     ]
     const attr = `data-setting="${esc(def.key)}"`
     const option = ([v, l]: [string, string]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`
@@ -2330,7 +2423,7 @@ function renderTitleSettingRow(def: Definition): string {
           title="Reset ${esc(def.label)}" aria-label="Reset ${esc(def.label)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
-    </div>`
+    </div>${def.key === 'upscaler_mode' ? renderRenderScaleRow(dim) : ''}`
 }
 
 function describeCpuValues(workers: number, asyncCompute: boolean): string {
@@ -7129,6 +7222,9 @@ function wireEvents(): void {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {
       modsPage.change(target)
+    } else if (target.dataset.renderScale !== undefined) {
+      saveTitleSetting('upscaler_mode', modeOfPercent(Number(target.value)))
+      refreshSettingsViewPreservingFocus()
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -7205,6 +7301,10 @@ function wireEvents(): void {
         const warn = target.closest('.custom-res-inline')?.querySelector('.pad-chord-warning')
         warn?.remove()
       }
+      return
+    }
+    if (target.dataset.renderScale !== undefined) {
+      previewRenderScale(target)
       return
     }
     if (target.id === 'setting-search') {

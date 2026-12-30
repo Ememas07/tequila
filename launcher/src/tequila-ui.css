@@ -1183,6 +1183,98 @@ input.range:hover::-webkit-slider-thumb {
   opacity: 0.5;
 }
 
+/* Upscaler render scale: a readout, the slider, and the presets marked where they stand on it */
+.render-scale {
+  display: grid;
+  gap: 4px;
+  width: clamp(260px, 28vw, 340px);
+  max-width: 100%;
+}
+
+.render-scale-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  color: var(--text-2);
+  font: 600 12.5px/1.3 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.render-scale-readout strong {
+  color: var(--fg);
+  font-size: 15px;
+}
+
+.render-scale-sizes {
+  margin-left: auto;
+}
+
+/* The marks stand under the middle of the 16px thumb. */
+.scale-ticks {
+  position: relative;
+  height: 24px;
+  margin: 0 8px;
+}
+
+.scale-tick {
+  position: absolute;
+  top: 0;
+  left: calc(var(--at) * 100%);
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  min-width: 18px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-2);
+  font: 700 10.5px/1.2 var(--font-sans);
+  cursor: pointer;
+}
+
+.scale-tick::before {
+  content: '';
+  width: 2px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.scale-tick:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.scale-tick[aria-pressed='true'] {
+  color: var(--fg);
+}
+
+.scale-tick[aria-pressed='true']::before {
+  background: var(--accent);
+}
+
+.scale-tick:focus-visible {
+  outline: 2px solid var(--accent-hi);
+  outline-offset: 1px;
+}
+
+.scale-tick:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.render-scale-note {
+  margin: 0;
+  color: var(--text-2);
+  font: 500 12px/1.35 var(--font-sans);
+}
+
+.render-scale-note:empty {
+  display: none;
+}
+
 /* Text fields and lists */
 .input,
 .select-native {

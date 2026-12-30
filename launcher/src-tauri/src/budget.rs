@@ -244,7 +244,8 @@ impl Model {
             } else {
                 &s.upscaler_mode
             };
-            self.scales.get(mode).copied()
+            // (A render scale of the launcher's slider is a number.)
+            self.scales.get(mode).copied().or_else(|| crate::settings::custom_scale(mode).map(|scale| [scale, 1.0]))
         } else {
             s.scaling_mode.split_once('/').and_then(|(a, b)| {
                 let a = a.parse::<f64>().ok()?;
