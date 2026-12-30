@@ -1131,6 +1131,38 @@ fn a_driver_that_does_not_come_back_is_noticed() {
 }
 
 #[test]
+fn a_driver_that_refuses_everything_is_noticed() {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    let why = |of: windows::core::HRESULT| format!("mesh 1 with pixel 2: the card refuses it: {}", windows::core::Error::from_hresult(of));
+    assert!(for_memory(&why(E_OUTOFMEMORY)) && !for_memory(&why(E_INVALIDARG)));
+    assert!(refuses(REFUSED, false, || true));
+    // A few of them, one that was made, or a PC that has none left.
+    assert!(!refuses(REFUSED - 1, false, || true) && !refuses(5000, true, || true) && !refuses(5000, false, || false));
+}
+
+/// The process that compiles ends because the driver refuses everything: nobody starts another, and the reason is said. (It needs no card.)
+#[test]
+fn nobody_goes_on_where_the_driver_refuses_everything() {
+    const REFUSED_AT: &str = "TEQUILA_TEST_REFUSES";
+    if let Some(starts) = std::env::var_os(REFUSED_AT) {
+        let before = std::fs::read(&starts).unwrap_or_default();
+        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        ByGame::handed().unwrap().goes_on(Far { looked: 200, missing: 150, made: 130, ..Far::default() });
+        gone(REFUSES);
+    }
+    let folder = test_folder("refuses");
+    std::fs::create_dir_all(&folder).unwrap();
+    let starts = folder.join("starts");
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::nobody_goes_on_where_the_driver_refuses_everything", "--test-threads=1"]);
+    other.env(REFUSED_AT, &starts).stdout(std::process::Stdio::null());
+    let why = by_another(other, &mut |_| true).map(|(whole, _)| whole).unwrap_err();
+    assert!(why.contains("clean installation"), "{why}");
+    assert_eq!(std::fs::read(&starts).unwrap(), b"x");
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
 fn the_other_process_has_a_log_of_its_own() {
     assert_eq!(own_log(Path::new(r"C:\logs\tequila-native.log")), Some(PathBuf::from(r"C:\logs\tequila-native-prepare.log")));
     assert_eq!(own_log(Path::new("")), None);

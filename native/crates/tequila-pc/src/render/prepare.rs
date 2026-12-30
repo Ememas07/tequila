@@ -127,6 +127,12 @@ const LEAVES: Duration = Duration::from_secs(5);
 /// With this the process that compiles ends itself when the driver does not come back (`STATUS_IO_TIMEOUT`). It is one of Windows' own for errors, so
 /// whoever started it takes it for one that crashed, and what was in hand is made alone ([`super::broken`]).
 const STOOD_STILL: u32 = 0xc000_00b5;
+/// When the driver has refused so many for want of memory, and made none, it makes none of the others either. (Where all is well it refuses ten at the
+/// most, for whatever reason.)
+const REFUSED: u32 = 128;
+/// With this the process that compiles ends itself then: the driver's own answer (`E_OUTOFMEMORY`). It is not taken for a crash, for the next process
+/// would hear the same.
+const REFUSES: u32 = 0x8007_000e;
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
 /// The same behind a pipeline that is made alone because it may be the one the driver crashes on.
@@ -946,6 +952,9 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         (true, _) => Ok((true, place)),
         (false, _) if stopped.is_some() => Ok((false, place)),
         (false, Some(ended)) if ended.success() => Ok((false, place)),
+        (false, Some(ended)) if ended.code() == Some(REFUSES as i32) => {
+            Err("the driver refuses every new pipeline for want of memory, and Windows has enough of it: a clean installation of the driver and an empty shader cache have helped".into())
+        }
         (false, Some(ended)) => Err(format!("the process that compiles ended with {ended}")),
         (false, None) => Err("the process that compiles hangs in the driver".into()),
     }
@@ -1130,6 +1139,18 @@ impl Still {
 /// Shaders in the launcher would wait for ever.)
 fn gives_up() -> Option<Duration> {
     stands().map(|most| most + 2 * PATIENCE)
+}
+
+/// Whether the driver found no memory for this one.
+fn for_memory(why: &str) -> bool {
+    why.contains("(0x8007000E)")
+}
+
+/// Whether the driver refuses whatever it is given: `refused` for want of memory, not one made anew (`new`), and `there` is memory. Seen with NVIDIA's
+/// 621.47 on two PCs; on one a clean installation of the driver and an empty shader cache ended it. Each that is refused leaves some 10 MiB behind for
+/// good, so the process would fill the PC and end for that ([`filling`]), and one more after it, thirty times.
+fn refuses(refused: u32, new: bool, there: impl FnOnce() -> bool) -> bool {
+    refused >= REFUSED && !new && there()
 }
 
 /// Windows accounts driver allocations to the process. Shared driver workers
@@ -1334,9 +1355,20 @@ fn all(
         tracing::info!("PC renderer: {} pipelines are left, {:.0} s of a thread: they are compiled beside the game on {threads} threads, behind all else", turn.len(), f64::from(work) / 1000.0);
     }
     let (mut last, mut at) = (Instant::now(), 0);
-    let (mut still, gives_up) = (Still::new(last), gives_up().filter(|_| when == When::Before && only_compiles().is_some()));
+    let own = when == When::Before && only_compiles().is_some();
+    let (mut still, gives_up) = (Still::new(last), gives_up().filter(|_| own));
+    let refused = AtomicU32::new(0);
     let mut looks = |made: usize| {
         at = made;
+        if own && refuses(refused.load(Relaxed), pipelines.has_new(), || Memory::now().is_some_and(|now| now.is_there())) {
+            tracing::warn!(
+                "PC renderer: {called}: the driver has refused {} pipelines for want of memory and made none, and Windows has enough of it: this process ends. \
+                 A clean installation of the driver and an empty shader cache have helped: {}",
+                refused.load(Relaxed),
+                said(made)
+            );
+            gone(REFUSES);
+        }
         let stood = still.look(made, Instant::now());
         if made < turn.len() && gives_up.is_some_and(|most| stood > most) {
             tracing::warn!("PC renderer: {called}: the driver has not finished a pipeline for {} s, and this process ends: {}", stood.as_secs(), said(made));
@@ -1376,6 +1408,7 @@ fn all(
             None => pipelines.keep_told(of, *quad, &mut begins),
         };
         if let Err(why) = result {
+            refused.fetch_add(for_memory(&why).into(), Relaxed);
             lock(&failed).push(why);
         }
         took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);

@@ -1102,6 +1102,11 @@ impl Pipelines {
         shared.finished.get().is_none_or(Finished::flush) && kept
     }
 
+    /// Whether the driver made a pipeline to keep, and did not only take back what was kept.
+    pub(super) fn has_new(&self) -> bool {
+        self.shared.compiled.as_ref().is_some_and(|compiled| compiled.new_ones() > 0)
+    }
+
     /// How much of what was to be kept could not be written.
     pub(crate) fn not_kept(&self) -> u64 {
         self.shared.compiled.as_ref().map_or(0, Compiled::not_written)

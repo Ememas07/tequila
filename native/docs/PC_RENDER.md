@@ -889,6 +889,11 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     the most, no more at the end than after the first thousand.) What is first compiled in play or beside it, after "Play now", has no such guard.
     After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
     Windows' (0xc...) is a crash; one that was ended from outside is none.
+  * **When the driver refuses everything** the process ends itself at once and nobody starts another. Two PCs of 12-30 (RTX 5070, 621.47) had each new
+    pipeline refused for want of memory (`E_OUTOFMEMORY`) with 11 and 94 GB to give. Each left some 10 MiB behind, so the process came to 16 GB in half a
+    minute, ended for that, and the next one heard the same: 30 times, 18 minutes in one of them, for nothing. On one of the PCs a clean installation of
+    the driver and an empty shader cache ended it. Now 128 that were refused so, with none made and at least 4 GB left, are enough. The end is the
+    driver's own answer (`0x8007000E`), and the step says what to do.
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.
