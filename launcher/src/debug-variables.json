@@ -581,6 +581,7 @@
 {"name": "LARP_LOG_FILE", "in": "native+classic", "about": "The shots go to LARP_SCENE_SHOTS, else the folder of LARP_LOG_FILE, else a scenes folder beside the title's temp folder."},
 {"name": "LARP_LOG_STREAM_PRESSURE", "in": "classic"},
 {"name": "LARP_LOG_TICKS", "in": "classic", "about": "Read the switch during hook setup, before any title code runs."},
+{"name": "LARP_LONG_NOISE", "in": "native+classic", "about": "The noise of leaves, hair and shadows runs on to 64 pictures instead of repeating after 8, so DLSS leaves fewer dots. 0: as the game has it.", "value": "0"},
 {"name": "LARP_LOOP_EXIT", "in": "classic", "about": "LARP_LOOP_EXIT=1 (VODKA v0.7.7, Aintor's vodka-rdna #159 and cool_fox): a loop latch reached only through one arm of a branch has its iteration limit folded into that branch (plan_latches).", "value": "1"},
 {"name": "LARP_LOOP_LIGHTING_GATES", "in": "classic", "about": "LARP_PIXEL_WAVE_SKIP=1 opt-in for derivative-free pixel regions): emits dx.op.waveAnyTrue(113, pred) so an entire Wave32 skips heavy texture/buffer/ALU evaluation when no active lane needs it, while preserving exact per-lane Select(cond, t, f) inside arm when mixed lanes are active. - …"},
 {"name": "LARP_LOOP_REPORT", "in": "classic", "about": "The loop report (diagnostics builds, LARP_LOOP_REPORT=1): which translated loops end at the translator's iteration limit and not by their own test (larp_shader::emit::loop_report).", "value": "1"},

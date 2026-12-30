@@ -108,6 +108,7 @@ mod list_bias;
 mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+mod long_noise;
 pub(crate) mod mapper;
 #[path = "mod_reaper.rs"]
 mod reaper;

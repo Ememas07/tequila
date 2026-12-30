@@ -1672,6 +1672,10 @@ impl Buffers {
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
+        if !s.texture() {
+            // SAFETY: the caller's: the lock is open still, and to write.
+            unsafe { super::long_noise::hand_over(from, object, s.len, get(lock + 0x20)) };
+        }
         if self.space.in_arena(s.address) {
             // Only a lock on this very buffer can narrow the cached frame heap's write-back. In particular, keep texture rows whole.
             let range = if self.arena_parts && !s.texture() && self.space.title_address(from as u64) == s.address {
