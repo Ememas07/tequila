@@ -537,7 +537,7 @@ fn heal(root: &Path, before_play: bool) -> Result<Vec<String>> {
             next.active = String::new();
         }
         install::check_writable(&root.join("mods"))?;
-        apply(root, &lib, &mut next, &Set::new())
+        apply(root, &lib, &mut next, &Set::new(), &mut notes)
             .with_context(|| format!("{title} is incomplete"))?;
         // Undo would bring back a package without its files.
         history::clear(root);
@@ -588,8 +588,9 @@ fn apply(
     old: &Library,
     new: &mut Library,
     merged: &Set<String>,
+    notes: &mut Vec<String>,
 ) -> Result<(Files, Files)> {
-    assets::mirror(root, new)?;
+    assets::mirror(root, new, notes)?;
     let mut before = placements(&old.packages)?;
     // Older launchers left root assets on disk when disabling a package.
     // Include those placements in the journal so disabling stays reversible.
@@ -1643,6 +1644,7 @@ pub(crate) fn add_with_replace(
     let mut merged = Set::new();
     let ids: Set<String> = batch.iter().map(|p| p.id.clone()).collect();
     for mut p in batch {
+        assets::mirror_incoming(root, &new, &mut p)?;
         if let Some(prev) = old.packages.get(&p.id) {
             if !prev.manual && !overwrite {
                 out.conflicts.push(p.title.clone());
@@ -1705,7 +1707,7 @@ pub(crate) fn add_with_replace(
         new.packages.insert(p.id.clone(), p);
     }
     if out.conflicts.is_empty() {
-        let changed = apply(root, &old, &mut new, &merged)?;
+        let changed = apply(root, &old, &mut new, &merged, &mut out.notes)?;
         history::record(root, out.installed.join(", "), &old, &new, changed);
         gc::collect(root);
     } else {
@@ -1763,6 +1765,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
         if let Some(prev) = prev {
             p.enabled = prev.enabled;
         }
+        assets::mirror_incoming(root, &new, &mut p)?;
         drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
         drop_shared(&old, &new, &mut p, &mut out.notes);
         let taken = take_over(&old, &mut new, &claimed, &ids, &mut p);
@@ -2559,7 +2562,7 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             next.broken.remove(&p.id);
         }
     }
-    let changed = apply(root, &old, &mut next, &merged)?;
+    let changed = apply(root, &old, &mut next, &merged, &mut notes)?;
     let title = match op {
         "safe" => "Safe mode".to_owned(),
         "good" => "Last good session".to_owned(),
@@ -2596,9 +2599,11 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
     // Backfill managed packages installed before Native asset support, or
     // before VISE itself. Never change the library from the read-only overview.
     let mut next = l.clone();
-    if assets::mirror(root, &mut next)? {
+    // (Play has nowhere to show the notes about places that are taken.)
+    let mut notes = Vec::new();
+    if assets::mirror(root, &mut next, &mut notes)? {
         install::check_writable(&root.join("mods"))?;
-        apply(root, &l, &mut next, &Set::new())?;
+        apply(root, &l, &mut next, &Set::new(), &mut notes)?;
         history::clear(root);
     }
     Ok(())
