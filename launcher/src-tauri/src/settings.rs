@@ -50,6 +50,13 @@ fn is_output_name(name: &str) -> bool {
     !name.is_empty() && output_name(name) == name
 }
 
+/// `depth_of_field` as the native version has it: the classic one takes `cutscenes` for no word of its own and stays on.
+const DEPTH_OF_FIELD: &[title::Choice] = &[
+    title::Choice { text: "off", value: 0.0 },
+    title::Choice { text: "cutscenes", value: 2.0 },
+    title::Choice { text: "on", value: 1.0 },
+];
+
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
     let core = [
@@ -129,7 +136,8 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         .chain(sound())
         .filter(|def| !SETTINGS.iter().any(|s| s.key == def.key));
     SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
-        key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
+        key: s.key, page: s.page, label: s.label, about: s.about,
+        choices: if s.key == "depth_of_field" { TitleChoices::Fixed(DEPTH_OF_FIELD) } else { s.choices },
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain(extras)
 }
@@ -2013,6 +2021,17 @@ mod tests {
             atomic_write(&path(temp.path()), text.as_bytes()).unwrap();
             assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "native", "{line}");
         }
+    }
+
+    #[test]
+    fn depth_of_field_keeps_its_old_words_and_takes_cutscenes() {
+        let temp = tempfile::tempdir().unwrap();
+        for word in ["off", "cutscenes", "on"] {
+            save(temp.path(), &Values::from([("depth_of_field".into(), word.into())])).unwrap();
+            assert_eq!(load(temp.path()).unwrap()["depth_of_field"], word);
+        }
+        let def = definitions().into_iter().find(|def| def.key == "depth_of_field").unwrap();
+        assert_eq!(def.choices, ["off", "cutscenes", "on"]);
     }
 
     #[test]

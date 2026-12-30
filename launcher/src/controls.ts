@@ -1067,7 +1067,7 @@ export const friendlyDescriptions: Record<string, string> = {
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
   motion_blur: 'Camera and object motion blur.',
-  depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
+  depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp. Cutscenes only blurs while a cutscene plays and not while you play (Native engine, game build 1.0.2.1).',
   vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
   aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
   dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
@@ -1101,6 +1101,12 @@ export interface SegmentedOption {
 }
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  depth_of_field: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'cutscenes', label: 'Cutscenes only' },
+    { value: 'on', label: 'On' },
+  ],
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },

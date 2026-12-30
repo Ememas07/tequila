@@ -165,6 +165,7 @@ const TITLE_CASE: Values = {
   windowed: 'Windowed',
   centered: 'Centered',
   'screen edges': 'Screen edges',
+  cutscenes: 'Cutscenes only',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
@@ -2276,7 +2277,10 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions()
+      : def.key === 'depth_of_field' && config.launch.engine !== 'native'
+        ? segmentedTitleControls[def.key].map(o => o.value === 'cutscenes' ? { ...o, disabled: true, title: 'Only with the native engine.' } : o)
+        : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(

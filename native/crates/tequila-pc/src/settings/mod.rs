@@ -695,6 +695,9 @@ fn tell(o: &Opt) {
                 crate::reno4::master_vignette(value != Some(0.0));
             }
             engine::effects::keep(effect, value != Some(0.0));
+            if effect == ScreenEffect::DepthOfField {
+                engine::effects::focus_in_cutscenes_only(value == Some(2.0));
+            }
         }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
@@ -1701,6 +1704,19 @@ mod tests {
         }
         for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
             assert!(named(key, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn depth_of_field_reads_its_three_values() {
+        let read = |text: &str| opt(&mut opts(&format!("[picture]\ndepth_of_field = {text}\n")), "depth_of_field").value();
+        for (text, want) in [("off", Some(0.0)), ("on", Some(1.0)), ("cutscenes", Some(2.0)), ("Cutscenes", Some(2.0)), ("default", None), ("sometimes", None)] {
+            assert_eq!(read(text), want, "{text}");
+        }
+        let def = setting("depth_of_field");
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "cutscenes", "on"]);
+        for (text, want) in [("0", 0.0), ("1", 1.0), ("off", 0.0), ("on", 1.0), ("cutscenes", 2.0)] {
+            assert_eq!(meant(def, text), Some(want), "{text}");
         }
     }
 

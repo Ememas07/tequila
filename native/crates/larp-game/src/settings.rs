@@ -669,6 +669,8 @@ scene_levels!(
 );
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Depth of field: also in cutscenes alone. (Off stays first and on last, as in a switch.)
+const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
 /// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
 pub const RR_FORCE: &str = "force on";
 /// Neural Rendering (DLSS 5) that skips VRAM, guardrail and backoff pauses (`LARP_NR_FORCE=1`).
@@ -1332,9 +1334,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
-        about: "Off: no blur, everything stays in focus.",
+        about: "Off: no blur. Cutscenes: blur only while a cutscene plays.",
         target: Target::ScreenEffect(ScreenEffect::DepthOfField),
-        choices: SWITCH,
+        choices: DEPTH_OF_FIELD,
         when: When::Now,
         env: Some("LARP_DEPTH_OF_FIELD"),
     },
@@ -2519,7 +2521,12 @@ mod tests {
             assert_eq!(ours.target.layer_default(), theirs.target.layer_default(), "{key}");
             assert_eq!(ours.target.in_block(), theirs.target.in_block(), "{key}");
             let values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
-            assert_eq!(ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), values, "{key}");
+            // Only this engine can tell when a cutscene plays: one value more between the two, which stay theirs.
+            let mut mine: Vec<_> = ours.choices.iter().map(|c| (c.text, c.value)).collect();
+            if key == "depth_of_field" {
+                assert_eq!(mine.remove(1), ("cutscenes", 2.0));
+            }
+            assert_eq!(mine, values, "{key}");
             if live.contains(&key) {
                 assert_eq!(ours.when, When::Now, "{key}");
             } else {
@@ -2584,7 +2591,7 @@ mod tests {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
             assert_eq!(s.page, Page::Picture, "{key}");
-            assert_eq!(s.choices, SWITCH, "{key}");
+            assert_eq!(s.choices, if key == "depth_of_field" { DEPTH_OF_FIELD } else { SWITCH }, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
             assert!(!s.at_launch(), "{key}");
