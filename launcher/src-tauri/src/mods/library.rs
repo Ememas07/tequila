@@ -1284,6 +1284,51 @@ fn drop_provided(
     for rel in provided {
         p.files.remove(&rel);
     }
+    if let Some(vise) = new.packages.get("vise") {
+        let vise_owned: Set<String> = vise.files.keys().map(|r| filekey(r)).collect();
+        let kept = |rel: &str| {
+            had.is_some_and(|h| h.files.keys().any(|n| install::same(n, rel)))
+                || !vise_owned.contains(&filekey(rel))
+        };
+        let vise_dup: Vec<String> = p
+            .files
+            .keys()
+            .filter(|r| !kept(r))
+            .cloned()
+            .collect();
+        if !vise_dup.is_empty() {
+            let had_entry = p.files.keys().any(|r| entrypoint(r));
+            let keeps_entry = p.files.keys().any(|r| entrypoint(r) && kept(r));
+            let keeps_other = p
+                .files
+                .keys()
+                .any(|r| !loader_dll(r) && !config_file(r) && kept(r));
+            if keeps_other && (!had_entry || keeps_entry) {
+                for rel in &vise_dup {
+                    p.files.remove(rel);
+                    p.defaults.remove(rel);
+                }
+                let n = vise_dup.len();
+                let mut note = if n == 1 {
+                    format!(
+                        "Skipped 1 bundled {} file because {} already provides it.",
+                        vise.title, vise.title
+                    )
+                } else {
+                    format!(
+                        "Skipped {n} bundled {} files because {} already provides them.",
+                        vise.title, vise.title
+                    )
+                };
+                if !vise.enabled {
+                    note += &format!(" Turn {} on to use them.", vise.title);
+                }
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+    }
     Ok(())
 }
 /// Why `p` may not take its place among `new`.
@@ -3353,6 +3398,108 @@ mod tests {
         for p in l.packages.values() {
             println!("{} ({})", p.title, p.files.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_vise_files_are_skipped_when_vise_is_installed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let mut old = Library::default();
+        let mut vise_files = Files::new();
+        for rel in [
+            "vise_core.dll",
+            "native/vise_core.dll",
+            "plugins/vise-luau.asi",
+            "native/plugins/vise-luau.asi",
+            "scripts/lib/debug_draw.luau",
+            "native/scripts/lib/debug_draw.luau",
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap())?;
+            fs::write(&p, b"v")?;
+            vise_files.insert(rel.into(), remember(root, &p)?);
+        }
+        old.packages.insert(
+            "vise".into(),
+            Package {
+                id: "vise".into(),
+                title: "VISE Runner".into(),
+                version: "1.2.0".into(),
+                enabled: true,
+                manual: false,
+                files: vise_files,
+                defaults: Files::new(),
+            },
+        );
+        save(root, STATE, &old)?;
+        let src = root.join("in/mod");
+        fs::create_dir_all(src.join("scripts/lib"))?;
+        fs::write(src.join("scripts/web_swing.luau"), b"return 1")?;
+        fs::write(src.join("scripts/lib/debug_draw.luau"), b"other")?;
+        fs::write(src.join("vise_core.dll"), pe::sample::dll(&[]))?;
+        let shown = preview(root, &[src.clone()])?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert!(
+            shown
+                .notes
+                .iter()
+                .any(|n| n.contains("bundled VISE Runner") && n.contains("already provides")),
+            "{:?}",
+            shown.notes
+        );
+        let files: Vec<&str> = shown.packages[0]
+            .files
+            .iter()
+            .map(|f| f.0.as_str())
+            .collect();
+        assert!(files.contains(&"scripts/web_swing.luau"));
+        assert!(files.contains(&"native/scripts/web_swing.luau"));
+        assert!(!files.iter().any(|f| f.ends_with("debug_draw.luau")));
+        assert!(!files.iter().any(|f| f.ends_with("vise_core.dll")));
+        add(root, &[src], false, None)?;
+        assert!(root.join("scripts/web_swing.luau").is_file());
+        assert_eq!(fs::read(root.join("scripts/lib/debug_draw.luau"))?, b"v");
+        Ok(())
+    }
+
+    #[test]
+    fn vise_only_bundle_is_not_stripped_empty() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let mut old = Library::default();
+        let mut vise_files = Files::new();
+        vise_files.insert("scripts/lib/debug_draw.luau".into(), "h1".into());
+        vise_files.insert("plugins/vise-luau.asi".into(), "h2".into());
+        old.packages.insert(
+            "vise".into(),
+            Package {
+                id: "vise".into(),
+                title: "VISE Runner".into(),
+                version: "1.2.0".into(),
+                enabled: true,
+                manual: false,
+                files: vise_files,
+                defaults: Files::new(),
+            },
+        );
+        let new = old.clone();
+        let mut cand = Package {
+            id: "renamed-vise".into(),
+            title: "Renamed".into(),
+            version: "1".into(),
+            enabled: true,
+            manual: false,
+            files: Files::from([
+                ("scripts/lib/debug_draw.luau".into(), "h9".into()),
+                ("plugins/vise-luau.asi".into(), "h8".into()),
+            ]),
+            defaults: Files::new(),
+        };
+        let mut notes = Vec::new();
+        drop_provided(root, &old, &new, &Map::new(), &mut cand, &mut notes)?;
+        assert_eq!(cand.files.len(), 2);
+        assert!(notes.is_empty());
         Ok(())
     }
 }
