@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 mod assets;
 mod extras;
 mod history;
+mod rpf9;
 mod settings;
 pub(crate) use settings::{IniFile, read_settings};
 use super::ini;
@@ -848,6 +849,9 @@ fn route(
     // None keeps a copy of each file in the library; a preview only reads them,
     // and gets to know where each comes from.
     mut preview: Option<&mut Map<String, PathBuf>>,
+    // The folder with the game's archives, which raw archive members are converted against.
+    game: Option<&Path>,
+    temps: &mut Vec<tempfile::TempDir>,
 ) -> Result<Package> {
     let kind = release.map(|r| r.id.as_str()).unwrap_or("");
     let vise = items
@@ -1052,6 +1056,7 @@ fn route(
             data.push((target, &item.from));
         }
     }
+    patches.convert(game, temps)?;
     entries.sort_by_key(|f| (!metadata(root, f).is_some(), !f.ends_with(".asi"), f.len()));
     let (mut id, mut title) = if let Some(entry) = entries.first().copied().or(shader_id.as_deref())
     {
@@ -1061,7 +1066,8 @@ fn route(
         data.retain(|(rel, _)| assets::recognized(rel));
         ensure!(
             !data.is_empty() || !patches.staged.is_empty(),
-            "{label} has no supported plugin, script, shader profile or VISE assets"
+            "{label} has no supported plugin, script, shader profile or VISE assets{}",
+            patches.why_not()
         );
         let name = Path::new(label)
             .file_stem()
@@ -1176,6 +1182,7 @@ fn stage(
     mut preview: Option<&mut Map<String, PathBuf>>,
     // Unpacked archives, which `preview` points into.
     temps: &mut Vec<tempfile::TempDir>,
+    game: Option<&Path>,
 ) -> Result<Vec<Package>> {
     ensure!(!sources.is_empty(), "Choose a package");
     let mut budget = install::LIMITS;
@@ -1215,6 +1222,8 @@ fn stage(
             release.or(verified.as_ref()),
             notes,
             preview.as_deref_mut(),
+            game,
+            temps,
         )?);
         temps.extend(tmp);
         // Releases by one author often leave the same files out, so say which
@@ -1234,6 +1243,8 @@ fn stage(
             release,
             notes,
             preview.as_deref_mut(),
+            game,
+            temps,
         )?);
     }
     let mut ids = Set::new();
@@ -1365,10 +1376,22 @@ pub(crate) fn add(
     overwrite: bool,
     release: Option<&Release>,
 ) -> Result<install::Outcome> {
+    add_for(root, sources, overwrite, release, None)
+}
+
+/// [`add`] with the folder of the game the package is for.
+pub(crate) fn add_for(
+    root: &Path,
+    sources: &[PathBuf],
+    overwrite: bool,
+    release: Option<&Release>,
+    game: Option<&Path>,
+) -> Result<install::Outcome> {
     let old = current(root)?;
     let mut new = old.clone();
     let mut out = install::Outcome::default();
-    let batch = stage(root, sources, release, &mut out.notes, None, &mut Vec::new())?;
+    let temps = &mut Vec::new();
+    let batch = stage(root, sources, release, &mut out.notes, None, temps, game)?;
     let claimed = claimed(&installer::claims(root));
     let mut merged = Set::new();
     for mut p in batch {
@@ -1427,6 +1450,10 @@ struct PreviewPackage {
     missing: Vec<String>,
 }
 pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
+    preview_for(root, sources, None)
+}
+
+pub(crate) fn preview_for(root: &Path, sources: &[PathBuf], game: Option<&Path>) -> Result<Preview> {
     let old = current(root)?;
     let mut out = Preview::default();
     let mut from = Map::new();
@@ -1438,6 +1465,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
         &mut out.notes,
         Some(&mut from),
         &mut temps,
+        game,
     )?;
     let claimed = claimed(&installer::claims(root));
     let claims = installer::claims(root);

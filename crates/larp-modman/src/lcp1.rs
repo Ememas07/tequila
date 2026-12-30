@@ -49,6 +49,22 @@ pub fn game_path(raw: &str) -> Option<String> {
     safe.then_some(path)
 }
 
+/// The file of these ranges.
+pub fn encode(ranges: &[Range]) -> Vec<u8> {
+    let mut data = MAGIC.to_vec();
+    data.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+    for range in ranges {
+        data.extend_from_slice(&(range.file.len() as u16).to_le_bytes());
+        data.extend_from_slice(range.file.as_bytes());
+        data.extend_from_slice(&range.offset.to_le_bytes());
+        data.extend_from_slice(&(range.bytes.len() as u32).to_le_bytes());
+        data.extend_from_slice(&range.old);
+        data.extend_from_slice(&range.new);
+        data.extend_from_slice(&range.bytes);
+    }
+    data
+}
+
 /// Every range of the file, sorted by file and offset. Anything out of order refuses all of it.
 pub fn parse(data: &[u8], sha256: impl Fn(&[u8]) -> [u8; 32]) -> Result<Vec<Range>, String> {
     fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {

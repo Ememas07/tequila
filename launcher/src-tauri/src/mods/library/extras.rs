@@ -1,5 +1,5 @@
-//! What a package brings beside its mod files: `LCP1` patches, which Native lays over the game files it reads, and the folders of sounds its
-//! scripts play from. And what it cannot have: Tequila runs no installer, so nothing gets rebuilt inside a game archive.
+//! What a package brings beside its mod files: `LCP1` patches and raw archive members, which become a virtual overlay Native lays over the game files
+//! it reads, and the folders of sounds its scripts play from. Tequila runs no installer of a package, and changes no game file.
 use super::*;
 use larp_modman::lcp1;
 
@@ -79,15 +79,26 @@ impl Companions {
 }
 
 #[derive(Default)]
-pub(super) struct Patches<'a> {
-    pub(super) staged: Vec<&'a install::Item>,
-    /// `.patch` files that are no usable `LCP1`, with the reason.
+pub(super) struct Patches {
+    /// Each patch's path in the package, and the file.
+    pub(super) staged: Vec<(String, PathBuf)>,
+    /// Raw archive members, converted once all files are seen.
+    members: Vec<(String, PathBuf)>,
+    /// Patches and members that are not applied, with the reason.
     refused: Vec<String>,
+    /// The patches taken as they are.
+    handed: usize,
+    /// What became of the raw members.
+    converted: Vec<String>,
 }
 
-impl<'a> Patches<'a> {
-    /// Whether this is an `LCP1` patch, which is then staged or refused. Any other file is routed as usual.
-    pub(super) fn take(&mut self, item: &'a install::Item) -> Result<bool> {
+impl Patches {
+    /// Whether this is an `LCP1` patch or a raw archive member, which is then staged or refused. Any other file is routed as usual.
+    pub(super) fn take(&mut self, item: &install::Item) -> Result<bool> {
+        if rpf9::is_member(&item.rel) {
+            self.members.push((item.rel.clone(), item.from.clone()));
+            return Ok(true);
+        }
         if !install::has_extension(&item.rel, &["patch"]) {
             return Ok(false);
         }
@@ -101,14 +112,66 @@ impl<'a> Patches<'a> {
             return Ok(false);
         }
         match lcp1::parse(&data, |bytes| Sha256::digest(bytes).into()) {
-            Ok(_) => self.staged.push(item),
+            Ok(_) => {
+                self.staged.push((item.rel.clone(), item.from.clone()));
+                self.handed += 1;
+            }
             Err(why) => self.refused.push(format!("{file} ({why})")),
         }
         Ok(true)
     }
 
+    /// The raw members as `LCP1` patches of the game's archives, written under a folder that is added to `temps`.
+    pub(super) fn convert(
+        &mut self,
+        game: Option<&Path>,
+        temps: &mut Vec<tempfile::TempDir>,
+    ) -> Result<()> {
+        if self.members.is_empty() {
+            return Ok(());
+        }
+        let Some(game) = game.filter(|g| g.is_dir()) else {
+            self.refused.push(format!(
+                "{} raw archive entries (set the game folder in Settings, then import this package again)",
+                self.members.len()
+            ));
+            return Ok(());
+        };
+        let (done, refused) = rpf9::convert(game, &self.members);
+        self.refused.extend(refused);
+        let dir = tempfile::tempdir()?;
+        for one in done {
+            if one.ranges == 0 {
+                self.converted.push(format!(
+                    "{} already holds the {} raw entries of this package.",
+                    one.archive, one.members
+                ));
+                continue;
+            }
+            let name = format!("{}.entries.patch", one.archive.trim_end_matches(".rpf"));
+            let path = dir.path().join(&name);
+            fs::write(&path, &one.patch)?;
+            self.converted.push(format!(
+                "Converted {} raw entries of {} into a Native virtual overlay of {} chunk(s). The game file is not changed.",
+                one.members, one.archive, one.ranges
+            ));
+            self.staged.push((name, path));
+        }
+        temps.push(dir);
+        Ok(())
+    }
+
+    /// The reasons, for the refusal of a package that has nothing else.
+    pub(super) fn why_not(&self) -> String {
+        if self.refused.is_empty() {
+            String::new()
+        } else {
+            format!(". Not applied: {}", self.refused.join(", "))
+        }
+    }
+
     /// `mods/compat/<id>/patches/`, from where they go when the package is off. The folder's name must not be one that means something there.
-    pub(super) fn destinations(&self, root: &Path, id: &str) -> Vec<(String, &'a PathBuf)> {
+    pub(super) fn destinations(&self, root: &Path, id: &str) -> Vec<(String, &PathBuf)> {
         let short =
             |text: &str| hex::encode(Sha256::digest(filekey(text).as_bytes()))[..16].to_owned();
         let k = filekey(id);
@@ -124,8 +187,8 @@ impl<'a> Patches<'a> {
         let mut names = Set::new();
         self.staged
             .iter()
-            .map(|item| {
-                let file = install::file_part(&item.rel);
+            .map(|(rel, from)| {
+                let file = install::file_part(rel);
                 let mut name = if larp_modman::compat::safe_name(file) {
                     file.to_owned()
                 } else {
@@ -133,46 +196,38 @@ impl<'a> Patches<'a> {
                 };
                 if !names.insert(filekey(&name)) {
                     // (Such as one for each game version: Native takes the one that fits.)
-                    name = format!("{}.patch", short(&item.rel));
+                    name = format!("{}.patch", short(rel));
                     names.insert(filekey(&name));
                 }
-                (format!("mods/compat/{folder}/patches/{name}"), &item.from)
+                (format!("mods/compat/{folder}/patches/{name}"), from)
             })
             .collect()
     }
 
     /// What the player should know about patches and about the steps of an installer of the package's own.
     pub(super) fn note(&self, items: &[install::Item]) -> Option<String> {
-        // A raw archive entry, named by the hash it has in the archive.
-        let raw = items.iter().any(|i| {
-            install::file_part(&i.rel)
-                .strip_prefix("hash_")
-                .is_some_and(|hash| hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-        if self.staged.is_empty() && self.refused.is_empty() && !raw {
-            return None;
-        }
         let mut note = Vec::new();
-        if !self.staged.is_empty() {
+        if self.handed > 0 {
             note.push(format!(
                 "Staged {} LCP1 patch file(s) as a Native virtual overlay. Game files are not changed, and Native skips a patch that does not match them.",
-                self.staged.len()
+                self.handed
             ));
         }
+        note.extend(self.converted.iter().cloned());
         if !self.refused.is_empty() {
             note.push(format!("Not applied: {}.", self.refused.join(", ")));
         }
-        if raw
-            || items
-                .iter()
-                .any(|i| install::has_extension(&i.rel, &["exe", "cmd", "bat", "ps1"]))
+        if items
+            .iter()
+            .any(|i| install::has_extension(&i.rel, &["exe", "cmd", "bat", "ps1"]))
+            && (!note.is_empty())
         {
             note.push(
-                "Tequila does not run external RPF archive patching steps (installer scripts, patchers such as openrage-cli.exe, raw hash_* assets), so animations or models that need an RPF9 rebuild stay stock."
+                "Tequila does not run the package's own installer scripts or patchers (.cmd, .ps1, .exe)."
                     .into(),
             );
         }
-        Some(note.join(" "))
+        (!note.is_empty()).then(|| note.join(" "))
     }
 }
 
@@ -259,13 +314,8 @@ mod tests {
     }
 
     #[test]
-    fn an_external_installer_is_warned_about_and_not_installed() -> Result<()> {
-        for extra in [
-            "Patcher/openrage-cli.exe",
-            "setup.ps1",
-            "INSTALL.cmd",
-            "Data/anim/hash_19dc9ca93065a31a",
-        ] {
+    fn installers_are_not_run_and_raw_entries_need_the_game() -> Result<()> {
+        for extra in ["Patcher/tool.exe", "setup.ps1", "INSTALL.cmd"] {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             let src = root.join("in/pack");
@@ -277,7 +327,7 @@ mod tests {
                 shown
                     .notes
                     .iter()
-                    .any(|n| n.contains("does not run external RPF")),
+                    .any(|n| n.contains("does not run the package's own installer")),
                 "{extra}: {:?}",
                 shown.notes
             );
@@ -289,6 +339,32 @@ mod tests {
                 "{extra}"
             );
         }
+        // (Raw entries are never installed as loose files.)
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("in/pack");
+        put(&src, "a.luau", b"-- script")?;
+        put(&src, "Data/clips/hash_19dc9ca93065a31a", b"x")?;
+        let shown = preview(dir.path(), std::slice::from_ref(&src))?;
+        assert!(
+            shown.notes[0].contains("set the game folder"),
+            "{:?}",
+            shown.notes
+        );
+        assert_eq!(
+            shown.packages[0].files.len(),
+            1,
+            "{:?}",
+            shown.packages[0].files
+        );
+        // (With a game folder that lacks the executable, the reason is said.)
+        let game = dir.path().join("game");
+        fs::create_dir_all(&game)?;
+        let shown = preview_for(dir.path(), &[src], Some(&game))?;
+        assert!(
+            shown.notes[0].contains("is not in the game folder"),
+            "{:?}",
+            shown.notes
+        );
         // (An installer script alone says nothing about archives.)
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("in/pack");
@@ -296,7 +372,7 @@ mod tests {
         put(&src, "INSTALL.cmd", b"x")?;
         let shown = preview(dir.path(), &[src])?;
         assert!(
-            shown.notes.iter().all(|n| !n.contains("RPF")),
+            shown.notes.iter().all(|n| !n.contains("installer")),
             "{:?}",
             shown.notes
         );
@@ -348,26 +424,58 @@ mod tests {
         Ok(())
     }
 
-    /// Dry run of a real release: `TQ_REAL=a.zip cargo test real_extras -- --ignored --nocapture`
+    /// Real release into a scratch root; `TQ_GAME` (only read) converts its raw entries, `TQ_VISE` installs that release first:
+    /// `TQ_REAL=a.zip cargo test real_extras -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_extras() -> Result<()> {
         let source = PathBuf::from(std::env::var("TQ_REAL").context("no archive")?);
+        let game = std::env::var_os("TQ_GAME").map(PathBuf::from);
         for native in [false, true] {
             let dir = tempfile::tempdir()?;
+            let root = dir.path();
             if native {
-                put(dir.path(), "native/vise_core.dll", b"installed")?;
+                put(root, "native/vise_core.dll", b"installed")?;
             }
-            add(dir.path(), std::slice::from_ref(&source), false, None)?;
-            for rel in files(dir.path())? {
-                if rel.contains("patch") || rel.contains("web") || rel.contains("hash_") {
-                    println!("{rel}");
+            if let Some(vise) = std::env::var_os("TQ_VISE") {
+                add(root, &[PathBuf::from(vise)], false, None)?;
+            }
+            let shown = preview_for(root, std::slice::from_ref(&source), game.as_deref())?;
+            println!("blockers {:?}\n{:#?}", shown.blockers, shown.notes);
+            let out = add_for(
+                root,
+                std::slice::from_ref(&source),
+                false,
+                None,
+                game.as_deref(),
+            )?;
+            println!(
+                "installed {:?}, conflicts {:?}",
+                out.installed, out.conflicts
+            );
+            let id = read(root)?.last;
+            let installed = files(root)?;
+            println!("{} files", installed.len());
+            let patches: Vec<_> = installed.iter().filter(|f| f.ends_with(".patch")).collect();
+            for rel in installed.iter().filter(|f| !f.starts_with("native/")) {
+                if rel.contains("patch") || rel.ends_with(".luau") && rel.matches('/').count() == 1
+                {
+                    println!("  {rel} {}", fs::metadata(root.join(rel))?.len());
                 }
             }
-            println!(
-                "{:#?}",
-                preview(tempfile::tempdir()?.path(), std::slice::from_ref(&source))?.notes
+            assert!(
+                installed.iter().all(|f| !f.contains("hash_")),
+                "{installed:?}"
             );
+            action(root, "toggle", &id, "")?;
+            assert!(patches.iter().all(|f| !root.join(f).exists()));
+            assert!(
+                larp_modman::compat::profiles(&root.join("mods"))
+                    .0
+                    .is_empty()
+            );
+            action(root, "toggle", &id, "")?;
+            assert!(patches.iter().all(|f| root.join(f).is_file()));
         }
         Ok(())
     }
