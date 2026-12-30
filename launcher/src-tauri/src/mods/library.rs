@@ -833,7 +833,12 @@ fn select_loader_variant(
     } else if present("ViceHook.dll") || present("mods/ViceHook.dll") {
         (1, "ViceHook", "mods")
     } else {
-        bail!("This package offers VISE and ViceHook versions. Install one loader first.")
+        // VISE is Tequila's own runner and brings ViceHook with it.
+        notes.push(
+            "Selected the VISE version because no loader is installed yet. Install VISE Runner to run it."
+                .into(),
+        );
+        (0, "VISE", "plugins")
     };
     items.retain_mut(|item| {
         let Some((parent, i, name)) = branch(&item.rel) else {
@@ -849,9 +854,9 @@ fn select_loader_variant(
         item.rel = format!("{parent}{dir}/{name}");
         true
     });
-    notes.push(format!(
-        "Selected the {host} version for this installation."
-    ));
+    if present("vise_core.dll") || host == "ViceHook" {
+        notes.push(format!("Selected the {host} version for this installation."));
+    }
     Ok(())
 }
 /// A folder that holds nothing the game loads.
@@ -862,6 +867,23 @@ fn left_out(dir: &str, kind: &str) -> bool {
             dir.to_ascii_lowercase().as_str(),
             "disabled" | "docs" | "tools" | "licenses" | "examples" | "optional" | "__macosx"
         )
+}
+/// An optional part of a release.
+fn extra(dir: &str) -> bool {
+    dir.eq_ignore_ascii_case("optional") || dir.eq_ignore_ascii_case("examples")
+}
+/// Whether all the mod content of a release is in its optional parts.
+fn only_extras(items: &[install::Item], kind: &str) -> bool {
+    let mut found = items.iter().filter_map(|i| {
+        let mut dirs: Vec<_> = i.rel.split('/').collect();
+        let file = dirs.pop()?;
+        let usable = assets::content(file)
+            && !loader_dll(file)
+            && !install::is_clutter(&i.rel)
+            && !dirs.iter().any(|d| left_out(d, kind) && !extra(d));
+        usable.then(|| dirs.iter().any(|d| extra(d)))
+    });
+    found.next() == Some(true) && found.all(|inside| inside)
 }
 /// The `bin/` folder a release keeps its whole payload in, if it has one. What
 /// lies beside it is for the release's own installer, not for the game. `None`
@@ -916,6 +938,13 @@ fn route(
     let mut skipped = Vec::new();
     let mut beside = Vec::new();
     let payload = payload_folder(items, kind);
+    let extras = only_extras(items, kind);
+    if extras {
+        notes.push(
+            "This package only has files under optional or examples folders, so those were installed."
+                .into(),
+        );
+    }
     let mut shader_id = None;
     // Resolve matching settings even if the archive lists them before the ASI.
     // Key by relative stem so unrelated folders and classic mods stay separate.
@@ -944,7 +973,7 @@ fn route(
         let dirs: Vec<_> = rel.split('/').collect();
         if install::is_clutter(rel)
             || install::is_document(file)
-            || dirs.iter().any(|s| left_out(s, kind))
+            || dirs.iter().any(|s| left_out(s, kind) && !(extras && extra(s)))
         {
             continue;
         }
@@ -2961,12 +2990,16 @@ mod tests {
             fs::create_dir_all(package.join(name))?;
             fs::write(package.join(name).join("Demo.asi"), pe::sample::dll(&[]))?;
         }
-        assert!(
-            add(root, &[package.clone()], false, None)
-                .unwrap_err()
-                .to_string()
-                .contains("Install one loader")
+        let shown = preview(root, std::slice::from_ref(&package))?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert_eq!(
+            shown.packages[0].files,
+            [("plugins/Demo.asi".to_owned(), "add")]
         );
+        assert!(shown
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Selected the VISE version because no loader")));
         assert!(!root.join(STATE).exists());
         fs::write(root.join("vise_core.dll"), b"")?;
         fs::rename(package.join("ViceHook"), package.join("Separate"))?;
@@ -3630,6 +3663,34 @@ mod tests {
         action(root, "toggle", "alphalongname.dll", "")?;
         let third = folder(&input, "d", &["mods/d.dll", shared[0]], &dll)?;
         assert!(add(root, &[third], false, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_folders_are_used_only_when_there_is_nothing_else() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let input = root.join("in");
+        let only = folder(
+            &input,
+            "only",
+            &["optional/scripts/a.luau", "docs/b.luau", "info.json"],
+            b"x",
+        )?;
+        let shown = preview(root, &[only])?;
+        let files: Vec<_> = shown.packages[0].files.iter().map(|f| f.0.as_str()).collect();
+        assert!(files.contains(&"scripts/a.luau"), "{files:?}");
+        assert!(!files.iter().any(|f| f.ends_with("b.luau")));
+        assert!(shown.notes.iter().any(|n| n.contains("optional or examples")));
+
+        let normal = folder(
+            &input,
+            "normal",
+            &["scripts/main.luau", "optional/extra.luau", "examples/demo.luau"],
+            b"x",
+        )?;
+        let shown = preview(root, &[normal])?;
+        assert_eq!(shown.packages[0].files.len(), 1);
         Ok(())
     }
 

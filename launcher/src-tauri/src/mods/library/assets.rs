@@ -34,6 +34,12 @@ pub(super) fn recognized(rel: &str) -> bool {
         }
 }
 
+/// A file name that only a mod's content has, wherever an archive puts it.
+pub(super) fn content(file: &str) -> bool {
+    install::has_extension(file, &["asi", "dll", "lua", "luau", "dxbc", "dgtex", "panim", "rpf"])
+        || install::has_extension(file, STREAM)
+}
+
 pub(super) fn active_file(rel: &str) -> bool {
     recognized(rel.strip_prefix("native/").unwrap_or(rel))
 }
