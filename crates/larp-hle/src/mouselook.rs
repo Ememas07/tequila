@@ -38,6 +38,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// Static `.bss` flags byte updated each frame at `+0x073D2B0` from `*CPhotoModeMgr == 2` (bit 5).
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -1100,6 +1103,16 @@ pub fn radial_wheel_active() -> bool {
         }
         hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
     }
+}
+
+/// Whether the title's Photo Mode is currently active (`*CPhotoModeMgr == 2`, bit 5 of `+0x0A02CF1C`).
+pub fn photo_mode() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the verified retail image of [`BUILD`].
+    unsafe { (((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile() & PHOTO_MODE_BIT) != 0 }
 }
 
 /// Why the mouse is not the look's now, of the title's screens: frontend,
