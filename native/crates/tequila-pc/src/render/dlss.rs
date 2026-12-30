@@ -1150,8 +1150,12 @@ fn plain_ones() -> (u32, bool) {
     })
 }
 
+fn is_menu_state(plain_menus: bool, paused: bool, photo_mode: bool, loading: bool) -> bool {
+    plain_menus && ((paused && !photo_mode) || loading)
+}
+
 fn menu_open() -> bool {
-    plain_ones().1 && (tequila_input::paused() || tequila_input::on_loading_screen())
+    is_menu_state(plain_ones().1, tequila_input::paused(), tequila_input::photo_mode(), tequila_input::on_loading_screen())
 }
 
 // VK #4251. Even a busy map or a long load can outlive the stale-guide
@@ -2106,6 +2110,14 @@ mod tests {
         assert!(prewarm_sr(true, true, Some(true), None));
         assert!(prewarm_sr(true, true, None, Some("1")));
         assert!(!prewarm_sr(true, true, Some(true), Some("off")));
+    }
+
+    #[test]
+    fn photo_mode_is_not_treated_as_a_pause_menu() {
+        assert!(!is_menu_state(true, true, true, false));
+        assert!(is_menu_state(true, true, false, false));
+        assert!(is_menu_state(true, false, true, true));
+        assert!(!is_menu_state(false, true, false, true));
     }
 
     #[test]

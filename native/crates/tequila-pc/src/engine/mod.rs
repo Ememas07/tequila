@@ -74,6 +74,7 @@ mod page_transitions;
 mod patch_pair;
 mod people;
 mod phone_exposure;
+mod photo_mode;
 pub(crate) mod pipeline_eh;
 pub mod placement;
 mod poolfull;
@@ -224,6 +225,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         indirect_mesh::install(base);
         far_objects::install(crate::title::BUILD, base);
         steady_reflections::install(crate::title::BUILD, base);
+        photo_mode::install(crate::title::BUILD, base);
         streamed_geom_eh::install(crate::title::BUILD, base)?;
         phone_exposure::install(crate::title::BUILD, base)?;
         pipeline_eh::install(crate::title::BUILD, base)?;
