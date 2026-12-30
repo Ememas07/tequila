@@ -54,6 +54,7 @@ pub(crate) mod installed;
 pub(crate) mod profiles;
 pub(crate) mod vicehook;
 pub(crate) mod late_plugins;
+pub(crate) mod overlays;
 mod job_code;
 pub(crate) mod truekeys;
 pub(crate) mod truekeys_mod;

@@ -286,6 +286,8 @@ fn set_up() -> Result<Option<usize>, String> {
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
         let watch_storage = mods::title_watch::active() || mods::generic_data_rpf_watch();
+        // (Before the engine opens its files.)
+        mods::overlays::start(&at.game);
         system::install(title::BUILD, base, game, bbc_clients.active() || watch_storage)?;
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;

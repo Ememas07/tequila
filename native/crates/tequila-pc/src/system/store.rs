@@ -60,6 +60,8 @@ pub(super) struct Key([u8; KEY]);
 impl Key {
     pub(super) fn new(file: &File, at: u64, stored: u32, bytes: u32, format: u8) -> Key {
         let name = file.name.bytes().fold(0xCBF2_9CE4_8422_2325, |sum: u64, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3));
+        // (What a mod lays over the file is not what was unpacked without it, and the other way round.)
+        let name = name ^ file.overlay.as_ref().map_or(0, |ranges| crate::mods::overlays::mark(ranges, at, u64::from(stored)));
         let mut key = [0; KEY];
         for (place, word) in key[..32].chunks_exact_mut(8).zip([name, file.bytes, file.time, at]) {
             place.copy_from_slice(&word.to_le_bytes());
