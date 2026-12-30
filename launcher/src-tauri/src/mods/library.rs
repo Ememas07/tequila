@@ -141,7 +141,7 @@ fn policy(rel: &str) -> Result<()> {
             s,
             "vicehook.dll" | "vise_core.dll" | "vicehook.ini" | "vise.ini" | "xinput1_4.dll"
         )
-        || ["mods/", "plugins/", "scripts/", "profiles/"]
+        || ["mods/", "plugins/", "scripts/", "profiles/", "packages/"]
             .iter()
             .any(|a| s.starts_with(a));
     ensure!(
@@ -276,6 +276,16 @@ fn filekey(s: &str) -> String {
 }
 fn entrypoint(rel: &str) -> bool {
     let s = rel.strip_prefix("native/").unwrap_or(rel);
+    if let Some(rest) = s.strip_prefix("packages/") {
+        let Some((_id, inner)) = rest.split_once('/') else {
+            return false;
+        };
+        return match inner.split_once('/') {
+            Some(("plugins", f)) => !f.contains('/') && install::has_extension(f, &["asi", "dll"]),
+            Some(("scripts", f)) => !f.contains('/') && install::has_extension(f, &["luau", "lua"]),
+            _ => false,
+        };
+    }
     let Some((folder, f)) = s.split_once('/') else {
         return false;
     };
@@ -862,7 +872,7 @@ fn left_out(dir: &str, kind: &str) -> bool {
 /// when a mod file or a game folder lies outside it too.
 fn payload_folder(items: &[install::Item], kind: &str) -> Option<String> {
     fn game_folder(dir: &str) -> bool {
-        matches!(dir, "mods" | "plugins" | "scripts" | "profiles")
+        matches!(dir, "mods" | "plugins" | "scripts" | "profiles" | "packages")
     }
     let keys: Vec<_> = items
         .iter()
@@ -924,6 +934,26 @@ fn route(
             }
         }
     }
+    let vise_packages: Set<String> = items
+        .iter()
+        .filter_map(|item| {
+            let dirs: Vec<_> = item.rel.split('/').collect();
+            let last = dirs.last()?;
+            if !last.eq_ignore_ascii_case("vise.mod.json") || dirs.len() < 3 {
+                return None;
+            }
+            let parent = dirs[dirs.len() - 3];
+            parent.eq_ignore_ascii_case("packages").then(|| {
+                let mut key = dirs[..dirs.len() - 1]
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                key.push('/');
+                key
+            })
+        })
+        .collect();
     let shallow = items
         .iter()
         .filter(|i| install::has_extension(&i.rel, &["dll", "asi", "luau", "lua"]))
@@ -975,11 +1005,18 @@ fn route(
                 bail!("{file}: {}", f.code())
             }
         }
-        let idx = dirs.iter().position(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "mods" | "plugins" | "scripts" | "profiles"
-            )
+        let idx = dirs.iter().enumerate().position(|(i, v)| {
+            let lower = v.to_ascii_lowercase();
+            matches!(lower.as_str(), "mods" | "plugins" | "scripts" | "profiles")
+                || (lower == "packages" && i + 3 <= dirs.len() && {
+                    let mut key = dirs[..=i + 1]
+                        .iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    key.push('/');
+                    vise_packages.contains(&key)
+                })
         });
         let short = rel.strip_prefix(&shallow).unwrap_or(rel);
         // Installation instructions beside the mod. Inside a folder of its own,
@@ -1075,6 +1112,7 @@ fn route(
             || dest.starts_with("scripts/")
             || dest.starts_with("plugins/")
             || dest.starts_with("profiles/")
+            || dest.starts_with("packages/")
             || matches!(
                 k.as_str(),
                 "vise_core.dll" | "vicehook.dll" | "vise.ini" | "vicehook.ini" | "xinput1_4.dll"
@@ -1776,7 +1814,8 @@ fn needs(
     }
     for path in p.files.keys() {
         let name = install::file_part(path).to_ascii_lowercase();
-        if path.starts_with("plugins/")
+        if (path.starts_with("plugins/")
+            || (path.starts_with("packages/") && path.contains("/plugins/")))
             && name.ends_with(".asi")
             && !present.contains("vise_core.dll")
             && p.enabled
@@ -3423,14 +3462,73 @@ mod tests {
         );
         action(&root, "adopt", "", "")?;
         let l = read(&root)?;
-        println!(
-            "{} packages, {} paths",
-            l.packages.len(),
-            l.packages.values().map(|p| p.files.len()).sum::<usize>()
-        );
+        println!("{} packages, {} paths", l.packages.len(), l.packages.values().map(|p| p.files.len()).sum::<usize>());
         for p in l.packages.values() {
             println!("{} ({})", p.title, p.files.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vise_package_stays_intact_and_mirrors_to_native() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("native"))?;
+        fs::write(root.join("native/vise_core.dll"), b"")?;
+        let pkg = root.join("in/pkg/packages/atm_mod");
+        fs::create_dir_all(pkg.join("plugins"))?;
+        fs::create_dir_all(pkg.join("scripts/lib"))?;
+        fs::write(
+            pkg.join("vise.mod.json"),
+            br#"{"schema":"vise.mod.v1","id":"atm_mod","entry":"scripts/main.luau","plugins":["plugins/atm-mod.asi"]}"#,
+        )?;
+        fs::write(pkg.join("plugins/atm-mod.asi"), pe::sample::vise())?;
+        fs::write(pkg.join("scripts/main.luau"), b"require('@/atm_bank')")?;
+        fs::write(pkg.join("scripts/lib/atm_bank.luau"), b"return {}")?;
+        let src = root.join("in/pkg");
+        let shown = preview(root, &[src.clone()])?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        let files: Vec<&str> = shown.packages[0]
+            .files
+            .iter()
+            .map(|f| f.0.as_str())
+            .collect();
+        for expected in [
+            "packages/atm_mod/vise.mod.json",
+            "packages/atm_mod/plugins/atm-mod.asi",
+            "packages/atm_mod/scripts/main.luau",
+            "packages/atm_mod/scripts/lib/atm_bank.luau",
+            "native/packages/atm_mod/vise.mod.json",
+            "native/packages/atm_mod/plugins/atm-mod.asi",
+            "native/packages/atm_mod/scripts/main.luau",
+            "native/packages/atm_mod/scripts/lib/atm_bank.luau",
+        ] {
+            assert!(files.contains(&expected), "missing {expected} in {files:?}");
+        }
+        assert!(!files.contains(&"scripts/main.luau"));
+        assert!(!files.contains(&"plugins/atm-mod.asi"));
+        add(root, &[src], false, None)?;
+        assert!(root.join("native/packages/atm_mod/scripts/main.luau").is_file());
+        assert!(root.join("native/packages/atm_mod/plugins/atm-mod.asi").is_file());
+        assert!(!root.join("native/scripts/main.luau").exists());
+        assert!(!root.join("native/plugins/atm-mod.asi").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn packages_folder_without_manifest_keeps_legacy_routing() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let src = root.join("in/loose/packages/foo/scripts");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("only.luau"), b"return 1")?;
+        let shown = preview(root, &[root.join("in/loose")])?;
+        let files: Vec<&str> = shown.packages[0]
+            .files
+            .iter()
+            .map(|f| f.0.as_str())
+            .collect();
+        assert_eq!(files, ["scripts/only.luau"]);
         Ok(())
     }
 }
