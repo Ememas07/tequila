@@ -21,6 +21,91 @@ use crate::d3d::err;
 
 /// The most there are to each of the engine's frames.
 pub(super) const MOST: u32 = 3;
+pub(super) const MFG_MAX: u32 = 5;
+pub(super) const DYNAMIC: u32 = MFG_MAX + 1;
+static TARGET_FPS: AtomicU32 = AtomicU32::new(90);
+static ACTIVE_EXTRA: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn target_fps(fps: u32) {
+    TARGET_FPS.store(fps.clamp(30, 240), Relaxed);
+}
+
+pub(super) fn requested_fps() -> u32 {
+    TARGET_FPS.load(Relaxed)
+}
+
+pub(crate) fn dynamic_selected() -> bool {
+    ASKED.load(Relaxed) == DYNAMIC && asked().0 == DYNAMIC
+}
+
+pub(super) fn displayed_extra(fixed: u32) -> u32 {
+    if fixed == 0 || !dynamic_selected() { return fixed; }
+    // A real-only group between interpolated groups is still Dynamic.
+    // Keep measuring across the same one-second window as the displayed FPS.
+    let latest = ACTIVE_EXTRA.load(Relaxed);
+    if latest == 0 && super::frames::with_generated().is_some() { 1 } else { latest }
+}
+
+/// A real frame and its interpolations form one group. Accumulate fractions
+/// across groups (36 real FPS at 90 displayed alternates 2 and 3 pictures).
+/// Never carry a backlog through a hitch, a target change or saturation.
+#[derive(Default)]
+pub(super) struct Dynamic {
+    period: f64,
+    fraction: f64,
+    target: u32,
+    at_rate: u8,
+}
+
+impl Dynamic {
+    pub(super) fn group(&mut self, since: Duration, stalled: bool) -> (u32, Duration) {
+        let target = requested_fps().min(super::frames::dynamic_limit().unwrap_or(u32::MAX)).max(1);
+        let extra = self.sample(since.as_secs_f64(), stalled, target);
+        self.at_rate = if self.period > 0.0 && self.period * f64::from(target) < 1.025 {
+            self.at_rate.saturating_add(1)
+        } else { 0 };
+        ACTIVE_EXTRA.store(extra, Relaxed);
+        (extra, Duration::from_secs_f64(1.0 / f64::from(target)))
+    }
+
+    pub(super) fn resting(&self) -> bool {
+        self.at_rate >= 8
+    }
+
+    fn sample(&mut self, dt: f64, stalled: bool, target: u32) -> u32 {
+        if self.target != target || stalled || dt > 0.15 {
+            *self = Self { target, ..Default::default() };
+        }
+        if !stalled && (0.001..=0.15).contains(&dt) {
+            // Suppress isolated slow/fast frames. Settle within a few real frames.
+            self.period = if self.period == 0.0 { dt } else {
+                let limited = dt.clamp(self.period * 0.5, self.period * 1.6);
+                self.period + (limited - self.period) * 0.22
+            };
+        }
+        let ratio = (self.period * f64::from(target)).clamp(1.0, f64::from(MFG_MAX + 1));
+        if (ratio - ratio.round()).abs() < 0.025 {
+            self.fraction = 0.0;
+            return ratio.round() as u32 - 1;
+        }
+        let pictures = ratio + self.fraction;
+        self.fraction = pictures - pictures.round();
+        (pictures.round() as u32).clamp(1, MFG_MAX + 1) - 1
+    }
+}
+
+pub(crate) fn generation_choice_available(extra: u8) -> bool {
+    if u32::from(extra) == DYNAMIC { return local_mfg_available(); }
+    if extra <= 1 { return true; }
+    match generator() {
+        Generator::Fsr => local_mfg_available(),
+        Generator::Dlss | Generator::Xess => u32::from(extra) <= MOST,
+    }
+}
+
+pub(crate) fn local_mfg_available() -> bool {
+    matches!(WHO.load(Relaxed), 0 | 2) && generator() == Generator::Fsr && super::mfg3::enabled()
+}
 
 fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -98,7 +183,7 @@ impl Stands {
 
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {
-    ASKED.store(count.min(MOST), Relaxed);
+    ASKED.store(count.min(DYNAMIC), Relaxed);
     XESS_START.store(u32::MAX, Relaxed);
 }
 
@@ -175,7 +260,7 @@ pub(super) fn offered_by_amd(versions: Result<String, String>) {
         return;
     }
     match &versions {
-        Ok(versions) => tracing::info!("frame generation: FSR makes one picture to a frame here; versions: {versions}"),
+        Ok(versions) => tracing::info!("frame generation: stock FSR makes one picture to a frame here; versions: {versions}"),
         Err(why) => tracing::info!("frame generation: none by FSR here: {why}"),
     }
     let _ = FSR.offered.set(versions.map(|_| 1));
@@ -250,6 +335,7 @@ pub(crate) fn status() -> String {
         _ if asked == 0 => "Frame generation is off".into(),
         Ok(0) => "Frame generation rests while a cutscene plays".into(),
         Ok(_) if own => "No frame generation: it needs DLSS, FSR or XeSS as the upscaler".into(),
+        Ok(_) if asked == DYNAMIC => format!("Dynamic FSR targeting {} FPS", TARGET_FPS.load(Relaxed)),
         Ok(made) if made < asked => format!("Frame generation: {}x by {name}, the most it does on this card{}", made + 1, instead()),
         Ok(made) => format!("Frame generation: {}x by {name}{}", made + 1, instead()),
         Err(why) => format!("No frame generation: {name}: {why}"),
@@ -262,7 +348,10 @@ pub(super) fn asked() -> (u32, Generator) {
         u32::MAX => ASKED.load(Relaxed),
         n => n,
     };
-    (count, generator())
+    let who = generator();
+    // Never pass the Dynamic sentinel to a different generator or swapchain.
+    if count == DYNAMIC && !local_mfg_available() { return (0, who); }
+    (count, who)
 }
 
 /// Intel's are asked for, and can be had: the window's buffers are to be its. (Also while none are made: it is not made anew for each cutscene.)
@@ -285,7 +374,9 @@ pub(super) fn wanted_by((count, who): (u32, Generator)) -> Result<u32, String> {
     }
     allowed(count, || match who {
         Generator::Dlss => DLSS.offers().map(|most| super::streamline::most(most).min(REFUSED_ABOVE.load(Relaxed))),
-        Generator::Fsr => FSR.offers(),
+        Generator::Fsr => FSR.offers().map(|n| {
+            if count > 1 && local_mfg_available() { MFG_MAX } else { n }
+        }),
         Generator::Xess => super::xefg::why_not().map_or_else(|| Ok(super::xefg::most()), Err),
     })
 }
@@ -774,6 +865,7 @@ impl Usual {
 #[derive(Default)]
 pub(super) struct Pace {
     usual: Usual,
+    pub(super) target_step: Option<Duration>,
     waiting: VecDeque<(Instant, One)>,
     last: Option<Instant>,
     /// How long a frame takes lately.
@@ -789,6 +881,16 @@ pub(super) struct Pace {
 }
 
 impl Pace {
+    // At fractional ratios, divide by the target rate instead of alternating
+    // short and long presentation intervals. Never wait through a real frame.
+    fn spacing(&self, each: u32) -> Duration {
+        let ordinary = self.every / (each + 1);
+        if self.patient && let Some(step) = self.target_step {
+            return step.clamp(self.every / (each + 2), self.every / each.max(1));
+        }
+        ordinary
+    }
+
     /// The engine shows a frame: how long after its last one, and whether that was so long that nothing is made between the two ([`Usual`]).
     pub(super) fn frame(&mut self, now: Instant) -> (Duration, bool) {
         let Some(last) = self.last.replace(now) else { return (Duration::ZERO, false) };
@@ -808,14 +910,19 @@ impl Pace {
         if !*EVEN.get_or_init(|| std::env::var("LARP_FRAME_GENERATION_EVEN").map_or(true, |v| v.trim() != "0")) {
             return Duration::ZERO;
         }
-        let step = self.every / (each + 1);
+        let step = self.spacing(each);
+        if self.target_step.is_some() && self.patient {
+            // Carry the presentation clock across unequal group sizes. Bound the
+            // correction to one interval so late frames never build a backlog.
+            return self.shown.map_or(Duration::ZERO, |last| (last + step).saturating_duration_since(now).min(step));
+        }
         let wait = self.shown.map_or(Duration::ZERO, |last| (last + step).saturating_duration_since(now + self.late)).min(step / 2) * 9 / 10;
         if wait < LITTLE { Duration::ZERO } else { wait }
     }
 
     /// All of `each` pictures wait, the first until `at`.
     pub(super) fn later(&mut self, at: Instant, each: u32) {
-        let step = self.every / (each + 1);
+        let step = self.spacing(each);
         self.waiting = (0..each).map(|k| (at + step * k, One::Generated(k as usize))).chain([(at + step * each, One::Real)]).collect();
         self.first = None;
     }
@@ -832,7 +939,7 @@ impl Pace {
 
     /// The first of `each` pictures is on its way with signal `n`; the others wait.
     pub(super) fn plan(&mut self, now: Instant, each: u32, n: u64) {
-        let step = self.every / (each + 1);
+        let step = self.spacing(each);
         self.waiting = (1..each).map(|k| (now + step * k, One::Generated(k as usize))).chain([(now + step * each, One::Real)]).collect();
         self.first = Some((n, now));
     }
@@ -846,7 +953,7 @@ impl Pace {
         let Some((n, since)) = self.first else { return true };
         // (The engine's own stays ahead of its next frame, unless that waits its turn.)
         let others = self.waiting.len() as u32;
-        let step = self.every / (others + 1);
+        let step = self.spacing(others);
         let spare = (step / 4).min(Duration::from_millis(1));
         let most = if self.patient { self.every } else { step.saturating_sub(spare) };
         let took = now.saturating_duration_since(since);
@@ -856,7 +963,15 @@ impl Pace {
             return false;
         }
         super::frames::first_made(now);
-        if took <= most {
+        if self.target_step.is_some() && self.patient && took <= most {
+            // The first generated picture was not ready at submission. Pace
+            // the rest from its GPU completion. Recover at most 1 ms per slot
+            // so late work cannot bunch the following pictures together.
+            let recover = (step / 10).min(Duration::from_millis(1));
+            for ((at, _), slot) in self.waiting.iter_mut().zip(1u32..) {
+                *at += took.saturating_sub(recover * slot);
+            }
+        } else if took <= most {
             self.waiting.iter_mut().for_each(|(at, _)| *at += took);
         } else {
             let closer = self.every.saturating_sub(spare + took) / others.max(1);

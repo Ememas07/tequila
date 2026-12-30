@@ -1132,6 +1132,10 @@ fn paint_header(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
         draw_text!("v{}", snap.build_version)
     };
     let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
+    let font = if snap.mode == HudMode::Simple && snap.reflex_label.as_deref() == Some("AL2") && tw > r.right() - left {
+        font * ((r.right() - left) / tw * 0.98).clamp(0.75, 1.0)
+    } else { font };
+    let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
     let y = text_top(r.center_y(), FontStyle::Numeric, font, &stamp);
     let avail = r.right() - left;
     if tw <= avail {
@@ -1162,10 +1166,15 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             _ => parts.append_part(format_args!("{up}")),
         }
     }
-    if let Some(mult) = snap.fg_multiplier
-        && mult >= 1.2
-    {
-        parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
+    if let Some(mult) = snap.fg_multiplier {
+        if snap.fg_backend.as_deref() == Some("FSR-D") {
+            parts.append_part(format_args!("FG {mult:.1}\u{00D7}"));
+        } else if mult >= 1.2 {
+            parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
+        }
+    }
+    if snap.reflex_label.as_deref() == Some("AL2") {
+        parts.append_part(format_args!("AL2"));
     }
     if parts.is_empty() {
         draw_text!("v{}", snap.build_version)
@@ -1262,10 +1271,15 @@ fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
     if snap.neural_rendering {
         feats.append_part(format_args!("NR"));
     }
-    if let Some(m) = snap.fg_multiplier
-        && m >= 1.2
-    {
-        feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
+    if let Some(m) = snap.fg_multiplier {
+        if snap.fg_backend.as_deref() == Some("FSR-D") {
+            feats.append_part(format_args!("FG {m:.1}\u{00D7}"));
+        } else if m >= 1.2 {
+            feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
+        }
+    }
+    if snap.reflex_label.as_deref() == Some("AL2") {
+        feats.append_part(format_args!("AL2"));
     }
     if snap.hdr_active {
         feats.append_part(format_args!("HDR"));
@@ -2232,6 +2246,29 @@ pub(crate) mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn dynamic_shows_fractional_multiplier() {
+        let mut snap = sample_snapshot(HudMode::Simple);
+        snap.fg_backend = Some("FSR-D".into());
+        snap.fg_multiplier = Some(1.53);
+        snap.reflex_label = Some("AL2".into());
+        assert!(build_compact_config_stamp(&snap).ends_with("FG 1.5× · AL2"));
+        snap.fg_multiplier = Some(1.62);
+        assert!(build_compact_config_stamp(&snap).ends_with("FG 1.6× · AL2"));
+        snap.fg_backend = Some("FSR".into());
+        assert!(build_compact_config_stamp(&snap).ends_with("FG 2× · AL2"));
+    }
+
+    #[test]
+    fn al2_shows_only_while_active() {
+        let mut snap = sample_snapshot(HudMode::Simple);
+        assert!(!build_compact_config_stamp(&snap).contains("AL2"));
+        snap.reflex_label = Some("AL2".into());
+        assert!(build_compact_config_stamp(&snap).ends_with("FG 2× · AL2"));
+        snap.fg_multiplier = None;
+        assert!(build_compact_config_stamp(&snap).ends_with("AL2"));
     }
 
     fn sample_snapshot(mode: HudMode) -> PerfSnapshot {

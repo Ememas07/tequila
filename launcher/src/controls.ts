@@ -90,7 +90,6 @@ export const nativeNotes: Record<string, string> = {
   texturePolicy: noNativeEffect,
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
-  amdFoliageFix: noNativeEffect,
   shaderReplace: noNativeEffect,
   prepareMode: 'Classic only. Native builds its own pipelines with Prepare Shaders or before play.',
   // settings.ini
@@ -101,6 +100,7 @@ export const nativeNotes: Record<string, string> = {
 export const nativeOnlyFields: string[] = [
   'steadyLight',
   'rtFarObjects',
+  'dynamic_fps',
   'rdna2ShadowFix',
   'fsrFgMotion',
   'waterSparkles',
@@ -174,6 +174,7 @@ export const nativeOnlyFields: string[] = [
 /** Keys that display a compact `Native` badge beside their label (includes those with bespoke dim hints). */
 export const nativeBadgeKeys: ReadonlySet<string> = new Set([
   ...nativeOnlyFields,
+  'amdFoliageFix',
   'ray_tracing',
   'path_tracing',
   'standalone_rtao',
@@ -220,8 +221,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'amdFoliageFix',
-    label: 'AMD Foliage Fix (RX 6000)',
-    description: 'Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.',
+    label: 'AMD Foliage Fix',
+    description: 'Reduces dark, jagged outlines around trees on AMD GPUs in Classic and Native. Tested on RX6000 series, support for 7000 and 9000 series is experimental. Changing this setting can rebuild shaders, turn it off if the driver crashes.',
     control: 'toggle',
   },
   {
@@ -920,6 +921,7 @@ export const upscalingCoreFields: string[] = [
 
 export const frameGenFields: string[] = [
   'frame_generation',
+  'dynamic_fps',
   'frame_generator',
   'optiscalerXefg',
   'optiscalerXefgMultiplier',
@@ -1048,7 +1050,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S draws it with DLSS up to 2560x1440).',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S supports DLAA and Native renderer FSR Native AA at selected resolutions up to 2560×1440).',
   neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses; it can overfill the card\'s memory and cause stutter. Uses more VRAM and reduces FPS.',
   nr_preset: 'Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.',
   nr_style: 'Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.',
@@ -1061,8 +1063,8 @@ export const friendlyDescriptions: Record<string, string> = {
   sharper_textures: 'Loads textures based on screen resolution rather than the smaller DLSS/FSR render resolution, and keeps loading texture detail above ~100 km/h. Great for blurry roads at lower upscaling modes or high-speed driving. Uses more VRAM — keep off when video memory is almost full. Requires Native (takes effect immediately).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
-  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR 3×–6× require AMD FSR 3x-6x Framegen in Runtimes. XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR supports 2× and experimental 3×–6× with AMD FSR 3x-6x Framegen in Runtimes. XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
@@ -1384,6 +1386,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-nr-compat': 'Optional · RTX 20/30/40 unsigned',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
+  noexcuse: 'Native · Experimental · FSR 3×–6×',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',

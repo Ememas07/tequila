@@ -31,6 +31,7 @@ pub struct Now {
     pub generator: Option<&'static str>,
     pub hdr: bool,
     pub reflex: bool,
+    pub anti_lag2: bool,
     pub series_s: bool,
     pub warp: Option<Warp>,
     /// Card memory, then ordinary memory shared with the card: how much there may be, and is. Bytes.

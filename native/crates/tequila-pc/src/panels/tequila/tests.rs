@@ -701,7 +701,7 @@ fn the_mouse_turns_pages_and_changes_rows() {
 
 #[test]
 #[ignore = "requires a supported Radeon and driver"]
-fn anti_lag_session_switch_in_upscaling() {
+fn anti_lag_persists_in_upscaling() {
     let _one = settings::alone();
     let folder = folder("anti-lag");
     let file = folder.join("settings.ini");
@@ -724,6 +724,8 @@ fn anti_lag_session_switch_in_upscaling() {
     m.scroll();
     m.show();
     let original_state = render::antilag::requested().unwrap();
+    assert!(!original_state);
+    let mut driver = driver;
     for (key, confirm, expected) in [
         (menu::RIGHT, menu::BACK, original_state),
         (menu::RIGHT, menu::CONFIRM, !original_state),
@@ -733,11 +735,22 @@ fn anti_lag_session_switch_in_upscaling() {
         press(&mut m, key);
         press(&mut m, confirm);
         assert_eq!(render::antilag::requested(), Some(expected));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("unchanged = 7"));
+        if confirm == menu::BACK {
+            assert_eq!(saved, original);
+        } else {
+            assert!(saved.contains(if expected { "amd_anti_lag2 = on" } else { "amd_anti_lag2 = off" }));
+            drop(driver);
+            render::antilag::request(!expected);
+            settings::load(file.clone());
+            driver = render::antilag::menu_test_driver();
+            assert_eq!(render::antilag::requested(), Some(expected));
+        }
     }
     press(&mut m, f1::TOGGLE);
     drop(driver);
     assert!(!m.rows().contains(&"amd_anti_lag2"));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

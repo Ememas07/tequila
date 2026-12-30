@@ -13,6 +13,9 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
+#[cfg(windows)]
+mod noexcuse;
+
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 192 * 1024 * 1024;
 const NR_DLL: &str = "nvngx_dlssnr.dll";
@@ -82,7 +85,7 @@ impl Package {
     }
 
     fn is_optional(&self) -> bool {
-        self.is_nr() || matches!(self.id, "virage" | "optiscaler" | "dlssg-to-xefg")
+        self.is_nr() || matches!(self.id, "noexcuse" | "virage" | "optiscaler" | "dlssg-to-xefg")
     }
 
     fn download_limit(&self) -> u64 {
@@ -300,6 +303,8 @@ const PACKAGES: &[Package] = &[
             ),
         ],
     },
+    #[cfg(windows)]
+    noexcuse::PACKAGE,
     Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
@@ -564,6 +569,16 @@ fn status(root: &Path, package: &Package) -> Status {
             mismatched.push(member.name);
         }
     }
+    #[cfg(windows)]
+    if package.id == "noexcuse" {
+        // A clean install supplies standard FSR too. Offer the same single
+        // repair action if the user later removes one of those files.
+        for member in lookup("fsr").expect("built-in FSR package").members {
+            if !root.join("fsr").join(member.name).is_file() {
+                missing.push(member.name);
+            }
+        }
+    }
     let status = if !missing.is_empty() {
         State::Missing
     } else if !mismatched.is_empty() {
@@ -606,13 +621,14 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
 }
 
 fn download(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     client: &Client,
     package: &Package,
     dir: &Path,
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
+    let report = |bytes, total| if let Some(app) = app { progress(app, package, name, bytes, total) };
     let mut response = client
         .get(url)
         .send()
@@ -629,7 +645,7 @@ fn download(
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
-    progress(app, package, name, 0, total);
+    report(0, total);
     loop {
         let read = response.read(&mut buffer)?;
         if read == 0 {
@@ -639,11 +655,11 @@ fn download(
         ensure!(bytes <= limit, "{name} exceeds the download size limit");
         file.write_all(&buffer[..read])?;
         if last.elapsed() >= Duration::from_millis(100) {
-            progress(app, package, name, bytes, total);
+            report(bytes, total);
             last = Instant::now();
         }
     }
-    progress(app, package, name, bytes, total);
+    report(bytes, total);
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
@@ -797,11 +813,15 @@ fn install_one(
     package: &Package,
     current: &Status,
 ) -> Result<()> {
+    #[cfg(windows)]
+    if package.id == "noexcuse" {
+        return noexcuse::install(Some(app), client, root);
+    }
     let (dir, _guard) = prepare_dir(root, package)?;
     let staged = match package.source {
         Source::Archive { url, .. } => {
             let file = download(
-                app,
+                Some(app),
                 client,
                 package,
                 &dir,
@@ -821,7 +841,7 @@ fn install_one(
                 [&current.missing, &current.mismatched, &current.extras].into_iter().any(|names| names.contains(&member.name))
             }) {
                 let file = download(
-                    app,
+                    Some(app),
                     client,
                     package,
                     &dir,
@@ -887,6 +907,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_a
 
 pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Result<()> {
     let package = lookup(id)?;
+    ensure!(id != "noexcuse", "Use Install to build NoExcuse-FG shaders locally");
     ensure!(!files.is_empty(), "Choose at least one runtime file");
     let (dir, _guard) = prepare_dir(root, package)?;
     let mut staged = Vec::new();

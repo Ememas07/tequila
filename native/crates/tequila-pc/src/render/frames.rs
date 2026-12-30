@@ -75,12 +75,17 @@ pub(super) fn stale(asked: Duration) -> bool {
     map_fix() && CHANGED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|changed| changed.is_stale(asked, now()))
 }
 
+pub(super) fn dynamic_limit() -> Option<u32> {
+    caps::shown()
+}
+
 pub(crate) fn most() -> Option<u32> {
     if super::idle::rests() {
         return Some(super::idle::RATE);
     }
     let said = Some(MOST.load(Relaxed)).filter(|&n| n > 0);
-    [said, caps::shown(), caps::behind()].into_iter().flatten().min()
+    let dynamic = super::generate::dynamic_selected().then(super::generate::requested_fps);
+    [said, caps::shown(), caps::behind(), dynamic].into_iter().flatten().min()
 }
 
 /// Limits from Tequila's `crates/larp-gpu/src/pacing.rs` (GPL-3.0-or-later). Both are off unless somebody asks.
@@ -142,6 +147,11 @@ mod caps {
             }
             known.and_then(|(_, refresh)| refresh)
         });
+        // Dynamic's maximum pool size is not a fixed multiplier. Apply a
+        // display cap to its target without dividing real FPS by six.
+        if super::super::generate::dynamic_selected() {
+            return own(asked, refresh.flatten(), 0);
+        }
         own(asked, refresh.flatten(), each(super::super::generate::wanted().unwrap_or(0), map_fix(), || with_generated().is_some()))
     }
 
@@ -363,6 +373,13 @@ pub(super) fn given_with(count: u32) {
 /// The card has made the first of a frame's generated pictures, which the window got before it was made. (The others and the engine's own wait for it.)
 pub(super) fn first_made(now: Instant) {
     STEPS.lock().unwrap_or_else(PoisonError::into_inner).made(now);
+}
+
+#[cfg(test)]
+pub(super) fn recent_intervals() -> Vec<f64> {
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    given.old(Instant::now());
+    given.0.iter().zip(given.0.iter().skip(1)).map(|(a, b)| b.0.saturating_duration_since(a.0).as_secs_f64() * 1000.0).collect()
 }
 
 /// How many pictures it was given in the last second, the generated ones too (none: there were none of those).

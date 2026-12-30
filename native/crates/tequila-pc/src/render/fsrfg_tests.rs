@@ -91,6 +91,90 @@ fn the_library_makes_a_picture_half_way() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+#[ignore = "requires the NoExcuse-FG runtime beside the GPU test binary"]
+fn mfg_live_multiplier_positions() {
+    use super::super::{dlssg, mfg3};
+    let gpu = Gpu::get().expect("a D3D12 card");
+    let api = mfg3::api(&gpu.device).unwrap();
+    let (size, render) = if std::env::var_os("MFG_PROBE_1440").is_some() {
+        ([2560u32, 1440u32], [1712u32, 960u32])
+    } else {
+        ([1280, 720], [1280, 720])
+    };
+    let upload = |tex: &ID3D12Resource, fmt, dims: [u32; 2], value: &dyn Fn(u32) -> u32| {
+        let pitch = (dims[0] * 4).next_multiple_of(256);
+        let row: Vec<u8> = (0..pitch / 4).flat_map(|x| value(x).to_le_bytes()).collect();
+        let data = row.repeat(dims[1] as usize);
+        let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, data.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&buffer, 0, &data);
+        gpu.run(|l| unsafe { turn(l, &[tex], Lie::Home, Lie::CopiedInto) });
+        gpu.copy_rows(tex, &buffer, fmt, dims, pitch, true);
+        gpu.run(|l| unsafe { turn(l, &[tex], Lie::CopiedInto, Lie::Home) });
+    };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let of = |fmt| texture(&gpu.device, size, fmt).unwrap();
+    let copies = Arc::new(Copies::for_tests(texture(&gpu.device, render, DXGI_FORMAT_R32_FLOAT).unwrap(), texture(&gpu.device, render, DXGI_FORMAT_R16G16_FLOAT).unwrap()));
+    let (picture, outputs) = (of(format), [(); 5].map(|_| of(format)));
+    let mut feature = Err(String::new());
+    gpu.run(|l| feature = dlssg::Feature::with_api(l, dlssg::For { size, format, render }, api, true));
+    let feature = feature.expect("MFG provider creation");
+    let view = view_at(0.0);
+    let inputs = Inputs { copies: copies.clone(), moves: true, said: super::super::generate::Said { render, vectors_size: render, ..SAID_LARGE }, view: None, consumed: Default::default() };
+    let frames = if size[0] == 2560 && std::env::var_os("MFG_LONG").is_some() { 48u32 } else { 10u32 };
+    let mut valid = true;
+    for multiplier in [3u32, 4, 5, 6, 3] {
+        let mut ordered = 0;
+        let mut worst = 0;
+        let mut good = 0;
+        let into = &outputs[..multiplier as usize - 1];
+        for n in 0..frames {
+            let x = 200 + 36 * n;
+            let bar = x..x + 80;
+            upload(&picture, format, size, &|px| if bar.contains(&px) { u32::MAX } else { 0xff00_0000 });
+            let visible = |px: u32| bar.contains(&((px * 2 + 1) * size[0] / (render[0] * 2)));
+            upload(&copies.vectors, DXGI_FORMAT_R16G16_FLOAT, render, &|px| if visible(px) { half(-36.0 * render[0] as f32 / size[0] as f32) } else { 0 });
+            upload(&copies.depth, DXGI_FORMAT_R32_FLOAT, render, &|px| if visible(px) { 0.5f32.to_bits() } else { 0.1f32.to_bits() });
+            let work = Work { picture: &picture, into, inputs: &inputs, view: &view, earlier: &view, reset: n == 0, bright: false, field: None };
+            let reads = [&picture, &copies.depth, &copies.vectors];
+            let writes = into.iter().collect::<Vec<_>>();
+            // SAFETY: all resources live through synchronous execution and are restored to their original layout.
+            gpu.run(|l| unsafe {
+                turn(l, &reads, Lie::Home, Lie::Read);
+                turn(l, &writes, Lie::Home, Lie::Written);
+                feature.record(l, &work).unwrap();
+                turn(l, &writes, Lie::Written, Lie::Home);
+                turn(l, &reads, Lie::Read, Lie::Home);
+            });
+            let spans = writes.into_iter().map(|t| {
+                let pitch = size[0] * 4;
+                let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(pitch * size[1]), D3D12_RESOURCE_FLAG_NONE);
+                gpu.copy_rows(t, &buffer, format, size, pitch, false);
+                let row = gpu.read_buffer(&buffer, u64::from(pitch * size[1] / 2), u64::from(pitch));
+                let mut pixels = row.chunks_exact(4);
+                let left = pixels.clone().position(|rgba| rgba[0] > 128).unwrap_or(0) as u32;
+                let right = pixels.rposition(|rgba| rgba[0] > 128).unwrap_or(0) as u32;
+                (left, right)
+            }).collect::<Vec<_>>();
+            let edges: Vec<u32> = spans.iter().map(|(left,right)| (left + right).saturating_sub(79) / 2).collect();
+            let expected = (1..multiplier).map(|i| x - 36 + i * 36 / multiplier).collect::<Vec<_>>();
+            if n > 0 {
+                if edges[0] > x - 36 && edges.windows(2).all(|p| p[0] < p[1]) && *edges.last().unwrap() < x { ordered += 1; }
+                worst = worst.max(edges.iter().zip(&expected).map(|(a,b)| a.abs_diff(*b)).max().unwrap());
+            }
+            if n >= 2 && edges.iter().zip(&expected).all(|(got, want)| got.abs_diff(*want) <= 5) { good += 1; }
+            if n < 4 || n == frames - 1 { println!("{multiplier}x real {x}, spans {spans:?}, centers minus half width {edges:?}, expected {expected:?}"); }
+        }
+        println!("{multiplier}x: {good}/{} within 5 px, {ordered}/{} in order, worst {worst}px", frames - 2, frames - 1);
+        valid &= good == frames - 2 && ordered == frames - 1;
+    }
+    let warnings: Vec<_> = gpu.complaints().into_iter().filter(|s| !s.contains("only Barrier commands")).collect();
+    assert!(warnings.is_empty(), "{}", warnings.join(" | "));
+    drop(feature);
+    println!("MFG feature and parameters released.");
+    assert!(valid, "generated position or order outside tolerance");
+}
+
 /// A movement along x alone, as two halves of a float each.
 pub(in super::super) fn half(x: f32) -> u32 {
     let bits = x.to_bits();

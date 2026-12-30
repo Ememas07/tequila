@@ -101,6 +101,7 @@ struct Next {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum For {
     Dlss(dlssg::For),
+    Mfg3(dlssg::For),
     Fsr(fsrfg::For),
 }
 
@@ -108,12 +109,14 @@ enum For {
 #[derive(Clone)]
 enum Maker {
     Dlss(Arc<Feature>),
+    Mfg3(Arc<Feature>),
     Fsr(Arc<Mutex<Context>>),
 }
 
 impl Maker {
     fn new(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: For) -> Result<Maker, String> {
         match of {
+            For::Mfg3(of) => Feature::with_api(list, of, super::super::mfg3::api(device)?, true).map(|f| Maker::Mfg3(Arc::new(f))),
             For::Dlss(of) => Feature::new(list, of).map(|f| Maker::Dlss(Arc::new(f))),
             For::Fsr(of) => Context::new(device, of).map(|c| Maker::Fsr(Arc::new(Mutex::new(c)))),
         }
@@ -122,6 +125,7 @@ impl Maker {
     fn of(&self) -> For {
         match self {
             Maker::Dlss(feature) => For::Dlss(feature.of),
+            Maker::Mfg3(feature) => For::Mfg3(feature.of),
             Maker::Fsr(context) => For::Fsr(lock(context).of),
         }
     }
@@ -132,7 +136,7 @@ impl Maker {
         // SAFETY: the caller's.
         unsafe {
             match self {
-                Maker::Dlss(feature) => feature.record(list, work),
+                Maker::Dlss(feature) | Maker::Mfg3(feature) => feature.record(list, work),
                 Maker::Fsr(context) => lock(context).record(list, work, since.as_secs_f32() * 1000.0),
             }
         }
@@ -166,6 +170,7 @@ pub(super) struct Generated {
     /// The camera of the frame before, if pictures can be made between it and the next.
     earlier: Option<View>,
     pace: generate::Pace,
+    dynamic: generate::Dynamic,
     frame: Option<Frame>,
     /// The engine was at its next frame before all of the last were shown.
     next: Option<Next>,
@@ -177,6 +182,11 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    pub(super) fn forget_completed_reads(&mut self) {
+        self.read = [0; 2];
+        self.plain = 0;
+    }
+
     pub(super) fn trim_idle(&mut self, short: bool) {
         if self.each != 0 || self.inputs.is_none() {
             return;
@@ -223,6 +233,18 @@ fn pressure_trims_idle_neural_copies_but_never_active_generation() {
 #[test]
 fn a_pause_shows_what_still_waits_and_leaves_nothing_behind() {
     let Some(gpu) = tests::presentation_test_gpu() else { return };
+    pause_cases(gpu, &[(2, 1, true), (3, 0, true), (3, 4, true), (1, 0, false)]);
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 card"]
+fn hardware_mfg_pause() {
+    let gpu = super::super::testgpu::Gpu::get().expect("a D3D12 card");
+    pause_cases(gpu, &[(2, 1, true), (3, 0, true), (3, 4, true), (1, 0, false), (4, 2, true), (5, 0, true), (5, 6, true)]);
+}
+
+#[cfg(test)]
+fn pause_cases(gpu: super::super::testgpu::Gpu, cases: &[(u32, u32, bool)]) {
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
     let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(tests::Never), tests::hidden, |_| Vec::new()).unwrap();
     let mut s = lock(&screen.0);
@@ -233,7 +255,7 @@ fn a_pause_shows_what_still_waits_and_leaves_nothing_behind() {
     let canvas = present_canvas([64, 32], [64, 32], None, false);
     let step = Duration::from_millis(10);
     // How many of the frame's pictures were shown already, and whether the next frame waits behind it.
-    for (each, gone, next) in [(2, 1, true), (3, 0, true), (3, 4, true), (1, 0, false)] {
+    for &(each, gone, next) in cases {
         let frame = |s: &State, each: u32, number| {
             let texture = |flags| generate::texture(&s.device, &generate::plain([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, flags)).unwrap();
             let pictures = Arc::new(Pictures {
@@ -409,13 +431,17 @@ impl State {
         // (Intel's come from the window's own buffers, and DLSS's where those are Streamline's: nothing of this is at work.)
         let elsewhere = who == Generator::Xess || who == Generator::Dlss && self.chain.as_ref().is_some_and(|c| c.streamline.is_some());
         let each = if elsewhere { 0 } else { wanted.clone().unwrap_or(0) };
-        let shown = if each == 0 && self.generated.each != 0 { self.empties() } else { Ok(()) };
+        // Drain the previous group before changing its size, including live multiplier changes.
+        let shown = if self.generated.each != 0 && (each == 0 || (who == Generator::Fsr && each != self.generated.each)) { self.empties() } else { Ok(()) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
         if g.told.as_ref() != Some(&now) {
+            g.dynamic = generate::Dynamic::default();
+            g.pace.target_step = None;
             match &now.2 {
                 Ok(0) if g.told.is_some() => tracing::info!("frame generation: off"),
                 Ok(0) => {}
+                Ok(_) if count == generate::DYNAMIC => tracing::info!("frame generation: Dynamic FSR"),
                 Ok(n) => {
                     // (No screen shows more than that, whatever is generated.)
                     let screen = self.chain.as_ref().and_then(|c| refresh::mode_of(c.window)).map_or(String::new(), |(_, hertz)| format!("; the screen shows {hertz} pictures a second"));
@@ -497,7 +523,7 @@ impl State {
     fn begins_to_show(&mut self, next: Next) -> Result<(), String> {
         let now = Instant::now();
         let each = next.each;
-        if !self.generated.pace.waits(now, each).is_zero() {
+        if each == 0 || !self.generated.pace.waits(now, each).is_zero() {
             self.waits_to_show(next);
             return Ok(());
         }
@@ -548,20 +574,59 @@ impl State {
         let now = Instant::now();
         let who = request.1;
         let (since, stalled) = self.generated.pace.frame(now);
+        // Keep a single provider, queue and buffer pool across Dynamic changes.
+        // Only the active prefix is submitted. The one-picture case still feeds
+        // motion history to the provider but presents the real frame alone.
+        let capacity = each;
+        let each = if request.0 == generate::DYNAMIC {
+            let (extra, step) = self.generated.dynamic.group(since, stalled);
+            self.generated.pace.target_step = Some(step);
+            extra.min(capacity)
+        } else { each };
         // (Whatever ends this early leaves the next frame without one before it.)
         let earlier = self.generated.earlier.take();
         let Some((mut inputs, view)) = generate::take().filter(|i| !plain && i.moves).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
+        if request.0 == generate::DYNAMIC && each == 0 && self.generated.dynamic.resting() {
+            // Real frames alone have met the target for several ticks. The
+            // provider stays allocated and resets its history on resumption.
+            return Ok(false);
+        }
         let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright;
         let made_for = match who {
+            Generator::Fsr if capacity > 1 => For::Mfg3(dlssg::For { size: of.size, format: of.format, render: inputs.said.render }),
             Generator::Fsr => For::Fsr(fsrfg::For::of(of.size, of.format, &inputs.said, bright)),
             _ => For::Dlss(dlssg::For { size: of.size, format: of.format, render: inputs.said.render }),
         };
+        // The local provider owns shared GPU buffers. A live render-size change
+        // must retire the old context before the new one can allocate them.
+        if let (Some(Maker::Mfg3(old)), For::Mfg3(next)) = (&self.generated.maker, made_for)
+            && old.of != next
+        {
+            tracing::info!("frame generation: draining MFG for {:?} -> {:?}", old.of.render, next.render);
+            ended.take().inspect(|l| l.goes_on());
+            self.empties()?;
+            self.settle()?;
+            let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.air.done(by));
+            if done.contains(&u64::MAX) {
+                return Err("device removed during MFG resize".into());
+            }
+            for flight in self.air.all.iter_mut().chain(&mut self.air.beside) {
+                flight.retire_completed(&done);
+            }
+            let g = &mut self.generated;
+            g.maker = None;
+            g.inputs = None;
+            g.frame = None;
+            g.refused = None;
+            // Present this frame directly. The next valid input starts fresh history.
+            return Ok(false);
+        }
         if self.generated.refused == Some(made_for) {
             return Ok(false);
         }
         let beside = self.has_beside(Some(who));
         let overlaps = self.generated.pace.patient;
-        let pictures = match self.pictures(of, each, beside || overlaps) {
+        let pictures = match self.pictures(of, capacity, beside || overlaps) {
             Ok(pictures) => pictures,
             Err(why) => {
                 generate::give_up(who, why);
@@ -592,12 +657,13 @@ impl State {
         let done = maker.as_ref().map_err(String::clone).and_then(|maker| {
             let field = field.as_ref().map(|f| &f.texture);
             let reads: Vec<_> = [&pictures.real, &inputs.copies.depth, &inputs.copies.vectors].into_iter().chain(field).collect();
-            let writes: Vec<_> = pictures.generated.iter().collect();
+            let into = &pictures.generated[..each.max(1) as usize];
+            let writes: Vec<_> = into.iter().collect();
             let earlier = earlier.as_ref().unwrap_or(&view);
-            let work = Work { picture: &pictures.real, into: &pictures.generated, inputs: &inputs, view: &view, earlier, reset, bright, field };
+            let work = Work { picture: &pictures.real, into, inputs: &inputs, view: &view, earlier, reset, bright, field };
             // (AMD's library turns them itself.)
             // SAFETY: an open list of ours; all of them are kept with it.
-            let ours = |textures, from, to| if matches!(maker, Maker::Dlss(_)) { unsafe { generate::turn(&list, textures, from, to) } };
+            let ours = |textures, from, to| if matches!(maker, Maker::Dlss(_) | Maker::Mfg3(_)) { unsafe { generate::turn(&list, textures, from, to) } };
             ours(&reads, Lie::Home, Lie::Read);
             ours(&writes, Lie::Home, Lie::Written);
             // SAFETY: as above; the maker is kept with the list too.
@@ -606,6 +672,9 @@ impl State {
             ours(&reads, Lie::Read, Lie::Home);
             done
         });
+        if let (For::Mfg3(_), Err(why)) = (made_for, &done) {
+            super::super::mfg3::failed(why);
+        }
         keeps.push(Box::new((pictures.clone(), inputs.copies.clone(), maker.clone().ok())));
         if beside {
             self.goes_beside(n, keeps)?;

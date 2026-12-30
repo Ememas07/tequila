@@ -16,6 +16,10 @@ const FEATURE: i32 = 11;
 
 /// What the driver's part says of it: how many pictures to a frame at the most, or why none.
 pub(super) fn able(can: Map) -> Result<u32, String> {
+    capability(can, MOST)
+}
+
+pub(super) fn capability(can: Map, limit: u32) -> Result<u32, String> {
     let number = |name| can.get(slot::GET_I32, name);
     if number(c"FrameGeneration.NeedsUpdatedDriver").is_some_and(|v| v != 0) {
         let least = [c"FrameGeneration.MinDriverVersionMajor", c"FrameGeneration.MinDriverVersionMinor"].map(|n| can.get(slot::GET_U32, n));
@@ -25,7 +29,7 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
         let why = number(c"FrameGeneration.FeatureInitResult");
         return Err(format!("this card, driver or Windows has none, or nvngx_dlssg.dll is missing ({why:x?})"));
     }
-    Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST))
+    Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, limit))
 }
 
 /// What a feature is made for.
@@ -38,6 +42,8 @@ pub(super) struct For {
 
 /// Goes when the last list that used it has run: whoever records with it keeps it until then.
 pub(super) struct Feature {
+    api: super::dlss::Ngx,
+    local_mfg: bool,
     handle: usize,
     params: usize,
     pub(super) of: For,
@@ -45,7 +51,7 @@ pub(super) struct Feature {
 
 impl Drop for Feature {
     fn drop(&mut self) {
-        let Some(ngx) = NGX.get() else { return };
+        let ngx = &self.api;
         let _one = held(&ONE);
         // SAFETY: made by the library for us; no list uses it any more.
         unsafe {
@@ -58,7 +64,10 @@ impl Drop for Feature {
 impl Feature {
     /// `list` is open.
     pub(super) fn new(list: &ID3D12GraphicsCommandList7, of: For) -> Result<Feature, String> {
-        let ngx = NGX.get().ok_or("the driver's part is not there")?;
+        Self::with_api(list, of, NGX.get().ok_or("the driver's part is not there")?, false)
+    }
+
+    pub(super) fn with_api(list: &ID3D12GraphicsCommandList7, of: For, ngx: &super::dlss::Ngx, local_mfg: bool) -> Result<Feature, String> {
         let _one = held(&ONE);
         let mut params = std::ptr::null_mut();
         // SAFETY: a place for the answer.
@@ -87,8 +96,8 @@ impl Feature {
             unsafe { (ngx.destroy)(params) };
             return Err(format!("{of:?} is refused ({said:#x})"));
         }
-        tracing::info!("frame generation: DLSS's is made for {of:?}");
-        Ok(Feature { handle: handle as usize, params: params as usize, of })
+        tracing::info!("frame generation: {} is made for {of:?}", if local_mfg { "FSR MFG 3x-6x" } else { "DLSS" });
+        Ok(Feature { api: *ngx, local_mfg, handle: handle as usize, params: params as usize, of })
     }
 }
 
@@ -154,7 +163,7 @@ impl Feature {
     pub(super) unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList7, work: &Work, interface: Option<DrawnOver>) -> Result<(), String> {
         let [hudless, covers] = tells();
         let interface = interface.filter(|_| hudless);
-        let ngx = NGX.get().ok_or("the driver's part is not there")?;
+        let ngx = &self.api;
         let map = Map(self.params as *mut Params);
         let (said, view) = (&work.inputs.said, work.view);
         let (to_clip, from_clip) = (single(&view.to_clip), single(&view.from_clip));
@@ -252,6 +261,15 @@ impl Feature {
             (c"DLSSG.DepthSubrectHeight", said.render[1]),
         ] {
             map.u32(name, value);
+        }
+        if self.local_mfg {
+            if !(1..=super::generate::MFG_MAX as usize).contains(&work.into.len()) { return Err("Invalid MFG output count".into()); }
+            // The local provider passes these on to FidelityFX in render-pixel units.
+            map.f32(c"DLSSG.JitterOffsetX", said.jitter[0]);
+            map.f32(c"DLSSG.JitterOffsetY", said.jitter[1]);
+            map.f32(c"DLSSG.CameraNear", said.planes[0]);
+            map.f32(c"DLSSG.CameraFar", said.planes[1]);
+            map.f32(c"DLSSG.CameraFOV", said.fov);
         }
         for (i, into) in work.into.iter().enumerate() {
             map.resource(c"DLSSG.OutputInterpolated", into.as_raw());

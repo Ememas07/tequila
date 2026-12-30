@@ -386,6 +386,7 @@ export interface ClearedShaders {
 
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
 export interface MfgStatus {
+  fsrMulti: boolean
   found: boolean
   path: string | null
   /** NVIDIA Streamline is there, without which a start does not use the file. */

@@ -186,6 +186,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -390,13 +392,44 @@ function nativeMfg(): NativeMfg | undefined {
   return config.launch.useMfgUnlocker ? 'found' : 'off'
 }
 
+function hasFsrMulti(): boolean {
+  return config.launch.engine === 'native' && mfgStatus?.fsrMulti === true &&
+    packages.some(p => p.id === 'noexcuse' && p.status === 'Verified') &&
+    packages.some(p => p.id === 'fsr' && p.status !== 'Missing')
+}
+
+const fsrDescription = 'FSR 2x uses one generated frame. Experimental FSR Framegen extension adds support for 3x-6x.'
+
+function fsrSelected(): boolean {
+  const gen = settingValue('frame_generator')
+  return gen === 'fsr' || (gen === 'default' && isAmdGpu())
+}
+
+function dynamicSelected(): boolean {
+  return settingValue('frame_generation') === 'dynamic' && fsrSelected() && hasFsrMulti()
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const above2x = (change: Partial<SegmentedOption>): SegmentedOption[] =>
     segmentedTitleControls.frame_generation.map(opt =>
       opt.value === '3x' || opt.value === '4x' ? { ...opt, ...change } : opt,
     )
-  if (gen === 'fsr') return above2x({ disabled: true, title: 'FSR Frame Generation supports 2× only.' })
+  if (gen === 'fsr' || (gen === 'default' && isAmdGpu())) {
+    const available = hasFsrMulti()
+    const title = available
+      ? 'Experimental NoExcuse-FG. Higher GPU load and possible artifacts.'
+      : 'Select Native and install AMD FSR 3x-6x Framegen in Runtimes for FSR 3×–6×.'
+    const options = above2x({ disabled: !available, title })
+    if (config.launch.engine === 'native') {
+      options.splice(1, 0, {
+        value: 'dynamic', label: 'Dynamic', disabled: !available,
+        title: available ? 'Adjusts frame generation to target a display rate.' : title,
+      })
+    }
+    return [...options,
+      ...['5', '6'].map(n => ({ value: n + 'x', label: n + '×', disabled: !available, title }))]
+  }
   if (gen === 'xess' && !isIntelGpu()) {
     return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).' })
   }
@@ -957,12 +990,15 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     values.beer_rr = pendingSettingWrites.beer_rr = 'off'
   }
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Keep the requested multiplier only when the new generator supports it.
+  if (key === 'frame_generator') {
     const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
-      values.frame_generation = '2x'
-      pendingSettingWrites.frame_generation = '2x'
+    const local = hasFsrMulti() && (nextValue === 'fsr' || (nextValue === 'default' && isAmdGpu()))
+    const max = local ? 6 : nextValue === 'fsr' || (nextValue === 'default' && isAmdGpu()) || (nextValue === 'xess' && !isIntelGpu()) ? 2 : 4
+    if (fg === 'dynamic' && !local) {
+      values.frame_generation = pendingSettingWrites.frame_generation = '2x'
+    } else if (Number.parseInt(fg, 10) > max) {
+      values.frame_generation = pendingSettingWrites.frame_generation = max + 'x'
     }
   }
 
@@ -1388,6 +1424,7 @@ function renderSegmentedHtml(
 }
 
 const SLIDER_KEYS = new Set([
+  'dynamic_fps',
   'upscaler_sharpening',
   'gamma',
   'audio_volume',
@@ -1405,6 +1442,10 @@ function formatSliderReadout(
   key: string,
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
+  if (key === 'dynamic_fps') {
+    const index = Math.min(240, Math.max(30, Number.parseInt(val, 10) || 90))
+    return { text: index + ' FPS', isDefault: val === 'default', index, min: 30, max: 240, pct: (index - 30) / 2.1 }
+  }
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
     if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
@@ -1582,7 +1623,7 @@ function renderAspectRatioRow(): string {
 function choicesFor(key: string, choices: string[]): string[] {
   if (key !== 'upscaler_mode') return choices
   const { console: profile, resolution, ultrawide } = config.launch
-  return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide))
+  return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide, config.launch.engine === 'native', isAmdGpu()))
 }
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
@@ -2045,14 +2086,17 @@ function renderQuickGraphicsInner(): string {
         'Frame generation',
         !fgOff && gen === 'xess' && !isIntelGpu()
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
-          : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
+          : hasFsrMulti() && (gen === 'fsr' || (gen === 'default' && isAmdGpu()))
+            ? fsrDescription
+            : gen === 'fsr' || (gen === 'default' && isAmdGpu())
+              ? 'FSR 2× uses one generated frame. For 3×–6×, select Native and install AMD FSR 3x-6x Framegen in Runtimes.'
             : mfg
               ? nativeMfgTexts[mfg]
               : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
+      ${dynamicSelected() ? row('Dynamic target FPS', 'Target display rate, subject to GPU and monitor limits.', dynamicSlider()) : ''}
       ${row(
         'FPS cap',
         'Highest frame rate the game runs at.',
@@ -2246,13 +2290,25 @@ function keepAudioDeviceName(id: string): string {
   return name || 'Windows default'
 }
 
+function dynamicSlider(): string {
+  const sl = formatSliderReadout('dynamic_fps', settingValue('dynamic_fps'))
+  return `<div class="slider-control dynamic-target">
+    <input type="range" class="slider-input" data-slider="dynamic_fps" min="${sl.min}" max="${sl.max}" step="1"
+      value="${sl.index}" style="--fill:${sl.pct}%" aria-label="Dynamic target FPS">
+    <span class="slider-readout" id="slider-readout-dynamic_fps">${sl.text}</span>
+  </div>`
+}
+
 function renderTitleSettingRow(def: Definition): string {
+  if (def.key === 'dynamic_fps' && !dynamicSelected()) return ''
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? config.launch.resolution : settingValue(def.key)
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint : friendlyDescriptions[def.key] ?? def.description
+  const desc = dim.disabled && dim.offHint ? dim.offHint
+    : def.key === 'frame_generation' && fsrSelected() ? fsrDescription
+    : friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
@@ -2505,7 +2561,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
           ${nativeBadgeKeys.has(field.key) ? '<span class="native-badge">Native</span>' : ''}
-          ${['cpuProfile', 'rdna2ShadowFix', 'fsrFgMotion', 'waterSparkles'].includes(field.key) ? '<span class="exp-badge">Experimental</span>' : ''}
+          ${['cpuProfile', 'amdFoliageFix', 'rdna2ShadowFix', 'fsrFgMotion', 'waterSparkles'].includes(field.key) ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
@@ -4127,10 +4183,10 @@ function renderRuntimeBadgeHtml(status: string): string {
   return `<span class="dot hollow"></span><span>Missing</span>`
 }
 
-// Both NR variants and VIrage are explicit installs. A missing optional package is normal.
+// Both NR variants, NoExcuse-FG and VIrage are explicit installs. A missing optional package is normal.
 function standardRuntimes(): Package[] {
   return packages.filter(
-    pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat' && pkg.id !== 'virage'
+    pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat' && pkg.id !== 'virage' && pkg.id !== 'noexcuse'
   )
 }
 
@@ -4179,9 +4235,9 @@ function renderRuntimes(): string {
                     ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
                     : ''
                 }
-                <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
+                ${pkg.id === 'noexcuse' ? '' : `<button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
                   ${icons.upload}<span>Import</span>
-                </button>
+                </button>`}
                 <button type="button" class="btn sm ghost" data-open-runtime-folder="${esc(pkg.id)}" ${!root ? 'disabled' : ''} title="Open ${esc(runtimeFolderFor(pkg) || 'runtime folder')}">
                   ${icons.folder}<span>Folder</span>
                 </button>
@@ -7220,7 +7276,10 @@ function wireEvents(): void {
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
-      if (key === 'upscaler_sharpening') {
+      if (key === 'dynamic_fps') {
+        saveTitleSetting(key, String(idx), undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'upscaler_sharpening') {
         const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)

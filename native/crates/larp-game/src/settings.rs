@@ -87,6 +87,7 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
+    DynamicFps,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
     /// Ray Reconstruction works on light that is not filtered yet: 0 off, 1 on. (Nothing here for it: the row is not shown.)
@@ -281,6 +282,7 @@ impl Target {
             Target::FrameWarpReach => Some("1.9"),
             Target::NvapiCvv => Some("off"),
             Target::FrameGeneration => Some("off"),
+            Target::DynamicFps => Some("90"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FullReflections => Some("off"),
@@ -343,6 +345,7 @@ impl Target {
             | Target::NrPreset
             | Target::NrStyle
             | Target::FrameGeneration
+            | Target::DynamicFps
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FullReflections
@@ -879,10 +882,10 @@ const fn ours(key: &'static str, label: &'static str, about: &'static str, what:
     Setting { key, page: Page::Picture, label, about, target: Target::Ours(what), choices, when, env }
 }
 
-/// F10 only. This follows the driver context and never goes into settings.ini.
+/// Native only. F10 exposes this preference when the Radeon driver is available.
 pub const ANTI_LAG2: Setting = ours(
     "amd_anti_lag2", "AMD Anti-Lag 2",
-    "Experimental. Reduces input latency until you quit. Tested on RX6000 series.",
+    "Experimental. Reduces input latency. Your choice is saved for future sessions. Tested on RX6000 series.",
     Ours::AntiLag2, SWITCH, When::Now, None,
 );
 
@@ -1113,7 +1116,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S and X default to Quality. DLAA and FSR Native AA on Series S are experimental at 1920x1080 and 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -1202,9 +1205,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Dynamic aims for the selected FPS with the FSR extension. Fixed modes generate one to five pictures per frame (FSR 2x, experimental Native 3x to 6x with local MFG; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("dynamic", 6.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -1212,7 +1215,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (nvngx_dlssg.dll; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside the program).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (nvngx_dlssg.dll; RTX 40/50 or MFG-Unlocker), AMD FSR (2x, experimental Native 3x to 6x with the local MFG runtime), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside the program).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -1697,6 +1700,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     // Rows of this program alone: Tequila's settings have none of these.
+    ANTI_LAG2,
     // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
     Setting {
         key: "path_tracing",
@@ -2360,6 +2364,16 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         None,
     ),
+    Setting {
+        key: "dynamic_fps",
+        page: Page::Picture,
+        label: "Dynamic target FPS",
+        about: "Desired display rate with Dynamic FSR. Limited by real FPS, GPU performance and refresh rate.",
+        target: Target::DynamicFps,
+        choices: DYNAMIC_FPS,
+        when: When::Now,
+        env: None,
+    },
 ];
 
 #[cfg(test)]
@@ -2508,7 +2522,7 @@ mod tests {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
         // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["frame_generator", "frame_warp", "frame_warp_reach"];
+        let said_otherwise = ["upscaler_mode", "frame_generation", "frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
@@ -2518,7 +2532,11 @@ mod tests {
             assert_eq!(format!("{:?}", ours.target), format!("{:?}", theirs.target), "{key}");
             assert_eq!(ours.target.layer_default(), theirs.target.layer_default(), "{key}");
             assert_eq!(ours.target.in_block(), theirs.target.in_block(), "{key}");
-            let values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
+            let mut values: Vec<_> = theirs.choices.iter().map(|c| (c.text, c.value)).collect();
+            if key == "frame_generation" {
+                // Dynamic is exclusive to the Native FSR extension.
+                values.insert(1, ("dynamic", 6.0));
+            }
             assert_eq!(ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), values, "{key}");
             if live.contains(&key) {
                 assert_eq!(ours.when, When::Now, "{key}");
@@ -2595,3 +2613,26 @@ mod tests {
         }
     }
 }
+
+macro_rules! dynamic_rates {
+    ($($n:literal),+) => {
+        const DYNAMIC_FPS: &[Choice] = &[$(c(stringify!($n), $n as f64)),+];
+    }
+}
+dynamic_rates!(
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
+    105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134,
+    135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+    150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164,
+    165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
+    195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+    210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224,
+    225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+    240
+);

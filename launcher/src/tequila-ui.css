@@ -998,6 +998,12 @@ html:not([data-tabbing]) .switch input:focus-visible + .switch-track {
   font-weight: 700;
 }
 
+.teq-shell .seg-btn[data-seg-key="frame_generation"]:disabled {
+  color: var(--fg-muted);
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .teq-shell .seg-btn:disabled:not([aria-pressed="true"]) {
   opacity: 0.5;
 }
@@ -1784,6 +1790,10 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   gap: 8px 10px;
   min-width: 0;
   max-width: 100%;
+}
+
+.quick-pair .dynamic-target {
+  width: min(320px, 100%);
 }
 
 .quick-pair .select-wrap {

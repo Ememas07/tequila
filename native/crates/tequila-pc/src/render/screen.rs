@@ -473,6 +473,9 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
+            // Switching FG off and back on can move presents to a different queue.
+            // These fences belong to the old queue, which has already drained.
+            self.generated.forget_completed_reads();
             if let Some(chain) = self.chain.take() {
                 let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
                 chain.retire();

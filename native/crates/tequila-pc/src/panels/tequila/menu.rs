@@ -123,7 +123,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
 
         // 2. Upscaling
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
-        | "fsr4_int8" | "frame_generation" | "frame_generator" | "amd_anti_lag2" | "reflex" | "frame_warp"
+        | "fsr4_int8" | "frame_generation" | "dynamic_fps" | "frame_generator" | "amd_anti_lag2" | "reflex" | "frame_warp"
         | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
         | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
@@ -208,7 +208,7 @@ const DISPLAY_ORDER: &[&str] = &[
 ];
 const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
-    "fsr4_int8", "frame_generation", "frame_generator", "amd_anti_lag2", "reflex", "frame_warp",
+    "fsr4_int8", "frame_generation", "dynamic_fps", "frame_generator", "amd_anti_lag2", "reflex", "frame_warp",
     "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
     "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
@@ -247,7 +247,7 @@ const INTERFACE_ORDER: &[&str] = &[
     "panel_side", "perf_alerts", "hud_placement", "hud_scale", "screen_overlay",
 ];
 
-/// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
+/// The options on a page.
 struct PageRows {
     options: Vec<Shown>,
     reset: Option<usize>,
@@ -269,11 +269,11 @@ impl PageRows {
 
 fn on_page(page: usize) -> PageRows {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    if page == UPSCALING_PAGE && let Some(enabled) = render::antilag::requested() {
-        let pick = Some(usize::from(enabled));
-        all.push(Shown {
-            def: &larp_game::settings::ANTI_LAG2, pick, running: pick, usual: String::new(), fixed: None,
-        });
+    if page == UPSCALING_PAGE && !render::generate::dynamic_selected() {
+        all.retain(|o| o.def.target != Target::DynamicFps);
+    }
+    if page == UPSCALING_PAGE && render::antilag::requested().is_none() {
+        all.retain(|o| o.def.target != Target::Ours(Ours::AntiLag2));
     }
     if page == HDR_FX_PAGE && render::hdr::is_renodx() {
         all.retain(|o| !matches!(o.def.key, "hdr_brightness_multiplier" | "hdr_peak_nits"));
@@ -322,7 +322,7 @@ fn about_text(def: &Setting) -> &'static str {
 }
 
 fn default_is_off(def: &Setting) -> bool {
-    def.key == "pad_first_person" || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
+    matches!(def.key, "pad_first_person" | "amd_anti_lag2") || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
 }
 
 /// The choice a row's list is opened at.
@@ -346,6 +346,7 @@ fn taken(def: &Setting, to: Pick) -> bool {
     let vk = to.map_or(0, |i| def.choices[i].value as u8);
     match def.target {
         _ if vk == 0 => false,
+        Target::FrameGeneration => !render::generate::generation_choice_available(vk),
         Target::OverlayKey => crate::screenshot::is_key(vk.into()) || (vk == 0x76 && crate::panels::first_person_key()) || bound(vk),
         Target::FirstPersonKey => crate::panels::is_overlay_key(vk.into()),
         _ => false,
@@ -391,6 +392,7 @@ fn text(o: &Shown, pick: Pick) -> String {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if target == Target::FirstPersonFov => "Game default".into(),
+        Some(i) if target == Target::FrameGeneration && o.def.choices[i].text == "dynamic" => "Dynamic".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
@@ -408,7 +410,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::DynamicFps | Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -426,7 +428,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
     if edit == 0 && o.def.target == Target::Reno4(1) {
         return index(o.def.choices.iter().position(|c| c.text == "1000"));
     }
-    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::DynamicFps | Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -832,7 +834,7 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
-        } else if (default_is_off(o.def) || o.def.target == Target::Ours(Ours::AntiLag2)) && act & DIRECTIONS != 0 {
+        } else if default_is_off(o.def) && act & DIRECTIONS != 0 {
             // These switches have no separate default entry.
             let count = o.def.choices.len();
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
@@ -869,10 +871,6 @@ impl Menu {
     fn keep(&mut self, o: &Shown, to: Pick) {
         let was = self.tried.take().map_or(o.pick, |(_, pick)| pick);
         (self.edit, self.dragging) = (None, false);
-        if o.def.target == Target::Ours(Ours::AntiLag2) {
-            render::antilag::request(to == Some(1));
-            return;
-        }
         if to == was {
             _ = settings::try_pick(o.def.key, was);
             return;

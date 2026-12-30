@@ -32,6 +32,7 @@ pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values) -> i64 {
     let mut s = Settings::from_choices(&opt.console, &output, |key| {
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
+    s.native_renderer = opt.engine == "native";
     s.dlss_int8.clone_from(&opt.dlss_int8);
     s.stream_budget = opt.stream_budget.unwrap_or_default();
     s.card_budget = opt.card_budget.unwrap_or_default();
@@ -107,6 +108,7 @@ fn model() -> &'static Model {
 
 #[derive(Clone, Debug, Default)]
 struct Settings {
+    native_renderer: bool,
     console: String,
     resolution: String,
     dlss_int8: String,
@@ -224,10 +226,11 @@ impl Model {
         let x = s.console == "series-x";
         let enabled = s.upscaler != "off";
         let dlss = nvidia && matches!(s.upscaler.as_str(), "default" | "dlss");
-        // Match dlss::native_allowed and the launcher's allowsNative without
+        let fsr_aa = s.native_renderer && (s.upscaler == "fsr" || (amd && s.upscaler == "default"));
+        // Match the renderer and the launcher's allowsNative without
         // changing the saved settings used to identify observations.
         let native_allowed = s.console != "series-s"
-            || (dlss
+            || ((dlss || fsr_aa)
                 && matches!(
                     s.resolution.as_str(),
                     "1280x720"
@@ -319,11 +322,13 @@ impl Model {
         let imported_dlss = !nvidia && s.frame_generator == "dlss";
         let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess");
         if enabled
-            && let Some(i) = ["2x", "3x", "4x"]
+            && let Some(i) = ["2x", "3x", "4x", "5x", "6x"]
                 .iter()
-                .position(|&mode| mode == s.frame_generation)
+                .position(|&mode| mode == s.frame_generation || (s.frame_generation == "dynamic" && mode == "6x"))
         {
-            c.fg = self.fg[if imported_dlss { 0 } else { i }]
+            // Use the last measured increment to estimate additional MFG output buffers.
+            let i = if imported_dlss { 0 } else { i };
+            c.fg = self.fg[i.min(2)] + i.saturating_sub(2) as i64 * (self.fg[2] - self.fg[1]).max(0)
                 + extra
                 + if alternate {
                     self.alternate_generator
@@ -399,7 +404,29 @@ mod tests {
     }
 
     #[test]
-    fn series_s_native_uses_quality_unless_dlaa_is_available() {
+    fn series_s_fsr_native_aa_costs_full_resolution_in_native() {
+        for (upscaler, nvidia) in [("default", false), ("fsr", false), ("fsr", true)] {
+            let mut s = Settings {
+                native_renderer: true,
+                console: "series-s".into(),
+                resolution: "2560x1440".into(),
+                upscaler: upscaler.into(),
+                upscaler_mode: "native".into(),
+                ..Settings::default()
+            };
+            let cost = |s: &Settings| model().costs(s, 8192, adapter(nvidia)).internal;
+            let full = cost(&s);
+            s.upscaler_mode = "quality".into();
+            assert!(full > cost(&s));
+            s.resolution = "3840x2160".into();
+            let quality = cost(&s);
+            s.upscaler_mode = "native".into();
+            assert_eq!(quality, cost(&s));
+        }
+    }
+
+    #[test]
+    fn series_s_native_uses_quality_unless_dlaa_is_available_in_classic() {
         for (console, upscaler, resolution, nvidia, native) in [
             ("series-s", "fsr", "1920x1080", false, false),
             ("series-s", "fsr", "1920x1080", true, false),

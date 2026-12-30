@@ -1079,6 +1079,154 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Exercise the same live setting callback as F10 on a hidden swapchain.
+#[test]
+#[ignore = "run alone with local FSR and MFG binaries on a Direct3D 12 card"]
+fn fsr_live_switching() {
+    fsr_live_sequence(false, false);
+}
+
+#[test]
+#[ignore = "run alone on a D3D12 card with the local FSR and MFG binaries"]
+fn fsr_live_native_aa_resize() {
+    fsr_live_sequence(true, false);
+}
+
+#[test]
+#[ignore = "run alone on a D3D12 card with the local FSR and MFG binaries"]
+fn fsr_live_dynamic() {
+    // Match the timer precision requested at startup by system::threads::process.
+    // The test runner bypasses game startup. Balance the request even on panic.
+    struct Timer;
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            // SAFETY: this test successfully requested the same period.
+            unsafe { windows_sys::Win32::Media::timeEndPeriod(1); }
+        }
+    }
+    // SAFETY: a process-local request with no pointers.
+    assert_eq!(unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) }, 0);
+    let _timer = Timer;
+    fsr_live_sequence(false, true);
+}
+
+fn fsr_live_sequence(resize: bool, dynamic: bool) {
+    use super::super::{fsr, generate};
+    let size = if resize { [2560u32, 1440] } else { [1280, 720] };
+    const QUALITY: [u32; 2] = [1712, 960];
+    let gpu = Gpu::get().unwrap();
+    fsr::install(&gpu.device);
+    let path = std::env::temp_dir().join(format!("fsr-live-{}.ini", std::process::id()));
+    std::fs::write(&path, "[picture]\nframe_generator = fsr\nframe_generation = 6x\n").unwrap();
+    crate::settings::load(path.clone());
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(generate::asked(), (5, generate::Generator::Fsr));
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    // Keep dispatching messages even while DXGI presents on Tequila's pacing thread.
+    fn window(size: [u32; 2]) -> Option<usize> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send.send(hidden(size)).unwrap();
+            loop {
+                pumped();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        receive.recv().unwrap()
+    }
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), window, |_| Vec::new()).unwrap();
+    let make = |object: usize, format, flags| textures.of(object, &[3, 0, 0, 0, size[0], 0, size[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+    let (scene, over) = (0x100usize, 0x200usize);
+    let _held = [make(scene, 24, 5), make(over, 28, 5)];
+    let (depth, vectors) = (make(0x300, 40, 2), make(0x400, 34, 5));
+    let scaled = |object: usize, format, flags| textures.of(object, &[3, 0, 0, 0, QUALITY[0], 0, QUALITY[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+    let (low_depth, low_vectors) = (scaled(0x500, 40, 2), scaled(0x600, 34, 5));
+    let show = |planes: &[Plane]| unsafe { screen.show(planes.len() as u32, planes.as_ptr()) };
+    let planes = [plane(&scene, 0), plane(&over, 0)];
+    let mut n = 0u64;
+    if dynamic {
+        crate::settings::try_pick("frame_generation", Some(1)).unwrap();
+        assert!(generate::dynamic_selected());
+        // Change both the live target and real rate, including fractional groups.
+        for (fps, real) in [(90usize, 30u64), (150, 30), (60, 30), (30, 30), (90, 30), (90, 36), (90, 24), (90, 40), (60, 36), (60, 24)] {
+            crate::settings::try_pick("dynamic_fps", Some(fps - 30)).unwrap();
+            let start = std::time::Instant::now();
+            let before = lock(&screen.0).generated.made();
+            let samples = if fps == 60 { 108 } else { 48 };
+            for _ in 0..samples {
+                let began = std::time::Instant::now();
+                n += 1;
+                let mut inputs = None;
+                gpu.run(|l| inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE));
+                let mut inputs = inputs.unwrap();
+                inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
+                generate::recorded(1 << 40 | n, inputs);
+                generate::ran(1 << 40 | n);
+                show(&planes);
+                std::thread::sleep(std::time::Duration::from_micros(1_000_000 / real - 330).saturating_sub(began.elapsed()));
+            }
+            let state = lock(&screen.0);
+            let extra = state.generated.made() - before;
+            let intervals = super::super::frames::recent_intervals();
+            let rate = intervals.len() as f64 * 1000.0 / intervals.iter().sum::<f64>();
+            let mut sorted = intervals;
+            sorted.sort_by(f64::total_cmp);
+            assert!(!sorted.is_empty());
+            println!("Dynamic target {fps} at {real} real FPS, generated {extra} + {samples} real in {:?}, presented {rate:.1} FPS, median {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+                start.elapsed(), sorted[sorted.len()/2], sorted[sorted.len()*95/100], sorted.last().unwrap());
+            assert!((rate - fps as f64).abs() < (fps as f64 * 0.15).max(5.0));
+            assert!(state.whys.is_empty(), "{:?}", state.whys);
+            assert!(generate::dynamic_selected());
+            if fps >= 90 { assert!(extra >= 48); }
+            if fps == 30 { assert!(extra < 48); }
+        }
+        crate::settings::try_pick("frame_generation", Some(0)).unwrap();
+        show(&planes);
+        return;
+    }
+    let sequence = if resize {
+        vec![(3u32, false), (3, true), (3, false), (3, true), (1, true), (0, true)]
+    } else {
+        [5u32, 4, 3, 2, 1, 2, 3, 0, 3, 5, 1, 0].map(|count| (count, true)).to_vec()
+    };
+    for (count, native) in sequence {
+        let (depth, vectors, render) = if native { (&depth, &vectors, size) } else { (&low_depth, &low_vectors, QUALITY) };
+        let said = generate::Said { render, vectors_size: render, ..generate::tests::SAID_LARGE };
+        println!("render size {render:?}");
+        println!("select {}x", count + 1);
+        crate::settings::try_pick("frame_generation", Some(if count == 0 { 0 } else { count as usize + 1 })).unwrap();
+        assert_eq!(generate::wanted(), Ok(count));
+        let before = lock(&screen.0).generated.made();
+        for _ in 0..16 {
+            n += 1;
+            if count > 0 {
+                let mut inputs = None;
+                gpu.run(|l| inputs = generate::copied(l, depth, vectors, said));
+                let mut inputs = inputs.unwrap();
+                inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
+                generate::recorded(1 << 40 | n, inputs);
+                generate::ran(1 << 40 | n);
+            }
+            println!("presenting frame {n}");
+            show(&planes);
+            if n % 16 == 1 {
+                let s = lock(&screen.0);
+                println!("shown frame {n}, engine {} / {}, window {} / {}, separate {}",
+                    s.air.done(By::Engine), s.air.last[By::Engine as usize],
+                    s.air.done(By::Window), s.air.last[By::Window as usize], s.presents.is_some());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let state = lock(&screen.0);
+        let made = state.generated.made() - before;
+        println!("{}x: {made} generated over 16 frames. {:?}", count + 1, state.whys);
+        assert!(state.whys.is_empty());
+        assert_eq!(generate::wanted(), Ok(count));
+        if count == 0 { assert_eq!(made, 0); }
+        else { assert!(made >= 10 * u64::from(count) && made % u64::from(count) == 0); }
+    }
+}
+
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `TEQUILA_DLSSG=1` (the library stays for the
 /// whole process), on a card that has it; `TEQUILA_DLSSG=neural`: of what neural rendering makes of ours; `TEQUILA_DLSSG=fsr`: AMD's library makes
 /// them (`LARP_FSR_PATH`: where it is). The last ten come while somebody else's present takes long.

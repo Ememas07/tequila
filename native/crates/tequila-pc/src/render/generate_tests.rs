@@ -13,6 +13,21 @@ fn steady(every: u64) -> (Pace, Instant) {
 }
 
 #[test]
+fn dynamic_spacing_follows_first_gpu_completion() {
+    let (mut pace, now) = steady(42);
+    pace.patient = true;
+    pace.target_step = Some(ms(14));
+    pace.plan(now, 2, 7);
+    assert!(!pace.begins(6, now + ms(22)));
+    assert!(pace.begins(7, now + ms(23)));
+    assert_eq!(pace.next(), Some(now + ms(36)));
+    assert!(pace.due(now + ms(35)).is_none());
+    assert_eq!(pace.due(now + ms(36)), Some(One::Generated(1)));
+    assert_eq!(pace.due(now + ms(49)), Some(One::Real));
+    assert!(pace.next().is_none());
+}
+
+#[test]
 fn the_launchers_xess_multiplier_overrides_only_the_initial_request() {
     assert_eq!(["", " 2 ", "3X", "4x", "0", "5"].map(|v| xess_start(v, 3)), [None, Some(1), Some(2), Some(3), Some(0), Some(0)]);
     assert_eq!(xess_start("off", 1), None);
@@ -30,7 +45,7 @@ fn xess_owns_only_enabled_frames_and_can_change_count_on_the_same_chain() {
 
 #[test]
 fn a_frame_s_pictures_come_at_even_steps_and_its_own_last() {
-    for each in 1..=3 {
+    for each in 1..=5 {
         let (mut pace, now) = steady(24);
         pace.plan(now, each, 7);
         assert!(!pace.begins(6, now + ms(1)), "the first is not made yet");
@@ -48,7 +63,7 @@ fn a_frame_s_pictures_come_at_even_steps_and_its_own_last() {
 
 #[test]
 fn a_card_that_is_late_does_not_put_the_engine_s_own_behind_the_next_frame() {
-    for each in 1..=3 {
+    for each in 1..=5 {
         let (mut pace, now) = steady(30);
         pace.plan(now, each, 7);
         assert!(pace.begins(0, now + ms(29)));
@@ -60,7 +75,7 @@ fn a_card_that_is_late_does_not_put_the_engine_s_own_behind_the_next_frame() {
 /// (That takes a second set of pictures: `State::overlaps` in `screen_generated.rs`.)
 #[test]
 fn a_card_that_is_late_keeps_the_steps_even_if_the_engine_s_own_may_wait() {
-    for each in 1..=3 {
+    for each in 1..=5 {
         let (mut pace, now) = steady(30);
         pace.patient = true;
         pace.plan(now, each, 7);
@@ -118,7 +133,7 @@ fn a_card_that_needs_half_a_frame_does_not_show_all_of_3x_or_4x_at_once() {
     for made in [16, 20, 24] {
         assert!((on_the_screen(1, 28, made)[1] - 27.0).abs() <= 0.5);
     }
-    for each in 1..=3 {
+    for each in 1..=5 {
         assert_eq!(on_the_screen(each, 28, 40).len(), each as usize + 1);
     }
 }
@@ -328,4 +343,31 @@ fn a_point_is_where_the_other_camera_sees_it() {
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.1], fov, true).is_none());
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.2], fov * 1.1, true).is_none());
     assert!(View::of(&camera_at([f32::NAN; 3], 0.0), [900.0, 0.2], fov, true).is_none());
+}
+
+#[test]
+fn dynamic_matches_fractional_rates_and_bounds_work() {
+    for (real, target) in [(30, 90), (36, 90), (60, 90), (24, 90), (55, 144), (120, 90), (12, 144)] {
+        let mut d = Dynamic::default();
+        let mut total = 0;
+        for _ in 0..real * 10 {
+            let extra = d.sample(1.0 / f64::from(real), false, target);
+            assert!(extra <= MFG_MAX);
+            total += extra + 1;
+        }
+        assert_eq!(total, target.clamp(real, real * 6) * 10);
+    }
+}
+
+#[test]
+fn dynamic_rejects_jitter_and_restarts_after_a_pause() {
+    let mut d = Dynamic::default();
+    for i in 0..180 {
+        let t = 1.0 / 30.0 + if i % 2 == 0 { 0.0007 } else { -0.0007 };
+        let n = d.sample(t, false, 90);
+        if i > 18 { assert_eq!(n, 2); }
+    }
+    assert_eq!(d.sample(0.55, true, 90), 0);
+    assert_eq!(d.sample(0.025, false, 120), 2);
+    assert_eq!(d.sample(0.025, false, 80), 1);
 }

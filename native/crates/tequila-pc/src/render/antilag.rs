@@ -14,12 +14,14 @@ unsafe extern "C" {
     fn tequila_al_destroy(ptr: *mut c_void);
 }
 
+// The settings file is read before a Radeon device exists. Keep the preference
+// across device recreation, while active/failed belong to each driver.
+static REQUESTED: AtomicBool = AtomicBool::new(false);
 static CURRENT: Mutex<Weak<Driver>> = Mutex::new(Weak::new());
 
 pub(super) struct Driver {
     ptr: *mut c_void,
     _device: ID3D12Device,
-    requested: AtomicBool,
     active: AtomicBool,
     failed: AtomicBool,
 }
@@ -43,7 +45,6 @@ fn create(device: &ID3D12Device) -> Result<Arc<Driver>, i32> {
     let hr = unsafe { tequila_al_create(device.as_raw(), &mut ptr) };
     if hr != 0 || ptr.is_null() { return Err(hr); }
     Ok(Arc::new(Driver {
-        requested: AtomicBool::new(false),
         ptr, _device: device.clone(), active: AtomicBool::new(false), failed: AtomicBool::new(false),
     }))
 }
@@ -73,15 +74,13 @@ fn current() -> Option<Arc<Driver>> {
     CURRENT.lock().ok()?.upgrade().filter(|d| !d.failed.load(Ordering::Acquire))
 }
 
-/// Only expose the session control after the Radeon driver accepted the device.
+/// Only expose the control after the Radeon driver accepted the device.
 pub(crate) fn requested() -> Option<bool> {
-    current().map(|driver| driver.requested.load(Ordering::Acquire))
+    current().map(|_| REQUESTED.load(Ordering::Acquire))
 }
 
 pub(crate) fn request(enabled: bool) {
-    if let Some(driver) = current() {
-        driver.requested.store(enabled, Ordering::Release);
-    }
+    REQUESTED.store(enabled, Ordering::Release);
 }
 
 impl Driver {
@@ -95,7 +94,7 @@ impl Driver {
     fn input(&self) {
         // The menu publishes intent only. Update and its mutable SDK state
         // stay on the input thread, including the final Update(false).
-        let enabled = self.requested.load(Ordering::Acquire);
+        let enabled = REQUESTED.load(Ordering::Acquire);
         if !enabled && !self.active.load(Ordering::Acquire) { return; }
         // SAFETY: called once on the game thread immediately before the input tick.
         let hr = unsafe { tequila_al_input(self.ptr, enabled.into()) };
@@ -129,8 +128,7 @@ pub(super) fn input() { if let Some(d) = current() { d.input(); } }
 
 pub(super) fn rendered() { if let Some(d) = current() { d.rendered(); } }
 
-#[cfg(test)]
-fn active() -> bool {
+pub(super) fn active() -> bool {
     current().is_some_and(|driver| driver.active.load(Ordering::Acquire))
 }
 
@@ -165,7 +163,7 @@ mod tests {
             input();
             assert_eq!(active(), on);
             rendered();
-            present(true);
+            for _ in 0..5 { present(true); }
             present(false);
         }
         assert!(driver.active.load(Ordering::Acquire));
