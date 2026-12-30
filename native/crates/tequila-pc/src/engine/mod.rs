@@ -27,6 +27,7 @@ pub mod effects;
 mod entity_components;
 mod event_pool;
 mod exit_game;
+pub(crate) use exit_game::show_game_row as show_game_exit_row;
 mod fade_in;
 mod far_objects;
 pub(crate) mod fast_startup;
