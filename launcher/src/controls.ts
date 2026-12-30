@@ -667,6 +667,7 @@ export interface KeybindActionMeta {
 
 export interface KeybindGroupMeta {
   title: string
+  description?: string
   collapsible?: boolean
   actions: KeybindActionMeta[]
 }
@@ -745,6 +746,17 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
       { key: 'DpadRight', label: 'Interact / D-Pad Right', pad: 'D-Right', description: 'Context interact, partner menu, and headlights fallback (E or Right).' },
+    ],
+  },
+  {
+    title: 'Tequila Hotkeys',
+    description: 'Remove a key to turn its hotkey off. A game control on the same key has it first.',
+    actions: [
+      { key: 'ToggleNeuralRendering', label: 'Neural Rendering', pad: 'Hotkey', description: 'Turns DLSS 5 Neural Rendering on or off while you play (F3 by default).' },
+      { key: 'ToggleOnFoot', label: 'Keyboard Driving', pad: 'Hotkey', description: 'Switches keys between driving and on-foot actions (F5 by default).' },
+      { key: 'ToggleCursorLock', label: 'Release Mouse', pad: 'Hotkey', description: 'Releases the mouse from the game window and takes it back (F6 by default).' },
+      { key: 'ToggleFirstPerson', label: 'First Person', pad: 'Hotkey', description: 'Changes between first and third person (F7 by default).' },
+      { key: 'CycleAutoCenter', label: 'Vehicle Camera Auto-Center', pad: 'Hotkey', description: 'Goes through the auto-center modes (F8 by default).' },
     ],
   },
   {

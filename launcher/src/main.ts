@@ -66,6 +66,7 @@ import {
   type LaunchOptions,
   type SegmentedOption,
 } from './controls'
+import { HOTKEYS, hotkeyProblem } from './hotkeys'
 import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
 import {
   applyThemeToDocument,
@@ -3079,6 +3080,17 @@ function commitCapturedKey(token: string): void {
   if (!capturingBind || !bindingsState) return
   const { action, index } = capturingBind
   capturingBind = null
+  const problem = hotkeyProblem(action, token, bindingsState.keys)
+  if (problem) {
+    drawSettingsTabContent()
+    setNotice(
+      problem === 'taken'
+        ? t('{0} is the key of a game control. Choose another for this hotkey.', formatKeyLabel(token))
+        : t('A hotkey needs a key of the keyboard, not Alt or F10.'),
+      true,
+    )
+    return
+  }
   const current = [...(bindingsState.keys[action] ?? [])]
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
   if (index === null) {
@@ -3474,13 +3486,14 @@ function renderKeybindsTab(): string {
     .map(group => {
       const rowsHtml = group.actions
         .map(action => {
+          const prompt = HOTKEYS.includes(action.key) ? t('Press key…') : t('Press key / mouse…')
           const bound = b.keys[action.key] ?? []
           const isCapturingHere = capturingBind?.action === action.key
           const pillsHtml = bound
             .map((token, idx) => {
               if (isCapturingHere && capturingBind?.index === idx) {
                 return `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouse…</span>
+                  <span class="kb-capture-prompt">${esc(prompt)}</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
                   <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
                 </span>`
@@ -3495,7 +3508,7 @@ function renderKeybindsTab(): string {
           const addCaptureHtml =
             isCapturingHere && capturingBind?.index === null
               ? `<span class="kb-capture-box">
-                  <span class="kb-capture-prompt">Press key / mouse…</span>
+                  <span class="kb-capture-prompt">${esc(prompt)}</span>
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
                   <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
                 </span>`
@@ -3534,6 +3547,7 @@ function renderKeybindsTab(): string {
       return `
         <div class="adv-section">
           <h3 class="adv-section-title">${esc(group.title)}</h3>
+          ${group.description ? `<p class="setting-desc kb-group-desc">${esc(group.description)}</p>` : ''}
           <div class="flat-rows">${rowsHtml}</div>
         </div>`
     })

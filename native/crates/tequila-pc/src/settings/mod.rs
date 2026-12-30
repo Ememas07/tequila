@@ -1129,7 +1129,7 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
         .ok()
 }
 
-/// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
+/// Its key: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
     let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
@@ -1159,25 +1159,22 @@ impl Hotkey {
     }
 }
 
-/// Looks at F3, once a frame. The imported menu has that key for its figures; an open menu, Alt and a control the player put on the key have it first.
+/// Looks at the key for neural rendering, once a frame: F3, or what the player made it. The imported menu has F3 for its figures; an open menu, the
+/// overlay, Alt and a control the player put on the key have it first.
 fn look_at_keys() {
+    use tequila_input::mnk::{self, Own};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    static F3: Hotkey = Hotkey::new();
+    static NEURAL: Hotkey = Hotkey::new();
     // SAFETY: plain questions.
     let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
     let ours = || {
         // SAFETY: a plain question.
         let front = unsafe { GetForegroundWindow() } as usize;
-        crate::system::window::handle() == Some(front)
-            && !crate::panels::f1::has_f3()
-            && !crate::panels::is_overlay_key(VK_F3.into())
-            && !crate::panels::open()
-            && !tequila_input::mnk::capturing_rebind()
-            && !down(VK_MENU)
-            && !tequila_input::mnk::bound_keys().iter().any(|(_, keys)| keys.contains(&(VK_F3 as u8)))
+        crate::system::window::handle() == Some(front) && !crate::panels::open() && !mnk::capturing_rebind() && !down(VK_MENU)
     };
-    if F3.pressed(down(VK_F3), ours) {
+    let theirs = |vk: u8| crate::panels::is_overlay_key(vk.into()) || (u16::from(vk) == VK_F3 && crate::panels::f1::has_f3());
+    if NEURAL.pressed(mnk::own_key(Own::NeuralRendering, |vk| down(vk.into()) && !theirs(vk)), ours) {
         change_neural_rendering();
     }
 }

@@ -45,9 +45,14 @@ pub const ACTION_KEYS: &[&str] = &[
     "LookDown",
     "LookLeft",
     "LookRight",
+    "ToggleNeuralRendering",
+    "ToggleOnFoot",
+    "ToggleCursorLock",
+    "ToggleFirstPerson",
+    "CycleAutoCenter",
 ];
 
-/// Newer native/vehicle/minigame action keys whose defaults are filled in when
+/// Tequila's own keys and newer native/vehicle/minigame action keys whose defaults are filled in when
 /// loading an older `bindings.ini` that didn't mention them at all.
 const BACKFILL_ACTIONS: &[&str] = &[
     "Headlights",
@@ -60,6 +65,11 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "AircraftYawRight",
     "Focus",
     "RightStickMouse",
+    "ToggleNeuralRendering",
+    "ToggleOnFoot",
+    "ToggleCursorLock",
+    "ToggleFirstPerson",
+    "CycleAutoCenter",
 ];
 
 /// Settings from the game's menus or an imported profile with no launcher control.
@@ -153,6 +163,11 @@ impl Default for Bindings {
             ("LookDown", &["K"][..]),
             ("LookLeft", &["J"][..]),
             ("LookRight", &["L"][..]),
+            ("ToggleNeuralRendering", &["F3"][..]),
+            ("ToggleOnFoot", &["F5"][..]),
+            ("ToggleCursorLock", &["F6"][..]),
+            ("ToggleFirstPerson", &["F7"][..]),
+            ("CycleAutoCenter", &["F8"][..]),
         ] {
             keys.insert(
                 action.to_owned(),
@@ -488,7 +503,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
-    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Live hotkeys: [/] = AimSensitivity, and the lines Toggle... and CycleAutoCenter (none turns one off)\n");
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
     out.push_str(&format!("NativeAim = {}\n", u8::from(b.native_aim)));
     out.push_str(&format!("AimSensitivity = {}\n", b.aim_sensitivity));
@@ -555,6 +570,16 @@ pub fn format_ini(b: &Bindings) -> String {
         "LookRight",
     ] {
         write_action(&mut out, action, false);
+    }
+    // (Without its line a hotkey has its usual key.)
+    for action in [
+        "ToggleNeuralRendering",
+        "ToggleOnFoot",
+        "ToggleCursorLock",
+        "ToggleFirstPerson",
+        "CycleAutoCenter",
+    ] {
+        write_action(&mut out, action, true);
     }
     for line in &b.extra_lines {
         out.push_str(line);
@@ -732,6 +757,22 @@ mod tests {
         assert!(parsed.keyboard_driving);
         assert_eq!(parsed.keys["Headlights"], vec!["H"]);
         assert_eq!(parsed.keys["Focus"], vec!["CapsLock", "Mouse4"]);
+    }
+
+    #[test]
+    fn hotkeys_are_usual_until_changed_and_stay_off() {
+        // A file from before has none of the lines.
+        let mut b = parse("MoveUp = W\n").unwrap();
+        assert_eq!(b.keys["ToggleNeuralRendering"], ["F3"]);
+        assert_eq!(b.keys["CycleAutoCenter"], ["F8"]);
+        b.keys.insert("ToggleNeuralRendering".into(), Vec::new());
+        b.keys.insert("ToggleFirstPerson".into(), vec!["home".into(), "F4".into()]);
+        let saved = format_ini(&validate_and_normalize(b).unwrap());
+        assert!(saved.contains("ToggleNeuralRendering = none\nToggleOnFoot = F5\nToggleCursorLock = F6\nToggleFirstPerson = Home, F4\n"));
+        // The game's menu writes the same lines, which are known without compatibility.
+        let again = parse_file(&saved, false).unwrap();
+        assert!(again.keys["ToggleNeuralRendering"].is_empty());
+        assert_eq!(format_ini(&again), saved);
     }
 
     #[test]
