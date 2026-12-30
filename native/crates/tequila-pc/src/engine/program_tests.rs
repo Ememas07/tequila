@@ -168,6 +168,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
             ("LARP_PC_HAND_OVER", &[0x2A_451D]),
+            ("LARP_WATER_STEP", &[0x262_66F3, 0xAA_2A63, 0xAA_2A9A]),
         ] {
             let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
             for &rva in sites {

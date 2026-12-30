@@ -535,6 +535,9 @@ pub fn run(
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The waves of shallow water at one speed at any frame rate (`LARP_WATER_STEP`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::water_step::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());

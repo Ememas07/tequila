@@ -136,6 +136,7 @@ mod view_watch;
 mod visible;
 mod watchdog_table;
 mod water_order;
+mod water_step;
 mod weather;
 mod weathers;
 mod wide_clear;
@@ -334,6 +335,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    // (The waves of shallow water at one speed at any frame rate, on unless `LARP_WATER_STEP=game`.)
+    // SAFETY: by contract.
+    unsafe { water_step::install(base) };
     // (More of the kind, from Suspect Native and Darner: each compares its places first, and is left out where one of them differs.)
     event_pool::install(base);
     vehicle_lod_distances::install(base);

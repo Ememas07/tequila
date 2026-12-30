@@ -20,6 +20,8 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
+#[cfg(test)]
+mod real;
 #[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
 mod record_room;
 mod run;
@@ -32,6 +34,7 @@ mod tree_keys;
 mod tree_quality;
 mod vehfree;
 mod vehlock;
+mod water_step;
 mod weather;
 mod wide_interface;
 

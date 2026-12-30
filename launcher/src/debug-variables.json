@@ -1697,6 +1697,7 @@
 {"name": "LARP_WATCH_PRUNE", "in": "classic"},
 {"name": "LARP_WATER_DISTURBER_ORDER", "in": "native+classic", "about": "Hooks the water disturbers' writers and readers of the image (BLAKE3 blake3_hex, at base) unless LARP_WATER_DISTURBER_ORDER=0, when the image is build 1.0.2.1 with every checked byte as expected.", "value": "0"},
 {"name": "LARP_WATER_LIGHT", "in": "native", "about": "The rows darner run hands to the layer as variables: (row, variable)."},
+{"name": "LARP_WATER_STEP", "in": "native+classic", "about": "Waves in shallow water go by the clock at any frame rate. game: one step a frame, too fast above 30 fps.", "value": "game"},
 {"name": "LARP_WATER_TAPS", "in": "classic", "about": "Switches a translation reads that crate::SWITCHES does not list."},
 {"name": "LARP_WAVE32_INTRINSICS", "in": "classic", "about": "LARP_WAVE32_INTRINSICS (default on)"},
 {"name": "LARP_WAVE_FAST_SKIP", "in": "classic", "about": "Default on when LARP_LIGHTING_GATES is unset or 1/on, or when LARP_WAVE_FAST_SKIP is enabled."},
