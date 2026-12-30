@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use super::super::super::screen::{Asked, Screen};
-use super::super::super::{asked, hooks, objects, objects::tests::call, on256, rings, submit::Submission};
+use super::super::super::{asked, hdr, hooks, objects, objects::tests::call, on256, rings, submit::Submission};
 use super::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc};
 
@@ -300,8 +300,11 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (TURNS_READ, TURNS_READ_CODE, false), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
+    // (Only looked at, before anything is changed.)
+    let all = [all, crate::render::rays::room::CORNERS_CODE.iter().map(|&(place, was)| (place, was, false)).collect()].concat();
     let all = [all, on256::places().into_iter().chain(asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MORE_TURNS]);
+    // (It stays installed for the tests that come later in this process: they read the interface's white in it.)
+    let base = image(&all, &[hdr::TITLE_WHITE, 0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MORE_TURNS, crate::render::rays::room::CORNERS, crate::render::rays::room::CORNERS_TAKEN]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());

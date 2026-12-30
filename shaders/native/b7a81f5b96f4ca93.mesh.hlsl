@@ -60,17 +60,18 @@ Piece pieceAt(uint2 head, uint2 desc, uint tid) {
 }
 
 // The palette programs have the mesh itself in the promoted view.
-Piece promotedPiece(uint gid, uint tid, uint shift) {
+// (`cmd` is c[3].y, read by main: the place of the zero word differs between the programs.)
+Piece promotedPiece(uint cmd, uint gid, uint tid, uint shift) {
     const uint2 head = promoted.Load2(shift);
-    const uint index = pieceOf(c[3].y, gid, head.x);
+    const uint index = pieceOf(cmd, gid, head.x);
     return pieceAt(head, promoted.Load2(shift + 12 + (index << 4)), tid);
 }
 
 // The clipped programs instead use a table word. The two addresses are clamped
 // independently in the translation, including the last word at the limit.
-Piece tablePiece(Buf mesh, uint gid, uint tid) {
+Piece tablePiece(uint cmd, Buf mesh, uint gid, uint tid) {
     const uint2 head = mesh.L2(0);
-    const uint index = pieceOf(c[3].y, gid, head.x);
+    const uint index = pieceOf(cmd, gid, head.x);
     const uint at = mesh.base + 12 + (index << 4);
     ByteAddressBuffer data = ResourceDescriptorHeap[mesh.slot];
     uint2 desc;
@@ -235,15 +236,18 @@ float3 uvRow(Buf rows, uint at) {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
-    const uint shift = (c[4].z >> 28) & 12;
+    // The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names.
+    const uint zero = c[4].y;
+    const uint2 draw = c[3 + zero].yz;
+    const uint a0 = (c[2 + zero].x >> 5) << 2, a1 = (c[2 + zero].y >> 5) << 2, a2 = (c[2 + zero].z >> 5) << 2;
+    const uint shift = (c[4 + zero].z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2), wRows = tables.Load(a0 + 192);
     // Two chains of reads, one to the thing and its rows and one to the vertex, need nothing of each
     // other. So they start side by side, and what the end needs starts before the vertex is worked out.
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
     const uint thing = buf(streams.x).L(20);
-    const Piece p = promotedPiece(group.x, tid, shift);
+    const Piece p = promotedPiece(draw.x, group.x, tid, shift);
 
     // Threads without a triangle or a vertex read on within the view and use nothing of it.
     const uint tri = promoted.Load(shift + p.triAt);
@@ -254,7 +258,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 
     const uint4 h = vertices_.Load4(0), lo = vertices_.Load4(96);
     const float4 scale = vertices_.Load<float4>(112);
-    const Palette lut = paletteOf(meta.x, c[3].z + 8);
+    const Palette lut = paletteOf(meta.x, draw.y + 8);
     const uint2 prop = props.L2(min(thing * 48, LIMIT - props.base));
     const float3 k = row3(cbv(wK), 0);
     float3 u0 = float3(1, 0, 0), u1 = float3(0, 1, 0);

@@ -6,9 +6,17 @@
 //! An update is all or nothing, as documented: each one writes a complete
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
 //! from the previous version), flushed to disk, and one directory rename
-//! commits it (`v<N>`); the highest committed version is the container.
-//! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! commits it (`v<N>`); the highest complete version is the container.
+//! A crash leaves the old version or the new one, never a mix. Deleting a
+//! container renames it away first.
+//!
+//! Reading never removes anything. Only an update does, once the new version
+//! is read back complete, and it keeps two older ones: the last one, and the
+//! one there was before this process first wrote to the container. The native
+//! engine (`native/crates/tequila-pc/src/system/saves.rs`) has the same rule
+//! for the same folders. This part (`prune`) is from Shiraz by 2archiver
+//! (d6855dc), and `look_patiently` from Bedrock (420813b), both
+//! GPL-3.0-or-later.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -19,10 +27,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -133,6 +142,8 @@ fn valid_container(name: &str) -> bool {
 /// A committed version of a container.
 struct Version {
     dir: PathBuf,
+    /// The number in the folder's name.
+    number: u64,
     /// Includes occupied newer numbers whose version could not be read.
     highest: u64,
     name: String,
@@ -174,35 +185,145 @@ struct Summary {
     bytes: u64,
 }
 
-/// VIctory's recovery rule: establish a readable version before pruning
-/// any older one. A broken newer directory keeps its number, not its priority.
+/// All that a container has of committed versions is damaged: folders that were
+/// read, and none is complete. Trying again does not help then, and what is
+/// there can be set aside. (A record that is linked, locked or of another kind
+/// is refused with another error, and stays where it is.)
+#[derive(Debug)]
+struct NoneComplete;
+
+impl std::fmt::Display for NoneComplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no complete committed save version")
+    }
+}
+
+impl std::error::Error for NoneComplete {}
+
+fn none_complete(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NoneComplete>())
+}
+
+/// The newest version that is complete. A broken newer directory keeps its
+/// number, not its priority (VIctory's recovery rule). This only looks: the
+/// older versions, and a `v<N>.new` that waits for its rename, stay.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
+    let mut strange = false;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            if entry.file_type()?.is_dir() { committed.push(n); } else { strange = true; }
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
-    for (i, number) in committed.iter().enumerate() {
+    for &number in &committed {
         let path = dir.join(format!("v{number}"));
         let Some(layout::Manifest { name, display, blobs, blob_sizes }) = layout::complete_manifest(&path)? else {
             continue;
         };
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
-        }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
+        return Ok(Some(Version { dir: path, number, highest, name, display, blobs, blob_sizes }));
     }
-    if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    if highest == 0 {
+        Ok(None)
+    } else if strange || committed.is_empty() {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a save version is no folder"))
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, NoneComplete))
+    }
+}
+
+/// Of each container this process has written to: the version there was before.
+static AS_IT_BEGAN: LazyLock<Mutex<BTreeMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+
+fn as_it_began() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+    AS_IT_BEGAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// After version `number` was committed on top of `last` (0: there was none):
+/// the older ones go, except `last` and the one there was before this process
+/// first wrote here. If one evening's saves turn out to be of no use, those of
+/// the evening before are still there. What cannot go now goes with the next.
+fn prune(dir: &Path, number: u64, last: u64) {
+    let began = *as_it_began().entry(dir.to_owned()).or_insert(last);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let old = match file.strip_suffix(".new") {
+            // Never committed, and older than what is.
+            Some(staged) => version_number(staged).is_some_and(|n| n <= number),
+            None => version_number(&file).is_some_and(|n| n < number && n != last && n != began),
+        };
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether the native engine has put versions of this container out of the way
+/// (`v<N>.broken` in it) because none was complete.
+fn was_set_aside(dir: &Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let file = entry?.file_name();
+        if file.to_string_lossy().split_once(".broken").is_some_and(|(v, _)| version_number(v).is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Renames a container with no complete version out of the way, so that its
+/// slot can be used again. Nothing of it is deleted: both save scanners
+/// ignore the new name, and the player can look into the folder.
+fn set_aside(dir: &Path) -> std::io::Result<PathBuf> {
+    let aside = unused(dir, "damaged")?;
+    rename_patiently(dir, &aside, RENAME_PATIENCE)?;
+    Ok(aside)
+}
+
+/// Clears the slot of a container with no complete version. An old-layout save
+/// of the same name goes FIRST. The other way round, a failure in between would
+/// leave the slot empty beside that older save, and the next scan would convert
+/// it: a save the player had long gone past would be the current one. This way
+/// a failure leaves the damaged folder standing, which keeps the old one from
+/// being converted, and trying again is safe.
+fn clear_damaged(root: &Path, name: &str, dir: &Path) -> std::io::Result<()> {
+    let legacy = quarantine_legacy(root, name, dir)?;
+    let damaged = set_aside(dir)?;
+    // The next version is 1 again.
+    as_it_began().remove(dir);
+    // Slots are told apart by the hash alone, as no name of a save is logged.
+    let of = |path: &Path| path.to_string_lossy().rsplit_once('~').map(|(_, rest)| format!("*~{rest}"));
+    tracing::warn!(
+        damaged = of(&damaged).unwrap_or_default(),
+        old_layout = legacy.as_deref().and_then(of).unwrap_or_default(),
+        "game save: no version of a slot is complete; what was there is kept under these names beside it"
+    );
+    Ok(())
+}
+
+/// The first of `<dir>.<word>`, `<dir>.<word>.1` and so on that is not there.
+fn unused(dir: &Path, word: &str) -> std::io::Result<PathBuf> {
+    let mut path = dir.with_extension(word);
+    let mut suffix = 0_u64;
+    loop {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+            Ok(_) => {
+                suffix += 1;
+                path = dir.with_extension(format!("{word}.{suffix}"));
+            }
+        }
     }
 }
 
@@ -252,18 +373,49 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    rename_patiently(&staged, &dir.join(format!("v{number}")), RENAME_PATIENCE)
+    let committed = dir.join(format!("v{number}"));
+    rename_patiently(&staged, &committed, RENAME_PATIENCE)?;
+    // Before anything older goes.
+    let there = look_patiently(|| layout::complete_manifest(&committed))?;
+    if there.is_some_and(|m| m.name == name && m.blobs.len() == blobs.len()) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the version just written is not complete"))
+    }
 }
 
-/// How long a refused rename is tried again.
+/// How long a refused rename or first look is tried again.
 const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+const PASSING: [i32; 3] = [5, 32, 33];
+
+/// The look at the slot that an update goes on from and a delete begins with.
+/// A backup that opens a file for itself alone refuses it for a moment, and
+/// the save was given up there, before the rename that waits. Looks of the
+/// title's queries are not waited for: they come again.
+fn look_patiently<T>(mut look: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let since = std::time::Instant::now();
+    let mut refused = 0_u32;
+    loop {
+        match look() {
+            Err(e) if e.raw_os_error().is_some_and(|code| PASSING.contains(&code)) && since.elapsed() < RENAME_PATIENCE => {
+                if refused == 0 {
+                    tracing::info!(code = e.raw_os_error().unwrap_or(0),
+                        "game save: another program keeps a file of the slot to itself, looking again");
+                }
+                refused += 1;
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(refused.min(5)) * 10));
+            }
+            answer => return answer,
+        }
+    }
+}
 
 /// The one step that commits a save. Windows refuses to rename a folder while any file in it is
 /// open, and a virus scanner, a backup or a sync client opens a new file as soon as it is there.
 /// Such a refusal passes in a moment; taken as final, the player's save failed.
 fn rename_patiently(from: &Path, to: &Path, patience: std::time::Duration) -> std::io::Result<()> {
-    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-    const PASSING: [i32; 3] = [5, 32, 33];
     let since = std::time::Instant::now();
     let mut refused = 0_u32;
     loop {
@@ -361,7 +513,10 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
     use std::io::{Error, ErrorKind};
 
     let dir = container_dir(root, name);
-    if dir.try_exists()? && (linked(&fs::symlink_metadata(&dir)?) || current(&dir)?.is_some()) {
+    // Nor is one that only holds versions set aside: newer saves than these were there.
+    if dir.try_exists()?
+        && (linked(&fs::symlink_metadata(&dir)?) || current(&dir)?.is_some() || was_set_aside(&dir)?)
+    {
         return Ok(None);
     }
     let legacy = layout::legacy_contents(old)?;
@@ -519,11 +674,27 @@ impl Update {
     /// Apply as one new version. Returning releases the turn before
     /// publishing status, which can run title code immediately.
     fn apply(&self, _turn: order::Turn<'_>) -> HRESULT {
-        let mut current = match current(&self.dir) {
+        // The title was told that a slot with no complete version is empty, so
+        // this begins anew. What is there moves out of the way, but only once
+        // nothing but the commit itself can fail any more.
+        let mut damaged = false;
+        let mut current = match look_patiently(|| current(&self.dir)) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if none_complete(&e) => {
+                damaged = true;
+                None
+            }
             Err(e) => return io_error!("load_update_base", e),
         };
+        // The native engine may have set the damaged versions aside already.
+        let mut outdated = damaged;
+        if current.is_none() && !damaged {
+            outdated = match was_set_aside(&self.dir) {
+                Ok(aside) => aside,
+                Err(e) => return io_error!("load_update_base", e),
+            };
+        }
         // A temporary failure at provider open must not let a partial update
         // establish a new, empty base that shadows the unresolved legacy save.
         if current.is_none() && let Some(root) = self.dir.parent() {
@@ -531,7 +702,9 @@ impl Update {
                 Ok(path) => path,
                 Err(e) => return io_error!("find_legacy", e),
             };
-            if let Some(old) = legacy {
+            // A partial update on top of a save older than the damaged one would
+            // bring back blobs the player had long gone past.
+            if let Some(old) = legacy.filter(|_| !outdated) {
                 match migrate(root, &self.name, &old) {
                     Ok(Some(dir)) => match current_named(&dir, &self.name) {
                         Ok(Some(v)) => current = Some(v),
@@ -581,13 +754,17 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        if damaged {
+            if let Err(e) = clear_damaged(root, &self.name, &self.dir) {
+                return io_error!("set_aside_update_base", e);
+            }
+        } else if outdated && let Err(e) = quarantine_legacy(root, &self.name, &self.dir) {
+            return io_error!("quarantine_update_base", e);
+        }
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error!("commit_update", e);
         }
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
-            let _ = std::fs::remove_dir_all(&old.dir);
-        }
+        prune(&self.dir, number, current.as_ref().map_or(0, |v| v.number));
         S_OK
     }
 }
@@ -603,7 +780,9 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
     std::fs::create_dir(dir.join("v3")).unwrap();
     std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
-    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+    // In place, but read back as no version of this container.
+    assert!(commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).is_err());
+    assert!((1..=4).all(|n| dir.join(format!("v{n}/manifest")).is_file()));
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
@@ -704,6 +883,24 @@ mod legacy_tests {
             unsafe { *context.cast::<usize>() += 1 };
             true
         }
+        // Each failure site warns once in a process, and the tests with damaged
+        // slots pass the same sites: count the lines in a child of its own.
+        const CHILD: &str = "LARP_TEST_SAVE_DISCOVERY";
+        if std::env::var_os(CHILD).is_none() {
+            let test = concat!(module_path!(), "::discovery_warns_only_when_no_committed_version_is_readable");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let fixture = Fixture::new();
         let root = &fixture.0;
         let name = "private_slot";
@@ -730,6 +927,8 @@ mod legacy_tests {
         assert_eq!(enumerate(), 1);
         assert!(log.0.lock().unwrap().is_empty());
 
+        // Reading has left the version before it, which would take its place.
+        fs::remove_dir_all(dir.join("v1")).unwrap();
         fs::remove_file(dir.join("v2/0")).unwrap();
         for _ in 0..3 {
             assert!(containers(root).is_empty());
@@ -1026,6 +1225,352 @@ mod legacy_tests {
         assert!(since.elapsed() < Duration::from_secs(10));
     }
 
+    /// Two committed versions of a slot, neither complete.
+    fn damaged(root: &Path, name: &str) -> PathBuf {
+        let dir = container_dir(root, name);
+        commit(&dir, 1, name, "", &[("save", Source::Data(b"lost"))]).unwrap();
+        fs::remove_file(dir.join("v1").join(MANIFEST)).unwrap();
+        commit(&dir, 2, name, "", &[("save", Source::Data(b"gone")), ("more", Source::Data(b"still here"))]).unwrap();
+        fs::remove_file(dir.join("v2/0")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_slot_can_be_saved_to_and_what_was_there_is_kept() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        for (suffix, value) in [("damaged", b"new 1"), ("damaged.1", b"new 2")] {
+            let dir = damaged(root, "slot");
+            assert!(none_complete(&current(&dir).err().unwrap()));
+            assert!(containers(root).is_empty());
+            let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+                changes: vec![("save".into(), Some(value.to_vec()))] };
+            assert_eq!(update.submit(), S_OK);
+            assert_eq!(read(&Container { name: "slot".into(), dir: dir.clone() }, None).unwrap(),
+                [("save".to_string(), value.to_vec())]);
+            let aside = dir.with_extension(suffix);
+            assert_eq!(fs::read(aside.join("v1/0")).unwrap(), b"lost");
+            assert_eq!(fs::read(aside.join("v2/1")).unwrap(), b"still here");
+            // Neither counted nor listed.
+            assert_eq!((containers(root).len(), used_bytes(root)), (1, 5));
+            assert_eq!(delete(root, "slot"), S_OK);
+            assert!(!dir.exists() && aside.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_damaged_slot_can_be_deleted_and_no_older_save_comes_back() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = damaged(root, "slot");
+        let old = root.join("slot");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("save"), b"legacy").unwrap();
+        assert_eq!(delete(root, "slot"), S_OK);
+        assert!(!dir.exists() && !old.exists());
+        assert!(containers(root).is_empty());
+        assert_eq!(fs::read(dir.with_extension("damaged").join("v2/1")).unwrap(), b"still here");
+        assert_eq!(fs::read(dir.with_extension("legacy").join("save")).unwrap(), b"legacy");
+        assert_eq!(delete(root, "slot"), S_OK);
+    }
+
+    #[test]
+    fn a_strange_record_is_still_refused_and_left_as_it_is() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let update = |dir: &Path| Update { dir: dir.to_owned(), name: "slot".into(), display: None,
+            changes: vec![("save".into(), Some(b"new".to_vec()))] };
+        // A version that is a file, and one whose manifest is a folder.
+        for what in ["v3", "v2/manifest"] {
+            let dir = damaged(root, "slot");
+            if what == "v3" {
+                fs::write(dir.join(what), b"a file").unwrap();
+            } else {
+                fs::remove_file(dir.join(what)).unwrap();
+                fs::create_dir(dir.join(what)).unwrap();
+            }
+            assert!(!none_complete(&current(&dir).err().unwrap()));
+            assert_eq!(update(&dir).submit(), NO_ACCESS);
+            assert_eq!(delete(root, "slot"), NO_ACCESS);
+            assert!(dir.join(what).exists() && dir.join("v2/1").exists());
+            assert!(!dir.with_extension("damaged").exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_damaged_slot_that_is_held_open_stays_and_the_save_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = damaged(root, "slot");
+        let held = fs::OpenOptions::new().read(true).share_mode(3).open(dir.join("v2/1")).unwrap();
+        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+            changes: vec![("save".into(), Some(b"new".to_vec()))] };
+        assert_eq!(update.submit(), NO_ACCESS);
+        assert!(dir.join("v2/1").exists() && !dir.with_extension("damaged").exists());
+        drop(held);
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.with_extension("damaged").is_dir());
+    }
+
+    /// An old-layout save beside a slot, with more in it than the update names.
+    fn old_layout(root: &Path, name: &str) -> PathBuf {
+        let old = root.join(name);
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("save"), b"legacy").unwrap();
+        fs::write(old.join("note"), b"legacy note").unwrap();
+        old
+    }
+
+    fn save_of(dir: &Path, name: &str, data: &[u8]) -> Update {
+        Update { dir: dir.to_owned(), name: name.into(), display: None,
+            changes: vec![("save".into(), Some(data.to_vec()))] }
+    }
+
+    /// The committed versions, the newest first, as the native engine's tests have them.
+    fn versions(dir: &Path) -> Vec<u64> {
+        let entries = fs::read_dir(dir).unwrap();
+        let mut found: Vec<_> = entries
+            .filter_map(|e| version_number(&e.unwrap().file_name().to_string_lossy())).collect();
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        found
+    }
+
+    /// Both engines keep the same versions of the same folders. This is the
+    /// sequence of `the_last_version_stays_and_the_one_the_game_began_with` in
+    /// native/crates/tequila-pc/src/system/saves.rs: change both or none.
+    #[test]
+    fn the_last_version_stays_and_the_one_the_process_began_with() {
+        let fixture = Fixture::new();
+        let dir = container_dir(&fixture.0, "Player");
+        let c = Container { name: "Player".into(), dir: dir.clone() };
+        let save = |n: u8| assert_eq!(save_of(&dir, "Player", &[n]).submit(), S_OK);
+        let saved = || read(&c, None).unwrap()[0].1.clone();
+        [1, 2, 3].into_iter().for_each(save);
+        assert_eq!(versions(&dir), [3, 2]);
+        // As a new process begins.
+        as_it_began().remove(&dir);
+        save(4);
+        assert_eq!(versions(&dir), [4, 3]);
+        [5, 6, 7].into_iter().for_each(save);
+        assert_eq!(versions(&dir), [7, 6, 3]);
+        assert_eq!(saved(), [7]);
+        // The newest broke: the one before it counts, and the next is higher than both.
+        fs::remove_file(dir.join("v7/0")).unwrap();
+        assert_eq!(saved(), [6]);
+        save(8);
+        assert_eq!(versions(&dir), [8, 6, 3]);
+        assert_eq!(used_bytes(&fixture.0), 1, "only the last one counts for the quota");
+        // A deleted slot begins at 1 again, and keeps nothing by its old numbers.
+        assert_eq!(delete(&fixture.0, "Player"), S_OK);
+        assert!(!as_it_began().contains_key(&dir));
+        [1, 2, 3, 4].into_iter().for_each(save);
+        assert_eq!(versions(&dir), [4, 3]);
+    }
+
+    #[test]
+    fn reading_removes_no_version_and_nothing_that_waits_for_its_rename() {
+        let fixture = Fixture::new();
+        let provider = Provider::open(&fixture.0, Some("config")).unwrap();
+        let slot = provider.container("slot");
+        // As the native engine leaves it: the evening before, the last one, this one.
+        for n in [3, 6, 7] {
+            commit(&slot.dir, n, "slot", "", &[("save", Source::Data(&[n as u8]))]).unwrap();
+        }
+        commit(&slot.dir, 8, "slot", "", &[("save", Source::Data(b"whole"))]).unwrap();
+        fs::rename(slot.dir.join("v8"), slot.dir.join("v8.new")).unwrap();
+        fs::create_dir(slot.dir.join("v2.new")).unwrap();
+        fs::write(slot.dir.join("v2.new/0"), b"torn").unwrap();
+        let there = || {
+            assert_eq!(versions(&slot.dir), [7, 6, 3]);
+            assert_eq!(fs::read(slot.dir.join("v8.new/0")).unwrap(), b"whole");
+            assert!(slot.dir.join("v2.new/0").is_file());
+        };
+        let provider = Provider::open(&fixture.0, Some("config")).unwrap();
+        there();
+        assert_eq!(containers(&provider.root).len(), 1);
+        assert_eq!(used_bytes(&provider.root), 1);
+        assert!(provider.remaining() <= QUOTA - 1);
+        assert_eq!(read(&slot, None).unwrap()[0].1, [7]);
+        there();
+        // What waited goes with the next version.
+        assert_eq!(save_of(&slot.dir, "slot", b"next").submit(), S_OK);
+        assert_eq!(versions(&slot.dir), [8, 7]);
+        assert!(!slot.dir.join("v8.new").exists() && !slot.dir.join("v2.new").exists());
+    }
+
+    /// As `a_version_larger_than_the_whole_store_cannot_displace_a_good_save`
+    /// of the native engine.
+    #[test]
+    fn a_version_larger_than_the_quota_cannot_displace_a_good_save() {
+        let fixture = Fixture::new();
+        let dir = container_dir(&fixture.0, "Player");
+        let c = Container { name: "Player".into(), dir: dir.clone() };
+        commit(&dir, 1, "Player", "", &[("one", Source::Data(b"last good"))]).unwrap();
+        commit(&dir, 2, "Player", "", &[("one", Source::Data(b"x")), ("two", Source::Data(b"y"))]).unwrap();
+        // (Only the size is set: nothing of it is on the disk.)
+        let size = |n| fs::File::options().write(true).open(dir.join("v2/0")).unwrap().set_len(n).unwrap();
+        size(QUOTA - 1);
+        assert_eq!(used_bytes(&fixture.0), QUOTA);
+        size(QUOTA);
+        assert_eq!(current(&dir).unwrap().unwrap().number, 1);
+        size(QUOTA + 1);
+        assert_eq!(read(&c, None).unwrap(), [("one".to_string(), b"last good".to_vec())]);
+        assert_eq!(versions(&dir), [2, 1]);
+    }
+
+    #[test]
+    fn a_partial_update_of_a_damaged_slot_does_not_bring_back_an_older_save() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = damaged(root, "slot");
+        let old = old_layout(root, "slot");
+        assert!(containers(root).is_empty());
+        assert_eq!(save_of(&dir, "slot", b"new").submit(), S_OK);
+        assert_eq!(read(&Container { name: "slot".into(), dir: dir.clone() }, None).unwrap(),
+            [("save".to_string(), b"new".to_vec())]);
+        assert_eq!(containers(root), [("slot".to_owned(), dir.clone())]);
+        let (aside, legacy) = (dir.with_extension("damaged"), dir.with_extension("legacy"));
+        assert_eq!(fs::read(aside.join("v1/0")).unwrap(), b"lost");
+        assert_eq!(fs::read(aside.join("v2/1")).unwrap(), b"still here");
+        assert_eq!(fs::read(legacy.join("save")).unwrap(), b"legacy");
+        assert_eq!(fs::read(legacy.join("note")).unwrap(), b"legacy note");
+        assert!(!old.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_damaged_slot_stays_in_the_way_while_the_older_save_cannot_be_moved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        for deletes in [false, true] {
+            let dir = damaged(root, "slot");
+            let old = old_layout(root, "slot");
+            let act = || if deletes { delete(root, "slot") } else { save_of(&dir, "slot", b"new").submit() };
+            // The folder itself, without FILE_SHARE_DELETE.
+            let held = fs::OpenOptions::new().read(true).share_mode(3)
+                .custom_flags(0x0200_0000).open(&old).unwrap();
+            assert_eq!(act(), NO_ACCESS);
+            assert!(dir.join("v2/1").is_file() && !dir.with_extension("damaged").exists());
+            assert_eq!(fs::read(old.join("save")).unwrap(), b"legacy");
+            assert_eq!(fs::read(old.join("note")).unwrap(), b"legacy note");
+            assert!(containers(root).is_empty());
+            drop(held);
+            assert!(containers(root).is_empty());
+            assert_eq!(act(), S_OK);
+            assert_eq!(containers(root).len(), usize::from(!deletes));
+            for word in ["damaged", "legacy"] {
+                fs::remove_dir_all(dir.with_extension(word)).unwrap();
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_update_that_is_refused_moves_nothing_of_a_damaged_slot() {
+        // Its refusals are warned of once in a process, and the test of those
+        // warnings counts them: this one has a process of its own.
+        const CHILD: &str = "LARP_TEST_SAVE_REFUSED";
+        if std::env::var_os(CHILD).is_none() {
+            let test = concat!(module_path!(), "::an_update_that_is_refused_moves_nothing_of_a_damaged_slot");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = damaged(root, "slot");
+        let old = old_layout(root, "slot");
+        let there = || {
+            assert_eq!(versions(&dir), [2, 1]);
+            assert_eq!(fs::read(old.join("save")).unwrap(), b"legacy");
+            assert!(!dir.with_extension("damaged").exists() && !dir.with_extension("legacy").exists());
+            assert!(none_complete(&current(&dir).err().unwrap()));
+        };
+        let mut large = save_of(&dir, "slot", &vec![0; MAX_UPDATE]);
+        large.changes.push(("more".into(), Some(vec![0])));
+        assert_eq!(large.submit(), UPDATE_TOO_BIG);
+        there();
+        // A full store: only the size of the file is set.
+        let full = container_dir(root, "full");
+        commit(&full, 1, "full", "", &[("all", Source::Data(b""))]).unwrap();
+        fs::File::options().write(true).open(full.join("v1/0")).unwrap().set_len(QUOTA).unwrap();
+        assert_eq!(save_of(&dir, "slot", b"new").submit(), QUOTA_EXCEEDED);
+        there();
+    }
+
+    /// The native engine renames damaged versions inside the slot's folder.
+    #[test]
+    fn a_slot_whose_versions_native_set_aside_takes_no_older_save() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        for (name, broken) in [("one", "v6.broken"), ("two", "v6.broken.1")] {
+            let dir = container_dir(root, name);
+            fs::create_dir_all(dir.join(broken)).unwrap();
+            fs::write(dir.join(broken).join("0"), b"newer").unwrap();
+            let old = old_layout(root, name);
+            assert!(!containers(root).iter().any(|(n, _)| n == name));
+            assert!(old.join("note").is_file());
+            assert_eq!(save_of(&dir, name, b"new").submit(), S_OK);
+            assert_eq!(read(&Container { name: name.into(), dir: dir.clone() }, None).unwrap(),
+                [("save".to_string(), b"new".to_vec())]);
+            assert_eq!(fs::read(dir.join(broken).join("0")).unwrap(), b"newer");
+            assert_eq!(fs::read(dir.with_extension("legacy").join("note")).unwrap(), b"legacy note");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_only_unrelated_files_stays_beside_a_damaged_slot() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = damaged(root, "slot");
+        let old = root.join("slot");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("save.bak"), b"personal backup").unwrap();
+        assert_eq!(save_of(&dir, "slot", b"new").submit(), S_OK);
+        assert_eq!(fs::read(old.join("save.bak")).unwrap(), b"personal backup");
+        assert!(!dir.with_extension("legacy").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_that_cannot_be_read_at_the_moment_is_waited_for_and_stays_where_it_is() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        commit(&dir, 1, "slot", "", &[("save", Source::Data(b"old"))]).unwrap();
+        let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1").join(MANIFEST)).unwrap();
+        // For good: refused, and nothing is taken for damaged.
+        let held = hold();
+        assert_eq!(save_of(&dir, "slot", b"new").submit(), NO_ACCESS);
+        assert_eq!(delete(root, "slot"), NO_ACCESS);
+        assert!(dir.join("v1/0").is_file() && !dir.with_extension("damaged").exists());
+        drop(held);
+        // For a moment: the save goes on.
+        let held = hold();
+        let backup = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        assert_eq!(save_of(&dir, "slot", b"new").submit(), S_OK);
+        backup.join().unwrap();
+        assert_eq!(versions(&dir), [2, 1]);
+    }
+
     #[test]
     fn copied_blob_survives_removal_of_its_source() {
         let fixture = Fixture::new();
@@ -1068,12 +1613,12 @@ fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
 /// become the live save again when the versioned slot is deleted. Keep the
 /// whole old folder recoverable under a name ignored by both save scanners.
 /// This happens first: a failed rename cannot lose the committed version.
-fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<()> {
+/// Where the folder is now, if there was one.
+fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<Option<PathBuf>> {
     use std::fs;
-    use std::io::ErrorKind;
 
     let Some(old) = legacy_dir(root, name)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mut has_blob = false;
     for child in fs::read_dir(&old)? {
@@ -1083,30 +1628,23 @@ fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<()>
         }
     }
     if !has_blob {
-        return Ok(()); // Leave a folder with only unrelated files in place.
+        return Ok(None); // Leave a folder with only unrelated files in place.
     }
-    let mut backup = dir.with_extension("legacy");
-    let mut suffix = 0_u64;
-    loop {
-        match fs::symlink_metadata(&backup) {
-            Err(e) if e.kind() == ErrorKind::NotFound => break,
-            Err(e) => return Err(e),
-            Ok(_) => {
-                suffix += 1;
-                backup = dir.with_extension(format!("legacy.{suffix}"));
-            }
-        }
-    }
-    fs::rename(&old, &backup)?;
-    Ok(())
+    let aside = unused(dir, "legacy")?;
+    rename_patiently(&old, &aside, RENAME_PATIENCE)?;
+    Ok(Some(aside))
 }
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    let committed = match current_named(&dir, name) {
+    let committed = match look_patiently(|| current_named(&dir, name)) {
         Ok(version) => version.is_some(),
+        Err(e) if none_complete(&e) => match clear_damaged(root, name, &dir) {
+            Ok(()) => false,
+            Err(e) => return io_error!("set_aside_delete_base", e),
+        },
         Err(e) => return io_error!("load_delete_base", e),
     };
     // A legacy-only slot may have failed to migrate at provider open.
@@ -1121,6 +1659,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     if let Err(e) = rename_patiently(&dir, &gone, RENAME_PATIENCE) {
         return io_error!("delete_container", e);
     }
+    // The next version is 1 again.
+    as_it_began().remove(&dir);
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
 }
@@ -1755,7 +2295,8 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
     commit(&dir, 1, "empty", "", &[("a", Source::Data(b"first"))]).unwrap();
     commit(&dir, 2, "empty", "", &[]).unwrap();
     assert!(names(&dir, "empty").is_empty());
-    assert!(!dir.join("v1").exists());
+    // Reading removes nothing.
+    assert!(dir.join("v1").is_dir());
 
     // A count that does not match the manifest, or is cut short.
     for count in [&2_u32.to_le_bytes()[..], &[1, 0][..], &[][..]] {

@@ -2,6 +2,8 @@
 //! drawn, every ray of them, and neither made larger nor smoothed over the screen. Every place is looked at before any is changed; if one is not what
 //! it should be, none is.
 //!
+//! And those of `LARP_REFLECTION_SCREEN` ([`without_screen`]), which has nothing to do with Max Ray Tracing but one place in common.
+//!
 //! From Tequila's `crates/larp-hle/src/rrtitle.rs`, after larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
 
 struct Site {
@@ -23,8 +25,62 @@ const SITES: [Site; 7] = [
     Site { what: "low reflections at the size that is drawn", at: 0x06B4_D780, has: HALVED, gets: WHOLE },
     Site { what: "medium reflections at the size that is drawn", at: 0x06B4_D880, has: HALVED, gets: WHOLE },
     Site { what: "high reflections at the size that is drawn", at: 0x06B4_D980, has: HALVED, gets: WHOLE },
-    Site { what: "every ray is traced, none looked for in the picture first", at: 0x0359_2879, has: &[0x0f, 0x93, 0xc0], gets: &[0xb0, 0x00, 0x90] },
+    // (Of solid things only: water goes another way, see [`WITHOUT_SCREEN`]; those of glass are never looked for.)
+    Site { what: "every ray of solid things is traced, none looked for in the picture first", at: 0x0359_2879, has: &[0x0f, 0x93, 0xc0], gets: &[0xb0, 0x00, 0x90] },
 ];
+
+/// The rays of reflections are not looked for in the picture first. The engine has a program with that search and one without for each kind of surface
+/// (solid 5 and 4, glass 7 and 6, water 9 and 8). For solid things a number of the time of day decides, which is on; glass (kind 1) always has 6, so
+/// nothing is to be done for it; water (kind 2) always has 9, on a way past that number. The last place is for water alone: 0 for the 1 that makes its
+/// 8 a 9. (Which kind is which: a capture of the game in `larp-gpu`'s `uber_dump` has 0 for `CS_RayPrePass_Opaque_SSR`, 1 for `CS_RayPrePass_Alpha`
+/// and 2 for `CS_RayPrePass_Water_SSR`.)
+///
+/// The second place hands the same number to a later program as a constant, for every kind. With the first two alone all is as the engine has it where
+/// that number is off.
+const WITHOUT_SCREEN: [Site; 3] = [
+    Site { what: "solid things: the program without the search", at: 0x0359_2879, has: &[0x0f, 0x93, 0xc0], gets: &[0xb0, 0x00, 0x90] },
+    Site { what: "the same number, as a constant of a later program: nought", at: 0x0359_3C86, has: &[0x40, 0x0f, 0x93, 0xc5], gets: &[0x0f, 0x1f, 0x40, 0x00] },
+    Site { what: "water: the program without the search", at: 0x0359_2865, has: &[0x20, 0xc8], gets: &[0x31, 0xc0] },
+];
+
+/// How many of [`WITHOUT_SCREEN`] `LARP_REFLECTION_SCREEN` asks for, and what is to be said of it: `0` all, `solid` those of solid things; else the
+/// engine's own.
+fn screen_from(said: Option<&str>) -> (usize, Option<String>) {
+    match said.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "1" | "on" | "true" | "yes") => (0, None),
+        Some("0" | "off" | "false" | "no") => (WITHOUT_SCREEN.len(), None),
+        Some("solid") => (2, None),
+        Some(other) => (0, Some(format!("LARP_REFLECTION_SCREEN={other}: 0, `solid` or 1 is known; the engine's own it is"))),
+    }
+}
+
+/// `LARP_REFLECTION_SCREEN=0`: reflections are traced and not looked for in the picture first, without Max Ray Tracing too. It is to show whether what
+/// flickers in them comes of rays that go to and fro between the two. An error: the title must not be started.
+///
+/// # Safety
+/// As [`change`].
+pub(super) unsafe fn without_screen(base: usize) -> Result<(), String> {
+    let (count, why) = screen_from(std::env::var("LARP_REFLECTION_SCREEN").ok().as_deref());
+    if let Some(why) = why {
+        tracing::warn!("reflections: {why}");
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    // SAFETY: the caller's; what is at each place is compared by the loader once more.
+    match unsafe { change_with(base, &WITHOUT_SCREEN[..count], |at, has, gets| larp_loader::patch(at, has, gets).map_err(|e| e.to_string())) } {
+        Ok(()) => {
+            let of = if count == WITHOUT_SCREEN.len() { "solid things and water" } else { "solid things" };
+            tracing::info!("reflections: the rays of {of} are not looked for in the picture first (LARP_REFLECTION_SCREEN)");
+            Ok(())
+        }
+        Err(Refused::AsItWas(why)) => {
+            tracing::warn!("reflections: LARP_REFLECTION_SCREEN does nothing in this run: {why}");
+            Ok(())
+        }
+        Err(Refused::InPart(why)) => Err(format!("LARP_REFLECTION_SCREEN left the engine changed in part: {why}")),
+    }
+}
 
 /// Why the title is not changed.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,7 +165,28 @@ mod tests {
 
     #[test]
     fn every_place_gets_as_many_bytes_as_it_has() {
-        assert!(SITES.iter().all(|s| s.has.len() == s.gets.len() && s.has != s.gets));
+        assert!(SITES.iter().chain(&WITHOUT_SCREEN).all(|s| s.has.len() == s.gets.len() && s.has != s.gets));
+    }
+
+    /// Whichever of the two lists comes first, the other finds the place they share as it was or done.
+    #[test]
+    fn the_place_both_lists_have_is_changed_alike() {
+        let (raw, screen): (&[Site], &[Site]) = (&SITES, &WITHOUT_SCREEN);
+        let both: Vec<_> = raw.iter().flat_map(|a| screen.iter().map(move |b| (a, b))).filter(|(a, b)| a.at < b.at + b.has.len() && b.at < a.at + a.has.len()).collect();
+        assert_eq!(both.len(), 1);
+        assert!(both.iter().all(|(a, b)| (a.at, a.has, a.gets) == (b.at, b.has, b.gets)));
+    }
+
+    #[test]
+    fn the_search_in_the_picture_stays_unless_it_is_switched_off() {
+        for own in [None, Some(""), Some(" "), Some("1"), Some("ON")] {
+            assert_eq!(screen_from(own), (0, None), "{own:?}");
+        }
+        assert_eq!([Some("0"), Some(" OFF "), Some("Solid")].map(|v| screen_from(v).0), [3, 3, 2]);
+        let (count, why) = screen_from(Some("water"));
+        assert!(count == 0 && why.is_some_and(|why| why.contains("LARP_REFLECTION_SCREEN=water")));
+        // That of water comes last, so that `solid` leaves it out.
+        assert!(WITHOUT_SCREEN[..2].iter().all(|s| !s.what.contains("water")) && WITHOUT_SCREEN[2].what.contains("water"));
     }
 
     /// The first three are `larp-game`'s too.

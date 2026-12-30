@@ -104,12 +104,14 @@ impl title::PtBackend for Native {
         }
         // The retail collector resolves the live exposure only when requested
         // by real_bounce. The standard diffuse bounce also consumes it.
-        let bounce =
-            indirect_owner().is_some_and(|owner| config::current(crate::render::frames::now(), owner).bounces());
+        let params = indirect_owner().map(|owner| config::current(crate::render::frames::now(), owner));
+        let bounce = params.is_some_and(|p| p.bounces());
+        // The lamps for the usual bounce alone. (The real one has a switch of its own for them.)
+        let lamps = params.is_some_and(|p| p.bounces() && p.bounce_lamps) && !real_bounce_enabled();
         title::PtWorkMode {
             lighting: lighting_enabled(crate::render::frames::now()),
             materials: reads_material(),
-            uncapped_lights: uncapped_lights_enabled(),
+            uncapped_lights: uncapped_lights_enabled() || lamps,
             hit_records: hit_scene_needed(),
             real_bounce: bounce,
             retire_probes: real_bounce_enabled() && retire_probe_resolve_requested(),

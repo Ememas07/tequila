@@ -432,10 +432,12 @@ fn first_bind_is_stock_and_a_failed_write_changes_only_the_next_bind() {
 #[test]
 fn held_lanes_fill_only_bound_targets_and_resolve_once() {
     let gates = [Gate::new(), Gate::new()];
-    light_frame::<()>(&gates, 1, 0, [false; 2], || panic!(), |_, _, _| panic!());
+    let none = light_frame::<()>(&gates, 1, 0, [false; 2], || panic!(), |_, _, _| panic!());
+    assert_eq!(none, [false; 2]);
     let mut count = 0;
     let mut work = Vec::new();
-    light_frame(
+    // Written, but the title's own is still bound: its tiles are right.
+    let first = light_frame(
         &gates,
         2,
         0,
@@ -451,10 +453,12 @@ fn held_lanes_fill_only_bound_targets_and_resolve_once() {
         },
     );
     assert_eq!(count, 1);
+    assert_eq!(first, [false; 2]);
     assert_eq!(work, [(0, true), (1, true)]);
     assert!(gates[1].latch(3, 0));
     work.clear();
-    light_frame(
+    // A copy of the title's mask changes ours as much as a traced one.
+    let copied = light_frame(
         &gates,
         3,
         0,
@@ -466,10 +470,35 @@ fn held_lanes_fill_only_bound_targets_and_resolve_once() {
         },
     );
     assert_eq!(work, [(1, false)]);
+    assert_eq!(copied, [false, true]);
     assert!(gates[1].latched(3));
     assert!(gates.iter().all(|g| !g.latch(4, 0)));
     light_frame::<()>(&gates, 4, 0, [true; 2], || None, |_, _, _| panic!());
     assert!(gates.iter().all(|g| !g.latch(5, 0)));
+    // Bound, and the write fails.
+    gates[1].wrote(Some(0));
+    assert!(gates[1].latch(6, 0));
+    assert_eq!(gates.each_ref().map(Gate::stale), [0; 2]);
+    let filled = light_frame(&gates, 6, 0, [true; 2], || Some(()), |_, _, _| false);
+    assert_eq!(filled, [false; 2]);
+    // The title lights once all the same, its tiles stay, and the frame is counted for the lane that was bound.
+    let mut ran = Vec::new();
+    frontdoor::light_order(filled, true, |pass| ran.push(pass));
+    assert_eq!(ran, [LIGHTING]);
+    assert_eq!(gates.each_ref().map(Gate::stale), [0, 1]);
+}
+
+#[test]
+fn tiles_are_sorted_again_only_behind_a_bound_sun_mask_and_before_the_light() {
+    let order = |filled, again| {
+        let mut ran = Vec::new();
+        frontdoor::light_order(filled, again, |pass| ran.push(pass));
+        ran
+    };
+    assert_eq!(order([true, true], true), [SUN_TILES, LIGHTING]);
+    assert_eq!(order([false, true], true), [SUN_TILES, LIGHTING]);
+    assert_eq!(order([true, false], true), [LIGHTING]);
+    assert_eq!(order([true, true], false), [LIGHTING]);
 }
 
 #[test]

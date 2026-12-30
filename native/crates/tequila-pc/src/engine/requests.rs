@@ -1,4 +1,3 @@
-// VODKA Continued, 2026-12-27. Adapted from Darner aa6a3bd0 by TrustNo1 (GPL-3.0-or-later).
 //! A request that is emptied while the engine works on it.
 //!
 //! The engine goes through the open requests of its objects again and again: once what a request asks for is there, it is given to the object and the
@@ -7,6 +6,8 @@
 //! that reads at 0x28. Two players met it, one of them in each of the two ways.
 //!
 //! Such a request is left alone now. The next turn finds it empty at once, for which the engine has a way of its own.
+//!
+//! Adapted from Darner (trustno1-coder, GPL-3.0-or-later), commit aa6a3bd0. `LARP_EMPTIED_REQUESTS=0`: as the engine has it.
 
 /// Where the engine reads what the request holds for the last time.
 const AT: usize = 0x01EC_8C2F;
@@ -30,9 +31,9 @@ const GETS: [u8; 24] = [
 
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize) {
     // SAFETY: by contract; the bytes are compared.
-    unsafe { super::change(base, AT, &HAS, &GETS, "a request that was emptied") }
+    unsafe { super::mend(base, "LARP_EMPTIED_REQUESTS", AT, &HAS, &GETS, "a request that was emptied") };
 }
 
 #[cfg(test)]
@@ -65,6 +66,26 @@ mod tests {
             passed
         };
         (passed == 1, mask)
+    }
+
+    #[test]
+    fn a_place_a_mod_was_at_is_left_to_it() {
+        // SAFETY: bytes of our own, which nobody runs; a page is the least that changes its protection.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let there = |bytes: &[u8]| std::slice::from_raw_parts(page, bytes.len()) == bytes;
+            page.copy_from_nonoverlapping(super::HAS.as_ptr(), 24);
+            page.write(0xE9);
+            let mods = std::slice::from_raw_parts(page, 24).to_vec();
+            super::super::mend(page as usize, "LARP_TEST_NOT_SET", 0, &super::HAS, &super::GETS, "a test");
+            assert!(there(&mods));
+            assert!(super::super::change(page as usize, 0, &super::HAS, &super::GETS, "a test").is_err() && there(&mods));
+            page.copy_from_nonoverlapping(super::HAS.as_ptr(), 24);
+            super::super::mend(page as usize, "LARP_TEST_NOT_SET", 0, &super::HAS, &super::GETS, "a test");
+            assert!(there(&super::GETS));
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

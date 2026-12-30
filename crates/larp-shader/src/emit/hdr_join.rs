@@ -6,6 +6,8 @@ mod code;
 mod composite;
 mod passes;
 mod sdr_effects;
+#[cfg(test)]
+mod switch_tests;
 
 use code::{Code, descriptor, find_cb_load, logged, scalar, unique};
 use composite::{find, find_bilateral_effects, find_bilateral_vignette, find_blit, find_composite_effects, find_tint, find_vignette};
@@ -222,6 +224,20 @@ pub fn needs_layer_constants(hash: u64) -> bool {
     cache_tag(hash).is_some()
 }
 
+/// Whether `hash` is one of the programs with a join, whatever [`with_layer_join`] says.
+pub fn has_layer_join(hash: u64) -> bool {
+    tag(hash, JOINED).is_some()
+}
+
+/// Every program with a join, each once.
+pub fn all() -> impl Iterator<Item = u64> {
+    [PROGRAMS, BLITS, LUT_BAKERS, UI_BLITS, CALIBRATION, SCREENSHOTS, UI_BLURS, LATE_COMPOSITES, BILATERAL_GRIDS]
+        .into_iter()
+        .flatten()
+        .copied()
+        .chain(FOOTAGE.iter().map(|f| f.0))
+}
+
 pub fn tag(hash: u64, settings: Settings) -> Option<u64> {
     if PROGRAMS.contains(&hash) {
         if settings.join {
@@ -266,8 +282,20 @@ pub fn tag(hash: u64, settings: Settings) -> Option<u64> {
     }
 }
 
+const JOINED: Settings = Settings { join: true, vignette_off: false };
+
+std::thread_local! {
+    static LAYER_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Runs `f` with the joins on or off on this thread. They are on where nobody says otherwise. Off, a program
+/// is translated as if this module were not there, and nothing here knows its hash.
+pub fn with_layer_join<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&LAYER_JOIN, on, f)
+}
+
 pub fn cache_tag(hash: u64) -> Option<u64> {
-    tag(hash, Settings { join: true, vignette_off: false })
+    LAYER_JOIN.get().then(|| tag(hash, JOINED)).flatten()
 }
 
 pub const UI_BLIT: u64 = UI_BLITS[0];

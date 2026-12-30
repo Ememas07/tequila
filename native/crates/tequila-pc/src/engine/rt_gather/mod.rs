@@ -14,7 +14,8 @@
 //!
 //! It goes in at the walk's entry, so `pt_plants`, which has the one call of it, calls this. All code of the engine that is written again here is
 //! compared first ([`REPLACED`]): where another change is in it, the engine's walk stays, as that change would be lost. One such change is known and
-//! followed: the least factor of a tree's distance ([`LEAST_LOAD`]).
+//! followed: the least factor of a tree's distance ([`LEAST_LOAD`]). [`super::mirror_trees`] (`LARP_MIRROR_TREES`, on unless 1) changes that and the
+//! factor of a whole batch. Its two changes together are followed as well: this walk reads the same two numbers, at each walk's begin.
 //!
 //! Alone, on one thread, this walk is not faster than the engine's: it goes over each record twice. (Beside the engine's own code, over a made-up scene
 //! of 10,000 entities that is in no cache, `program::how_long_the_walk_takes`: a tenth to a fifth slower alone, and with the second thread about seven
@@ -32,7 +33,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::image;
+use super::{image, mirror_trees};
 
 mod after;
 mod ahead;
@@ -55,7 +56,7 @@ mod pieces;
 mod place;
 mod prep;
 #[cfg(test)]
-mod program;
+pub(super) mod program;
 mod simple;
 mod sse;
 mod strands;
@@ -83,8 +84,8 @@ const LEAST_LOAD: usize = 0x326_49B9;
 const LEAST_CODE: [u8; 4] = [0xC5, 0xFA, 0x10, 0x15];
 
 /// The engine's functions that are written again here and not called: where, how long, and the BLAKE3 of their bytes (of the walk's with
-/// [`LEAST_LOAD`]'s displacement as zeros).
-const REPLACED: [(usize, usize, &str); 12] = [
+/// [`LEAST_LOAD`]'s displacement as zeros, and the changes of [`super::mirror_trees`] as the engine's own code).
+const REPLACED: [(usize, usize, &str); 17] = [
     (WALK, 0x408B, "b0314f7c71525dfdd2dca1d63dd3793bda7e6aeffe519b69026fa5e37a7b09d7"),
     // The calls of "find or make the geometry" and "add an instance" for one piece.
     (0x326_AD60, 0x476, "a82029e0f6bf57f836425f2975420ef315dfe4cf7a1b5e04b2a8a43feff2c46b"),
@@ -101,6 +102,12 @@ const REPLACED: [(usize, usize, &str); 12] = [
     (0x4E5_1B80, 0xD7, "b7478543aaa58d5c076a4a3f7315416587adaebd9b5f5bc1eeb4f696ef962a46"),
     // The rows of a merged body's strand.
     (0x55B_0060, 0x1A8, "bad49227be0f466a2c269f8adee7a611201738670f01a65aaf3edcaec9076ff3"),
+    // Small ones: the frame's number, the id in a live table and an entry of one, a matrix's four rows, the count of marked strands.
+    (0x4EE_1290, 0x07, "6d03e4b540b93b57317e0bcfab8247c5d6bf65782ac0f17b32eb2d4afebe530d"),
+    (0x516_0DF0, 0x13, "44d1107732f958388962d95e512de34d5188d83f74431398607fbcec4a2b7580"),
+    (0x3_B530, 0x3F, "7678e98dab9b632fb5d4a249b4a04446ddc8c3584dbf2bd5bfa39209cd1da8a8"),
+    (0x4D9_D730, 0x36, "7f798c3047b440ee4ae3fc6da3bbd250513ec78824f442ca3895352ee347d6f2"),
+    (0x55B_B6A0, 0x1C, "8afe7187cb907dbeb7b108e911c66a4a893c0787e25b05f4339a7ac41d68d5c9"),
 ];
 
 /// The getters of the strands' fade, which a helper works out for itself ([`fade::fade`]). Where one of them is another the helper leaves those
@@ -146,13 +153,15 @@ macro_rules! places {
             $($(#[$doc])* $name: usize,)*
             /// What [`LEAST_LOAD`] loads.
             body_least: usize,
+            /// The number [`super::mirror_trees`] has for whole batches, where its changes are in.
+            batch: Option<usize>,
             /// The fade's getters are the ones a helper knows.
             fades_known: bool,
         }
 
         impl Places {
             fn at(base: usize, body_least: usize, fades_known: bool) -> Self {
-                Self { $($name: base + $rva,)* body_least, fades_known }
+                Self { $($name: base + $rva,)* body_least, batch: None, fades_known }
             }
         }
     };
@@ -311,6 +320,7 @@ impl Places {
             marked_rows: at(self.marked_rows),
             mark_scale: m.f32(at(self.mark_scale)),
             body_least: m.f32(at(self.body_least)),
+            batch: self.batch.map(|batch| m.f32(at(batch))),
             scene_geometry: at(self.scene_geometry),
             row1: [m.f32(at(self.row1)), m.f32(at(self.row1) + 4)],
             row2: [m.i32(at(self.row2)), m.i32(at(self.row2) + 4)],
@@ -376,7 +386,7 @@ fn choice(raw: Option<&str>) -> Choice {
     }
 }
 
-/// Whether the bytes of one of the engine's functions are those of the build this is written for.
+/// Whether the bytes of one of the engine's functions are those of the build this is written for, apart from the changes that are followed.
 fn known(base: usize, (at, len, hash): (usize, usize, &str)) -> bool {
     let mut code = vec![0; len];
     if !image::read(base + at, &mut code) {
@@ -384,6 +394,12 @@ fn known(base: usize, (at, len, hash): (usize, usize, &str)) -> bool {
     }
     if let Some(load) = LEAST_LOAD.checked_sub(at).and_then(|from| code.get_mut(from..from + 8)) {
         load[4..].fill(0);
+    }
+    let (batch, stock) = mirror_trees::STOCK;
+    if let Some(ours) = batch.checked_sub(at).and_then(|from| code.get_mut(from..from + stock.len()))
+        && mirror_trees::followed(base).is_some()
+    {
+        ours.copy_from_slice(&stock);
     }
     blake3::hash(&code).to_hex().as_str() == hash
 }
@@ -412,8 +428,9 @@ pub(super) fn install(base: usize) {
     // SAFETY: the program of this build at `base`, of which nothing runs yet.
     match unsafe { put(base) } {
         Ok(()) => tracing::info!(
-            "ray tracing: the scene's instances are gathered here, {} ({}; {SWITCH}=0: by the engine)",
+            "ray tracing: the scene's instances are gathered here, {}{} ({}; {SWITCH}=0: by the engine)",
             if choice == Choice::Helped { "with a second thread" } else { "on one thread" },
+            if mirror_trees::followed(base).is_some() { ", with the trees of LARP_MIRROR_TREES" } else { "" },
             lanes::form().0
         ),
         Err(why) => tracing::warn!("ray tracing: the engine gathers the scene's instances itself: {why}"),
@@ -428,8 +445,12 @@ fn compared(base: usize) -> Result<Places, String> {
     if let Some((at, ..)) = REPLACED.into_iter().find(|&function| !known(base, function)) {
         return Err(format!("other code at +{at:#x}"));
     }
-    let least = least(base).ok_or_else(|| format!("no factor at +{LEAST_LOAD:#x}"))?;
-    Ok(Places::at(base, least, FADE_GETTERS.into_iter().all(|function| known(base, function))))
+    // (Those of `mirror_trees` lie outside the program. A single load of a number out there is somebody else's, of whom nothing is known.)
+    let (least, batch) = match mirror_trees::followed(base) {
+        Some([batch, tree]) => (tree, Some(batch)),
+        None => (least(base).ok_or_else(|| format!("no factor at +{LEAST_LOAD:#x}"))?, None),
+    };
+    Ok(Places { batch, ..Places::at(base, least, FADE_GETTERS.into_iter().all(|function| known(base, function))) })
 }
 
 /// # Safety

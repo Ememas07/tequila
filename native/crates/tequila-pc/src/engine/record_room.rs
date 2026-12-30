@@ -273,6 +273,26 @@ mod tests {
         }
     }
 
+    /// The renderer asks for 46 MiB more for the materials' constants (`render/pool.rs`), which lie in front of the pool: it moves, and what is behind
+    /// it stays as large as it was.
+    #[test]
+    fn pool_grows_as_well_behind_the_larger_constants() {
+        const MORE: usize = 46 << 20;
+        let r = room();
+        let (pool, region) = ((POOL.0 + MORE, POOL.1), (REGION.0, REGION.1 + MORE));
+        assert_eq!(region.1, 97_517_568);
+        assert_eq!(
+            expanded_bytes(&r, TARGET_RECORDS, pool, region),
+            Some(40_000 * 48)
+        );
+        // And never past the region's end.
+        let last = (region.0 + region.1 - 30_000 * 48, POOL.1);
+        assert_eq!(
+            expanded_bytes(&r, TARGET_RECORDS, last, region),
+            Some(30_000 * 48)
+        );
+    }
+
     #[test]
     fn malformed_extent_stays_untouched() {
         let r = room();

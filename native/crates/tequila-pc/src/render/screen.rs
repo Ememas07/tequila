@@ -1610,10 +1610,8 @@ struct Pass {
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
-    /// A single snapshot for both RenoDX activation and the independently calibrated game interface.
-    renodx_ui: fn() -> Option<f32>,
-    #[cfg(test)]
-    test_lut_graded: bool,
+    /// How the picture is graded in HDR, once for each draw.
+    grading: fn() -> hdr::Grading,
 }
 
 impl Pass {
@@ -1732,9 +1730,7 @@ impl Pass {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 wanted: Wanted::now,
-                renodx_ui: hdr::renodx_ui,
-                #[cfg(test)]
-                test_lut_graded: false,
+                grading: hdr::grading,
             })
         }
     }
@@ -1895,14 +1891,17 @@ impl Pass {
                 true if !bright => UNDER_IS_BRIGHT,
                 _ => 0,
             };
-            let ui_nits = if bright { (self.renodx_ui)() } else { None };
-            if ui_nits.is_some() {
-                what |= RENODX;
-                let graded = hdr::lut_active();
-                #[cfg(test)]
-                let graded = graded || self.test_lut_graded;
-                if graded {
-                    what |= LUT_GRADED;
+            let mut shines = laid.shines.unwrap_or(0.0);
+            let mut peak = hdr::peak();
+            if bright {
+                match (self.grading)() {
+                    hdr::Grading::None => {}
+                    hdr::Grading::Curve => what |= RENODX,
+                    hdr::Grading::Programs { ui, peak: most } => {
+                        what |= LUT_GRADED;
+                        shines = ui;
+                        peak = most;
+                    }
                 }
             }
             if let Some(over) = &laid.over {
@@ -1935,8 +1934,8 @@ impl Pass {
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), ui_nits.or(laid.shines).unwrap_or(0.0).to_bits(), red, green, blue,
-                hdr::peak().to_bits(), first, last,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), shines.to_bits(), red, green, blue,
+                peak.to_bits(), first, last,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);

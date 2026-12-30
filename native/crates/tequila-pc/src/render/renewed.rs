@@ -3,7 +3,7 @@
 //!
 //! A pack is made once on the player's PC, which takes minutes, and has our own programs (`shaders/replace`) as they were then. A newer one of these
 //! runs in the place of the pack's without a new pack: it binds what the pack's own binds ([`declared`]), so the pack's binding data holds for it.
-//! Where the pack's code declares anything else, the pack's runs. Tequila keeps the original shader sources unchanged.
+//! Where the pack's code declares anything else, the pack's runs. The Improved fog build has its own define. The usual build stays byte-identical.
 //!
 //! What was put right:
 //! * the sorting of tiles for projected decals, translated: with waves of 32 a tile of two objects, one in its upper and one in its lower half,
@@ -14,15 +14,37 @@
 //!   the source says what was changed. `steady_indirect_light` in F10 and the launcher, or `LARP_STEADY_INDIRECT_LIGHT=1` (off by default), enables it instead of the pack's own.
 //!   It keeps one round of the probes' rays (32 frames), and a thin edge keeps its light though the upscaler shifts the picture.
 //!   With Steady Indirect Light on, `LARP_STEADY_LEAVES=1` (off by default) runs the build in which leaves and whatever else sways keep a few frames too.
+//!   With Steady Indirect Light on, `LARP_STEADY_FULL_ROUND=0` (on by default) runs the builds from before it kept one round: 96 frames at rest, and no search around thin edges.
+//! * with Max Ray Tracing (`LARP_RR_RAW_PROBES=0` turns it off): the steady light holds the glossy light only against what the probes lit in the last
+//!   frame ([`STEADY_RAYS`]), so what a ray found there is not taken for a light that went out.
+//! * the haze before clear things such as a tower's panes in rain ([`HAZE`]): where every half-size pixel around has a drop before the glass, the title
+//!   took the haze before that drop, and the panes stood dark around the streaks. From NEAT 0.17.8 by clemthohere (GPL-3.0-or-later, credited in
+//!   the source); that is the pack's own with `-D NEAR_FROM_FAR=1`, in `shaders/programs`. On; `LARP_HAZE_NEAR_FROM_FAR=0` at the start leaves the pack's.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
 //!
 //! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`,
-//! the second with `-Gis` too, as Beer makes it. Its two other builds have `-D SHORT_HISTORY=1` (`_short`) and `-D STEADY_LEAVES=1` (`_leaves`).
+//! the second with `-Gis` too, as Beer makes it. Its other builds have `-D SHORT_HISTORY=1` (`_short`), `-D STEADY_LEAVES=1` (`_leaves`),
+//! `-D RAYS_APART=1` (`.rays`) and `-D FULL_ROUND=0` (`_long`); the source lists them.
 use std::sync::OnceLock;
 
 use super::desc::Stage;
+
+/// CS_ApplyCombinedDeferred. The pack uses the matching replacement on NVIDIA.
+pub(super) const FOG: u64 = 0x5772_4872_8544_d74b;
+static FOG_LIGHT: &[u8] = include_bytes!("../../shaders/programs/577248728544d74b.dxil");
+
+/// Puts the haze before clear things together from that before drops of rain and that before what stands behind them. (Another program than [`FOG`]:
+/// each has its own choice, and either runs with or without the other.)
+const HAZE: u64 = 0xd997_8c76_c746_d809;
+static HAZE_NEAR: &[u8] = include_bytes!("../../shaders/programs/d9978c76c746d809.dxil");
+
+/// `LARP_HAZE_NEAR_FROM_FAR=0`: the pack's own runs. Counts from the start on, as everything here.
+fn haze_near() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_HAZE_NEAR_FROM_FAR"))
+}
 
 pub(super) mod leaves;
 
@@ -41,11 +63,19 @@ fn use_signed_cones() -> bool {
 }
 
 static LIGHT_STEADY: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil");
-/// Short-history build of [`LIGHT`] carrying `probe_weights` (Darner #1161 / Fidelity `cb003eb0`),
+/// Short-history build of [`LIGHT`] carrying `probe_weights` (Darner #1161 / Fidelity `cb003eb0`) and the rule for light far away (`LARP_FAR_LIGHT`),
 /// used when Max Ray Tracing is on and `LARP_STEADY_INDIRECT_LIGHT` is off.
 static LIGHT_SHORT: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_short.dxil");
 /// [`LIGHT_STEADY`] built with `STEADY_LEAVES`: what sways keeps at least the floor's frames, is looked for around and averaged, and is still not held.
 static LIGHT_LEAVES: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_leaves.dxil");
+/// These two built with `RAYS_APART`, for Max Ray Tracing.
+static STEADY_RAYS: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.rays.dxil");
+static LEAVES_RAYS: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_leaves.rays.dxil");
+/// The four steady ones built with `FULL_ROUND=0`: 96 frames at rest, and no search around thin edges.
+static LIGHT_LONG: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_long.dxil");
+static LONG_LEAVES: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_long_leaves.dxil");
+static LONG_RAYS: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_long.rays.dxil");
+static LONG_LEAVES_RAYS: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_long_leaves.rays.dxil");
 
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 2] = [
@@ -55,6 +85,7 @@ static RENEWED: [(u64, &[&[u8]]); 2] = [
 
 const STEADY: &str = "LARP_STEADY_INDIRECT_LIGHT";
 const LEAVES: &str = "LARP_STEADY_LEAVES";
+const ROUND: &str = "LARP_STEADY_FULL_ROUND";
 
 fn on(said: &str) -> bool {
     matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -71,6 +102,12 @@ fn steady_leaves() -> bool {
     *ASKED.get_or_init(|| leaves_asked(std::env::var(LEAVES).ok().as_deref()))
 }
 
+/// Whether the steady light keeps one round of the probes' rays. `LARP_STEADY_FULL_ROUND=0`: the builds with `FULL_ROUND=0` ([`LIGHT_LONG`]) run.
+fn full_round() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says(ROUND))
+}
+
 /// Whether the pack's own [`LIGHT`] runs: unless `steady_indirect_light` is on in settings.ini, or, where that says nothing,
 /// `LARP_STEADY_INDIRECT_LIGHT`.
 fn light_stays() -> bool {
@@ -83,6 +120,9 @@ fn light_stays() -> bool {
             if steady_leaves() {
                 tracing::info!("PC renderer: leaves and whatever sways keep a few frames of it too ({LEAVES})");
             }
+            if !full_round() {
+                tracing::info!("PC renderer: it keeps 96 frames at rest ({ROUND})");
+            }
         } else {
             tracing::info!("PC renderer: steady indirect light is off: light from other surfaces keeps as few frames as the title does");
         }
@@ -90,11 +130,20 @@ fn light_stays() -> bool {
     })
 }
 
-/// Which built-in [`LIGHT`] build runs: steady when requested (with `leaves`, the one that steadies what sways too), short-history with
-/// `probe_weights` when Max Ray Tracing keeps the material mask IGN dither, otherwise `None` (the pack's own).
-fn light_choice(stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
+/// Which built-in [`LIGHT`] build runs: steady when requested (with `leaves`, the one that steadies what sways too; with `round`, one round of the
+/// probes' rays), short-history with `probe_weights` when Max Ray Tracing keeps the material mask IGN dither, otherwise `None` (the pack's own).
+fn light_choice(stays: bool, leaves: bool, raw: bool, round: bool) -> Option<&'static [u8]> {
     if !stays {
-        Some(if leaves { LIGHT_LEAVES } else { LIGHT_STEADY })
+        Some(match (round, leaves, raw) {
+            (true, false, false) => LIGHT_STEADY,
+            (true, true, false) => LIGHT_LEAVES,
+            (true, false, true) => STEADY_RAYS,
+            (true, true, true) => LEAVES_RAYS,
+            (false, false, false) => LIGHT_LONG,
+            (false, true, false) => LONG_LEAVES,
+            (false, false, true) => LONG_RAYS,
+            (false, true, true) => LONG_LEAVES_RAYS,
+        })
     } else if raw {
         Some(LIGHT_SHORT)
     } else {
@@ -102,18 +151,32 @@ fn light_choice(stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
     }
 }
 
-/// The choice for a process that reads no settings.ini.
-pub(super) fn told() -> (&'static str, &'static str) {
-    (STEADY, if light_stays() { "0" } else { "1" })
+/// What the process that compiles before play is told, as it reads no settings.ini: whether a [`LIGHT`] of ours for Max Ray Tracing runs.
+const APART_TOLD: &str = "LARP_PC_RENDER_RAYS_APART";
+
+/// The choices for a process that reads no settings.ini.
+pub(super) fn told() -> [(&'static str, &'static str); 3] {
+    let said = |yes| if yes { "1" } else { "0" };
+    [(STEADY, said(!light_stays())), (APART_TOLD, said(for_rays())), ("LARP_FOG_FILTER", super::smooth::choice())]
+}
+
+/// Whether a [`LIGHT`] for Max Ray Tracing runs: [`LIGHT_SHORT`] always, a steady one with rays kept apart only where that is wanted.
+/// (As the run began: the setting counts at the next start.)
+fn for_rays() -> bool {
+    static RAYS: OnceLock<bool> = OnceLock::new();
+    *RAYS.get_or_init(|| match std::env::var(APART_TOLD).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => super::raw::wanted() && (light_stays() || super::raw::probes_apart()),
+    })
 }
 
 /// Another name when others of these run, as [`super::pack::ours`]: after an update, or after the player's switch, the programs are compiled before
 /// play and not in it.
 pub(super) fn named() -> super::compiled::Name {
-    let stays = light_stays();
-    let choice = light_choice(stays, steady_leaves(), super::raw::wanted());
-    let base = named_for(choice);
-    leaves::named(with_cones(base, use_signed_cones()))
+    let choice = light_choice(light_stays(), steady_leaves(), for_rays(), full_round());
+    let base = with_cones(named_for(choice), use_signed_cones());
+    leaves::named(with_haze(with_fog(base, super::smooth::improved()), haze_near()))
 }
 
 fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {
@@ -123,6 +186,22 @@ fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {
         Some(code) => name(name(base, &LIGHT.to_le_bytes()), blake3::hash(code).as_bytes()),
         None => base,
     }
+}
+
+fn with_haze(base: super::compiled::Name, near: bool) -> super::compiled::Name {
+    use super::compiled::name;
+    if !near {
+        return base;
+    }
+    name(name(base, &HAZE.to_le_bytes()), blake3::hash(HAZE_NEAR).as_bytes())
+}
+
+fn with_fog(base: super::compiled::Name, improved: bool) -> super::compiled::Name {
+    use super::compiled::name;
+    if !improved {
+        return base;
+    }
+    name(name(base, &FOG.to_le_bytes()), blake3::hash(FOG_LIGHT).as_bytes())
 }
 
 fn with_cones(base: super::compiled::Name, enabled: bool) -> super::compiled::Name {
@@ -187,34 +266,60 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     if hash == BENT_CONES {
         return signed_cones(stage, code, use_signed_cones());
     }
+    if hash == HAZE {
+        return near_haze(stage, code, haze_near());
+    }
     if hash == LIGHT {
-        return light_of(stage, code, light_stays(), steady_leaves(), super::raw::wanted());
+        return light_of(stage, code, light_stays(), steady_leaves(), for_rays(), full_round());
     }
     of_with(hash, stage, code, true)
 }
 
-fn light_of(stage: Stage, code: &[u8], stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
-    if stage != Stage::Compute {
+fn light_of(stage: Stage, code: &[u8], stays: bool, leaves: bool, raw: bool, round: bool) -> Option<&'static [u8]> {
+    in_its_place(stage, code, light_choice(stays, leaves, raw, round)?)
+}
+
+fn in_its_place(stage: Stage, code: &[u8], new: &'static [u8]) -> Option<&'static [u8]> {
+    (stage == Stage::Compute && declared(code)? == declared(new)? && (traces(code) || !traces(new))).then_some(new)
+}
+
+/// PSVRuntimeInfo2 adds the three thread dimensions after 36 bytes.
+fn group(code: &[u8]) -> Option<[u32; 3]> {
+    let psv = part(code, b"PSV0")?;
+    (word(psv, 0)? >= 48).then_some([word(psv, 40)?, word(psv, 44)?, word(psv, 48)?])
+}
+
+/// PSV lists the sampler registers but not the filtering or address modes.
+/// Nine reads rely on linear clamp s0, and depth and individual taps on point clamp s1.
+pub(super) fn fog(code: &[u8], samplers: &[super::bindings::StaticSampler]) -> Option<&'static [u8]> {
+    let [mix, point] = samplers else { return None };
+    if mix.filter != 0x15 || point.filter != 0 || mix.address != [3; 3] || point.address != [3; 3]
+        || group(code)? != group(FOG_LIGHT)?
+    {
         return None;
     }
-    let chosen = light_choice(stays, leaves, raw)?;
-    let there = declared(code)?;
-    (declared(chosen).as_ref() == Some(&there) && (traces(code) || !traces(chosen))).then_some(chosen)
+    in_its_place(Stage::Compute, code, FOG_LIGHT)
+}
+
+pub(super) fn is_fog(code: &[u8]) -> bool {
+    std::ptr::eq(code, FOG_LIGHT)
 }
 
 fn signed_cones(stage: Stage, code: &[u8], enabled: bool) -> Option<&'static [u8]> {
     if !enabled || stage != Stage::Compute {
         return None;
     }
-    // PSVRuntimeInfo2 adds the three thread dimensions after 36 bytes.
-    fn group(code: &[u8]) -> Option<[u32; 3]> {
-        let psv = part(code, b"PSV0")?;
-        (word(psv, 0)? >= 48).then_some([word(psv, 40)?, word(psv, 44)?, word(psv, 48)?])
-    }
     if group(code)? != group(SIGNED_CONES)? || traces(code) != traces(SIGNED_CONES) || declared(code)? != declared(SIGNED_CONES)? {
         return None;
     }
     Some(SIGNED_CONES)
+}
+
+fn near_haze(stage: Stage, code: &[u8], near: bool) -> Option<&'static [u8]> {
+    if !near || group(code)? != group(HAZE_NEAR)? {
+        return None;
+    }
+    in_its_place(stage, code, HAZE_NEAR)
 }
 
 fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static [u8]> {
@@ -227,6 +332,8 @@ fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static
 }
 
 #[cfg(test)]
+mod fog;
+#[cfg(test)]
 mod light;
 #[cfg(test)]
 mod tiles;
@@ -234,6 +341,35 @@ mod tiles;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fog_requires_compatible_bindings_samplers_and_dispatch() {
+        use super::super::bindings::StaticSampler;
+        let sampler = |filter| StaticSampler {
+            filter, address: [3; 3], lod_bias: 0.0, max_anisotropy: 1, comparison: 1, border: 0, min_lod: 0.0, max_lod: 12.0,
+        };
+        let expected = [sampler(0x15), sampler(0)];
+        assert_eq!(group(FOG_LIGHT), Some([64, 1, 1]));
+        assert_eq!(declared(FOG_LIGHT).unwrap().len(), 23);
+        assert!(is_fog(fog(FOG_LIGHT, &expected).unwrap()));
+        assert!(fog(FOG_LIGHT, &[]).is_none());
+        assert!(fog(FOG_LIGHT, &[expected[1], expected[0]]).is_none());
+        let mut wrong = expected;
+        wrong[0].address[1] = 1;
+        assert!(fog(FOG_LIGHT, &wrong).is_none());
+        let mut other = FOG_LIGHT.to_vec();
+        let psv = other.windows(4).position(|w| w == b"PSV0").unwrap() + 8;
+        other[psv + 40] ^= 1;
+        assert!(fog(&other, &expected).is_none());
+        other[psv + 40] ^= 1;
+        let list = psv + 4 + word(&other, psv).unwrap() as usize;
+        other[list + 8 + 8] ^= 1;
+        assert!(fog(&other, &expected).is_none());
+        assert!(fog(b"broken", &expected).is_none());
+        let base = named_without(Some(LIGHT));
+        assert_eq!(with_fog(base, false), base);
+        assert_ne!(with_fog(base, true), base);
+    }
 
     #[test]
     fn signed_cones_require_a_matching_dispatch_and_a_separate_cache_key() {
@@ -253,6 +389,35 @@ mod tests {
         let list = psv + 4 + word(&other, psv).unwrap() as usize;
         other[list + 8 + 8] ^= 1;
         assert!(signed_cones(Stage::Compute, &other, true).is_none());
+    }
+
+    #[test]
+    fn the_haze_before_glass_binds_the_same_and_has_a_name_and_a_switch_of_its_own() {
+        assert!(HAZE_NEAR.starts_with(b"DXBC") && u32::from_le_bytes(HAZE_NEAR[24..28].try_into().unwrap()) as usize == HAZE_NEAR.len());
+        assert_eq!(group(HAZE_NEAR), Some([8, 8, 1]));
+        assert_eq!(declared(HAZE_NEAR).unwrap().len(), 53);
+        assert!(near_haze(Stage::Compute, HAZE_NEAR, true).is_some_and(|new| std::ptr::eq(new, HAZE_NEAR)));
+        assert!(near_haze(Stage::Compute, HAZE_NEAR, false).is_none(), "switched off the pack's own runs");
+        assert!(near_haze(Stage::Pixel, HAZE_NEAR, true).is_none());
+        assert!(near_haze(Stage::Compute, FOG_LIGHT, true).is_none() && near_haze(Stage::Compute, b"", true).is_none());
+        let mut other = HAZE_NEAR.to_vec();
+        let psv = other.windows(4).position(|w| w == b"PSV0").unwrap() + 8;
+        let list = psv + 4 + word(&other, psv).unwrap() as usize;
+        other[list + 8 + 8] ^= 1;
+        assert!(near_haze(Stage::Compute, &other, true).is_none(), "one that binds anything else stays");
+        // With and without Improved fog: four choices, four names.
+        let base = named_without(Some(LIGHT));
+        let names = [(false, false), (false, true), (true, false), (true, true)].map(|(fog, near)| with_haze(with_fog(base, fog), near));
+        assert_eq!(names[0], base);
+        assert!((0..4).all(|i| (0..i).all(|j| names[i] != names[j])));
+    }
+
+    #[test]
+    #[ignore = "needs the pack of the game's programs"]
+    fn the_haze_before_glass_fits_the_existing_pack() {
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        let program = pack.program(HAZE, Stage::Compute).unwrap();
+        assert!(near_haze(Stage::Compute, &program.code, true).is_some());
     }
 
     #[test]
@@ -289,15 +454,15 @@ mod tests {
         let names = [None, Some(LIGHT), Some(RENEWED[0].0)].map(named_without);
         assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
         assert_eq!(names[0], named_without(Some(0)), "one that is not here changes nothing");
-        let steady = named_for(light_choice(false, false, false));
-        let leaves = named_for(light_choice(false, true, false));
-        let short = named_for(light_choice(true, false, true));
-        let pack = named_for(light_choice(true, false, false));
+        let steady = named_for(light_choice(false, false, false, true));
+        let leaves = named_for(light_choice(false, true, false, true));
+        let short = named_for(light_choice(true, false, true, true));
+        let pack = named_for(light_choice(true, false, false, true));
         assert!(steady != short && steady != pack && short != pack);
         assert!(leaves != steady && leaves != short && leaves != pack);
-        assert_eq!(steady, named_for(light_choice(false, false, true)));
+        assert_ne!(steady, named_for(light_choice(false, false, true, true)));
         // Without the steady light there are no steadier leaves.
-        assert_eq!([short, pack], [named_for(light_choice(true, true, true)), named_for(light_choice(true, true, false))]);
+        assert_eq!([short, pack], [named_for(light_choice(true, true, true, true)), named_for(light_choice(true, true, false, true))]);
     }
 
     #[test]
@@ -313,23 +478,37 @@ mod tests {
         assert_ne!(LIGHT_LEAVES, LIGHT_STEADY);
         assert_eq!(declared(LIGHT_LEAVES), declared(LIGHT_STEADY));
         assert_eq!(traces(LIGHT_LEAVES), traces(LIGHT_STEADY));
-        for raw in [false, true] {
-            assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, true, raw).unwrap().as_ptr(), LIGHT_LEAVES.as_ptr());
+        for (raw, code) in [(false, LIGHT_LEAVES), (true, LEAVES_RAYS)] {
+            assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, true, raw, true).unwrap().as_ptr(), code.as_ptr());
         }
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, false), None);
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
-        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, false, true, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, false, true), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, true, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, false, true, false, true), None);
+    }
+
+    #[test]
+    fn every_steady_build_binds_the_same_and_has_its_own_name() {
+        let all: Vec<_> = (0..8).map(|n| light_choice(false, n & 1 != 0, n & 2 != 0, n & 4 != 0).unwrap()).collect();
+        for (i, code) in all.iter().enumerate() {
+            assert!(code.starts_with(b"DXBC") && u32::from_le_bytes(code[24..28].try_into().unwrap()) as usize == code.len());
+            assert_eq!((declared(code), traces(code)), (declared(LIGHT_STEADY), traces(LIGHT_STEADY)));
+            assert!(all[..i].iter().all(|other| other != code && named_for(Some(other)) != named_for(Some(code))));
+        }
+        // Left to the pack, the light has no round of its own.
+        for raw in [false, true] {
+            assert_eq!(light_choice(true, false, raw, false), light_choice(true, false, raw, true));
+        }
     }
 
     #[test]
     fn light_short_matches_light_bindings_and_only_runs_for_max_rt_when_steady_is_off() {
         assert!(LIGHT_SHORT.starts_with(b"DXBC") && u32::from_le_bytes(LIGHT_SHORT[24..28].try_into().unwrap()) as usize == LIGHT_SHORT.len());
         assert_eq!(declared(LIGHT_SHORT), declared(LIGHT_STEADY));
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, false), None);
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, false).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, true).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
-        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, true, false, true), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, false, true), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, true, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, false, true).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, true, true).unwrap().as_ptr(), STEADY_RAYS.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, true, false, true, true), None);
     }
 
     #[test]

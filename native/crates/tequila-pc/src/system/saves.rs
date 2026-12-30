@@ -112,6 +112,12 @@ fn slot_folder(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{readable}~{hash:016x}"))
 }
 
+/// A slot nobody can load any more, put beside the others: `<slot>.damaged` or `<slot>.legacy` (the classic engine's, of a save in the old layout), with
+/// a number behind it from the second on. Nobody deletes them, and nobody takes them for a slot.
+fn is_kept_aside(file: &str) -> bool {
+    file.split_once('.').is_some_and(|(slot, why)| is_slot_folder(slot) && ["damaged", "legacy"].contains(&why.split('.').next().unwrap_or(why)))
+}
+
 fn is_slot_folder(file: &str) -> bool {
     file.rsplit_once('~').is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -234,6 +240,22 @@ fn versions(slot: &Path) -> Io<Vec<u64>> {
     }
     found.sort_unstable_by(|a, b| b.cmp(a));
     Ok(found)
+}
+
+/// The highest number among the versions of a slot that were set aside (see [`set_aside`]), or 0.
+fn highest_aside(slot: &Path) -> Io<u64> {
+    let mut highest = 0;
+    match std::fs::read_dir(slot) {
+        Ok(entries) => {
+            for entry in entries {
+                let file = entry?.file_name().to_string_lossy().into_owned();
+                highest = highest.max(file.split_once(".broken").and_then(|(of, _)| version(of)).unwrap_or(0));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(highest)
 }
 
 /// The newest version that is whole. An error if there are versions and none is (`InvalidData`): nobody may take the slot for empty then.
@@ -392,13 +414,11 @@ static AS_IT_BEGAN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 /// Writes a slot's next version beside the one there is, then puts it in its place. What stays is linked.
 fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Result<(), HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
-    let (before, highest) = match patience.with(|| latest(&slot)) {
-        Ok(before) => {
-            let highest = before.as_ref().map_or(0, |before| before.highest);
-            (before, highest)
-        }
-        // (Or the slot could never be saved to again.)
-        Err(e) if e.kind() == ErrorKind::InvalidData => (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?),
+    let (before, damaged) = match patience.with(|| latest(&slot)) {
+        Ok(before) => (before, false),
+        // (Such a slot begins anew, or it could never be saved to again. But what is there stays in its place until nothing else is in the way of the new
+        // version: a slot with nothing in it but what was set aside looks empty, and not damaged.)
+        Err(e) if e.kind() == ErrorKind::InvalidData => (None, true),
         Err(e) => return Err(failed(name, &e)),
     };
     if before.as_ref().is_some_and(|before| before.name != name) {
@@ -432,7 +452,16 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
     if written as u64 > free_on_disk(root) {
         return Err(DISK_FULL);
     }
+    // (Higher than those set aside as well: a number stands for one version, whatever became of it.)
+    let highest = match &before {
+        Some(before) => Ok(before.highest),
+        None => patience.with(|| Ok(versions(&slot)?.first().copied().unwrap_or(0))),
+    };
+    let highest = highest.and_then(|highest| Ok(highest.max(patience.with(|| highest_aside(&slot))?))).map_err(|e| failed(name, &e))?;
     let number = highest.checked_add(1).ok_or(NO_ACCESS)?;
+    if damaged {
+        set_aside(&slot, &patience).map_err(|e| failed(name, &e))?;
+    }
     let shown = shown.or(before.as_ref().map(|before| &*before.shown)).unwrap_or("");
     commit(&slot, number, name, shown, &parts, &patience).map_err(|e| failed(name, &e))?;
     // The versions before it have had their time, but for two: the last one, and the one there was when the game started. If one evening's saves turn out
@@ -453,16 +482,26 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
     Ok(())
 }
 
-/// Puts the versions of a slot out of the way when none of them is whole. Nobody deletes them: somebody may still make something of them. The highest
-/// number among them.
-fn set_aside(slot: &Path, patience: &Patience) -> Io<u64> {
-    let all = versions(slot)?;
+/// The first of `<path>`, `<path>.1`, `<path>.2` and so on that is not there.
+fn unused(path: PathBuf) -> Io<PathBuf> {
+    let mut free = path.clone();
+    let mut n = 0_u32;
+    while std::fs::symlink_metadata(&free).map(|_| true).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? {
+        n += 1;
+        free = path.with_added_extension(n.to_string());
+    }
+    Ok(free)
+}
+
+/// Puts the versions of a slot out of the way when none of them is whole. Nobody deletes them: somebody may still make something of them.
+fn set_aside(slot: &Path, patience: &Patience) -> Io<()> {
+    let all = patience.with(|| versions(slot))?;
     for number in &all {
-        let of = |more: &str| slot.join(format!("v{number}{more}"));
-        patience.with(|| std::fs::rename(of(""), of(".broken")))?;
+        // (One of that number may have been set aside before.)
+        patience.with(|| std::fs::rename(slot.join(format!("v{number}")), unused(slot.join(format!("v{number}.broken")))?))?;
     }
     tracing::warn!("saves: {}: none of its {} versions is whole: they are set aside, and it begins anew", slot.display(), all.len());
-    Ok(all.first().copied().unwrap_or(0))
+    Ok(())
 }
 
 fn commit(slot: &Path, number: u64, name: &str, shown: &str, parts: &[(&str, Part)], patience: &Patience) -> Io<()> {
@@ -495,17 +534,37 @@ fn commit(slot: &Path, number: u64, name: &str, shown: &str, parts: &[(&str, Par
     if there { Ok(()) } else { Err(Error::other("what was written is not there as a whole")) }
 }
 
-/// A slot goes at once under another name, then for good.
+/// A slot goes at once under another name, then for good. One that is damaged only gets the other name: the player never saw what is in it, and somebody
+/// may still make something of it.
 fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
-    let slot = slot_folder(root, name);
+    let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
+    let damaged = match patience.with(|| latest(&slot)) {
+        // (Another name with the same hash.)
+        Ok(Some(saved)) if saved.name != name => return Err(NO_ACCESS),
+        Ok(Some(_)) => false,
+        // (Nothing in it, or only what was set aside.)
+        Ok(None) => patience.with(|| highest_aside(&slot)).map_err(|e| failed(name, &e))? != 0,
+        Err(e) if e.kind() == ErrorKind::InvalidData => true,
+        Err(e) => return Err(failed(name, &e)),
+    };
     let gone = slot.with_extension("gone");
-    let moved = Patience::of(PATIENCE).with(|| {
+    let moved = patience.with(|| {
+        if damaged {
+            let aside = unused(slot.with_extension("damaged"))?;
+            std::fs::rename(&slot, &aside)?;
+            tracing::warn!("saves: {}: removed with no whole version in it; what there was is kept as {}", slot.display(), aside.display());
+            return Ok(());
+        }
         let _ = std::fs::remove_dir_all(&gone);
         std::fs::rename(&slot, &gone)
     });
     match moved {
         Ok(()) => {
-            let _ = std::fs::remove_dir_all(&gone);
+            // (Its versions begin at 1 again.)
+            lock(&AS_IT_BEGAN).remove(&slot);
+            if !damaged {
+                let _ = std::fs::remove_dir_all(&gone);
+            }
             Ok(())
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -640,7 +699,7 @@ pub(super) extern "system" fn open_async(_user: usize, configuration: *const c_c
             if file.strip_suffix(".gone").is_some_and(is_slot_folder) {
                 // The rest of a slot that was removed.
                 let _ = std::fs::remove_dir_all(entry.path());
-            } else if !is_slot_folder(&file) {
+            } else if !is_slot_folder(&file) && !is_kept_aside(&file) {
                 tracing::warn!("saves: {file} is no slot of ours and is left alone");
             }
         }
@@ -921,11 +980,10 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         Ok(update) => update.clone(),
         Err(e) => return e,
     };
-    let call = match tasks::begin(block) {
+    let call = match tasks::begin_taken(block) {
         Ok(call) => call,
         Err(e) => return e,
     };
-    call.take();
     let (asked, ticket) = (Instant::now(), ticket());
     tasks::on_the_pool(Box::new(move || {
         let done = {
@@ -1003,6 +1061,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
+    /// The classic engine keeps the same versions of the same folders: `the_last_version_stays_and_the_one_the_process_began_with` in
+    /// crates/larp-hle/src/modules/xgamesave.rs has the same sequence. Change both or none.
     #[test]
     fn the_last_version_stays_and_the_one_the_game_began_with() {
         let folder = Folder::new();
@@ -1025,6 +1085,109 @@ mod tests {
         save(8);
         assert_eq!(versions(&slot).unwrap(), [8, 6, 3]);
         assert_eq!(listed(root)[0].bytes(), 1, "only the last one counts for the room there is");
+        // A slot that was removed begins at 1 again, and keeps nothing by its old numbers.
+        remove(root, "Player").unwrap();
+        assert!(!lock(&AS_IT_BEGAN).contains_key(&slot));
+        [1, 2, 3, 4].into_iter().for_each(save);
+        assert_eq!(versions(&slot).unwrap(), [4, 3]);
+    }
+
+    /// Two versions, and neither is whole.
+    fn damaged(root: &Path, name: &str) -> PathBuf {
+        let slot = slot_folder(root, name);
+        write(root, name, None, &vec![new("one", b"1"), new("two", b"first")]).unwrap();
+        write(root, name, None, &vec![new("two", b"second")]).unwrap();
+        for part in ["v1/0", "v2/0"] {
+            std::fs::remove_file(slot.join(part)).unwrap();
+        }
+        slot
+    }
+
+    #[test]
+    fn a_save_that_is_refused_leaves_a_damaged_slot_as_it_was() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = damaged(root, "Player");
+        let still_damaged = || {
+            assert_eq!((versions(&slot).unwrap(), highest_aside(&slot).unwrap()), (vec![2, 1], 0));
+            assert_eq!(latest(&slot).unwrap_err().kind(), ErrorKind::InvalidData);
+        };
+        assert_eq!(write(root, "Player", None, &vec![new("one", &vec![0; AT_ONCE + 1])]), Err(TOO_MUCH_AT_ONCE));
+        still_damaged();
+        let full = slot_folder(root, "full");
+        commit(&full, 1, "full", "", &[("all", Part::New(b""))], &Patience::of(PATIENCE)).unwrap();
+        std::fs::File::options().write(true).open(full.join("v1/0")).unwrap().set_len(LIMIT).unwrap();
+        assert_eq!(write(root, "Player", None, &vec![new("one", b"1")]), Err(OVER_THE_LIMIT));
+        still_damaged();
+        remove(root, "full").unwrap();
+        write(root, "Player", None, &vec![new("one", b"anew")]).unwrap();
+        assert_eq!((versions(&slot).unwrap(), highest_aside(&slot).unwrap()), (vec![3], 2));
+        assert_eq!(all(root, "Player"), [("one".into(), b"anew".to_vec())]);
+        assert_eq!(std::fs::read(slot.join("v2.broken/1")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn what_was_set_aside_before_does_not_keep_a_slot_from_being_saved_to() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = damaged(root, "Player");
+        // As after the slot had begun at 1 again, and broke a second time.
+        for (aside, bytes) in [("v2.broken", b"older"), ("v2.broken.1", b"later")] {
+            std::fs::create_dir(slot.join(aside)).unwrap();
+            std::fs::write(slot.join(aside).join("1"), bytes).unwrap();
+        }
+        write(root, "Player", None, &vec![new("one", b"anew")]).unwrap();
+        assert_eq!(versions(&slot).unwrap(), [3]);
+        for (aside, bytes) in [("v2.broken", &b"older"[..]), ("v2.broken.1", b"later"), ("v2.broken.2", b"second"), ("v1.broken", b"first")] {
+            assert_eq!(std::fs::read(slot.join(aside).join("1")).unwrap(), bytes, "{aside}");
+        }
+        // A number that was set aside is not given again, even with nothing else there.
+        std::fs::remove_dir_all(slot.join("v3")).unwrap();
+        std::fs::create_dir(slot.join("v7.broken")).unwrap();
+        assert_eq!(read(root, "Player", None), Err(NO_SUCH_PART));
+        write(root, "Player", None, &vec![new("one", b"again")]).unwrap();
+        assert_eq!(versions(&slot).unwrap(), [8]);
+    }
+
+    #[test]
+    fn a_damaged_slot_that_is_removed_is_kept_beside_the_others() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        for aside in ["damaged", "damaged.1"] {
+            let slot = damaged(root, "Player");
+            remove(root, "Player").unwrap();
+            assert!(!slot.exists() && listed(root).is_empty());
+            assert_eq!(std::fs::read(slot.with_extension(aside).join("v2/1")).unwrap(), b"second", "{aside}");
+        }
+        // One that holds only what was set aside.
+        let slot = slot_folder(root, "Player");
+        std::fs::create_dir_all(slot.join("v6.broken")).unwrap();
+        remove(root, "Player").unwrap();
+        assert!(!slot.exists() && slot.with_extension("damaged.2").join("v6.broken").is_dir());
+        // Nobody takes them for slots, nor for something strange.
+        for entry in std::fs::read_dir(root).unwrap() {
+            let file = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(is_kept_aside(&file) && !is_slot_folder(&file), "{file}");
+        }
+        let slot = slot.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_kept_aside(&format!("{slot}.legacy")) && is_kept_aside(&format!("{slot}.legacy.3")));
+        for other in [slot.clone(), format!("{slot}.gone"), format!("{slot}.damagedly"), "SARC0001".into(), "notes.damaged".into()] {
+            assert!(!is_kept_aside(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_slot_that_cannot_be_looked_at_is_not_removed() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        write(root, "Player", None, &vec![new("one", b"1")]).unwrap();
+        let slot = slot_folder(root, "Player");
+        let held = held_open(&slot.join("v1/manifest"), 0);
+        assert_eq!(remove(root, "Player"), Err(NO_ACCESS));
+        drop(held);
+        assert_eq!(all(root, "Player"), [("one".into(), b"1".to_vec())]);
+        remove(root, "Player").unwrap();
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
     /// Somebody else has a file open: `others` says with what others may do meanwhile.
@@ -1302,6 +1465,43 @@ mod tests {
         // SAFETY: the test's own block, with its answer.
         drop(unsafe { Box::from_raw(done) });
         answer
+    }
+
+    /// The game may call a save off from another thread while it is handed in: it is written all the same, and its block hears of it once.
+    /// (The moment between the two steps of before is hardly ever met here: `tasks` has the test for that.)
+    #[test]
+    fn a_save_that_is_called_off_at_once_is_written_and_told_once() {
+        use super::super::tasks::tests::count_and_free;
+        use std::sync::atomic::AtomicUsize;
+        let folder = Folder::new();
+        let slot = handle_of(&folder.0, "SARC7982");
+        let (told, at) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // (Only the address is looked at, so a block that is gone does no harm.)
+                while at.load(Relaxed) != 1 {
+                    tasks::cancel(at.load(Relaxed) as *mut Block);
+                }
+            });
+            for n in 1..=30_u8 {
+                let mut handle = 0;
+                assert_eq!(update(slot, std::ptr::null(), &mut handle), S_OK);
+                let update = handle as *mut Arc<Update>;
+                assert_eq!(write_part(update, c_string("one").as_ptr(), &n, 1), S_OK);
+                let done = block(std::ptr::null(), (&raw const told).cast_mut().cast(), Some(count_and_free));
+                at.store(done as usize, Relaxed);
+                assert_eq!(write_async(update, done), S_OK);
+                close_update(update);
+                while told.load(Relaxed) < n.into() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(all(&folder.0, "SARC7982"), [("one".into(), vec![n])]);
+            }
+            at.store(1, Relaxed);
+        });
+        assert_eq!(told.load(Relaxed), 30);
+        // SAFETY: the test's own handle.
+        drop(unsafe { Box::from_raw(slot) });
     }
 
     /// With a mod that listens and without one the same files are written and the same bytes given back; and the mod hears of what was done, in that

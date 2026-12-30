@@ -187,10 +187,19 @@ pub fn ui_nits() -> f32 {
     f32::from_bits(UI_NITS.load(Ordering::Relaxed))
 }
 
-/// The reference maps scene diffuse white to 203 nits absent an override.
-pub(crate) fn lut_white() -> f32 {
-    paper_white_asked().unwrap_or(203.0)
+/// How bright white is in a plane laid over the picture. `renodx_hud`: the
+/// plane is the title's interface under RenoDX, which has a setting of its own.
+pub(crate) fn plane_white(in_light: bool, renodx_hud: bool) -> f32 {
+    match (renodx_hud, in_light) {
+        (true, _) => ui_nits(),
+        (false, true) => interface_white(),
+        (false, false) => paper_white(),
+    }
 }
+
+/// The scene's diffuse white absent an override (`hdr_game_nits`), as in the
+/// reference. The paper white is the interface's and leaves the scene alone.
+pub(crate) const LUT_WHITE: f32 = 203.0;
 
 fn paper_white_asked() -> Option<f32> {
     let (larp, darner) = paper_white_env();
@@ -648,7 +657,18 @@ mod tests {
             ask_paper_white(asked);
             assert_eq!(interface_white(), nits, "{title} {asked:?}");
             assert_eq!(paper_white(), asked.unwrap_or(150.0), "the panels stay as they are");
+            assert_eq!(plane_white(true, false), nits, "{title} {asked:?}");
+            assert_eq!(plane_white(false, false), asked.unwrap_or(150.0), "{title} {asked:?}");
+            assert_eq!([plane_white(true, true), plane_white(false, true)], [203.0; 2], "RenoDX has its own");
         }
+        let words = || crate::tonemap::reno4_words(true).map(f32::from_bits);
+        ask_ui_nits(Some(178.0));
+        assert_eq!([plane_white(true, true), plane_white(false, true), ui_nits(), words()[13]], [178.0; 4]);
+        ask_ui_nits(None);
+        assert_eq!(words()[13], 203.0);
+        // The scene does not follow the interface's white.
+        ask_paper_white(Some(500.0));
+        assert_eq!(words()[2], 203.0);
         ask_paper_white(None);
         // SAFETY: 0 is none.
         unsafe { title_white_at(0) };

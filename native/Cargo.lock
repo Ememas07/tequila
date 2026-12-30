@@ -463,6 +463,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cc",
+ "iced-x86",
  "larp-core",
  "larp-deflate",
  "larp-formats",

@@ -12,6 +12,20 @@ pub(crate) fn driver_keeps_little_room() {
     LITTLE_ROOM.store(true, Relaxed);
 }
 
+/// NVIDIA Smooth Motion is on for the game and stays on, and what the player can do about it.
+static SMOOTH_MOTION: OnceLock<&'static str> = OnceLock::new();
+
+pub(crate) fn smooth_motion_stays_on(what_to_do: &'static str) {
+    let _ = SMOOTH_MOTION.set(what_to_do);
+}
+
+/// Pictures are generated twice, by the game and by the driver over it. Said when it is seen, which is long after the start.
+pub(crate) fn smooth_motion_over_frame_generation(what_to_do: &'static str) {
+    if crate::rows::advice() {
+        crate::panels::notice("NVIDIA Smooth Motion", format!("It runs on top of frame generation. {what_to_do}"));
+    }
+}
+
 /// Once, when everything is in place.
 pub(crate) fn begins() {
     if !crate::rows::advice() {
@@ -19,6 +33,9 @@ pub(crate) fn begins() {
     }
     if LITTLE_ROOM.load(Relaxed) {
         crate::panels::notice("Graphics driver", "Its room for shaders is small. Start the game as administrator once.");
+    }
+    if let Some(what_to_do) = SMOOTH_MOTION.get() {
+        crate::panels::notice("NVIDIA Smooth Motion", format!("It is on and costs frames. {what_to_do}"));
     }
     if let Some((runs, made_for)) = slow_memory() {
         crate::panels::notice("Memory", format!("It runs at {runs} MT/s and is made for {made_for}: XMP or EXPO is off in the BIOS."));

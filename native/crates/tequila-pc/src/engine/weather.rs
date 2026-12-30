@@ -307,6 +307,67 @@ impl WatchdogState {
     }
 }
 
+/// The clock may be put on by so many minutes at one look and still run; each second since the last look allows one more (it takes two seconds for
+/// a minute). One minute back is no jump either.
+const CLOCK_STEP: u32 = 10;
+const DAY_MINUTES: u32 = 24 * 60;
+
+/// Looks for jumps of the game's clock: sleep, a cut in the story, a time chosen in a trainer. The date alone does not count, the sky is the same.
+struct ClockWatch {
+    /// The minute of the day at the last look, and when that was.
+    last: Option<(u32, Instant)>,
+    #[cfg(test)]
+    jumps: Vec<(u32, u32)>,
+}
+
+impl ClockWatch {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            #[cfg(test)]
+            jumps: Vec::new(),
+        }
+    }
+
+    /// `minute`: none while the clock is not valid or a loading screen is up; the first after that is no jump. While the game is `paused`, the
+    /// minute before the pause stays, and the time of the pause does not count.
+    fn see(&mut self, minute: Option<u32>, paused: bool, now: Instant) -> Option<(u32, u32)> {
+        let Some(minute) = minute else {
+            self.last = None;
+            return None;
+        };
+        if paused {
+            if let Some((_, at)) = &mut self.last {
+                *at = now;
+            }
+            return None;
+        }
+        let (before, at) = self.last.replace((minute, now))?;
+        let on = (minute + DAY_MINUTES - before) % DAY_MINUTES;
+        let most = u64::from(CLOCK_STEP) + now.saturating_duration_since(at).as_secs();
+        let jumped = u64::from(on) > most && on < DAY_MINUTES - 1;
+        jumped.then_some((before, minute))
+    }
+}
+
+static CLOCK_WATCH: Mutex<ClockWatch> = Mutex::new(ClockWatch::new());
+
+/// Tells the upscaler when the game's clock has jumped.
+///
+/// # Safety
+/// As the title's own update of the weather, on its thread.
+unsafe fn watch_clock(t: &At, now: Instant) {
+    let clk = unsafe { get::<DateTime>(t.g(t.w.globals.clock)) };
+    let there = clock_is_valid(&clk) && !tequila_input::on_loading_screen();
+    let minute = there.then(|| (clk.hour * 60 + clk.minute) as u32);
+    let mut watch = CLOCK_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((from, to)) = watch.see(minute, tequila_input::paused(), now) {
+        #[cfg(test)]
+        watch.jumps.push((from, to));
+        crate::render::dlss::clock_jumped(from, to);
+    }
+}
+
 static WATCHDOG: OnceLock<Mutex<WatchdogState>> = OnceLock::new();
 
 fn watchdog() -> &'static Mutex<WatchdogState> {
@@ -1728,6 +1789,8 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
+    // The clock of the save is no jump of this one.
+    CLOCK_WATCH.lock().unwrap_or_else(|e| e.into_inner()).last = None;
     // A load is a cut: nothing of the weather before it goes on.
     // SAFETY: as the title's own load, which has just written the weather's globals.
     unsafe {
@@ -1815,6 +1878,9 @@ extern "system" fn hook_update_dynamic() {
 }
 
 fn update_dynamic(t: &At, now: Instant) {
+    // SAFETY: on the title thread, in its own dynamic update.
+    unsafe { watch_clock(t, now) };
+
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
     unsafe {
         let g = &t.w.globals;
@@ -2154,6 +2220,13 @@ pub(super) fn expected_sites(w: &Weather) -> [(&'static str, usize, &'static [u8
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub(super) fn install(base: usize) {
+    install_fixes(base);
+    if !installed() {
+        tracing::info!("weather: without these hooks nobody looks for jumps of the game's clock (LARP_CLOCK_JUMP_RESET does nothing)");
+    }
+}
+
+fn install_fixes(base: usize) {
     if let Some(why) = left_out(env_enabled(), super::weathers::in_turn()) {
         tracing::info!("weather: {why}");
         return;
@@ -2268,7 +2341,7 @@ pub(super) fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtomicUsize, CLOCK_RUNNING_WINDOW, Duration, FREEROAM_TIMEOUT_SEC, HeldType, Hold, HoldWatch, IDLE_SCRIPT_SEC, Instant, KINDS,
+        AtomicUsize, CLOCK_RUNNING_WINDOW, ClockWatch, Duration, FREEROAM_TIMEOUT_SEC, HeldType, Hold, HoldWatch, IDLE_SCRIPT_SEC, Instant, KINDS,
         MAX_SUBSEASONS, MAX_WEATHER_TYPES, Note, OnceLock, Ordering, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC,
         RuntimeSeasonMap, SET_AGAIN_WINDOW, STANDS_STILL_SEC, STORY_AFTER_MISSION_SEC, STORY_SEC, WatchdogState, WeatherLog, held_by,
         hhmm, install_all_atomic, is_everyday, left_out, overtime_will_complete, parse_enabled, record_kind,
@@ -2800,6 +2873,7 @@ mod tests {
                 RELEASED.store(0, Ordering::Release);
                 FADE.store(NO_FADE, Ordering::Release);
                 *watchdog().lock().unwrap_or_else(|e| e.into_inner()) = WatchdogState::default();
+                *CLOCK_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = ClockWatch::new();
                 let mut sim = Self { at, now: Instant::now(), sky: None, worst: 0.0, _data: data, _one: one };
                 sim.run(10.0);
                 assert!(sim.worst <= SMOOTHEST, "the schedule alone: {}", sim.worst);
@@ -3009,6 +3083,35 @@ mod tests {
             assert!(sim.worst <= SMOOTHEST, "{}", sim.worst);
             assert!(sim.on_schedule(0));
             assert_eq!(sim.read::<f32>(|g| g.time_offset), 0.0, "nothing moved the schedule");
+        }
+
+        #[test]
+        fn a_jump_of_the_clock_is_told_and_its_run_is_not() {
+            let jumps = || CLOCK_WATCH.lock().unwrap_or_else(|e| e.into_inner()).jumps.clone();
+            let mut sim = Sim::new(1);
+            // Two days, over midnight.
+            sim.run(5760.0);
+            assert_eq!(jumps(), []);
+            let minute = |sim: &Sim| {
+                let clk = sim.read::<DateTime>(|g| g.clock);
+                (clk.hour * 60 + clk.minute) as u32
+            };
+            let from = minute(&sim);
+            sim.move_clock(7 * 3_600_000);
+            sim.frame();
+            let told = jumps();
+            assert!(matches!(told[..], [(was, to)] if was == from && to == minute(&sim)), "{told:?} from {from}");
+            // A day more at the same time, and a clock that is not valid for a while.
+            sim.move_clock(DAY_MS);
+            sim.run(5.0);
+            let clk = sim.read::<DateTime>(|g| g.clock);
+            for bad in [DateTime::default(), DateTime { hour: i32::MAX, ..clk }] {
+                sim.write(|g| g.clock, bad);
+                unsafe { watch_clock(&sim.at, sim.now) };
+            }
+            sim.write(|g| g.clock, date(ms(&clk) + 9 * 3_600_000));
+            sim.run(5.0);
+            assert_eq!(jumps(), told);
         }
 
         #[test]
@@ -3306,6 +3409,32 @@ mod tests {
         }
         let running = wd.see_clock(101, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(600));
         assert!(running && wd.hold.outlasted(Some(1.0), running, 1.0));
+    }
+
+    #[test]
+    fn a_clock_that_jumps_is_told_from_one_that_runs_or_stands() {
+        let start = Instant::now();
+        // Looks at so many seconds, with the minute of the day (none: not valid, or a loading screen) and whether the game is paused.
+        let jumps = |looks: &[(f32, Option<u32>, bool)]| {
+            let mut watch = ClockWatch::new();
+            looks.iter().filter_map(|&(at, minute, paused)| watch.see(minute, paused, start + Duration::from_secs_f32(at))).collect::<Vec<_>>()
+        };
+        let run = |a, b| jumps(&[(0.0, Some(a), false), (0.02, Some(b), false)]);
+        for (a, b) in [(600, 600), (600, 601), (600, 610), (600, 599), (1439, 0), (1435, 5), (0, 1439)] {
+            assert_eq!(run(a, b), [], "{a} -> {b}");
+        }
+        for (a, b) in [(600, 611), (600, 598), (840, 1186), (1186, 840), (1435, 6), (1, 1439)] {
+            assert_eq!(run(a, b), [(a, b)], "{a} -> {b}");
+        }
+        assert_eq!(jumps(&[(0.0, Some(700), false)]), [], "the first clock");
+        // A picture that took long, or a weather that was not looked at for a minute, and a slow clock.
+        assert_eq!(jumps(&[(0.0, Some(600), false), (60.0, Some(630), false), (660.0, Some(631), false)]), []);
+        // The pause menu for ten minutes, and what a trainer did in it, seen when it ends.
+        let pause = |after| jumps(&[(0.0, Some(600), false), (1.0, Some(600), true), (600.0, Some(after), true), (600.1, Some(after), false)]);
+        assert_eq!(pause(600), []);
+        assert_eq!(pause(900), [(600, 900)]);
+        // A loading screen, also one from the pause menu.
+        assert_eq!(jumps(&[(0.0, Some(600), false), (1.0, None, true), (9.0, Some(900), false), (9.1, Some(900), false)]), []);
     }
 
     #[test]

@@ -29,6 +29,8 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Held for longer than this, it goes through nits in larger steps.
+const HELD_LONG: Duration = Duration::from_secs(1);
 /// The game gets no input until what closed the menu is let go, for this long at the most.
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
@@ -101,6 +103,8 @@ pub(super) struct Menu {
     pub(super) capture: Option<controls::Capture>,
     held: u32,
     repeat: Option<(u32, Instant)>,
+    /// Since when a direction is held.
+    since: Option<Instant>,
     swallow: Option<(u32, Instant)>,
     /// A line for the next panel.
     pub(super) note: Option<String>,
@@ -136,13 +140,9 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "rt_dynamic_shadows" | "steady_indirect_light" => RAY_TRACING_PAGE,
 
         // 4. HDR & FX
+        k if k.starts_with("hdr_") || k == "reno4_peak_nits" => HDR_FX_PAGE,
         "hdr" | "dolby_vision" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
-        | "hdr_paper_white" | "hdr_ui_nits" | "hdr_brightness_multiplier" | "exposure" | "gamma"
-        | "hdr_tonemap" | "reno4_peak_nits" | "hdr_game_nits" | "hdr_gamut_target"
-        | "hdr_exposure" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast"
-        | "hdr_saturation" | "hdr_blowout" | "hdr_black_floor" | "hdr_grade_strength"
-        | "hdr_scotopic_shift" | "hdr_local_exposure_shadow" | "hdr_local_exposure_highlight" | "hdr_local_exposure_detail"
-        | "hdr_bloom" | "hdr_lens_flares" | "hdr_dynamic_gradient" | "hdr_vignette"
+        | "hdr_paper_white" | "hdr_ui_nits" | "renodx_version" | "hdr_brightness_multiplier" | "exposure" | "gamma"
         | "color_temperature" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges"
         | "darkening_strength" | "heat_haze" | "yellow_filter" | "lens_flare" | "motion_blur"
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
@@ -150,7 +150,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         // 5. Camera & World
         "first_person" | "first_person_fov" | "third_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
-        | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
+        | "sharper_textures" | "hair_shaders" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
         // 6. Quality (untested engine lighting / shadows / reflections / water / volumetrics / etc.)
         "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
@@ -221,14 +221,8 @@ const RAY_TRACING_ORDER: &[&str] = &[
     "steady_indirect_light",
 ];
 const HDR_FX_ORDER: &[&str] = &[
-    "hdr", "dolby_vision", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
-    "hdr_paper_white", "hdr_ui_nits",
-    "hdr_tonemap", "reno4_peak_nits", "hdr_game_nits", "hdr_gamut_target",
-    "hdr_exposure", "hdr_highlights", "hdr_shadows", "hdr_contrast",
-    "hdr_saturation", "hdr_blowout", "hdr_black_floor", "hdr_grade_strength",
-    "hdr_scotopic_shift", "hdr_local_exposure_shadow", "hdr_local_exposure_highlight", "hdr_local_exposure_detail",
-    "hdr_bloom", "hdr_lens_flares", "hdr_dynamic_gradient", "hdr_vignette",
-    "hdr_brightness_multiplier", "exposure", "gamma", "color_temperature",
+    "hdr", "renodx_version", "dolby_vision", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
+    "hdr_paper_white", "hdr_ui_nits", "hdr_brightness_multiplier", "exposure", "gamma", "color_temperature",
     "depth_of_field", "vignette", "aim_vignette", "dark_edges", "darkening_strength",
     "heat_haze", "yellow_filter", "lens_flare", "motion_blur", "motion_blur_limit",
     "motion_blur_scale", "taa", "rain_fix", "weather",
@@ -236,7 +230,7 @@ const HDR_FX_ORDER: &[&str] = &[
 const CAMERA_WORLD_ORDER: &[&str] = &[
     "first_person", "first_person_fov", "third_person_fov", "pad_first_person", "first_person_key", "first_person_prompt",
     "camera_notice", "draw_scale", "crowd_density", "traffic_density", "texture_detail",
-    "sharper_textures", "mip_bias", "leave_out", "nvapi_cvv",
+    "sharper_textures", "hair_shaders", "mip_bias", "leave_out", "nvapi_cvv",
 ];
 const AUDIO_ORDER: &[&str] = &[
     "audio_device", "audio_volume", "audio_mute_background", "audio_speakers",
@@ -267,16 +261,27 @@ impl PageRows {
     }
 }
 
+/// Whether the new RenoDX grades the picture from the next start on, if not now. Its options stand in the menu for that alone.
+fn chooses_new_renodx(all: &[Shown]) -> bool {
+    let is = |target: Target, value: f64| {
+        all.iter().find(|o| o.def.target == target).is_some_and(|o| match &o.fixed {
+            Some((text, _)) => o.def.choices.iter().any(|c| c.text == text && c.value == value),
+            None => o.pick.map(|i| o.def.choices[i].value) == Some(value),
+        })
+    };
+    is(Target::Hdr, 2.0) && !is(Target::RenoDxVersion, 0.0)
+}
+
 fn on_page(page: usize) -> PageRows {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
     if page == UPSCALING_PAGE && let Some(enabled) = render::antilag::requested() {
         let pick = Some(usize::from(enabled));
         all.push(Shown {
-            def: &larp_game::settings::ANTI_LAG2, pick, running: pick, usual: String::new(), fixed: None,
+            def: &larp_game::settings::ANTI_LAG2, pick, running: pick, usual: String::new(), fixed: None, held: None,
         });
     }
-    if page == HDR_FX_PAGE && render::hdr::is_renodx() {
-        all.retain(|o| !matches!(o.def.key, "hdr_brightness_multiplier" | "hdr_peak_nits"));
+    if page == HDR_FX_PAGE && !render::hdr::graded() && !chooses_new_renodx(&all) {
+        all.retain(|o| !matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits));
     }
     let order: &[&str] = match page {
         DISPLAY_PAGE => DISPLAY_ORDER,
@@ -289,7 +294,9 @@ fn on_page(page: usize) -> PageRows {
         _ => &[],
     };
     if !order.is_empty() {
-        all.sort_by_key(|o| order.iter().position(|&k| k == o.def.key).unwrap_or(usize::MAX));
+        // (The RenoDX options go together, behind the brightness of its interface.)
+        let key = |o: &Shown| if matches!(o.def.target, Target::Reno4(_)) { "hdr_ui_nits" } else { o.def.key };
+        all.sort_by_key(|o| order.iter().position(|&k| k == key(o)).unwrap_or(usize::MAX));
     }
     let reset = all.iter().position(|o| o.def.key == "hdr_vignette").map(|i| i + 1);
     PageRows { options: all, reset }
@@ -322,7 +329,11 @@ fn about_text(def: &Setting) -> &'static str {
 }
 
 fn default_is_off(def: &Setting) -> bool {
-    def.key == "pad_first_person" || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
+    // (Textures go by the upscaler on their own where the engine's code for that is known.)
+    if def.target == Target::SharperTextures {
+        return !crate::engine::texture_distance::automatic();
+    }
+    def.key == "pad_first_person" || matches!(def.target, Target::HairShaders | Target::PathTracing | Target::StandaloneRtao | Target::RenoDxVersion)
 }
 
 /// The choice a row's list is opened at.
@@ -366,6 +377,9 @@ fn text(o: &Shown, pick: Pick) -> String {
     if target == Target::PathTracing {
         return ["Off", "Lite", "Full"][pick.unwrap_or(0)].into();
     }
+    if target == Target::RenoDxVersion {
+        return ["New", "Previous"][pick.unwrap_or(0)].into();
+    }
     if target == Target::StandaloneRtao {
         return if pick == Some(1) { "On" } else { "Off" }.into();
     }
@@ -386,7 +400,7 @@ fn text(o: &Shown, pick: Pick) -> String {
         // A render scale between the steps, from the launcher's slider.
         None if target == Target::UpscalerScale && o.usual.parse::<f32>().is_ok() => format!("custom ({:.0}%)", o.usual.parse().unwrap_or(1.0_f32) * 100.0),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::HairShaders | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
         Some(i) if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -419,9 +433,29 @@ fn track_range(def: &Setting) -> (usize, usize) {
     (first, def.choices.len())
 }
 
+/// How many nits a step takes; none: this is no track of nits.
+fn nits_a_step(target: Target, long: bool) -> Option<usize> {
+    match target {
+        Target::Reno4(1) => Some(if long { 50 } else { 10 }),
+        Target::Reno4(2) | Target::HdrUiNits => Some(if long { 5 } else { 1 }),
+        _ => None,
+    }
+}
+
+/// The next place from `at` on a track of nits that is a multiple of `by`. (Its choices are one nit apart.)
+fn nits_on(def: &Setting, at: usize, by: usize, up: bool) -> usize {
+    let (first, last) = track_range(def);
+    let least = def.choices[0].value as usize;
+    let now = least + at.clamp(first, last) - first;
+    let to = if up { (now / by + 1) * by } else { (now - 1) / by * by };
+    (first + to.saturating_sub(least)).clamp(first, last)
+}
+
 fn track_index(o: &Shown, edit: usize) -> usize {
     if edit == 0 && o.def.target == Target::Reno4(1) {
-        return index(o.def.choices.iter().position(|c| c.text == "1000"));
+        // The peak in use, which the display gives while nobody has set one.
+        let now = f64::from(render::hdr::peak());
+        return index(o.def.choices.iter().position(|c| c.value >= now).or(o.def.choices.len().checked_sub(1)));
     }
     if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
@@ -431,7 +465,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
 
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
-    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures) || (def.key == "vignette" && def.when == When::Now)
+    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures | Target::HairShaders) || (def.key == "vignette" && def.when == When::Now)
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -504,17 +538,41 @@ impl MaxRt {
     }
 }
 
+/// What the engine gets in the place of what was chosen, and why; empty: it gets that.
+fn held(o: &Shown) -> String {
+    o.held.as_ref().map(|(value, why)| larp_core::i18n::format(why, &[value])).unwrap_or_default()
+}
+
+/// Whether an option of the new RenoDX does nothing with Vanilla, which leaves the picture to the game. (Exposure and the scene grading count there
+/// too, the gamut is what the display is told, and the present cuts at the peak.)
+fn needs_a_mapper(target: Target) -> bool {
+    matches!(target, Target::Reno4(2 | 5..=10 | 14 | 27..=33))
+}
+
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
-    if matches!(def.target, Target::Reno4(_) | Target::HdrUiNits) && !(render::hdr::on() && render::hdr::is_renodx()) {
-        return "Requires active RenoDX HDR.".into();
+    if o.held.is_some() {
+        return held(o);
+    }
+    if matches!(def.target, Target::Reno4(_) | Target::HdrUiNits) && !render::hdr::graded() {
+        return larp_core::i18n::text("menu.f10.renodx.inactive").to_owned();
+    }
+    if needs_a_mapper(def.target) && crate::reno4::mapper() == 0 {
+        return larp_core::i18n::text("menu.f10.renodx.vanilla").to_owned();
+    }
+    if def.key == "hdr_peak_brightness" && render::hdr::graded() {
+        return render::hdr::peak_status(crate::reno4::mapper()).into();
+    }
+    if def.key == "hdr_paper_white" && render::hdr::graded() {
+        return larp_core::i18n::text("menu.f10.renodx.overlays_only").to_owned();
     }
     if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits" | "dolby_vision") && !render::hdr::on() {
         return larp_core::i18n::text("menu.f10.hdr_inactive").to_owned();
     }
     match def.target {
         Target::Hdr => render::hdr::status(),
+        Target::RenoDxVersion => render::hdr::version_status(),
         Target::Upscaler => upscaler(o),
         Target::UpscalerScale => settings::drawn_status(),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
@@ -669,8 +727,9 @@ impl Menu {
             _ if pressed & DIRECTIONS != 0 => {
                 let d = pressed & DIRECTIONS;
                 self.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+                self.since = Some(now);
             }
-            Some((d, _)) if held & d == 0 => self.repeat = None,
+            Some((d, _)) if held & d == 0 => (self.repeat, self.since) = (None, None),
             Some((d, at)) if now >= at => {
                 act |= d;
                 self.repeat = Some((d, now + REPEAT_EVERY));
@@ -774,10 +833,10 @@ impl Menu {
         }
         if list.reset == Some(at) && act & CONFIRM != 0 {
             self.note = Some(match settings::reset_reno4() {
-                Ok(()) => "RenoDX settings reset to defaults".into(),
+                Ok(()) => larp_core::i18n::text("menu.f10.renodx_reset.done").to_owned(),
                 Err(why) => {
                     tracing::warn!("Couldn't reset RenoDX settings: {why}");
-                    "Couldn't reset RenoDX settings".into()
+                    larp_core::i18n::text("menu.f10.renodx_reset.failed").to_owned()
                 }
             });
             return;
@@ -821,12 +880,18 @@ impl Menu {
         if has_track(o.def) || matches!(o.def.target, Target::Reno4(_) | Target::NrPasses) {
             let (first, last) = track_range(o.def);
             let at = track_index(o, e);
+            let long = self.since.is_some_and(|since| since.elapsed() >= HELD_LONG);
+            let next = |up: bool| match nits_a_step(o.def.target, long) {
+                Some(by) => nits_on(o.def, at, by, up),
+                None if up => (at + 1).clamp(first, last),
+                None => at.saturating_sub(1).max(first),
+            };
             match act {
                 _ if act & BACK != 0 => self.leave(),
                 _ if act & CONFIRM != 0 => self.keep(o, pick(e)),
                 _ if act & DOWN != 0 => self.look_at(o, 0),
-                _ if act & LEFT != 0 => self.look_at(o, at.saturating_sub(1).max(first)),
-                _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
+                _ if act & LEFT != 0 => self.look_at(o, next(false)),
+                _ if act & (RIGHT | UP) != 0 => self.look_at(o, next(true)),
                 _ => {}
             }
         } else if (default_is_off(o.def) || o.def.target == Target::Ours(Ours::AntiLag2)) && act & DIRECTIONS != 0 {
@@ -923,17 +988,15 @@ impl Menu {
             }
             MenuHit::Row(n) => {
                 let to = self.top[self.page] + n;
-                if self.page == HDR_FX_PAGE && on_page(self.page).reset == Some(to) {
+                if self.page == MODS_PAGE {
+                    self.click_on_mods(to, right);
+                } else if self.page == HDR_FX_PAGE && on_page(self.page).reset == Some(to) {
                     if !right {
                         self.leave();
                         self.cursor[self.page] = to;
                         self.act(CONFIRM);
                         self.show();
                     }
-                    return;
-                }
-                if self.page == MODS_PAGE {
-                    self.click_on_mods(to, right);
                 } else if to != self.cursor[self.page] {
                     self.leave();
                     (self.note, self.cursor[self.page]) = (None, to);
@@ -1034,7 +1097,8 @@ impl Menu {
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
             if list.reset == Some(top + slot) {
-                let spans = vec![span(LABEL_AT, "Reset RenoDX Settings", if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, "Restore defaults", Tone::Later)];
+                let t = larp_core::i18n::text;
+                let spans = vec![span(LABEL_AT, t("menu.f10.renodx_reset.label"), if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, t("menu.f10.renodx_reset.value"), Tone::Later)];
                 rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
                 continue;
             }
@@ -1077,7 +1141,7 @@ impl Menu {
         rows.push(rule());
         let selected = list.get(at);
         let reset = list.reset == Some(at);
-        let about = if reset { "Restore RenoDX defaults and automatic peak brightness. HDR mode and locked settings stay unchanged." } else if exit { larp_core::i18n::text("menu.f10.exit.about") } else { selected.map_or("", |o| about_text(o.def)) };
+        let about = if reset { larp_core::i18n::text("menu.f10.renodx_reset.about") } else if exit { larp_core::i18n::text("menu.f10.exit.about") } else { selected.map_or("", |o| about_text(o.def)) };
         rows.extend(wrapped(about, ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
             Some(o) if matches!(o.def.target, Target::PathTracing | Target::StandaloneRtao) => {
@@ -1098,8 +1162,8 @@ impl Menu {
             ),
             Some(o) => match (&o.fixed, when_of(o.def)) {
                 (Some((value, by)), _) => {
-                    let state = if o.def.target == Target::BeerRr { raw_status } else { "" };
-                    (larp_core::i18n::format("menu.effect.env", &[by, value]), Tone::Fixed, state.into())
+                    let state = if o.def.target == Target::BeerRr { raw_status.to_owned() } else { held(o) };
+                    (larp_core::i18n::format("menu.effect.env", &[by, value]), Tone::Fixed, state)
                 }
                 (None, _) if o.def.target == Target::BeerRr => {
                     let rt = MaxRt::of(o, raw_status);
@@ -1111,7 +1175,7 @@ impl Menu {
                 }
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },
-            None if reset => ("Press A or Enter to reset immediately.".into(), Tone::Later, String::new()),
+            None if reset => (larp_core::i18n::text("menu.f10.renodx_reset.effect").to_owned(), Tone::Later, String::new()),
             None if exit => {
                 let effect = larp_core::i18n::text(if self.exit_pending { "menu.f10.exit.effect_confirm" } else { "menu.f10.exit.effect_prompt" });
                 (effect.to_owned(), Tone::Later, String::new())
@@ -1132,6 +1196,21 @@ impl Menu {
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
         Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: self.page }
     }
+}
+
+/// The tracks of nits land on round numbers, in larger steps while a direction is held, and stop at their ends.
+#[test]
+fn nits_go_in_round_steps() {
+    let of = |key: &str| larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+    let peak = of("reno4_peak_nits");
+    let at = |def: &Setting, nits: f64| index(def.choices.iter().position(|c| c.value == nits));
+    let to = |def: &Setting, from: f64, by: usize, up: bool| def.choices[pick(nits_on(def, at(def, from), by, up)).unwrap()].value;
+    for (from, by, down, up) in [(1000.0, 10, 990.0, 1010.0), (1503.0, 10, 1500.0, 1510.0), (1503.0, 50, 1500.0, 1550.0), (48.0, 10, 48.0, 50.0), (55.0, 50, 50.0, 100.0), (10_000.0, 50, 9950.0, 10_000.0)] {
+        assert_eq!((to(peak, from, by, false), to(peak, from, by, true)), (down, up), "{from} by {by}");
+    }
+    let ui = of("hdr_ui_nits");
+    assert_eq!((to(ui, 203.0, 1, false), to(ui, 203.0, 1, true), to(ui, 203.0, 5, true), to(ui, 500.0, 5, true)), (202.0, 204.0, 205.0, 500.0));
+    assert_eq!([Target::Reno4(1), Target::HdrUiNits, Target::Reno4(4)].map(|t| (nits_a_step(t, false), nits_a_step(t, true))), [(Some(10), Some(50)), (Some(1), Some(5)), (None, None)]);
 }
 
 /// Draw the mark at the effective value even when the file says default.

@@ -8,12 +8,17 @@
 
 Texture2D<float4>   in_stock : register(t2);
 RWTexture2D<float4> gi_out   : register(u0);
+ByteAddressBuffer   in_lamps : register(t13);
+#define LAMPS_ROOT ", SRV(t13, flags=DATA_VOLATILE)"
 
 #define STRIKE_RAY (RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE)
 #define SUN_RAY (STRIKE_RAY | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH)
 
 static const uint DIFFUSE_MASK = 0x58u;
 static const uint SUN_MASK = 0xE5u;
+
+// What the bounced sun's rays may hit: the hair shells only if they are asked for.
+uint SunKinds() { return Has(BOUNCE_HAIR_SHELLS) ? SUN_MASK : SUN_MASK & ~HAIR_SHELLS; }
 
 static const uint STOCK_FROM_SHADED = 4u;
 static const uint SHADED_FROM_CACHE = 8u;
@@ -24,7 +29,6 @@ static const float CONTACT_FLOOR = 0.68;
 static const float BOUNCE_FIREFLY = 5.0;
 static const float BOUNCE_LEAST_LIMIT = 1.0 / 32.0;
 static const float SUN_RAY_START = 0.03;
-static const float SUN_RAY_END = 40.0;
 static const float SUN_AIR_HEIGHT = 0.25;
 static const float LUMA_MOST = 256.0;
 static const float BRIGHTEST_SUN = 65504.0;
@@ -122,11 +126,16 @@ float3 HitAlbedo(float3 at, inout uint2 counts) {
     return saturate(in_albedo.Load(int3(pixel, 0)).rgb);
 }
 
-bool SeesSun(float3 from) {
+bool OpenToSun(RaytracingAccelerationStructure scene, RayDesc ray) {
     RayQuery<SUN_RAY> query;
-    query.TraceRayInline(near_scene, RAY_FLAG_NONE, SUN_MASK, MakeRay(from, to_sun, SUN_RAY_START, SUN_RAY_END));
+    query.TraceRayInline(scene, RAY_FLAG_NONE, SunKinds(), ray);
     query.Proceed();
     return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+}
+
+bool SeesSun(float3 from) {
+    if (!OpenToSun(near_scene, MakeRay(from, to_sun, SUN_RAY_START, NEAR_RAY))) return false;
+    return !Has(FAR_BOUND) || OpenToSun(far_scene, MakeRay(from, to_sun, SphereExit(from, to_sun), NEAR_RAY));
 }
 
 float3 LiveSunColor() {
@@ -143,14 +152,83 @@ float3 LiveSunColor() {
     );
 }
 
+// The title reads the air at the lit point's height above the world's zero
+// (5a51983c7d66607b). Positions here are relative to the eye, whose height is in
+// the word that the sun's program counts its records with.
+float3 AirAt(float3 at, out bool valid) {
+    float height = at.z + asfloat(sun_hit_record_count);
+    float u = PtFinite1(height) ? sqrt(sqrt(0.000125 * max(height, 0.0))) : PT_SUN_AIR_HEIGHT;
+    float3 air = sun_air.SampleLevel(linear_clamp, u, 0.0).rgb;
+    valid = PtFinite3(air);
+    return valid ? max(air, 0.0) : 0.0;
+}
+
 float3 SunAt(float3 from, float3 normal, float3 live_sun, inout uint2 counts) {
     float facing = dot(normal, to_sun);
-    if (!any(live_sun > 0.0) || !(facing > 0.0) || !SeesSun(from)) return 0.0;
-    bool air_valid = false;
-    float3 air = PtSampleSunAir(sun_air, linear_clamp, air_valid);
-    if (!air_valid) return 0.0;
+    if (!any(live_sun > 0.0) || !(facing > 0.0)) return 0.0;
+    bool air_valid = true;
+    float3 air = 1.0;
+    if (!Has(SUN_AIR_CLEAR)) air = AirAt(from, air_valid);
+    // Air that is not bound reads as nothing: then the ray would be for nothing too.
+    if (!air_valid || !any(air > 0.0) || !SeesSun(from)) return 0.0;
     counts.y += ONE_SUN_LIT;
     return live_sun * air * facing;
+}
+
+// The title's lamps at what a ray hit: the probes hold what surfaces throw back, not what a lamp sends there itself.
+// The few lamps were chosen on the processor (bounce_lamps.rs) and come and go in steps. Only the brightest one at the
+// point gets a ray, and no random number has a part in it: the same point has the same answer in each frame.
+static const uint LAMPS_MOST = 24u;
+static const uint LAMPS_FIRST = 16u;
+static const uint LAMP_BYTES = 64u;
+
+bool OpenBetween(RaytracingAccelerationStructure scene, RayDesc ray) {
+    RayQuery<SUN_RAY> query;
+    query.TraceRayInline(scene, RAY_FLAG_NONE, DIFFUSE_MASK, ray);
+    query.Proceed();
+    return query.CommittedStatus() != COMMITTED_TRIANGLE_HIT;
+}
+
+float3 LampAt(float3 from, float3 normal) {
+    if (!Has(BOUNCE_LAMPS)) return 0.0;
+    uint count = min(in_lamps.Load(0u), LAMPS_MOST);
+    float3 best = 0.0;
+    float3 best_way = 0.0;
+    float best_apart = 0.0;
+    float most = 0.0;
+    for (uint i = 0u; i < count; ++i) {
+        uint at = LAMPS_FIRST + LAMP_BYTES * i;
+        float4 place = asfloat(in_lamps.Load4(at));
+        float3 way = place.xyz - from;
+        float r2 = dot(way, way);
+        float facing = dot(way, normal);
+        if (!(r2 < place.w * place.w) || !(facing > 0.0)) continue;
+        // As PtEvalPcLightRadiance in pt_brdf.hlsli has it: the lamp's reach, its cone and its plane.
+        float4 aim = asfloat(in_lamps.Load4(at + 16u));
+        float4 color = asfloat(in_lamps.Load4(at + 32u));
+        float4 clip = asfloat(in_lamps.Load4(at + 48u));
+        float apart = sqrt(max(r2, 1e-12));
+        float u = r2 / (place.w * place.w);
+        float edge = saturate(1.0 - u * u);
+        float c = saturate((saturate(dot(aim.xyz, -way) / apart) - aim.w) * color.w);
+        float c2 = c * c;
+        float cone = c * (c2 * c2 * (3.0 - 2.0 * c2) + c - c2);
+        float cut = any(clip.xyz != 0.0) ? saturate(dot(clip.xyz, -way) + clip.w) : 1.0;
+        float3 light = color.rgb * (edge * edge * cone * cut * cut * facing / (apart * (r2 + 0.01)));
+        float bright = Luma(light);
+        if (!(bright > most)) continue;
+        most = bright;
+        best = light;
+        best_way = way / apart;
+        best_apart = apart;
+    }
+    float reach = best_apart - 0.05;
+    if (!(most > 0.0) || !PtFinite3(best)) return 0.0;
+    if (!(reach > SUN_RAY_START)) return best;
+    if (!OpenBetween(near_scene, MakeRay(from, best_way, SUN_RAY_START, reach))) return 0.0;
+    float leave = SphereExit(from, best_way);
+    if (Has(FAR_BOUND) && leave < reach && !OpenBetween(far_scene, MakeRay(from, best_way, leave, reach))) return 0.0;
+    return best;
 }
 
 bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout uint2 counts, out float3 light) {
@@ -172,7 +250,8 @@ bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout ui
     counts.y += tested * ONE_TESTED + hidden * ONE_HIDDEN;
     counts.x += found == IC_LIT ? ONE_CACHE_LIT : found == IC_OUTSIDE ? ONE_OUTSIDE : ONE_UNLIT;
     if (found != IC_LIT) return false;
-    float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, counts);
+    float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, counts)
+        + LampAt(lookup, normal);
     light = Exposure(STOCK_FROM_SHADED) * shaded * HitAlbedo(at, counts) * (2.0 / TWO_PI);
     return PtFinite3(light);
 }
@@ -249,28 +328,41 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     float3 live_sun = bounce > 0.0 ? LiveSunColor() : 0.0;
     float open = 0.0;
     float replaced = 0.0;
+    // With CONTACT_ONCE: how much of the title's light the rays leave, and how much of that is not shaded.
+    float rest = 0.0;
+    float kept = 0.0;
     float3 light = 0.0;
     for (uint i = 0u; i < samples; ++i) {
         float3 dir = CosineHemisphere(Ns, t, bt, RaySample(sequence, i));
         Struck struck;
         if (!(dot(dir, Ng) > 0.0) || !Strikes(origin, dir, reach, struck)) {
             open += 1.0;
+            rest += 1.0;
+            kept += 1.0;
             continue;
         }
         counts.x += ONE_HIT;
-        open += smoothstep(NEAREST_STRIKE, gi_radius, struck.t);
+        float shade = smoothstep(NEAREST_STRIKE, gi_radius, struck.t);
+        open += shade;
         float share = saturate(bounce * (1.0 - smoothstep(NEAREST_STRIKE, gi_bounce_radius, struck.t)));
         float3 bounced;
-        if (!(share > 0.0) || !Bounced(origin, dir, struck, live_sun, counts, bounced)) continue;
+        if (!(share > 0.0) || !Bounced(origin, dir, struck, live_sun, counts, bounced)) share = 0.0;
+        // The surface a ray hit shades only the light this ray left. Else a ray that replaced most of its own light would
+        // darken that of the open ones beside it, as next to a wall.
+        rest += 1.0 - share;
+        kept += (1.0 - share) * shade;
+        if (!(share > 0.0)) continue;
         replaced += share;
         light += share * ClampFirefly(bounced, limit, counts);
     }
     float per_sample = 1.0 / float(samples);
-    float contact = max(lerp(1.0, MultiBounce(open * per_sample, bounce_albedo), strength), CONTACT_FLOOR);
+    float open_mean = open * per_sample;
+    if (Has(CONTACT_ONCE)) open_mean = rest > 0.0 ? kept / rest : 1.0;
+    float contact = max(lerp(1.0, MultiBounce(open_mean, bounce_albedo), strength), CONTACT_FLOOR);
     return float4(light * (per_sample / max(reference, 1e-8)), contact * (1.0 - replaced * per_sample));
 }
 
-[RootSignature(PT_ROOT IC_ROOT)]
+[RootSignature(PT_ROOT IC_ROOT LAMPS_ROOT)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint2 px = id.xy;

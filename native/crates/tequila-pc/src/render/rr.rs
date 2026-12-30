@@ -32,6 +32,12 @@ use crate::title::get;
 mod reflections;
 #[path = "rr_objects.rs"]
 mod objects;
+#[path = "rr_glass.rs"]
+mod glass;
+#[path = "rr_layers.rs"]
+mod layers;
+#[path = "rr_switches.rs"]
+pub(super) mod switches;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -548,6 +554,8 @@ struct Surfaces {
     depth: u32,
     size: [u32; 2],
     textures: [Weak<Tex>; 3],
+    /// The numbers of the other three.
+    others: [u32; 3],
 }
 
 struct Camera {
@@ -588,7 +596,7 @@ pub(super) fn targets(formats: &[u32], bound: &[Bound], frame: u64) {
     if !depth.depth() || all.iter().any(|b| size(&b.tex) != size(depth)) {
         return;
     }
-    let one = Surfaces { frame, depth: depth.id, size: size(depth), textures: [0, 1, 2].map(|i| Arc::downgrade(&all[i].tex)) };
+    let one = Surfaces { frame, depth: depth.id, size: size(depth), textures: [0, 1, 2].map(|i| Arc::downgrade(&all[i].tex)), others: [3, 4, 5].map(|i| all[i].tex.id) };
     let mut told = held(&TOLD);
     told.surfaces.retain(|s| s.depth != one.depth);
     keep(&mut told.surfaces, one);
@@ -617,17 +625,31 @@ impl Recorder {
         let (camera, drawn) = match (compute, vertex, pixel) {
             // SAFETY: the caller's.
             (Some(objects::TRACE), ..) => return unsafe { self.reflection_trace(pipe) },
+            (Some(glass::RESOLVE), ..) => return unsafe { self.capture_glass(pipe) },
+            (Some(layers::MASKS), ..) => return unsafe { self.note_film(pipe) },
+            (Some(layers::HAZE), ..) => return unsafe { self.keep_haze(pipe) },
             (Some(c), ..) if reflections::water_pass(c) => {
                 unsafe { self.capture_reflections(pipe, c) };
                 return;
             }
-            (Some(c @ super::rr_hit::RESOLVE), ..) => {
+            (Some(c), ..) if super::rr_hit::one_of_them(c) => {
+                // SAFETY: the caller's, here and below.
+                unsafe { self.tell_of_resolve(pipe, c) };
+                if super::rr_hit::resolve_of(c).is_none() {
+                    return;
+                }
+                let (view, frame) = (unsafe { self.resolve_view(pipe) }, self.shared().space.frames());
+                if view.is_some_and(|depth| !super::rr_hit::counts(depth, c, frame)) {
+                    return;
+                }
                 // The resolve's 480-byte block is the previous view. Use the current
                 // motion draw or trace for the camera, even when both are recorded now.
-                unsafe {
-                    if !self.capture_reflections(pipe, c) {
-                        self.keep_distance(pipe);
-                    }
+                // (Asked again in between: one further up may be there now, and its texture is not to be written over.)
+                let counts = || view.is_none_or(|depth| super::rr_hit::counts(depth, c, frame));
+                let done = unsafe { self.capture_reflections(pipe, c) || counts() && self.keep_distance(pipe, c) };
+                // (Whose it was not to be told: the stamps end it.)
+                if !done && let Some(depth) = view {
+                    super::rr_hit::failed(depth, c, frame);
                 }
                 return;
             }
@@ -691,10 +713,12 @@ pub(super) struct Found {
     pub(super) view: Option<View>,
     surfaces: [Arc<Tex>; 3],
     /// How far mirrored light went: ours, at home.
-    mirrored: Option<(Arc<ID3D12Resource>, DXGI_FORMAT, [u32; 2])>,
+    mirrored: Option<super::rr_hit::Mirrored>,
     /// Both the conversion and a possible second, overlapping list borrow these.
     guides: OnceLock<Arc<Made5>>,
     snapshots: reflections::Snapshots,
+    glass: Option<glass::Pane>,
+    layers: layers::Layers,
     objects: Option<objects::Input>,
     nothing: u64,
     vectors: Arc<Tex>,
@@ -725,7 +749,7 @@ impl Found {
 
     /// All that is read of the engine's.
     pub(super) fn textures(&self) -> impl Iterator<Item = &Arc<Tex>> {
-        self.surfaces.iter()
+        self.surfaces.iter().chain(self.layers.texture())
     }
 }
 
@@ -777,7 +801,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if since > FRESH {
         return Err(Missing { why: "the engine draws no surfaces".into(), since: Some(since) });
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::in_books);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now);
     if view.is_none() {
@@ -788,7 +812,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     }).max_by_key(|c| c.drawn).map(|c| c.view);
     Ok(Found {
         view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone(),
-        snapshots: Default::default(), objects: None, nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
+        snapshots: Default::default(), glass: None, layers: Default::default(), objects: None, nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
     })
 }
 
@@ -803,9 +827,14 @@ static USED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
     let frame = r.space.frames();
     let snapshots = reflections::take(wanted, frame);
-    let mut found = look(&held(&TOLD), wanted, frame).inspect_err(|missing| without(&missing.why))?;
+    let told = held(&TOLD);
+    let mut found = look(&told, wanted, frame).inspect_err(|missing| without(&missing.why))?;
+    let others = told.surfaces.iter().find(|s| s.depth == wanted.depth.id).map_or([0; 3], |s| s.others);
+    drop(told);
     found.nothing = r.nothing.va;
     found.snapshots = snapshots;
+    found.glass = glass::take(wanted, frame);
+    found.layers = layers::take(wanted, frame, others);
     found.objects = objects::find(r, wanted, frame);
     if reflections::motion() && !super::raw::goes() {
         found.view = found.current.or(found.view);
@@ -831,6 +860,11 @@ pub(super) fn made() {
     if USED.fetch_add(1, Relaxed) == 0 {
         tracing::info!("Ray Reconstruction: makes the pictures now");
     }
+}
+
+/// The view with this depth has no scene now (`reflections`).
+pub(super) fn forget_scene(depth: u32, frame: u64) {
+    reflections::forget(depth, frame);
 }
 
 /// Thirty consecutive refusals give the library time to recover.
@@ -881,6 +915,12 @@ pub(super) struct Beside<'a> {
 }
 
 const WARM: u32 = 300;
+/// After so many polls the copies of a view that is no longer drawn go: a mirror's or the phone's.
+const VIEW_WARM: u32 = 120;
+/// The picture, and two more that are drawn beside it.
+const VIEWS: usize = 3;
+/// For so many frames what is kept of a view may still be taken (the longest of the ages its users have).
+const VIEW_FRESH: u64 = 4;
 
 /// The current generation is the only one recorders can acquire. A lease spans the
 /// entire recording, including any gap *before* opening a list. Once detached,
@@ -934,6 +974,95 @@ impl<K, T> Cache<K, T> {
     }
 }
 
+struct Slot<K, T> {
+    depth: u32,
+    seen: u64,
+    cache: Cache<K, T>,
+}
+
+/// A [`Cache`] for each view of a frame, told apart by its depth: what a mirror, the phone or the map leaves takes nothing from the picture.
+/// `view_captures = off` of [`switches`]: one for all of them, as before.
+pub(super) struct Views<K, T> {
+    slots: Vec<Slot<K, T>>,
+    /// How often another view was kept in the same frame.
+    pub(super) beside: u64,
+}
+
+impl<K, T> Views<K, T> {
+    pub(super) const fn new() -> Self {
+        Self { slots: Vec::new(), beside: 0 }
+    }
+
+    /// Where the view with this depth is kept from `frame` on: its own place, a free one, or that of the view that was not drawn for longest.
+    pub(super) fn place(&mut self, depth: u32, frame: u64, apart: bool) -> &mut Cache<K, T> {
+        let own = if apart { self.slots.iter().position(|s| s.depth == depth) } else { (!self.slots.is_empty()).then_some(0) };
+        let free = self.slots.len() < if apart { VIEWS } else { 1 };
+        let at = match own {
+            Some(at) => at,
+            None if free => {
+                self.slots.push(Slot { depth, seen: frame, cache: Cache::new() });
+                self.slots.len() - 1
+            }
+            None => {
+                let (at, oldest) = self.slots.iter_mut().enumerate().min_by_key(|(_, s)| s.seen).expect("there are some");
+                // (What a picture may still take stays whole. Otherwise the textures are used again: a new depth is no reason to make others.)
+                if oldest.seen.abs_diff(frame) <= VIEW_FRESH {
+                    oldest.cache.detach();
+                }
+                at
+            }
+        };
+        let slot = &mut self.slots[at];
+        (slot.depth, slot.seen) = (depth, frame);
+        &mut slot.cache
+    }
+
+    /// `resource`, in which there is something now, is what is kept of the view with this depth. It may be new, or a lease whose place another took
+    /// meanwhile: it stands in one place only afterwards.
+    pub(super) fn put(&mut self, depth: u32, frame: u64, apart: bool, key: K, resource: Arc<T>) {
+        for slot in &mut self.slots {
+            slot.cache.left.retain(|(_, t)| !Arc::ptr_eq(t, &resource));
+            slot.cache.current.take_if(|(_, t)| Arc::ptr_eq(t, &resource));
+        }
+        let cache = self.place(depth, frame, apart);
+        cache.detach();
+        cache.current = Some((key, resource));
+        cache.idle = 0;
+    }
+
+    /// A new one that nobody takes after all. A list of commands may have it already and does not hold it: it goes when the card is through.
+    pub(super) fn leave(&mut self, depth: u32, frame: u64, apart: bool, resource: Arc<T>) {
+        self.place(depth, frame, apart).left.push((None, resource));
+    }
+
+    /// Of that view alone.
+    pub(super) fn of(&mut self, depth: u32) -> Option<&mut Cache<K, T>> {
+        self.slots.iter_mut().find(|s| s.depth == depth).map(|s| &mut s.cache)
+    }
+
+    /// What was kept in this very frame of another view. It counts them; the number is one to say if it comes with it.
+    pub(super) fn another(&mut self, depth: u32, frame: u64) -> Option<(&K, Option<u64>)> {
+        let other = self.slots.iter().find(|s| s.depth != depth && s.seen == frame)?.cache.current.as_ref()?;
+        self.beside += 1;
+        Some((&other.0, Some(self.beside).filter(|n| n.is_power_of_two())))
+    }
+
+    /// [`Cache::poll`] for all of them.
+    pub(super) fn poll(&mut self, retire: bool, pressure: bool, through: impl Fn(Instant) -> bool) -> Vec<Arc<T>> {
+        let last = self.slots.iter().map(|s| s.seen).max();
+        let mut done = Vec::new();
+        for slot in &mut self.slots {
+            let gone = retire && Some(slot.seen) != last && slot.cache.idle >= VIEW_WARM;
+            if gone {
+                slot.cache.detach();
+            }
+            done.extend(slot.cache.poll(retire, pressure, &through));
+        }
+        self.slots.retain(|s| s.cache.current.is_some() || !s.cache.left.is_empty());
+        done
+    }
+}
+
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 static GUIDES: Mutex<Cache<([u32; 2], bool), Made5>> = Mutex::new(Cache::new());
 // The renderer and its Submission are installed once for the life of the process.
@@ -955,6 +1084,7 @@ fn detach_guides(dlss: bool, active: bool, short: bool, trim: bool) -> bool {
 }
 
 fn poll(short: bool) {
+    switches::poll(super::frames::now());
     static RETIRE: OnceLock<bool> = OnceLock::new();
     // Keep polling after switching upscalers, including when NGX was never installed.
     if prune_due(super::frames::now(), dlss_inputs::vram_trim(), |at| LISTS.get().is_none_or(|lists| lists.through(at))) {
@@ -975,6 +1105,8 @@ fn poll(short: bool) {
     drop(done);
     objects::poll(retire, pressure, through);
     reflections::poll(retire, pressure, through);
+    glass::poll(retire, pressure, through);
+    layers::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -985,6 +1117,8 @@ pub(super) fn ahead(device: &ID3D12Device) -> Result<(), String> {
     if pass.is_none() {
         *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 2)?);
     }
+    drop(pass);
+    glass::ahead(device);
     Ok(())
 }
 
@@ -1001,7 +1135,8 @@ const ROUGH_IN_NORMAL: u32 = 1 << 7;
 /// diagnostics keep the original curve, as does LARP_RR_FIREFLY_BIAS_FIX=0.
 const FIREFLY_BIAS_FIX: u32 = 1 << 8;
 /// Distances count for surfaces as rough as the engine traces: at High its program of material masks (`f0c91b4d2578f5bf`) traces every pixel up to
-/// 0.5 and none from 0.75, so what it measured on satin and matte paint was given away between 0.36 and 0.48.
+/// 0.5 and none from 0.75, so what it measured on satin and matte paint was given away between 0.36 and 0.48. The old distances of [`switches`] end
+/// there still, as in v0.8.1.
 const TRACED_REACH: u32 = 1 << 9;
 /// The picture has Max Ray Tracing's raw rays: how bright a surface is says nothing of whether it changed, however smooth it is.
 const RAW_RAYS: u32 = 1 << 11;
@@ -1009,13 +1144,17 @@ const RAW_RAYS: u32 = 1 << 11;
 const UNTRACED: u32 = 1 << 12;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
+/// Relief finer than a pixel is told as rougher (`steady_rough` of [`switches`]).
+const STEADY_ROUGH: u32 = 1 << 21;
+/// What is bound as the distance is how deep the mirrored point lies ([`super::rr_hit::Kind::MirrorDepth`]).
+const MIRROR: u32 = 1 << 23;
 
 pub(super) fn firefly_fix() -> bool {
     static FIX: OnceLock<bool> = OnceLock::new();
     *FIX.get_or_init(|| dlss_inputs::says("LARP_RR_FIREFLY_BIAS_FIX"))
 }
 
-/// `LARP_PC_GUIDE_OPT=0`: distances end at a roughness of 0.48 and a bright spark on smooth surfaces forgets the frames before it under Max Ray Tracing
+/// `LARP_PC_GUIDE_OPT=0`: distances end at a roughness of 0.48 in any case and a bright spark on smooth surfaces forgets the frames before it under Max Ray Tracing
 /// too; both as before.
 pub(super) fn guide_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1041,6 +1180,12 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
     w[15] = flags;
     w[16..20].copy_from_slice(&[distance[0], distance[1], planes[0].to_bits(), planes[1].to_bits()]);
     w
+}
+
+/// How depth goes back to metres by the camera's own projection, for what the engine reckoned with it. Only reversed depth.
+fn depth_back(view: Option<&View>, inverted: bool) -> [u32; 2] {
+    let of = view.filter(|_| inverted).map(|v| [v.projection[2][2], v.projection[3][2]]).filter(|ab| ab[0].is_finite() && ab[1].is_finite() && ab[1] > 0.0);
+    of.unwrap_or_default().map(f32::to_bits)
 }
 
 #[cfg(test)]
@@ -1087,7 +1232,10 @@ pub(super) fn guides_in<'a>(
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
     let distance = found.mirrored.as_ref().filter(|_| raw.is_none());
     let untraced = raw.as_ref().is_some_and(|r| r.untraced() && super::dlss::pipe_opt());
-    let size = distance.map_or([0; 2], |d| d.2);
+    let size = distance.map_or([0; 2], |d| d.size);
+    let mirror = distance.is_some_and(|d| d.kind == super::rr_hit::Kind::MirrorDepth);
+    let now = switches::now();
+    let reach = now.rough_reach.unwrap_or_else(|| guide_opt() && (now.hit_distance == switches::Distance::New || super::raw::goes()));
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
         (masked, HAS_MASK),
@@ -1098,8 +1246,10 @@ pub(super) fn guides_in<'a>(
         (raw.is_some(), SKIP_HIT),
         (untraced, UNTRACED),
         (policy == Masks::Auto && light.is_none() && firefly_fix(), FIREFLY_BIAS_FIX),
-        (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
-        (guide_opt(), TRACED_REACH),
+        (distance.is_some() && !mirror && size.map(|s| 2 * s) == render, HALF),
+        (mirror, MIRROR),
+        (now.steady_rough, STEADY_ROUGH),
+        (reach, TRACED_REACH),
         (guide_opt() && super::raw::goes(), RAW_RAYS),
     ];
     let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
@@ -1109,7 +1259,7 @@ pub(super) fn guides_in<'a>(
         normal,
         normal,
         Some((&head_on.resource, seen(head_on, NUMBERS))),
-        distance.map(|d| (d.0.as_ref(), d.1)),
+        distance.map(|d| (d.texture.as_ref(), d.format)),
         Some((&beside.color.resource, plain(DXGI_FORMAT(beside.color.format as i32)))),
         depth,
         light,
@@ -1122,7 +1272,9 @@ pub(super) fn guides_in<'a>(
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    if raw.is_none() {
+    words[26..28].copy_from_slice(&depth_back(found.view.as_ref(), beside.inverted));
+    let rays = raw.is_none();
+    if rays {
         found.snapshots.bind(&mut reads, &mut words);
     }
     let clean = {
@@ -1139,11 +1291,37 @@ pub(super) fn guides_in<'a>(
         pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing; 2], render.map(|s| s.div_ceil(8)));
         clean
     };
+    // Water on the surfaces and the haze before them, if they are told of.
+    if beside.inverted && let (Some(view), Some(depth)) = (&found.view, depth) {
+        let under = layers::Under {
+            render,
+            facing: (&facing.resource, seen(facing, NUMBERS)),
+            colour: (&colour.resource, seen(colour, COLOUR)),
+            depth,
+            water: if rays { reads[9].zip(reads[10]).map(|(surface, depth)| (surface, depth, words[21])) } else { None },
+            // (The other distances are each ray's own and go by no roughness.)
+            distance: distance.filter(|_| now.hit_distance == switches::Distance::Old),
+            reach: if reach { [0.5, 0.75] } else { [0.36, 0.48] },
+        };
+        layers::into_guides(device, batch, &found.layers, &under, view, guides);
+    }
+    // Where glass stands before all that, the guides are the pane's.
+    let mut reflector = None;
+    if rays && beside.inverted && let (Some(pane), Some(view), Some(depth)) = (&found.glass, &found.view, depth) {
+        // (Only what [`reflections::Snapshots::bind`] put there, with its turn.)
+        let water = reads[9].zip(reads[10]).map(|(surface, depth)| (surface, depth, words[21]));
+        // (With any other policy somebody asked for that mask as it is.)
+        let guessed = masked && light.is_none() && through.is_none() && policy == Masks::Auto;
+        reflector = glass::into_guides(device, batch, pane, view, depth, water, guides, guessed);
+    }
     let done = raw.filter(|_| !untraced).map(|raw| raw.record(device, batch, writes[2], writes[3]));
     dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
     done.transpose()?;
-    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides, reflector.as_deref()) {
         let _ = found.motion.set(motion);
+    }
+    if rays {
+        reflections::count(found);
     }
     let [a, b, c, d, mask] = guides;
     let mask = if masked { Some(mask) } else { unread.map(|t| &t.resource) };

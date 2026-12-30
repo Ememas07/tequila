@@ -83,6 +83,7 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  avx512: boolean
   weatherFix: boolean
   steadyLight: boolean
   /** The Debug tab's text, one variable to a line. */
@@ -218,6 +219,8 @@ export interface UpdateInfo {
   assetSize: number | null
   checksumsUrl: string | null
   source?: string
+  /** This launcher is no release of the project: an update would replace what is its own, and cannot be installed from here. */
+  customBuild: boolean
 }
 
 export interface UpdateProgress {
@@ -262,7 +265,7 @@ export interface Hardware {
   logicalCores: number
   os: string
   developerModeTip: boolean
-  cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
+  cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; avx512: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
 }

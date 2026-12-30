@@ -32,6 +32,7 @@ use super::files_card::{Card, Done, Job, Made, Tex, Upload, Worker};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::limit::{self, Pressure};
+use super::slow::{self, On};
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
@@ -40,6 +41,20 @@ pub(crate) use super::handles::is_handle;
 pub(super) fn stream_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_STREAM_OPT"))
+}
+
+/// Whether a wait for a texture keeps its limit though somebody else has the handles. `LARP_PC_FILES_WAIT_LIMIT=0`: it stands at their lock for as
+/// long as that takes.
+fn wait_limit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_WAIT_LIMIT"))
+}
+
+/// Whether slots are told that what they wait for will not come. `LARP_PC_FILES_GAVE_UP=0`: they are not, and the next work that reads one waits once
+/// in vain.
+fn gives_up() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_GAVE_UP"))
 }
 
 /// Rollback for the work taken out of the locks that frames, storage and upload threads share.
@@ -207,6 +222,8 @@ pub(crate) trait Shows: Send + Sync {
     fn left(&self, slot: u32, turn: u32);
     /// The title wrote what it shows. If that is still on its way (`now`), whoever reads the slot from now on waits for it.
     fn awaited(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool);
+    /// What was on its way to the slot came to nothing, and nothing else is on its way (`now`): it goes on showing what it did, and nobody waits for it.
+    fn gave_up(&self, _slot: u32, _turn: u32, _now: &dyn Fn() -> bool) {}
 }
 
 /// What a resource object that the engine asks for with a handle in the address's place is to be.
@@ -650,6 +667,11 @@ impl Record {
     /// Whether what a view with these words shows of `tex` is about to be replaced.
     fn coming(&self, words: Option<&[u32; 10]>, tex: &Tex) -> bool {
         self.flying > 0 && self.own.as_ref().map_or_else(|| finer(words, tex), Plain::awaited)
+    }
+
+    /// It never had anything to show, and neither a read nor the card is about to bring something.
+    fn nothing_comes(&self) -> bool {
+        self.shown.is_none() && self.flying == 0 && self.changes.is_empty()
     }
 
     fn mips(&self) -> u32 {
@@ -1167,8 +1189,15 @@ impl Files {
         let _ = self.tell.set(who);
     }
 
+    #[track_caller]
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock(&self.books)
+        slow::BOOKS.lock(&self.books)
+    }
+
+    /// The same for whoever looks while he waits ([`Files::wait_for`]). `None`: somebody else has them just now.
+    #[track_caller]
+    fn books_soon(&self) -> Option<MutexGuard<'_, Books>> {
+        if wait_limit() { slow::BOOKS.soon(&self.books) } else { Some(self.books()) }
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -1508,16 +1537,16 @@ impl Files {
         // A second read can be queued behind one which began before the fill.
         // On a failed read/upload, shown may still be the previous frame.
         let mut result = -1;
-        self.wait(limit, || {
-            let mut books = self.books();
-            let Some(r) = books.get(handle) else { return true };
+        self.wait_for(limit, || {
+            let mut books = self.books_soon()?;
+            let Some(r) = books.get(handle) else { return Some(true) };
             if r.flying != 0 {
-                return false;
+                return Some(false);
             }
             if r.shown.is_some() && r.own.as_ref().is_some_and(|p| !p.left && p.sum.is_some()) {
                 result = 1;
             }
-            true
+            Some(true)
         });
         result
     }
@@ -1728,6 +1757,7 @@ impl Files {
     fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>, failed: Option<&Arc<Tex>>) {
         // (The one before may go with this: not while the handles are locked.)
         let mut _before = None;
+        let mut in_vain = Asks::default();
         let told = {
             let mut books = self.books();
             if let Some(failed) = failed {
@@ -1773,10 +1803,21 @@ impl Files {
                     return Asks::default();
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
-                if r.shown.is_some() || r.own.is_some() { r.asks() } else { Asks::default() }
+                if r.shown.is_some() || r.own.is_some() {
+                    return r.asks();
+                }
+                if r.nothing_comes() && gives_up() {
+                    in_vain = r.asks();
+                }
+                Asks::default()
             })
         };
         self.tell(handle, told);
+        if (in_vain.one.is_some() || !in_vain.rest.is_empty()) && let Some(who) = self.tell.get().and_then(Weak::upgrade) {
+            for (slot, turn, _) in in_vain.one.into_iter().chain(in_vain.rest) {
+                who.gave_up(slot, turn, &|| self.books().get(handle).is_none_or(|r| r.nothing_comes()));
+            }
+        }
         *lock(&self.done.0) += 1;
         self.done.1.notify_all();
     }
@@ -2012,17 +2053,22 @@ impl Files {
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
         let mut first = None;
         let mut ready = || {
-            let mut books = self.books();
-            let Some(r) = books.get(handle) else { return true };
+            let mut books = self.books_soon()?;
+            let Some(r) = books.get(handle) else { return Some(true) };
             let first = *first.get_or_insert(r.came);
             // (One the title writes faster than it is brought: the next may have been read before the last write, the one behind it was not.)
             let enough = r.own.is_some() && r.came.wrapping_sub(first) >= 2;
-            enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
+            Some(enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t)))
         };
-        if !ready() {
-            let _now = self.card.hurry(handle);
-            self.wait(limit, ready);
+        if ready() != Some(true) {
+            let began = Instant::now();
+            {
+                let _now = self.card.hurry(handle);
+                self.wait_for(limit, ready);
+            }
+            slow::spent(On::Files, began.elapsed());
         }
+        // (Whoever has the handles now is waited for without a limit: what is shown has to be known. To say "nothing" would lose the copy for good.)
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
     }
@@ -2034,16 +2080,36 @@ impl Files {
 
     /// Waits until something is so that textures which arrive make so. Whether it is.
     pub(crate) fn wait(&self, limit: Duration, mut so: impl FnMut() -> bool) -> bool {
+        self.wait_for(limit, || Some(so()))
+    }
+
+    /// The same where that is in the books. `None`: somebody else has them, so nobody can say; it is asked again soon. Whoever brings a texture needs
+    /// `done` after the books, so nobody stands at the books' lock with it.
+    fn wait_for(&self, limit: Duration, mut so: impl FnMut() -> Option<bool>) -> bool {
+        /// So long until the next look.
+        const SOON: Duration = Duration::from_millis(1);
         let end = Instant::now() + limit;
+        // Since when somebody else has had them, and who.
+        let mut stands = None;
         let mut done = lock(&self.done.0);
         loop {
-            if so() {
+            let is = so();
+            let left = end.saturating_duration_since(Instant::now());
+            if is.is_none() {
+                stands.get_or_insert_with(|| (Instant::now(), slow::BOOKS.holder()));
+            }
+            if (is.is_some() || left.is_zero())
+                && let Some((since, holder)) = stands.take()
+            {
+                slow::BOOKS.waited(since.elapsed(), holder);
+            }
+            if is == Some(true) {
                 return true;
             }
-            let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
             }
+            let left = if is.is_none() { left.min(SOON) } else { left };
             done = self.done.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
@@ -2303,8 +2369,15 @@ impl Files {
     pub(super) fn level_image(&self, handle: u64, level: u32) -> Option<CpuImage> {
         self.counts.images.fetch_add(1, Relaxed);
         {
-            let _now = self.card.hurry(handle);
-            self.wait(LOOK, || self.books().get(handle).is_none_or(|r| r.flying == 0));
+            let ready = || Some(self.books_soon()?.get(handle).is_none_or(|r| r.flying == 0));
+            if ready() != Some(true) {
+                let began = Instant::now();
+                {
+                    let _now = self.card.hurry(handle);
+                    self.wait_for(LOOK, ready);
+                }
+                slow::spent(On::Files, began.elapsed());
+            }
         }
         let (tex, layout) = {
             let mut books = self.books();
@@ -2724,6 +2797,77 @@ mod scheduling_tests {
         assert_eq!(r.flying, 0);
         assert!(Arc::ptr_eq(&old, r.shown.as_ref().unwrap()));
         std::hint::black_box(bytes);
+    }
+
+    #[test]
+    fn a_wait_keeps_its_limit_while_somebody_has_the_handles() {
+        let Some(gpu) = super::super::files_card::upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let bytes = vec![7u8; tiles::layout(&key).unwrap().size as usize];
+        let handle = files.plain(bytes.as_ptr() as u64, &key).unwrap();
+        // It is on its way, and nobody brings it.
+        assert_eq!(files.books().get(handle).unwrap().flying, 1);
+        let limit = Duration::from_millis(20);
+        let over = |books: Option<MutexGuard<'_, Books>>| {
+            let began = Instant::now();
+            assert!(!files.wait_for(limit, || Some(files.books_soon()?.get(handle).is_none_or(|r| r.flying == 0))));
+            drop(books);
+            began.elapsed()
+        };
+        assert!(over(None) >= limit);
+        if wait_limit() {
+            // (On this very thread: at the lock it would stand for good.)
+            assert!(over(Some(files.books())) >= limit);
+        }
+        // Whoever waits looks again when the handles are free, and does not lose what came meanwhile.
+        std::thread::scope(|s| {
+            let books = files.books();
+            let waits = s.spawn(|| files.now(handle, None, Duration::from_secs(20)).is_some());
+            std::thread::sleep(limit);
+            drop(books);
+            files.settle();
+            assert!(waits.join().unwrap());
+        });
+        std::hint::black_box(bytes);
+    }
+
+    #[test]
+    fn slots_hear_that_a_texture_will_not_come() {
+        #[derive(Default)]
+        struct Told(Mutex<Vec<(u32, u32, bool)>>, AtomicU64);
+        impl Shows for Told {
+            fn there(&self, _: u32, _: u32) -> bool {
+                true
+            }
+            fn arrived(&self, _: u32, _: u32, _: &dyn Fn() -> Seen) {
+                self.1.fetch_add(1, Relaxed);
+            }
+            fn left(&self, _: u32, _: u32) {}
+            fn awaited(&self, _: u32, _: u32, _: &dyn Fn() -> bool) {}
+            fn gave_up(&self, slot: u32, turn: u32, now: &dyn Fn() -> bool) {
+                lock(&self.0).push((slot, turn, now()));
+            }
+        }
+        let Some(gpu) = super::super::files_card::upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let told = Arc::new(Told::default());
+        let who: Weak<dyn Shows> = Arc::downgrade(&told) as Weak<dyn Shows>;
+        files.shown_by(who);
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = files.layout(&key).unwrap();
+        let handle = {
+            let mut r = Record::new(key, Some(layout.clone()), Kind::Whole);
+            r.flying = 2;
+            files.books().insert(r).unwrap()
+        };
+        assert!(matches!(files.view(handle, 5, 9, None), Seen::Coming));
+        let bad = Tex::new(&files.card, &key, &layout, 0);
+        files.arrive(handle, None, Some(&bad));
+        assert!(lock(&told.0).is_empty(), "another one is on its way");
+        files.arrive(handle, None, Some(&bad));
+        assert_eq!(*lock(&told.0), if gives_up() { vec![(5, 9, true)] } else { vec![] });
+        assert_eq!(told.1.load(Relaxed), 0, "the slot goes on showing what it did");
     }
 
     #[test]

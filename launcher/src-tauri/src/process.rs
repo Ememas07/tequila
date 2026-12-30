@@ -246,12 +246,15 @@ fn caller_dxcache(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pa
 }
 
 #[cfg(any(windows, test))]
-fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
+fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>, smooth_off: bool) -> String {
     // Start-Process joins ArgumentList with spaces. Preserve literal double quotes
     // for the child's argv as well as quoting the string for PowerShell itself.
-    let extra = dxcache.map_or_else(String::new, |path| {
+    let mut extra = dxcache.map_or_else(String::new, |path| {
         format!(", '--dxcache-dir', {}", ps_single_quote(&format!("\"{}\"", path.display())))
     });
+    if smooth_off {
+        extra.push_str(", '--turn-off-smooth-motion'");
+    }
     format!(
         "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile'{extra} -WorkingDirectory {} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
@@ -259,8 +262,34 @@ fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
     )
 }
 
+const SMOOTH_MOTION: &str = "LARP_PC_SMOOTH_MOTION";
+
+/// What `tequila nvprofile` is to be told about NVIDIA Smooth Motion: the Debug tab's value, or the one the launcher was started with. The
+/// game gets it with all others, but this runs beside the game, and as administrator without any variable of ours.
+fn smooth_motion_choice(debug_vars_text: &str, own: Option<String>) -> Option<String> {
+    debug_vars(debug_vars_text).active.into_iter().find(|(name, _)| name.eq_ignore_ascii_case(SMOOTH_MOTION)).map(|(_, value)| value).or(own)
+}
+
+/// Whether that asks for it to be off: the words that `tequila nvprofile` takes (`larp-gpu` `smooth_motion.rs`).
+#[cfg(any(windows, test))]
+fn turned_off(choice: Option<&str>) -> bool {
+    choice.is_some_and(|v| ["off", "0", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+/// `nvprofile` as the user, told the player's choice.
+pub(crate) fn nvprofile_command(config: &Config, root: &Path) -> Command {
+    let mut child = command(&config.paths.larp_exe);
+    child.current_dir(root).arg("nvprofile");
+    if let Some(choice) = smooth_motion_choice(&config.launch.debug_vars, std::env::var(SMOOTH_MOTION).ok()) {
+        child.env(SMOOTH_MOTION, choice);
+    }
+    child
+}
+
 #[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(config: &Config, root: &Path) -> bool {
+    let exe = &config.paths.larp_exe;
+    let smooth_off = turned_off(smooth_motion_choice(&config.launch.debug_vars, std::env::var(SMOOTH_MOTION).ok()).as_deref());
     let dxcache = caller_dxcache(|name| std::env::var_os(name));
     if let Some(dir) = &dxcache {
         // Create it before UAC so a different administrator cannot become its owner.
@@ -273,7 +302,7 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
             return false;
         }
     }
-    let script = nvprofile_script(exe, root, dxcache.as_deref());
+    let script = nvprofile_script(exe, root, dxcache.as_deref(), smooth_off);
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
@@ -281,7 +310,7 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(_config: &Config, _root: &Path) -> bool {
     false
 }
 
@@ -317,20 +346,20 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
 /// `VK` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
-fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+fn ensure_nvprofile(config: &Config, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
         .gpu
         .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
-    if !is_nvidia || !exe.is_file() {
+    if !is_nvidia || !config.paths.larp_exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    let Ok(status) = nvprofile_command(config, root).status() else {
         return;
     };
     if status.code() == Some(2) {
         output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
         output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
+        if run_nvprofile_elevated(config, root) {
             output.note("NVIDIA driver shader heap profile applied.");
         } else {
             output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
@@ -683,6 +712,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
+    "LARP_AVX512",
     "LARP_WEATHER_FIX",
     "LARP_STEADY_INDIRECT_LIGHT",
     "LARP_RT_FAR_OBJECTS",
@@ -811,6 +841,16 @@ fn configure_amd_foliage(child: &mut Command, enabled: bool) {
 fn shader_fixture(root: &Path) {
     fs::create_dir_all(root.join("shader-replace")).unwrap();
     fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+}
+
+/// `LARP_FOG_FILTER` for the launcher's Fog and smoke filter; none where the F1 menu decides.
+fn fog_mode(filter: &str) -> Option<&'static str> {
+    match filter {
+        "off" => Some("0"),
+        "on" => Some("1"),
+        "improved" => Some("2"),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -998,6 +1038,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_ENGINE", &launch.engine)
             .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+        // Improved fog is another program, so it is made here as Play will ask for it.
+        if let Some(mode) = fog_mode(&launch.fog_filter) {
+            child.env("LARP_FOG_FILTER", mode);
+        }
         if launch.water_sparkles {
             child.env("LARP_ASYNC_COMPUTE", "0");
         }
@@ -1243,8 +1287,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     child.env("LARP_ENGINE", &launch.engine);
     // Only native has it. Off is "0", over an older choice in its F1 menu; never switched here, that menu decides.
-    if native::chosen(config) && launch.fog_filter != DEFAULT {
-        child.env("LARP_FOG_FILTER", if launch.fog_filter == "on" { "1" } else { "0" });
+    if native::chosen(config) {
+        if let Some(mode) = fog_mode(&launch.fog_filter) {
+            child.env("LARP_FOG_FILTER", mode);
+        }
     }
     // Unset, both engines take the game's own camera.
     if launch.fg_camera == config::FG_CAMERA_PROJECTION {
@@ -1355,7 +1401,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if native::chosen(config) {
         child
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
-            .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
+            .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" })
+            .env("LARP_AVX512", if launch.avx512 { "1" } else { "0" });
         if launch.fsr_fg_motion {
             child.env("LARP_FSR_FG_MOTION", "1");
         }
@@ -2093,7 +2140,8 @@ impl Runner {
         output.message("Who's playing?");
         match players::ask(&players, &|| self.active.lock().unwrap().cancelled) {
             Ok(Some(player)) => {
-                output.note(format!("Player profile: {} ({})", player.name, player.id));
+                // (Not the name: the log goes into reports.)
+                output.note(format!("Player profile: {}", player.id));
                 first.env(players::VARIABLE, &player.id);
                 self.last_env.lock().unwrap().push((players::VARIABLE.into(), player.id.clone()));
             }
@@ -2121,7 +2169,7 @@ impl Runner {
         match kind {
             Kind::Play => {
                 warn_foreign_shaders(config, root, output);
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
+                ensure_nvprofile(config, root, output);
             }
             Kind::Shaders => {
                 if !native::chosen(config) {
@@ -2139,7 +2187,7 @@ impl Runner {
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+            if run_nvprofile_elevated(config, root) {
                 let mut recheck = prepare_command(config, root, kind)?;
                 recheck.arg("nvprofile");
                 return self.execute(recheck, None, output);
@@ -2651,14 +2699,27 @@ mod tests {
         let exe = root.join("tequila.exe");
         let cache = caller_dxcache(|name| (name == "LOCALAPPDATA").then(|| root.as_os_str().to_owned())).unwrap();
         assert_eq!(cache, root.join("larp").join("dxcache"));
-        let script = nvprofile_script(&exe, root, Some(&cache));
+        let script = nvprofile_script(&exe, root, Some(&cache), false);
         assert!(script.contains(&format!("-FilePath {}", ps_single_quote(&exe.to_string_lossy()))));
         assert!(script.contains(&format!("-ArgumentList 'nvprofile', '--dxcache-dir', '\"{}\"'", cache.display().to_string().replace('\'', "''"))));
         assert!(script.contains(r"-WorkingDirectory 'C:\User A''s games\$test' -Verb RunAs -Wait -PassThru -ErrorAction Stop"));
-        assert!(nvprofile_script(&exe, root, None).contains("-ArgumentList 'nvprofile' -WorkingDirectory"));
+        assert!(nvprofile_script(&exe, root, None, false).contains("-ArgumentList 'nvprofile' -WorkingDirectory"));
+        assert!(nvprofile_script(&exe, root, None, true).contains("-ArgumentList 'nvprofile', '--turn-off-smooth-motion' -WorkingDirectory"));
         assert_eq!(caller_dxcache(|_| Some("override".into())), None);
         assert_eq!(caller_dxcache(|_| None), None);
         assert_eq!(caller_dxcache(|name| (name == "LOCALAPPDATA").then(Default::default)), None);
+    }
+
+    #[test]
+    fn the_choice_about_smooth_motion_reaches_the_program_that_writes_the_profile() {
+        let none = || None::<String>;
+        assert_eq!(smooth_motion_choice("", none()), None);
+        assert_eq!(smooth_motion_choice("LARP_PC_SMOOTH_MOTION=leave", none()).as_deref(), Some("leave"));
+        assert_eq!(smooth_motion_choice("", Some("leave".into())).as_deref(), Some("leave"));
+        assert_eq!(smooth_motion_choice("LARP_PC_SMOOTH_MOTION=off", Some("leave".into())).as_deref(), Some("off"));
+        for (choice, off) in [(None, false), (Some(""), false), (Some("leave"), false), (Some(" Off "), true), (Some("0"), true)] {
+            assert_eq!(turned_off(choice), off, "{choice:?}");
+        }
     }
 
     #[test]
@@ -2681,7 +2742,7 @@ mod tests {
     #[cfg(windows)]
     fn check_nvprofile_arguments(root: &Path) {
         let cache = root.join("larp").join("dxcache");
-        let script = nvprofile_script(&root.join("tequila.exe"), root, Some(&cache));
+        let script = nvprofile_script(&root.join("tequila.exe"), root, Some(&cache), false);
         // Exercise powershell.exe's real -Command quoting, replacing the launch
         // with a local argument check. No UAC prompt or driver changes.
         let probe = r#"function Test-Args {
@@ -3729,6 +3790,39 @@ mod tests {
     }
 
     #[test]
+    fn avx512_is_told_to_native_alone_and_whatever_the_cpu_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!config.launch.avx512, "off unless asked for");
+        for (engine, native) in [(config::ENGINE_NATIVE, true), (config::ENGINE_CLASSIC, false)] {
+            config.launch.engine = engine.into();
+            for profile in ["auto", "custom", "x3d", "hybrid", "safe"] {
+                config.launch.cpu_profile = profile.into();
+                for (on, told) in [(false, "0"), (true, "1")] {
+                    config.launch.avx512 = on;
+                    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+                    let set = child.get_envs().find(|(key, _)| *key == "LARP_AVX512").and_then(|(_, value)| value);
+                    assert_eq!(set, native.then(|| std::ffi::OsStr::new(told)), "{engine} {profile} {on}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_radeon_options_follow_engine_and_launch_kind() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
@@ -4280,16 +4374,24 @@ mod tests {
         let mut fog = |engine: &str, value: &str| {
             config.launch.engine = engine.into();
             config.launch.fog_filter = value.into();
-            let child = prepare_command(&config, &root, Kind::Play).unwrap();
-            child
-                .get_envs()
-                .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_FOG_FILTER"))
-                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            let [play, shaders] = [Kind::Play, Kind::Shaders].map(|kind| {
+                let child = prepare_command(&config, &root, kind).unwrap();
+                child
+                    .get_envs()
+                    .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_FOG_FILTER"))
+                    .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            });
+            if engine == config::ENGINE_NATIVE {
+                assert_eq!(play, shaders, "what is prepared is what plays");
+            }
+            play
         };
         assert_eq!(fog(config::ENGINE_NATIVE, DEFAULT), None, "the F1 menu's own choice counts");
         assert_eq!(fog(config::ENGINE_NATIVE, "on").as_deref(), Some("1"));
         assert_eq!(fog(config::ENGINE_NATIVE, "off").as_deref(), Some("0"));
+        assert_eq!(fog(config::ENGINE_NATIVE, "improved").as_deref(), Some("2"));
         assert_eq!(fog(config::ENGINE_CLASSIC, "on"), None);
+        assert_eq!(fog(config::ENGINE_CLASSIC, "improved"), None);
     }
 
     /// The Sound page is lines of settings.ini, which the game's menu changes too: a variable would hold them fast there. Whoever sets one of the

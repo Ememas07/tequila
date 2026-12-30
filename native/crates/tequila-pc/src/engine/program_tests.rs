@@ -89,8 +89,6 @@ const CHANGED: &[(usize, &str)] = &[
     (0x04A9_D780, "repairs"),
     (0x00C3_2580, "an empty pool of elements"),
     (0x05AD_A160, "contexts of a frame's batches"),
-    (0x0247_8E22, "the block with the pools of records"),
-    (0x050C_EF10, "how large the small pools are"),
     (0x050E_477F, "a motion task's lock, the driver"),
     (0x0021_7E36, "a motion task's lock, timed"),
     (0x050E_4B88, "a motion task's lock, untimed"),
@@ -100,7 +98,7 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0262_6930, "a vehicle buffer pool, taking"),
     (0x00AD_5100, "a vehicle buffer pool, again"),
     (0x00C3_263B, "the trap of an empty pool"),
-    (0x050E_B9D3, "the search for an instance"),
+    (0x050E_B750, "the search for an instance, or the guard before it"),
     (0x003B_10A5, "hair in the sun"),
     (0x0509_8940, "a join of the main thread's"),
     (0x005D_F640, "a wait of the main thread's"),
@@ -123,7 +121,13 @@ const CHANGED: &[(usize, &str)] = &[
     (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
     (0x016E_FAB6, "RT scene fill for path traced plant shadows"),
     (0x01DF_5040, "the start of the levels of detail"),
+    (0x0247_423D, "which pictures share memory"),
+    (0x006E_2EB0, "a model that waits for another one"),
+    (0x0258_B081, "a model that has come with another file"),
     (0x0235_6CC2, "whether the pause menu has Exit Game"),
+    (0x0262_66F3, "the step of all shallow waters"),
+    (0x00AA_2A63, "how long a water's step is"),
+    (0x00AA_2A9A, "how long a water's step is, the second place"),
 ];
 
 /// Check the full instruction ranges even when the retail image is unavailable.
@@ -155,12 +159,15 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         // Match startup order. The audio queue must coexist with the decoder hooks.
         tequila_sound::install(laid.base, tequila_sound::Host::default()).unwrap();
         super::install(laid.base).unwrap();
+        // (On its own since 9355a8d9: at the start plugins that bring the weather are looked for first.)
         super::install_weather(laid.base).unwrap();
         super::install_exit_game(laid.base);
         super::finish(laid.base, &laid.info);
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
         let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 10);
+        // What the walk of the scene for rays stands in for is in it, or the engine's own walk is there.
+        println!("called by the walk and changed: {:x?}", super::rt_gather::program::nothing_is_passed_over(laid.base, own.base, &laid.info));
         let same: Vec<_> = CHANGED.iter().filter(|(rva, _)| at(laid.base, *rva) == at(own.base, *rva)).collect();
         assert!(same.is_empty(), "not changed: {same:x?}");
         for (option, sites) in [
@@ -168,12 +175,77 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
             ("LARP_PC_HAND_OVER", &[0x2A_451D]),
+            ("LARP_PC_EARLY_HEAPS", &[0x3_1F27, 0x3_1FFF]),
+            (
+                super::title_code::GUARDS,
+                &[
+                    0x55D_43A0, 0xAD_5DB0, 0x50E_7329, 0x69_AF23, 0x44F_41A4, 0x2A2_E99A, 0x2A2_EBEE, 0x4E6_85C1, 0x56_EDA6, 0x28C_DEB8, 0x1DE_EAEA,
+                    0x32D_3B00, 0x32D_3770, 0x314_BC94, 0x53F_EB7B,
+                ],
+            ),
+            ("LARP_EMPTIED_REQUESTS", &[0x1EC_8C2F]),
+            ("LARP_KEEP_DRAWN_SHADER", &[0x328_F9A1]),
+            ("LARP_CUTSCENE_QUESTION", &[0x1D7_B380]),
+            ("LARP_COUNTDOWN_CARRY", &[0x222_60F7]),
+            // (The last two are `record32`'s: its pool only grows where the lists have the room.)
+            (
+                "LARP_LISTS_OF_RETURNS",
+                &[0xB_4485, 0xB_449A, 0xB_44B5, 0xB_44D3, 0x524_4DC6, 0x524_4DE6, 0x524_4EA3, 0x524_4EBD, 0x247_8E22, 0x50C_EF10],
+            ),
+            ("LARP_MANY_DOORS", &[0x4D_B4E2, 0x4D_BD4E]),
+            ("LARP_SPARE_JOBS", &[0x5_4982, 0x256_FD63]),
+            ("LARP_LATE_MARK", &[0xE5_0F92, 0xE5_1040]),
+            ("LARP_WORLD_CLEAR", &[0x2E1_DD38]),
+            ("LARP_SCRIPT_END", &[0x29D_FB69]),
+            ("LARP_RESET_PASS", &[0x577_D3C0]),
+            ("LARP_MISSING_PART", &[0x2B8_31E0, 0x3BB_31A0]),
+            ("LARP_BROKEN_HALVES", &[0x131_A8FA, 0x131_A940, 0x269_1D0D]),
+            ("LARP_MISSING_BONES", &super::broken_halves::OR_FIRST),
+            ("LARP_MISSING_BONES", &super::broken_halves::OR_NONE),
+            ("LARP_ONE_HAND", &[0x523_C690, 0x35B_3B30, 0x3A_DF90]),
+            ("LARP_STEADY_NEAR_DETAIL", &[0xA1_C6C9, 0xA1_C6E6, 0xA1_C703, 0xA1_C720, 0xA1_C8AB, 0xA1_C8CD, 0xA1_C8EF, 0xA1_C914]),
+            ("LARP_GLASS_UNDER_WATER", &[0x20_5046]),
+            ("LARP_LIGHT_CACHE_CLEAR", &[0x570_97D1]),
+            ("LARP_PHOTO_FLASH", &[0x17C_1B25]),
+            ("LARP_SCRIPT_RATE", &[0x3E8_7E6E]),
+            ("LARP_LOADS_SOONER", &[0x4FD_1B5F]),
+            ("LARP_TITLE_CAP_EH", &[0x0CC_83EC, 0x5C5_FFA3, 0x4FC_BA90, 0xA1_24E0, 0xDD_8445]),
+            ("LARP_SLOW_FRAMES", &[0x227_9DA1]),
+            ("LARP_DRAW_SEARCH", &[0x50E_B9D3]),
+            ("LARP_VEHICLE_SEARCH_GUARD", &[0x4BE_BB60]),
         ] {
             let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
             for &rva in sites {
                 assert_eq!(at(laid.base, rva) != at(own.base, rva), enabled, "{option} at title+{rva:#x}");
             }
         }
+        for (option, functions) in [
+            ("LARP_AVX512_OCCLUSION", &[0x4DE_9760, 0x4DE_98B0, 0x528_36E0, 0x528_3BF0][..]),
+            ("LARP_AVX512_CULL", &[0x54C_03E0, 0x4EA_A760]),
+            ("LARP_AVX512_LOOKUP", &[0x1D_7580, 0x4_7DC0]),
+        ] {
+            for &rva in functions {
+                assert_eq!(at(laid.base, rva) != at(own.base, rva), super::avx512::wanted(option), "{option} at title+{rva:#x}");
+            }
+        }
+        // (The two calls of the loop over triangles, which the AVX-512 functions stand in for.)
+        for rva in [0x483_46E3, 0x483_478D] {
+            let ours = super::enabled("LARP_TICK_4DCD") && !super::avx512::wanted("LARP_AVX512_OCCLUSION");
+            assert_eq!(at(laid.base, rva) != at(own.base, rva), ours, "LARP_TICK_4DCD at title+{rva:#x}");
+        }
+        // What the handler of crashes compares at a fault is still the game's own after every change.
+        for (group, _) in larp_loader::TITLE_FAULTS {
+            for (rva, code) in larp_loader::title_fault_code(group) {
+                assert_eq!(std::slice::from_raw_parts((laid.base + rva) as *const u8, code.len()), code, "fault guard {group} at title+{rva:#x}");
+            }
+        }
+        // (Off unless it is asked for.)
+        for rva in [0x196_B920, 0x7_ACD0, 0x7_BAA0] {
+            assert_eq!(at(laid.base, rva) != at(own.base, rva), super::sound_effects::wanted(), "LARP_SOUND_EFFECTS at title+{rva:#x}");
+        }
+        // The trainer finds the cutscene's states behind our jump too.
+        assert_eq!(super::cutscene_question::states_at(), super::enabled("LARP_CUTSCENE_QUESTION").then_some(0xA9E_CAE0));
+        assert_eq!(crate::settings::trees_are_mended(), super::enabled("LARP_TREES_ABOVE_RETAIL"));
         let w = super::places().unwrap().weather.unwrap();
         for (name, rva, _) in super::weather::expected_sites(&w) {
             assert_ne!(at(laid.base, rva), at(own.base, rva), "the weather at +{rva:#x} ({name})");
@@ -195,5 +267,37 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
                 assert_eq!(&at(own.base, rva)[..new.len().min(10)], &new[..new.len().min(10)]);
             }
         }
+    }
+}
+
+/// Where a mod was before us, each of the small mends is left out, and nothing else of it goes in.
+#[test]
+#[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
+fn a_place_that_somebody_changed_stays_as_it_is() {
+    let base = lay_out().base;
+    const PLACES: [usize; 14] = [
+        0x55D_43AC, 0x1EC_8C2F, 0x53F_EB7B, 0x328_F9A1, 0x1D7_B380, 0x262_66F3, 0xAA_2A63, 0xAA_2A9A, 0x314_BC94, 0x222_60F7, 0x326_49B9, 0x326_5CDA, 0xB_4485,
+        0x524_4EBD,
+    ];
+    // SAFETY: the test's own memory, of which nothing runs.
+    unsafe {
+        let now = || PLACES.map(|rva| ((base + rva) as *const [u8; 24]).read_unaligned());
+        // (Of the water's three calls, the trees' two places and the lists' eight only the last one is another.)
+        for rva in [0x55D_43AC, 0x1EC_8C2F, 0x53F_EB7B, 0x328_F9A1, 0x1D7_B380, 0xAA_2A9A, 0x314_BC94, 0x222_60F7, 0x326_5CDA, 0x524_4EBD] {
+            *((base + rva) as *mut u8) ^= 0x80;
+        }
+        let before = now();
+        super::event_pool::install(base);
+        super::requests::install(base);
+        super::uploads::install(base);
+        super::shared_shader::install(base);
+        super::cutscene_question::install(base);
+        super::water_step::install(base).unwrap();
+        super::mirror_trees::install(crate::title::BUILD, base).unwrap();
+        super::lists_of_returns::install(base).unwrap();
+        super::vehicle_lod_distances::install(base);
+        super::countdown_carry::install(base);
+        assert_eq!(now(), before);
+        assert_eq!(super::cutscene_question::states_at(), None);
     }
 }

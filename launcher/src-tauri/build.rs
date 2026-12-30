@@ -66,6 +66,34 @@ fn limit_imports_to_system32() {
     }
 }
 
+/// The repositories whose release action makes the project's releases.
+const RELEASE_REPOS: [&str; 2] = ["recompdev/tequila", "Ememas07/tequila"];
+
+/// Whose build this is, for the updater: `TEQUILA_OFFICIAL_BUILD` is 1 only for one that the release action of the
+/// project made (`GITHUB_REPOSITORY`, which GitHub sets there) or `scripts/build-release.ps1 -Official`
+/// (`TEQUILA_OFFICIAL_RELEASE=1`), with its release identity. In every other build the
+/// launcher does not install the project's releases, as they would replace what is that build's own.
+/// `TEQUILA_UPDATE_REPO` names another repository to take updates from; empty, `none` or `off` (PowerShell cannot
+/// set an empty variable) is no updates at all.
+fn emit_update_source(build_id: Option<&str>) {
+    println!("cargo:rerun-if-env-changed=GITHUB_REPOSITORY");
+    println!("cargo:rerun-if-env-changed=TEQUILA_OFFICIAL_RELEASE");
+    println!("cargo:rerun-if-env-changed=TEQUILA_UPDATE_REPO");
+    let stamped = build_id.is_some_and(|id| {
+        id.split_once('-').is_some_and(|(commit, time)| {
+            commit.len() == 12 && commit.bytes().all(|b| b.is_ascii_hexdigit()) && time.len() == 14 && time.bytes().all(|b| b.is_ascii_digit())
+        })
+    });
+    let released = env::var("GITHUB_REPOSITORY").is_ok_and(|repo| RELEASE_REPOS.iter().any(|known| known.eq_ignore_ascii_case(&repo)))
+        || env::var("TEQUILA_OFFICIAL_RELEASE").is_ok_and(|said| said == "1");
+    println!("cargo:rustc-env=TEQUILA_OFFICIAL_BUILD={}", u8::from(stamped && released));
+    if let Ok(repo) = env::var("TEQUILA_UPDATE_REPO") {
+        let repo = repo.trim();
+        let none = ["none", "off"].iter().any(|word| repo.eq_ignore_ascii_case(word));
+        println!("cargo:rustc-env=TEQUILA_UPDATE_REPO={}", if none { "" } else { repo });
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     // Release identity checked by build scripts (see apps/larp/build.rs).
@@ -77,6 +105,7 @@ fn main() {
         .filter(|v| !v.is_empty());
     let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
     println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
+    emit_update_source(id.as_deref());
     emit_shipped_shaders();
     limit_imports_to_system32();
     tauri_build::build();

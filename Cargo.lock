@@ -375,6 +375,7 @@ dependencies = [
  "blake3",
  "larp-archive",
  "larp-shader",
+ "zlib-rs",
 ]
 
 [[package]]

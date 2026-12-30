@@ -298,12 +298,8 @@ fn category_of_key(key: &str) -> Option<usize> {
         "ray_reconstruction" | "beer_rr" | "full_reflections" | "rt_directional_shadows"
         | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
         // HDR & FX
+        k if k.starts_with("hdr_") || k == "reno4_peak_nits" => HDR_FX_PAGE,
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "hdr_ui_nits" | "hdr_tonemap" | "reno4_peak_nits" | "hdr_game_nits" | "hdr_gamut_target"
-        | "hdr_exposure" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast" | "hdr_saturation"
-        | "hdr_blowout" | "hdr_black_floor" | "hdr_grade_strength" | "hdr_scotopic_shift"
-        | "hdr_local_exposure_shadow" | "hdr_local_exposure_highlight" | "hdr_local_exposure_detail"
-        | "hdr_bloom" | "hdr_lens_flares" | "hdr_dynamic_gradient" | "hdr_vignette"
         | "gamma" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze"
         | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
         | "rain_fix" => HDR_FX_PAGE,
@@ -1313,22 +1309,15 @@ fn reset_reno4(s: &mut State) -> std::io::Result<usize> {
         if opt.env.is_some() {
             locked += 1;
         } else {
-            // Setting 2 otherwise falls back to the independent overlay white.
-            let value = if opt.def.target == Target::Reno4(2) { "203" } else { "default" };
-            next.set(opt.def.key, value, opt.def.page);
+            next.set(opt.def.key, "default", opt.def.page);
         }
     }
     super::save(&s.path, previous.as_deref(), &next.text())?;
     s.file = next;
     for opt in &mut s.opts {
         if is_reno(opt.def.target) && opt.env.is_none() {
-            let value = if opt.def.target == Target::Reno4(2) {
-                opt.def.choices.iter().position(|c| c.text == "203")
-            } else {
-                None
-            };
-            opt.wanted = value;
-            opt.running = value;
+            opt.wanted = None;
+            opt.running = None;
             opt.queued = None;
             super::ours(opt.def.target, opt.written());
         }
@@ -2087,7 +2076,7 @@ fn show(s: &mut State) {
         ),
         Some(Entry::Saved(i)) => (Some(&s.opts[*i]), None, s.opts[*i].def.about),
         Some(Entry::Visual(v)) => (None, Some(*v), v.details().1),
-        Some(Entry::Reno4Reset) => (None, None, "Restore PhotopicDRT, automatic peak, 203-nit UI and default grading. Keeps HDR mode, overlay white and launch overrides."),
+        Some(Entry::Reno4Reset) => (None, None, "Restore PhotopicDRT, automatic peak, 203-nit UI and default grading. Keeps HDR mode, HDR HUD brightness and launch overrides."),
         None => (None, None, ""),
     };
     let mut about = wrap(description, (COLUMNS - 2) as usize);
@@ -3185,22 +3174,21 @@ mod tests {
         assert!(click::apply(&mut s, overlay::MenuHit::Row(1), click::Press::Left));
         assert!(s.menu.edit.is_none());
         assert_eq!(larp_gpu::hdr::ui_nits(), 203.0);
-        let words = larp_gpu::reno4::constants(true, 997.0, 150.0, larp_gpu::hdr::ui_nits()).map(f32::from_bits);
+        let words = larp_gpu::reno4::constants(true, 997.0, 203.0, larp_gpu::hdr::ui_nits()).map(f32::from_bits);
         assert_eq!([words[0], words[1], words[2], words[13], words[28]], [2.0, 997.0, 203.0, 203.0, 1.0]);
         let saved = std::fs::read_to_string(&s.path).unwrap();
-        for line in ["hdr = renodx", "hdr_peak_brightness = 1000", "hdr_paper_white = 150", "vignette = off", "frame_rate = 60", "; launcher edit", "hdr_game_nits = 203"] {
+        for line in ["hdr = renodx", "hdr_peak_brightness = 1000", "hdr_paper_white = 150", "vignette = off", "frame_rate = 60", "; launcher edit", "hdr_game_nits = default", "hdr_ui_nits = default"] {
             assert!(saved.lines().any(|l| l == line), "{line}");
         }
         let reload = crate::settings::options(&s.path, &file::File::parse(&saved));
         let mut count = 0;
         for o in &reload {
             if matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits) {
-                assert_eq!(o.wanted.is_some(), o.def.target == Target::Reno4(2), "{}", o.def.key);
+                assert_eq!(o.wanted, None, "{}", o.def.key);
                 count += 1;
             }
         }
         assert_eq!(count, 21);
-        larp_gpu::reno4::set(2, None);
         std::fs::remove_file(s.path).unwrap();
     }
 
@@ -3227,7 +3215,6 @@ mod tests {
         assert!(s.menu.note.as_deref().unwrap().contains("Kept 1"));
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("hdr_ui_nits = 178"));
         assert_eq!(s.opts.iter().find(|o| o.def.target == Target::HdrUiNits).unwrap().written(), Some(250.0));
-        larp_gpu::reno4::set(2, None);
         std::fs::remove_file(s.path).unwrap();
     }
 

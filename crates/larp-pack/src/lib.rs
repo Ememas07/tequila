@@ -3,6 +3,7 @@
 //! The game's programs go through the translator of the classic version (`larp-shader`) as they do there, and where `shaders/replace` has a
 //! program, that is taken ([`ours`]): so both versions draw the same picture. A program that cannot be made is told with its reason and left
 //! out, and the others go on. (The pack and its maker come from Darner, `darner-pack`, GPL-3.0-or-later.)
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom, Write};
@@ -15,11 +16,14 @@ use std::time::Duration;
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 
+use ballots::levels;
+
 mod ballots;
-mod strands;
 pub mod bindings;
+mod exact;
 mod handed;
 mod ours;
+mod patterns;
 
 const TAG: &[u8; 8] = b"HUSTLER2";
 const HEAD: u64 = 16;
@@ -129,6 +133,13 @@ pub const TITLES: u8 = 82;
 pub const NATIVE: u8 = 83;
 /// The same for the packed form ([`PACKED`]).
 pub const NATIVE_PACKED: u8 = 84;
+/// The translation with the grading and tone mapping of RenoDX joined to it (`emit::hdr_join`), of the programs that have a join: compute, pixel and
+/// with the quad mask. It alone binds the layer constants (b13, space50), and its bindings say so. The usual form is without the join, as ever.
+/// (Not 85: packs of 1.0.1's first builds have finer hair there.)
+pub const RENO4: u8 = 87;
+/// The version of the two programs that trace the sun's shadow on reflected hits in which the shadow map hands over to the rays little by little
+/// (`SHADOW_BLEND` in their sources): the renderer takes it while `shadow_blend` is on.
+pub const BLEND: u8 = 86;
 
 /// One that could not be made. `stage` is not known of what is no program at all.
 #[derive(Clone, Debug)]
@@ -153,6 +164,10 @@ pub struct Went {
     pub titles: usize,
     /// Ours in the terms of the translation, of both forms.
     pub native: usize,
+    /// Translations with RenoDX joined to them, with and without the quad mask.
+    pub reno4: usize,
+    /// Blended versions of ours ([`BLEND`]).
+    pub blended: usize,
     /// Programs that were made otherwise than they should have been, and why.
     pub notes: Vec<(u64, String)>,
     /// Of all, those a start before this one had made.
@@ -200,13 +215,30 @@ const MADE_WITHOUT_RAYS: [&str; 4] =
     [include_str!("../made-as/lib-without-rays.rs.txt"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")];
 
 /// In the recipe of every card since the RenoDX programs ask for the calibration buffer in their binding data (`bindings.rs`, bit 2 of the packed
-/// shifts): no pack from before has it, so all of them are made again. Counted up when that changes.
-const CALIBRATION: &[u8] = b"calibration b13 space50 1";
+/// shifts), and since 2 in a form of their own ([`RENO4`]): no pack from before has it, so all of them are made again. Counted up when that changes.
+const CALIBRATION: &[u8] = b"calibration b13 space50 2";
 
 /// Whether pixel programs run in waves of 64 lanes on a card, where the console's have 32: on AMD's with more than 32. (Intel's and NVIDIA's packs
 /// stay as they are.)
 fn wide_pixels(amd: bool, lanes: u32) -> bool {
     amd && lanes > 32
+}
+
+/// The programs changed here behind or before the translator, by the lists of [`exact`] (on the cards it changes them for), [`patterns`] and [`levels`],
+/// each with a number that goes up with its change. A line of the recipe each, so these alone are made again.
+fn changed_here() -> Vec<(u64, u64)> {
+    let pairs = exact::PAIRS.map(|hash| (hash, exact::CHANGE)).into_iter().filter(|_| exact::wanted());
+    pairs.chain(patterns::PATTERNS.map(|hash| (hash, patterns::CHANGE))).chain(levels::PROGRAMS.map(|hash| (hash, levels::CHANGE))).collect()
+}
+
+/// Whether the change in ours for program `hash` is switched off. The game's own runs then, which has the same change with the switch on
+/// (`larp-shader`, `by_hash/added.rs`) and is without it now.
+fn put_back(hash: u64) -> bool {
+    match hash {
+        0xf0c9_1b4d_2578_f5bf => !emit::still_water(),
+        0x6871_d6e4_b3ac_9a10 | 0x6f22_5b64_1c5b_0708 => !emit::water_cells(),
+        _ => false,
+    }
 }
 
 /// The game's programs whose own code has another stretch in it since packs were made (`larp-shader`'s `emit/by_hash/code.rs`, which is data and not
@@ -237,8 +269,9 @@ fn stretches() -> String {
 }
 
 /// What the programs of a pack come from but the game's files. The first line is of all of them: the card, the translator, its switches (`LARP_*`
-/// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it; and one of each of
-/// [`STRETCHES`]. Kept beside a pack, it tells the next maker what of that pack is as it would make it ([`Before`]).
+/// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it; one of each program of the
+/// game's with code added ([`emit::added_programs`]), which its switches leave out; one of each of [`changed_here`]; and one of
+/// each of [`STRETCHES`]. Kept beside a pack, it tells the next maker what of that pack is as it would make it ([`Before`]).
 pub fn recipe(card: Card) -> String {
     set_card(card);
     let mut all = blake3::Hasher::new();
@@ -254,18 +287,10 @@ pub fn recipe(card: Card) -> String {
         part(include_str!("ballots.rs").as_bytes());
     }
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
-    let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-    let mut recipe = format!("all {}{ours}", all.finalize().to_hex());
-    // Separate recipe entries allow incremental rebuilds of just these two programs.
-    if strands::enabled() {
-        let version = of(blake3::hash(include_bytes!("strands.rs")).as_bytes());
-        for hash in strands::HASHES {
-            recipe.push_str(&format!("\n{hash:016x} {version:016x}"));
-        }
-    }
-    // (Last: a pack from before there were stretches ends here.)
-    recipe.push_str(&stretches());
-    recipe
+    let ours = ours::digests(card.no_rays).iter().filter(|o| !put_back(*o.0)).map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
+    let added = emit::added_programs().iter().map(|(hash, digest)| format!("\n{hash:016x} {digest:016x}")).collect::<String>();
+    let changed = changed_here().iter().map(|(hash, change)| format!("\n{hash:016x} {change:016x}")).collect::<String>();
+    format!("all {}{ours}{added}{changed}{}", all.finalize().to_hex(), stretches())
 }
 
 /// A pack another version made of the same game for the same card, and its [`recipe`].
@@ -328,11 +353,30 @@ fn changed_or_not(code: Vec<u8>, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) 
     guarded(|| Ok(change(&code))).ok().flatten().unwrap_or(code)
 }
 
+/// Puts the way to a mirror into the levels of a program that paints what it shows ([`levels`]). One it does not fit stays as it is, and says so.
+fn with_whole_way(made: &mut Made) {
+    match guarded(|| levels::whole_way(made.hash, &made.code, &made.bindings).transpose()) {
+        Ok(None) => {}
+        Ok(Some((code, bindings))) => (made.code, made.bindings) = (code, bindings),
+        Err(why) => {
+            let before = made.note.take().map(|note| format!("{note}; ")).unwrap_or_default();
+            made.note = Some(format!("{before}its levels go by the ray alone: {why}"));
+        }
+    }
+}
+
 /// The translation of the program in `container`, a pixel program also with the quad mask; `heap`: with every view looked up in the heap,
 /// nothing of the tables in the root signature.
 fn translated(container: &[u8], quad: bool, heap: bool) -> Result<HostShader, String> {
     let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
-    guarded(|| if heap { emit::with_promote_cbvs_disabled(made) } else { made() }.map_err(|e| e.to_string()))
+    let made = || if heap { emit::with_promote_cbvs_disabled(made) } else { made() }.map_err(|e| e.to_string());
+    guarded(|| exact::translated(hash(container), made))
+}
+
+/// Runs `made` with the samplers of pixel program `hash` taken as each texture asks (`larp-shader`, [`emit::with_samplers_by_texture`]): not for
+/// the paint of cars, which names a set of samplers of its own already ([`patterns`]).
+fn by_texture<R>(hash: u64, made: impl FnOnce() -> R) -> R {
+    emit::with_samplers_by_texture(patterns::PATTERNS.binary_search(&hash).is_err(), made)
 }
 
 /// The sun shadow's tile programs, the depth pass and the classifier: with views of theirs in the root signature whole tiles of 16 x 16 lit pixels
@@ -353,6 +397,11 @@ fn chosen(container: &[u8], quad: bool) -> Result<(HostShader, bool), String> {
 /// The program of `container` as the renderer wants it, a pixel program also with the quad mask, and before them their other forms. A mesh
 /// program that hands on more than a PC's may hands on the position alone; [`joined`] makes its others. ([`set_card`] first.)
 pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, Missing>> {
+    // (RenoDX is in the form [`RENO4`] alone.)
+    emit::with_layer_join(false, || forms(hash, container, tight))
+}
+
+fn forms(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, Missing>> {
     let native = match guarded(|| native(container)) {
         Ok(native) => native,
         Err(why) => return vec![Err(Missing { hash, stage: None, why })],
@@ -363,12 +412,13 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         HwStage::Cs => Stage::Compute,
         _ => Stage::Pixel,
     };
-    // The translated version contains the live HDR branch and serves SDR too.
-    // An unrelated hand-written replacement would silently omit that branch.
-    let calibration = emit::hdr_join::needs_layer_constants(hash);
     let titles = |stage: Stage, form: u8, note: Option<String>| -> Result<Made, String> {
-        let (host, _) = chosen(container, stage == Stage::Quad)?;
-        Ok(Made { hash, stage, bindings: bindings::written_for(&host, &native, Some(hash))?, code: with_whole_ballots(host.dxil, stage, native.wave64), ours: false, form, note })
+        let (host, _) = by_texture(hash, || chosen(container, stage == Stage::Quad))?;
+        let mut made = Made { hash, stage, bindings: bindings::written(&host, &native)?, code: with_whole_ballots(host.dxil, stage, native.wave64), ours: false, form, note };
+        if (stage, form) == (Stage::Compute, USUAL) {
+            with_whole_way(&mut made);
+        }
+        Ok(made)
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
     // Darner f45d664 (GPL-3.0-or-later). The regular translation and raw RT forms
@@ -387,8 +437,20 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         });
         out.push(raw.map_err(|why| missing(format!("its raw version: {why}"))));
     }
-    match ours::of(hash, native.stage).filter(|_| !calibration && !SUN_TILES.contains(&hash)).map(|own| replaced(own, container, &native)) {
-        None => out.push(titles(stage, USUAL, None).map_err(missing)),
+    if let Some(blend) = ours::blend(hash).filter(|_| stage == Stage::Compute) {
+        let blend = replaced(&blend, container, &native).and_then(|host| {
+            Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: true, form: BLEND, note: None })
+        });
+        out.push(blend.map_err(|why| missing(format!("its blended version: {why}"))));
+    }
+    match ours::of(hash, native.stage).filter(|_| !SUN_TILES.contains(&hash) && !put_back(hash)).map(|own| replaced(own, container, &native)) {
+        None => {
+            // (Raw reflections and others ask for the game's own by its form, also where it is the usual one.)
+            if put_back(hash) {
+                out.extend(titles(stage, TITLES, None).ok().map(Ok));
+            }
+            out.push(titles(stage, USUAL, None).map_err(missing));
+        }
         Some(Ok(host)) => {
             let made = |code: Vec<u8>, bindings, form| Made { hash, stage, bindings, code, ours: true, form, note: None };
             match bindings::written(&host, &native) {
@@ -407,19 +469,28 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         // (With the quad mask it is the translation's: ours leave no pixels out.)
         out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
     }
-    if strands::HASHES.contains(&hash) && strands::enabled()
-        && let Some(base) = out.iter().flatten().find(|m| m.stage == stage && m.form == USUAL && !m.ours)
-    {
-        match guarded(|| strands::variant(hash, container, native.clone(), base)) {
-            Ok(variant) => out.push(Ok(variant)),
-            Err(why) => eprintln!("Native: fine hair unavailable for {hash:016x}: {why}"),
-        }
-    }
     if tight.has(container, stage) {
         out.extend(packed(hash, stage, container, &native, &out));
     }
-    if !calibration && let Some(own) = ours::native(hash, native.stage) {
+    if let Some(own) = ours::native(hash, native.stage) {
         beside(own, &mut out);
+    }
+    if emit::hdr_join::has_layer_join(hash) {
+        let joined = |stage: Stage| -> Result<Made, String> {
+            let (host, _) = emit::with_layer_join(true, || chosen(container, stage == Stage::Quad))?;
+            let bindings = bindings::written_joined(&host, &native)?;
+            Ok(Made { hash, stage, bindings, code: with_whole_ballots(host.dxil, stage, native.wave64), ours: false, form: RENO4, note: None })
+        };
+        // (All of its stages or none: whoever finds one takes the other for granted.)
+        match [Some(stage), (stage == Stage::Pixel).then_some(Stage::Quad)].into_iter().flatten().map(joined).collect::<Result<Vec<_>, _>>() {
+            Ok(all) => out.extend(all.into_iter().map(Ok)),
+            Err(why) => {
+                if let Some(usual) = out.iter_mut().flatten().find(|m| m.form == USUAL) {
+                    let before = usual.note.take().map(|note| format!("{note}; ")).unwrap_or_default();
+                    usual.note = Some(format!("{before}it has no form with RenoDX: {why}"));
+                }
+            }
+        }
     }
     // (The usual form last: [`Pack::kept`] takes it for the sign that all of the program is there.)
     out.sort_by_key(|m| m.as_ref().is_ok_and(|m| m.form == USUAL));
@@ -533,13 +604,14 @@ impl Half<'_> {
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
             let native = guarded(|| native(container))?;
             let link = |heap: bool| -> Result<HostShader, String> {
-                guarded(|| match self.stage {
+                let made = || match self.stage {
                     Stage::Mesh => emit::link_mesh(container, &self.of.code, &self.pixel.code, heap).map_err(|e| e.to_string())?.ok_or_else(|| "it hands on all it has".to_owned()),
                     stage => emit::link_pixel(container, stage == Stage::Quad, heap).map_err(|e| e.to_string()),
-                })
+                };
+                guarded(|| exact::translated(self.hash, made))
             };
             // (Bound as the usual form is, whichever way that was: see `chosen`.)
-            let same = |host: &HostShader| bindings::written_for(host, &native, Some(hash(container))).is_ok_and(|b| b == usual.1);
+            let same = |host: &HostShader| bindings::written(host, &native).is_ok_and(|b| b == usual.1);
             let host = match link(false)? {
                 host if same(&host) => host,
                 _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
@@ -547,7 +619,7 @@ impl Half<'_> {
             let code = with_whole_ballots(host.dxil, self.stage, native.wave64);
             Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code, ours: false, form: JOINED, note: None })
         };
-        made().map_err(|why| Missing { hash: self.hash, stage: Some(self.stage), why: format!("half of a pair: {why}") })
+        emit::with_layer_join(false, || by_texture(self.hash, made)).map_err(|why| Missing { hash: self.hash, stage: Some(self.stage), why: format!("half of a pair: {why}") })
     }
 }
 
@@ -800,6 +872,8 @@ impl State<'_> {
         self.went.raw += usize::from(m.form == RAW);
         self.went.titles += usize::from(m.form == TITLES);
         self.went.native += usize::from(matches!(m.form, NATIVE | NATIVE_PACKED));
+        self.went.reno4 += usize::from(m.form == RENO4);
+        self.went.blended += usize::from(m.form == BLEND);
         self.went.ours += usize::from(m.ours && m.form == USUAL);
         self.went.notes.extend(m.note.map(|note| (m.hash, note)));
         self.went.kept += usize::from(is_kept);
@@ -861,6 +935,18 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     let of = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut seen = HashSet::new();
     let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).filter(|c| seen.insert(c.0)).collect();
+    let mut notes = Vec::new();
+    let containers: Vec<(u64, Cow<'_, [u8]>)> = containers
+        .into_iter()
+        .map(|(hash, container)| match patterns::described(hash, container) {
+            Some(Ok(container)) => (hash, Cow::Owned(container)),
+            Some(Err(why)) => {
+                notes.push((hash, format!("its samplers stay the usual ones: {why}")));
+                (hash, Cow::Borrowed(container))
+            }
+            None => (hash, Cow::Borrowed(container)),
+        })
+        .collect();
     // (The pairs, which take as long as a few hundred programs.)
     let total = (containers.len() + containers.len() / 50) as u64;
     let mut pack = Pack::open(work, card).map_err(of)?;
@@ -871,12 +957,12 @@ pub fn make<C: AsRef<[u8]> + Sync>(
             _ => {}
         }
     }
-    let tight = Tight::of(containers.iter().map(|c| c.1), card);
-    let state = Mutex::new(State { pack, went: Went::default(), failed: None, forms: HashMap::new(), pixels: HashMap::new(), large: BTreeMap::new() });
+    let tight = Tight::of(containers.iter().map(|c| &*c.1), card);
+    let state = Mutex::new(State { pack, went: Went { notes, ..Went::default() }, failed: None, forms: HashMap::new(), pixels: HashMap::new(), large: BTreeMap::new() });
     let hold = || state.lock().unwrap_or_else(|e| e.into_inner());
 
     let program = |n: usize| {
-        let (hash, container) = containers[n];
+        let (hash, container) = (containers[n].0, &*containers[n].1);
         let kept = {
             let mut state = hold();
             if state.failed.is_some() {
@@ -942,7 +1028,7 @@ mod tests {
 
     const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false, no_rays: false };
     /// The card is the process's, not a test's: whoever sets one holds this.
-    static CARD_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static CARD_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_kind_of_card_is_one_word() {
@@ -967,21 +1053,21 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "2228e9dc5fd77221";
+        const LOOKED_AT: &str = "b5134b176bc54e17";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
     }
 
     /// Only the packs of AMD's cards with waves of 64 lanes are made again for [`ballots`]: all others have the recipe of cb7343ea, with rays and without,
-    /// but for [`STRETCHES`], which came later and are made again alone, and for [`CALIBRATION`], for which every pack is made again once.
+    /// but for [`STRETCHES`], the code the translator adds and [`changed_here`], which came later and are made again alone, and for [`CALIBRATION`], for which every pack is made again once.
     #[test]
     fn only_wide_amd_cards_have_another_digest() {
         let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // (The four files in the recipe of a card without rays, by their digest: cb7343ea's, but for `bindings.rs`, which has the calibration buffer since.)
+        // (The four files in the recipe of a card without rays, by their digest: cb7343ea's, but for `bindings.rs`, which has the calibration buffer since, and `ours.rs`, which has [`BLEND`].)
         let mut files = blake3::Hasher::new();
         MADE_WITHOUT_RAYS.iter().for_each(|f| _ = files.update(f.as_bytes()));
-        assert_eq!(files.finalize().to_hex().as_str(), "4c899c53df1ead4245b4ebc84dd79928781313dc6b7eb819d976143c5b4b9ecb");
+        assert_eq!(files.finalize().to_hex().as_str(), "55235a80da6ded0e510c3d4fe21ecf65945ef8bb6c629e65305eff4f054d3fcd");
         // The recipe as cb7343ea wrote it.
         let before = |card: Card, calibration: bool| -> [u8; 32] {
             set_card(card);
@@ -998,7 +1084,9 @@ mod tests {
             }
             let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
             let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-            *blake3::hash(format!("all {}{ours}{}", all.finalize().to_hex(), stretches()).as_bytes()).as_bytes()
+            let line = |(hash, change): (u64, u64)| format!("\n{hash:016x} {change:016x}");
+            let later: String = emit::added_programs().into_iter().chain(changed_here()).map(line).collect();
+            *blake3::hash(format!("all {}{ours}{later}{}", all.finalize().to_hex(), stretches()).as_bytes()).as_bytes()
         };
         for (word, same) in [
             ("nvidia-32+half", true),
@@ -1039,6 +1127,18 @@ mod tests {
         }
         assert!(changed_or_not(code.clone(), |_| None) == code);
         assert!(changed_or_not(code.clone(), |_| panic!("a fault of the patch")) == code);
+    }
+
+    #[test]
+    fn a_program_whose_levels_do_not_fit_stays_and_says_so() {
+        let as_it_is = |hash: u64| Made { note: Some("before".to_owned()), ..one(hash, Stage::Compute, b"no container") };
+        let mut made = as_it_is(levels::PROGRAMS[0]);
+        with_whole_way(&mut made);
+        assert_eq!((&made.code[..], &made.bindings[..]), (&b"no container"[..], &[7; 5][..]));
+        assert!(made.note.unwrap().starts_with("before; its levels go by the ray alone: "));
+        let mut made = as_it_is(1);
+        with_whole_way(&mut made);
+        assert_eq!(made.note.as_deref(), Some("before"));
     }
 
     /// A mesh program and a pixel program with the same nine components between them. `half`: whether four of them have 16 bits.
@@ -1190,11 +1290,29 @@ mod tests {
         lines.remove(5);
         assert_eq!(before(&lines.join("\n")), Some(HashSet::from([other, new])));
         assert!(recipe(Card { lanes: 64, ..CARD }).lines().next() != now.lines().next());
+        // A pack from before a change of ours to single programs: those alone are made again.
+        let changed: HashSet<_> = changed_here().iter().map(|p| p.0).collect();
+        let older: Vec<_> = now.lines().filter(|l| !u64::from_str_radix(l.split(' ').next().unwrap(), 16).is_ok_and(|h| changed.contains(&h))).collect();
+        assert_eq!(before(&older.join("\n")), Some(changed));
+        // A program with other code added, or none before, is made again, and no other.
+        let added = emit::added_programs();
+        let (first, last) = (*added.keys().next().unwrap(), *added.keys().last().unwrap());
+        let line = |hash: &u64| format!("{hash:016x} {:016x}", added[hash]);
+        let older: Vec<_> = now.lines().filter(|l| *l != line(&first)).map(|l| if l == line(&last) { format!("{last:016x} 0123456789abcdef") } else { l.to_owned() }).collect();
+        assert_eq!(before(&older.join("\n")), Some(HashSet::from([first, last])));
         assert_eq!(identity(CARD), *blake3::hash(now.as_bytes()).as_bytes());
+        let (all, once) = (now.lines().count(), now.lines().collect::<HashSet<_>>().len());
+        assert_eq!(all, once, "no line stands there twice: a change that has the line of another would not be seen");
         // A pack from before there were stretches has them made again, and nothing else.
         let of_old = before(now.strip_suffix(&stretches()).unwrap()).unwrap();
         assert_eq!(of_old, STRETCHES.iter().map(|s| s.0).collect());
         assert!(ours::digests(false).iter().all(|(hash, _)| !of_old.contains(hash)));
+    }
+
+    /// Those with a join have no version for cards without rays, whose programs come alone.
+    #[test]
+    fn a_card_without_rays_has_the_forms_of_renodx_too() {
+        assert!(emit::hdr_join::all().all(|hash| ours::without_rays(hash).is_none() && !emit::rr_raw(hash) && !SUN_TILES.contains(&hash)));
     }
 
     #[test]

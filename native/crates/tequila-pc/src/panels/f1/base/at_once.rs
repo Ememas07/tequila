@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(STARTS[index].first, Some("LARP_FOG_FILTER"));
         assert!(extra::live_row(key) && super::super::ready::start(key));
         assert_eq!(now(key), Some("0"));
-        assert!(!set(key, "2"));
+        assert!(!set(key, "3"));
 
         let dir = std::env::temp_dir().join(format!("tequila-fog-menu-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -113,8 +113,14 @@ mod tests {
         assert!(set(key, "0"));
         begins(&kept);
         assert_eq!(now(key), Some(if extra::fixed(index) { "0" } else { "1" }));
+        extra::set(&mut s, index, 2);
+        assert_eq!(now(key), Some("2"));
+        assert_eq!(menu_values(&s.path).get(key).map(String::as_str), Some("2"));
+        assert!(crate::render::smooth::pending("2"));
+        assert_ne!(crate::render::smooth::choice(), "2");
         extra::set(&mut s, index, 0);
         assert_eq!(now(key), Some("0"));
+        assert!(!crate::render::smooth::pending("0"));
         assert!(!menu_values(&s.path).contains_key(key));
         std::fs::remove_file(menu_path(&s.path)).unwrap();
         std::fs::remove_dir(dir).unwrap();

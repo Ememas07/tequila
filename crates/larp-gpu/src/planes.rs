@@ -393,13 +393,8 @@ pub(crate) fn record(
     let hdr = crate::hdr::hdr_active() && format != DXGI_FORMAT_R8_UNORM;
     let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
     // FG's R8 coverage pass must use the same nits as the visible UI.
-    let white = if blend && (hdr || laid == Laid::InLight) && crate::hdr::is_renodx() {
-        crate::hdr::ui_nits()
-    } else if laid == Laid::InLight {
-        crate::hdr::interface_white()
-    } else {
-        crate::hdr::paper_white()
-    };
+    let renodx_hud = blend && (hdr || laid == Laid::InLight) && crate::hdr::is_renodx();
+    let white = crate::hdr::plane_white(laid == Laid::InLight, renodx_hud);
     let target = host.rtv(0, Some(back), None);
     draw(pass, &host.device, list, target, size, format, laid, (plane, viewed), scene, [white.to_bits(), flags, 0])
 }
@@ -408,7 +403,9 @@ pub(crate) fn record(
 const LINEAR: u32 = 4;
 
 fn grading(flags: u32) -> [u32; 3] {
-    [crate::hdr::paper_white().to_bits(), flags, crate::tonemap::peak_in_use().to_bits()]
+    // (The scene's white and peak, as the title's own programs have them from the first table of colours on.)
+    let words = crate::tonemap::reno4_words(true);
+    [words[2], flags, words[1]]
 }
 
 /// Whether the scene is graded now: RenoDX HDR asked for, and the swap chain

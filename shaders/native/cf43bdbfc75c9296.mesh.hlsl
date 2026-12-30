@@ -19,7 +19,7 @@ struct Out {
 [numthreads(32, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2, shift = (c[4].z >> 28) & 12;
+    const uint a0 = (rootRow(2).x >> 5) << 2, a1 = (rootRow(2).y >> 5) << 2, a2 = (rootRow(2).z >> 5) << 2, shift = (rootRow(4).z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), named = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wShift = tables.Load(a0 + 192), wK = tables.Load(a2);
     const uint4 h = vertices_.Load4(0), lo = vertices_.Load4(96);
@@ -29,7 +29,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     SetMeshOutputCounts(p.nv, p.np);
 
     const Buf ids = buf(meta.x), props = buf(meta.w), world = buf(named.w), cam = cbv(wCam), k_ = cbv(wK);
-    const uint slot = paletteSlot(ids.L(min(c[3].z + 8, LIMIT - ids.base)));
+    const uint slot = paletteSlot(ids.L(min(rootRow(3).z + 8, LIMIT - ids.base)));
     const uint who = buf(named.x).L(20);
     const float3 k = row3(k_, 0);
     const float second = asfloat(k_.L(92));

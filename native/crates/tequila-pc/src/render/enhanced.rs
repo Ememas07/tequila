@@ -1,7 +1,7 @@
 //! A local pack for Enhanced Gore 1.5.0, used only while its ASI is loaded.
 //! Never change the base pack or its recipe. Keep code and bindings together.
 use super::{ENTRY, HEAD, Pack, Stage, USUAL};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 const PROGRAMS: [u64; 21] = [
@@ -33,7 +33,7 @@ pub(in crate::render) fn loaded() -> bool {
     !unsafe { GetModuleHandleW(windows_sys::w!("EnhancedGore.asi")) }.is_null()
 }
 
-fn checked(base: &Pack, file: &Path) -> Result<Box<Pack>, String> {
+pub(super) fn checked(base: &Pack, file: &Path) -> Result<Box<Pack>, String> {
     let extra = Box::new(Pack::open(file)?);
     if extra.programs.len() != PROGRAMS.len() {
         return Err("expected 21 compute programs".into());
@@ -65,11 +65,19 @@ fn allowed(present: bool, disabled: bool, swap: bool) -> bool {
     present && !disabled && !swap
 }
 
+fn disabled() -> bool {
+    larp_modman::env_off() || std::env::var("KEROSENE_GORE_SKIN").is_ok_and(|v| v.starts_with('0'))
+}
+
+/// Its pack beside the base pack `path`, if it is used in this game (without a folder of other programs).
+pub(super) fn file(path: &Path) -> Option<PathBuf> {
+    let file = path.with_file_name("EnhancedGore.pack");
+    (allowed(loaded(), disabled(), false) && file.is_file()).then_some(file)
+}
+
 impl Pack {
     pub(in crate::render) fn with_enhanced_gore(mut self, path: &Path) -> Self {
-        let disabled = larp_modman::env_off()
-            || std::env::var("KEROSENE_GORE_SKIN").is_ok_and(|v| v.starts_with('0'));
-        if !allowed(loaded(), disabled, self.others.is_some()) {
+        if !allowed(loaded(), disabled(), self.others.is_some()) {
             tracing::info!(
                 "Enhanced Gore: base pack selected (plugin absent, disabled, or swap enabled)"
             );

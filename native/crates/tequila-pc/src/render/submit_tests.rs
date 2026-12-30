@@ -718,6 +718,109 @@ fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
     b.quiet();
 }
 
+/// The end is over, but its queue has yet to write a word the graphics queue wrote behind it: the next value waits its turn there, and the word's fence
+/// never falls.
+#[test]
+fn a_word_keeps_its_order_when_the_end_is_over_before_its_queue_wrote_it() {
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s;
+    if !s.fence_order {
+        return;
+    }
+    let word = AtomicU64::new(0);
+    let at = word.as_ptr() as u64;
+    // SAFETY: plain creations; fences that live as long as the test.
+    let holds: [ID3D12Fence; 2] = std::array::from_fn(|_| unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
+    let hold = |i: usize| {
+        // SAFETY: as above.
+        unsafe { s.cards[LAST].queue.Wait(&holds[i], 1) }.unwrap();
+    };
+    hold(0);
+    lock(&s.cards[0].going).end = true;
+    s.go(0, vec![Order::Write { address: at, value: 1 }]);
+    s.is_over(&[]);
+    hold(1);
+    // The next frame's: it goes to the end's queue, behind the first.
+    s.go(0, vec![Order::Write { address: at, value: 2 }]);
+    // SAFETY: as above.
+    unsafe { holds[0].Signal(1) }.unwrap();
+    b.until("the first word", || word.load(Relaxed) == 1);
+    b.until("the end", || s.ahead(&lock(&s.end)) == 0);
+    s.goes_on();
+    assert_eq!(lock(&s.end).n, 0, "nothing is known of an end any more");
+    // The one after that must not overtake it.
+    s.go(0, vec![Order::Write { address: at, value: 3 }]);
+    let done = Arc::<Word>::default();
+    s.signal(0, &done, 1);
+    b.until("the graphics queue", || done.now() == 1);
+    let fence = s.signals.fence(at, None).unwrap().0.fence.clone();
+    // SAFETY: a plain question.
+    let now = || unsafe { fence.GetCompletedValue() };
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(now(), 1, "the third value came before the second");
+    // SAFETY: as above.
+    unsafe { holds[1].Signal(1) }.unwrap();
+    b.until("the last word", || word.load(Relaxed) == 3);
+    assert_eq!(now(), 3);
+    // Once all of that is written the graphics queue writes by itself again.
+    s.go(0, vec![Order::Write { address: at, value: 4 }]);
+    b.until("a word by itself", || word.load(Relaxed) == 4);
+    b.quiet();
+}
+
+/// A word that only the end before last knew: no compute queue's write of it goes to the end's queue any more, and the graphics queue's only while the
+/// earlier value is not written yet.
+#[test]
+fn a_word_of_an_earlier_end_is_not_one_of_the_next() {
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s;
+    if !s.fence_order {
+        return;
+    }
+    let words: [AtomicU64; 3] = Default::default();
+    let [ours, theirs, new] = words.each_ref().map(|w| w.as_ptr() as u64);
+    // SAFETY: plain creations; fences that live as long as the test.
+    let holds: [ID3D12Fence; 2] = std::array::from_fn(|_| unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
+    // SAFETY: as above.
+    let hold = |i: usize| unsafe { s.cards[LAST].queue.Wait(&holds[i], 1) }.unwrap();
+    // SAFETY: a plain question.
+    let now = |at: u64| unsafe { s.signals.fence(at, None).unwrap().0.fence.GetCompletedValue() };
+    let write = |which: usize, address: u64, value: u64| s.go(which, vec![Order::Write { address, value }]);
+    hold(0);
+    lock(&s.cards[0].going).end = true;
+    write(0, ours, 1);
+    write(0, theirs, 1);
+    s.is_over(&[]);
+    // The next frame's, behind that end.
+    write(0, ours, 2);
+    write(0, theirs, 2);
+    let written = lock(&s.end).signalled;
+    hold(1);
+    // The next end, as alone() begins it.
+    lock(&s.end).words.retain(|_, n| s.is_on_its_way(*n));
+    assert_eq!(lock(&s.end).words.len(), 2, "both are still to be written");
+    lock(&s.cards[0].going).end = true;
+    write(0, new, 1);
+    s.is_over(&[]);
+    // A compute queue writes a word of the end before by itself, and one of this end behind it.
+    write(1, theirs, 3);
+    b.until("a compute queue's own write", || now(theirs) == 3);
+    write(1, new, 2);
+    // SAFETY: as above.
+    unsafe { holds[0].Signal(1) }.unwrap();
+    b.until("the earlier values", || s.cards[LAST].reached(written, false));
+    assert!(s.ahead(&lock(&s.end)) != 0, "the second end is held");
+    assert_eq!((now(ours), now(new)), (2, 0));
+    // The earlier value is there: nothing keeps the graphics queue's next one back.
+    write(0, ours, 3);
+    b.until("the graphics queue's own write", || now(ours) == 3);
+    assert_eq!(now(new), 0, "a word of the end that runs waits for it");
+    // SAFETY: as above.
+    unsafe { holds[1].Signal(1) }.unwrap();
+    b.until("the last word", || now(new) == 2);
+    b.quiet();
+}
+
 /// What an end left in our own memory waits there for the next end, and goes to its place in a frame that has none.
 #[test]
 fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
@@ -1006,5 +1109,52 @@ fn a_list_that_waits_was_not_begun_when_the_card_stopped() {
     unsafe { gate.Signal(1) }.unwrap();
     b.until("the other", || done.now() == 2);
     assert!(says.starts_with("; none of our lists was under way, 1 were not begun"), "{says}");
+    b.quiet();
+}
+
+/// Whoever keeps the books of structures hears of each build whose list never ran, however it was lost, and of no other; with no lock of ours held.
+#[test]
+fn builds_of_lists_that_never_ran_are_told_of() {
+    let Some(b) = Bench::new() else { return };
+    let told: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+    let (to, s) = (told.clone(), Arc::downgrade(&b.s));
+    b.s.on_unbuilt(Box::new(move |builds| {
+        let s = s.upgrade().unwrap();
+        assert!(s.cards.iter().all(|c| c.going.try_lock().is_ok()) && s.pairs.try_lock().is_ok() && s.end.try_lock().is_ok() && s.unbuilt.try_lock().is_ok());
+        to.lock().unwrap().extend_from_slice(builds);
+    }));
+    let told = || std::mem::take(&mut *told.lock().unwrap());
+    let list = |compute: bool, name: u64, behind: u64| {
+        let Order::Run(mut open) = b.copy(compute, 0, 1) else { unreachable!() };
+        (open.name, open.behind, open.builds) = (name, behind, vec![(0x1000 * name, name)]);
+        open
+    };
+    let builds = |names: &[u64]| names.iter().map(|&n| (0x1000 * n, n)).collect::<Vec<_>>();
+    b.put(&[1, 0]);
+
+    // It ran: nothing to tell.
+    let done: Arc<Word> = Arc::default();
+    b.s.go(0, vec![Order::Run(list(false, 1, 0)), Order::Beside(list(true, 2, 1))]);
+    b.s.signal(0, &done, 1);
+    b.until("both", || done.now() == 1);
+    assert_eq!(told(), []);
+    // The engine's list began anew, or there is none.
+    b.s.forgotten(vec![Order::Run(list(false, 3, 0)), Order::Beside(list(true, 4, 3))]);
+    assert_eq!(told(), builds(&[3, 4]));
+    b.s.send(list(false, 5, 0), 0);
+    assert_eq!(told(), builds(&[5]));
+    b.s.send_beside(list(true, 6, 0), 0);
+    assert_eq!(told(), builds(&[6]));
+    // Of the wrong kind; and torn from the one it goes on from, with the builds that read what it was to write.
+    b.s.go(0, vec![Order::Run(list(true, 7, 0))]);
+    assert_eq!(told(), builds(&[7]));
+    b.s.go(0, vec![Order::Run(list(false, 8, 99)), Order::Beside(list(true, 9, 8))]);
+    assert_eq!(told(), builds(&[8, 9]));
+    // Only the graphics queue has one beside it.
+    b.s.go(1, vec![Order::Beside(list(true, 10, 0))]);
+    assert_eq!(told(), builds(&[10]));
+    b.s.signal(0, &done, 2);
+    b.until("nothing more", || done.now() == 2);
+    assert!(told().is_empty() && lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
     b.quiet();
 }

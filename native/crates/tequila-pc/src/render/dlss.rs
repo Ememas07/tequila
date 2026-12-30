@@ -386,6 +386,8 @@ struct Asked {
     reflection: Option<(u64, [u32; 2], rr::View)>,
     /// A film may present many frames without dispatching the upscaler at all.
     last_frame: Option<u64>,
+    /// How far it is with the last jump of the game's clock.
+    renewed: dlss_resets::Renewed,
     /// Memory for what a picture uses, and what of the engine's own it reads beside the next frame. Empty between pictures.
     used: Vec<Arc<super::textures::Tex>>,
     reads: Vec<u32>,
@@ -631,13 +633,39 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
-/// Ray Reconstruction gathers its picture over at least so many of them, also where few pixels or none are left out (Darner #1229).
-const RAYS_PHASES: i32 = 32;
-
-/// How many such places there are for a width drawn and a width shown; `rays`: Ray Reconstruction makes the picture.
+/// How many such places there are for a width drawn and a width shown.
+/// With Ray Reconstruction there are no fewer than [`PHASES_WITH_RAYS`], as Suspect and Mandy (GPL-3.0-or-later) have it too.
 fn phases(render: u32, output: u32, rays: bool) -> i32 {
-    let places = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
-    if rays { places.max(RAYS_PHASES) } else { places }
+    let count = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
+    if rays { count.max(PHASES_WITH_RAYS) } else { count }
+}
+
+const PHASES_WITH_RAYS: i32 = 32;
+
+/// `LARP_RR_PHASES=0`: as many places as without Ray Reconstruction.
+fn more_phases() -> bool {
+    static MORE: OnceLock<bool> = OnceLock::new();
+    *MORE.get_or_init(|| {
+        let more = dlss_inputs::says("LARP_RR_PHASES");
+        tracing::info!("Ray Reconstruction: {}", if more { "at least 32 places within a pixel" } else { "as many places within a pixel as DLSS has (LARP_RR_PHASES)" });
+        more
+    })
+}
+
+/// `LARP_RR_AUTO_EXPOSURE_FLAG=1`: Ray Reconstruction is made with the flag for a brightness of its own finding, as it was before.
+fn exposure_flag_with_rays() -> bool {
+    static OLD: OnceLock<bool> = OnceLock::new();
+    *OLD.get_or_init(|| {
+        let old = std::env::var("LARP_RR_AUTO_EXPOSURE_FLAG").is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)));
+        tracing::info!("Ray Reconstruction: {} the flag for a brightness of its own finding", if old { "made with (LARP_RR_AUTO_EXPOSURE_FLAG)" } else { "made without" });
+        old
+    })
+}
+
+/// Whether a feature is Ray Reconstruction in the sense of [`creation_flags`] and [`exposure_fits`]. With `old` ([`exposure_flag_with_rays`]) it is
+/// treated as Super Resolution in both.
+fn never_finds(rays: bool, old: impl FnOnce() -> bool) -> bool {
+    rays && !old()
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
@@ -646,13 +674,10 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
     }
     let context = if asks_context() { context } else { std::ptr::null_mut() };
     let desc = desc.cast_const();
-    // (Whether another than DLSS makes the pictures of what is asked about.)
-    let mut other = false;
     if !context.is_null() {
         // SAFETY: the engine's place for what `create` gave it.
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
-        other = all.as_ref().and_then(|all| all.get(&name)).is_some_and(|asked| asked.other.is_some());
         // SAFETY: a description of the engine's.
         let said = all.as_mut().and_then(|all| unsafe { match all.get_mut(&name)?.other.as_mut()? { Other::Fsr(context) => context.query(desc), Other::Xess(_) => None } });
         if let Some(DONE) = said {
@@ -667,7 +692,8 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
                 if out.is_null() {
                     return WRONG;
                 }
-                out.write(phases(field(desc, 0x10), field(desc, 0x14), !other && rr::on()));
+                let rays = has_dlss() && rr::on() && more_phases();
+                out.write(phases(field(desc, 0x10), field(desc, 0x14), rays));
             }
             0x1_0005 => {
                 let (index, count) = (field::<i32>(desc, 0x10), field::<i32>(desc, 0x14));
@@ -879,7 +905,7 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
-/// The marks a feature is made with. Ray Reconstruction is never left to find the exposure itself (Darner #1229).
+/// The marks a feature is made with. Ray Reconstruction is never left to find the exposure itself (Darner #1229; Suspect and Mandy, GPL-3.0-or-later).
 fn creation_flags(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
     let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure && !rays, 64)];
     marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum()
@@ -893,7 +919,8 @@ fn exposure_fits(made_auto: bool, rays: bool, wanted_auto: bool) -> bool {
 
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
-    let auto_exposure = auto_exposure && !rays;
+    let never = never_finds(rays, exposure_flag_with_rays);
+    let auto_exposure = auto_exposure && !never;
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -905,7 +932,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         map.u32(name, value);
     }
     map.i32(c"PerfQualityValue", quality);
-    map.i32(c"DLSS.Feature.Create.Flags", creation_flags(flags, auto_exposure, rays));
+    map.i32(c"DLSS.Feature.Create.Flags", creation_flags(flags, auto_exposure, never));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
     let names = if rays {
@@ -1178,6 +1205,11 @@ fn plain_ones() -> (u32, bool) {
     })
 }
 
+/// The game's clock jumped, from one minute of the day to another: the sky in the history is an old one ([`dlss_resets`]).
+pub(crate) fn clock_jumped(from: u32, to: u32) {
+    dlss_resets::clock_jumped(from, to);
+}
+
 fn is_menu_state(plain_menus: bool, paused: bool, photo_mode: bool, loading: bool) -> bool {
     plain_menus && ((paused && !photo_mode) || loading)
 }
@@ -1336,9 +1368,9 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
 }
 
-/// The recorder has not called back.
+/// The recorder could not open the list or hand it to the queue.
 fn no_list<T>() -> Result<T, String> {
-    Err("no list to be had".to_owned())
+    Err("no list could be sent".to_owned())
 }
 
 /// A cached overlap target can outlive the picture or a change in the input path.
@@ -1415,7 +1447,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let reset = if asked.other.is_none() {
         let frame = renderer.space.frames();
         dlss_resets::watch(&dlss_resets::Picture { context: name, frame, last: asked.last_frame, asked: reset, supplied, sound: numbers });
-        asked.begin_picture(frame, reset || supplied != numbers)
+        let jumped = dlss_resets::after_a_jump(&mut asked.renewed, frame, reset);
+        asked.begin_picture(frame, reset || supplied != numbers || jumped)
     } else {
         reset
     };
@@ -1445,7 +1478,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         rr::shows(request.render, output);
     }
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && exposure_fits(f.auto_exposure, f.rays, auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1]
+            && exposure_fits(f.auto_exposure, never_finds(f.rays, exposure_flag_with_rays), auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
@@ -1563,7 +1597,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         let mut depth_copy = None;
         let mut vectors_copy = None;
         // SAFETY: the caller's.
-        unsafe {
+        let sent = unsafe {
             r.aside(&used, |list| {
                 let _one = held(&ONE);
                 let batch = Batch::new(list);
@@ -1596,7 +1630,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
                 }
                 made = guides.map(|result| result.map(|guides| (clean, guides)));
-            });
+            })
+        };
+        if !sent {
+            // Do not consume or publish copies that were only recorded.
+            made = None;
+            inputs = None;
+            neural = None;
         }
         if let Some(inputs) = inputs.take() {
             super::generate::recorded(r.last(), inputs);
@@ -1640,7 +1680,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 done = Some(told);
             };
             // SAFETY: the caller's.
-            unsafe { r.alone(&reads, &[out.id], twins.into_iter().map(|t| t.1).collect(), record) };
+            if !unsafe { r.alone(&reads, &[out.id], twins.into_iter().map(|t| t.1).collect(), record) } {
+                return no_list();
+            }
             done.unwrap_or_else(no_list)
         });
         done_with(&mut asked.reads, reads);
@@ -1662,6 +1704,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // (Now without the copies.)
         lists(&mut used);
     }
+    let mut reconstruction = None;
     let record = |list: &ID3D12GraphicsCommandList7| {
         let batch = Batch::new(list);
         if let Some(context) = &mut asked.other {
@@ -1776,12 +1819,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 })();
                 match made {
                     Ok(()) => {
-                        asked.reflection = found.history(frame, render);
-                        rr::made();
-                        raw::made(true);
-                        raw_shadows::took(true, renderer.space.frames());
-                        asked.rebuilt = Some(Rebuilt { texture: out.id, shown: super::frames::now() });
-                        asked.reconstructed();
+                        // Publish a new history only once the list has closed successfully.
+                        reconstruction = Some(found.history(frame, render));
                         return Ok(());
                     }
                     Err(why) => {
@@ -1858,8 +1897,23 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         done = Some(made);
     };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    let sent = unsafe { r.aside(&used, record) };
     done_with(&mut asked.used, used);
+    if !sent {
+        asked.last = None;
+        asked.rebuilt = None;
+        asked.steady = 0;
+        asked.reflection = None;
+        return no_list();
+    }
+    if let Some(history) = reconstruction {
+        asked.reflection = history;
+        rr::made();
+        raw::made(true);
+        raw_shadows::took(true, renderer.space.frames());
+        asked.rebuilt = Some(Rebuilt { texture: out.id, shown: super::frames::now() });
+        asked.reconstructed();
+    }
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }
@@ -2238,21 +2292,12 @@ mod tests {
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
-        assert_eq!([phases(2560, 2560, false), phases(1280, 2560, false), phases(1707, 2560, false)], [8, 32, 18]);
+        let of = |rays| [2560, 1280, 1707, 853].map(|render| phases(render, 2560, rays));
+        assert_eq!(of(false), [8, 32, 18, 73]);
+        assert_eq!(of(true), [32, 32, 32, 73], "never fewer with Ray Reconstruction");
         let all: Vec<[f32; 2]> = (1..=8).map(|i| [halton(i, 2) - 0.5, halton(i, 3) - 0.5]).collect();
         assert!(all.iter().flatten().all(|v| (-0.5..0.5).contains(v)));
         assert_eq!(all[0][0], 0.0);
-    }
-
-    #[test]
-    fn ray_reconstruction_has_at_least_32_places_at_every_size() {
-        // Quality, Ultra Quality, full size (DLAA).
-        for drawn in [1707, 1971, 2560] {
-            assert_eq!(phases(drawn, 2560, true), 32, "{drawn}");
-            assert!(phases(drawn, 2560, false) < 32, "{drawn}");
-        }
-        // Where there are more, they stay.
-        assert_eq!([phases(853, 2560, true), phases(853, 2560, false)], [73, 73]);
     }
 
     #[test]
@@ -2263,6 +2308,22 @@ mod tests {
         // Super Resolution made without it is made anew for a picture that needs it; Ray Reconstruction is not, or it would be at every picture.
         assert!(!exposure_fits(false, false, true) && exposure_fits(true, false, true) && exposure_fits(false, false, false));
         assert!(exposure_fits(false, true, true) && exposure_fits(false, true, false));
+    }
+
+    #[test]
+    fn the_switch_gives_ray_reconstruction_the_old_rules_for_the_exposure_entirely() {
+        // What a feature made for a picture remembers and is made with, and whether it serves one that wants it found and one that does not.
+        let of = |auto: bool, rays, old: bool| {
+            let never = never_finds(rays, || old);
+            let made = auto && !never;
+            (made, creation_flags(HDR, made, never) & 64 != 0, [true, false].map(|wanted| exposure_fits(made, never, wanted)))
+        };
+        for auto in [true, false] {
+            // Without the switch it never finds it, has the engine's in every later picture, and is not made anew for any.
+            assert_eq!(of(auto, true, false), (false, false, [true; 2]));
+            assert_eq!(of(auto, true, true), (auto, auto, [auto, true]), "as it was before");
+            assert_eq!([of(auto, false, false), of(auto, false, true)], [(auto, auto, [auto, true]); 2], "Super Resolution does not ask");
+        }
     }
 
     #[test]

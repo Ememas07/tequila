@@ -891,47 +891,100 @@ fn light(c: i32) -> f64 {
     10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
 }
 
-/// Read the actual HDR10 output for both UI paths. A change to UI white cannot alter an uncovered pixel.
+/// Nits to ten bits.
+fn code(nits: f64) -> f64 {
+    let p = (nits / 10000.0).powf(0.1593017578125);
+    ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375) * 1023.0
+}
+
+/// `renodx()` of `screen.hlsl` as v0.8.2-rc5 has it.
+fn curve_of_before(nits: [f64; 3], white: f64, peak: f64) -> [f64; 3] {
+    let norm = nits.map(|n| n / white);
+    let bright = norm[0] * 0.2627 + norm[1] * 0.6780 + norm[2] * 0.0593;
+    let most = peak.max(white * 2.0) / white;
+    let toe = if bright < 0.18 { 0.18 * (bright / 0.18).powf(1.04) } else { bright };
+    let out = if toe <= 1.0 { toe } else { 1.0 + (most - 1.0) * (1.0 - (-(toe - 1.0) / (most - 1.0).max(0.25)).exp()) };
+    let far = ((bright - most * 0.7) / (most * 1.15 - most * 0.7)).clamp(0.0, 1.0);
+    let whiter = far * far * (3.0 - 2.0 * far) * 0.15;
+    norm.map(|n| (n * out / bright.max(1e-6) * (1.0 - whiter) + out * whiter).clamp(0.0, most) * white)
+}
+
+/// The previous RenoDX shows what v0.8.2-rc5 did, picture and interface.
 #[test]
-fn reno4_game_ui_white_is_independent_of_the_scene() {
-    let gpu = Gpu::get().expect("D3D12 device for UI brightness test");
-    const SIZE: [u32; 2] = [16, 4];
+fn the_previous_renodx_is_the_one_of_before() {
+    let gpu = presentation_test_gpu().expect("the software device");
+    const SIZE: [u32; 2] = [32, 8];
     let textures = Textures::new(&gpu.device).unwrap();
-    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |_, _| 3 << 30 | 500 * 0x10_0401);
-    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x < 8 { 0xffff_ffff } else { 0 });
+    let scene = |x: u32, y: u32| 3 << 30 | (x * 33) | (x * 33 * (8 - y) / 8) << 10 | (x * 33 * (y + 1) / 8) << 20;
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, scene);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x < 4 { 0xffff_ffff } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.grading = || hdr::Grading::Curve;
+    pass.wanted = || PLAIN;
+    let peak = f64::from(hdr::peak());
+    for (shines, white) in [(None, 150.0), (Some(300.0), 300.0)] {
+        SHINES.set(shines);
+        let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+        SHINES.set(None);
+        for c in ten(at(&shot, 1, 1)) {
+            assert!((light(c - 2)..=light(c + 2)).contains(&white), "the interface: {} for {white}", light(c));
+        }
+        for y in 0..SIZE[1] {
+            for x in 6..SIZE[0] {
+                let want = curve_of_before(ten(scene(x, y)).map(light), 150.0, peak).map(|n| code(n).round() as i32);
+                let got = ten(at(&shot, x, y));
+                assert!(near(got, want, 1), "{x} {y}: {got:?} for {want:?}");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The new RenoDX graded the picture in the game's programs: here it stays to the bit, whatever the interface's brightness; and what the player
+/// makes of its light does not go beyond the screen's peak.
+#[test]
+fn the_new_renodx_leaves_the_picture_alone_and_keeps_to_the_peak() {
+    let gpu = presentation_test_gpu().expect("the software device");
+    const SIZE: [u32; 2] = [32, 8];
+    let textures = Textures::new(&gpu.device).unwrap();
+    // (Up to 947 nits.)
+    let scene = |x: u32, y: u32| 3 << 30 | (x * 24) | (x * 3 * y) << 10 | (763 - x * 24) << 20;
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, scene);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x < 4 { 0xffff_ffff } else { 0 });
     let mut pass = Pass::new(&gpu.device).unwrap();
     pass.wanted = || PLAIN;
-    let mut scene = None;
-    let samples: [(f64, fn() -> Option<f32>); 4] = [(48.0, || Some(48.0)), (178.0, || Some(178.0)), (203.0, || Some(203.0)), (500.0, || Some(500.0))];
-    for as_light in [false, true] {
-        for (nits, ui) in samples {
-            pass.renodx_ui = ui;
-            SHINES.set(as_light.then_some(150.0));
+    let gradings: [(f64, fn() -> hdr::Grading); 3] = [
+        (48.0, || hdr::Grading::Programs { ui: 48.0, peak: 1000.0 }),
+        (203.0, || hdr::Grading::Programs { ui: 203.0, peak: 1000.0 }),
+        (500.0, || hdr::Grading::Programs { ui: 500.0, peak: 1000.0 }),
+    ];
+    for (white, grading) in gradings {
+        pass.grading = grading;
+        for shines in [None, Some(300.0)] {
+            SHINES.set(shines);
             let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
             SHINES.set(None);
-            eprintln!("Native light={as_light} requested={nits} measured={:.2}", light(ten(at(&shot, 2, 1))[0]));
-            for code in ten(at(&shot, 2, 1)) {
-                assert!((light(code - 2)..=light(code + 2)).contains(&nits), "{as_light} {} for {nits}", light(code));
+            for c in ten(at(&shot, 1, 1)) {
+                assert!((light(c - 2)..=light(c + 2)).contains(&white), "the interface: {} for {white}", light(c));
             }
-            let bare = at(&shot, 12, 1);
-            assert_eq!(*scene.get_or_insert(bare), bare);
-            assert_ne!(bare & 0x3fff_ffff, 0);
-        }
-    }
-    // A LUT-graded backbuffer passes through exactly. Both blending paths still apply UI white.
-    pass.test_lut_graded = true;
-    for as_light in [false, true] {
-        for (nits, ui) in samples {
-            pass.renodx_ui = ui;
-            SHINES.set(as_light.then_some(150.0));
-            let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
-            SHINES.set(None);
-            assert_eq!(ten(at(&shot, 12, 1)), [500; 3]);
-            for code in ten(at(&shot, 2, 1)) {
-                assert!((light(code - 2)..=light(code + 2)).contains(&nits));
+            for (x, y) in (0..SIZE[1]).flat_map(|y| (6..SIZE[0]).map(move |x| (x, y))) {
+                assert_eq!(ten(at(&shot, x, y)), ten(scene(x, y)), "{x} {y}");
             }
         }
     }
+    pass.wanted = || Wanted { exposure: 2.0, ..PLAIN };
+    pass.grading = || hdr::Grading::Programs { ui: 203.0, peak: 600.0 };
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, None);
+    let most = code(600.0).round() as i32;
+    let mut reached = 0;
+    for (x, y) in (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))) {
+        let (got, had) = (ten(at(&shot, x, y)), ten(scene(x, y)));
+        assert!(got.iter().all(|&c| c <= most), "{x} {y}: {got:?}, the peak is {most}");
+        assert!(got.iter().zip(had).all(|(&c, had)| c >= had.min(most)), "{x} {y}: {got:?} was {had:?}");
+        reached += usize::from(got.contains(&most));
+    }
+    assert!(reached > 20, "{reached}");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

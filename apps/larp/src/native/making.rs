@@ -70,8 +70,9 @@ enum There {
 
 /// The files the native program cannot do without, in the order they are made.
 pub(super) const STEPS: [Step; 1] = [
+    // (2: RenoDX has a form of its own in the pack; a 1 has it in the usual form, which the renderer does not take.)
     // (The pack has 1.3 GB, and its programs lie in `work` as well until it is whole.)
-    Step { file: "render.pack", tag: b"HUSTLER2", version: 1, label: PROGRAMS, room: 3 << 30, make: MAKE },
+    Step { file: "render.pack", tag: b"HUSTLER2", version: 2, label: PROGRAMS, room: 3 << 30, make: MAKE },
 ];
 
 /// (`native-pack`: a build with the crate that converts the game's programs, `crates/larp-pack`. One without it takes a pack that is there.)
@@ -136,8 +137,13 @@ impl Step {
 
     fn there(&self, folder: &Path, source: &Source) -> There {
         let Some(bytes) = self.whole(&folder.join(self.file)) else { return There::No };
-        // (One without a note was put there by hand, as before there were notes.)
-        let Ok(note) = std::fs::read_to_string(self.note(folder)) else { return There::New };
+        // A missing note is still allowed for a pack placed here by hand. An unreadable
+        // note is not evidence that the file was placed here by hand.
+        let note = match std::fs::read_to_string(self.note(folder)) {
+            Ok(note) => note,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return There::New,
+            Err(_) => return There::No,
+        };
         match note.lines().next().unwrap_or_default().trim().strip_prefix(&*self.from(source, bytes)) {
             Some(by) if by.is_empty() || by.starts_with(' ') => {
                 if source.by.is_empty() || by.trim() == source.by { There::New } else { There::Older }
@@ -200,14 +206,19 @@ fn one(game: &Path, folder: &Path, source: &Source, step: &Step, tell: &dyn Fn(u
     let before = (step.there(folder, source) == There::Older).then(|| (&*to, note.split_once('\n').map_or("", |n| n.1)));
     let told = make(&Task { game, card: source.build.split_once(' ').map_or("", |b| b.1), made: folder, work: &work, out: &out, before, tell })?;
     let bytes = step.whole(&out).context("what was made is not such a file")?;
-    // (On the disk before it has its name; and the old note goes first: a file without one counts as whole, which it is.)
+    // A missing note would vouch for either file as a hand-placed pack. Keep a
+    // non-version between the two renames so a stopped maker has to finish.
     std::fs::File::options().write(true).open(&out)?.sync_all()?;
-    match std::fs::remove_file(step.note(folder)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context("the note of the file before"),
-        _ => {}
+    let stamp = step.note(folder);
+    super::put(&stamp, b"updating")?;
+    if let Err(e) = std::fs::rename(&out, &to) {
+        // A busy destination still holds its previous bytes.
+        if !note.is_empty() {
+            super::put(&stamp, note.as_bytes()).context("restoring the previous pack note")?;
+        }
+        return Err(e).with_context(|| format!("writing {}", to.display()));
     }
-    std::fs::rename(&out, &to).with_context(|| format!("writing {}", to.display()))?;
-    super::put(&step.note(folder), format!("{} {}\n{told}", step.from(source, bytes), source.by).trim_end().as_bytes())?;
+    super::put(&stamp, format!("{} {}\n{told}", step.from(source, bytes), source.by).trim_end().as_bytes())?;
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir(folder.join("making"));
     Ok(())
@@ -271,6 +282,39 @@ mod tests {
         assert!(missing(&folder, GAME, &steps).is_empty());
         assert!(!folder.join("making").exists() && !folder.join("render.pack.part").exists());
         assert_eq!(std::fs::read(&game).unwrap(), b"the game's own bytes");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_busy_pack_keeps_the_version_of_the_bytes_still_there() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let at = Scratch::new("busy-pack");
+        let (game, folder) = (at.0.join("game.exe"), at.0.join("native"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&game, b"12345678").unwrap();
+        let (pack, note) = (folder.join("render.pack"), folder.join("render.pack.from"));
+        let current = Step { version: 2, ..step(stand_in) };
+        let old = format!("{} 1 16 {}", GAME.build, GAME.by);
+        std::fs::write(&pack, b"HUSTLER2abcdefgh").unwrap();
+        std::fs::write(&note, &old).unwrap();
+        assert_eq!(current.there(&folder, GAME), There::No);
+        // While another reader shares the pack for reading and writing but not replacement.
+        let busy = std::fs::File::options().read(true).share_mode(3).open(&pack).unwrap();
+        assert!(one(&game, &folder, GAME, &current, &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&pack).unwrap(), b"HUSTLER2abcdefgh");
+        assert_eq!(current.there(&folder, GAME), There::No);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), old);
+        drop(busy);
+        one(&game, &folder, GAME, &current, &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&pack).unwrap(), b"HUSTLER212345678");
+        assert_eq!(current.there(&folder, GAME), There::New);
+        std::fs::write(&note, b"updating").unwrap();
+        assert_eq!(current.there(&folder, GAME), There::No);
+        std::fs::write(&note, [0xff]).unwrap();
+        assert_eq!(current.there(&folder, GAME), There::No);
+        std::fs::remove_file(&note).unwrap();
+        assert_eq!(current.there(&folder, GAME), There::New);
     }
 
     #[test]

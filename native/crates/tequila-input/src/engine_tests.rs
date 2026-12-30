@@ -178,7 +178,8 @@ impl StandIn {
     }
 }
 
-/// The stand-in with everything in its place, ours too. One test at a time has it, and finds the book and the pad empty.
+/// The stand-in with everything in its place, ours too. One test at a time has it, and finds the book and the pad empty and no button of our pad
+/// pressed or just let go, whatever the test before it left.
 fn program() -> MutexGuard<'static, StandIn> {
     static PROGRAM: LazyLock<Mutex<StandIn>> = LazyLock::new(|| {
         let program = StandIn::empty();
@@ -219,6 +220,9 @@ fn program() -> MutexGuard<'static, StandIn> {
     program.put(TELL_WHOM, &[0; 16]);
     program.put(PAD, &[0; 0x4B0]);
     program.put(PAD, &(program.base + FUNCTIONS).to_le_bytes());
+    // Two states without a button: after only one, a button that was down before would count as let go.
+    [0.5, 0.0].into_iter().for_each(|left_x| frame::show(PadState { left_x, ..PadState::REST }));
+    AUTO_CLAIM_PAD.store(false, Relaxed);
     told();
     program
 }

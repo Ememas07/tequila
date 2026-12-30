@@ -146,6 +146,9 @@ impl Wait {
     /// For the sums of the exposure's histogram ([`super::recorder::sums_exposure`]): the dispatch in front of them empties it.
     pub(crate) const SUMS: Wait = Wait { sync: [COMPUTE; 2], access: [WRITTEN, WRITTEN | READ] };
 
+    /// For a copy out of what shaders may have written ([`super::recorder::block_waits`]). The accesses go with no one layout, so they are any.
+    pub(crate) const PACKED: Wait = Wait { sync: [SHADING, COPY], access: [COMMON; 2] };
+
     /// Behind a copy, for whatever comes.
     pub(crate) const COPIED: Wait = Wait { sync: [COPY, ALL], access: [COPIES, COMMON] };
 

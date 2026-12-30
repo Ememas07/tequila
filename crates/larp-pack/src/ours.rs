@@ -121,8 +121,15 @@ pub(crate) fn raw(hash: u64) -> Option<Ours> {
     own.allowed().then_some(own)
 }
 
-/// A digest of each of ours, with what it binds and its raw version, by the program it stands for. `no_rays`: with the version for a card without rays,
-/// which no other's pack holds.
+/// The version of program `hash` in which the sun's shadow on reflected hits goes over from the shadow map to rays little by little (`SHADOW_BLEND` in
+/// its source). It binds what the other does.
+pub(crate) fn blend(hash: u64) -> Option<Ours> {
+    let code = BLEND.iter().find(|b| b.0 == hash)?.1;
+    of(hash, HwStage::Cs).map(|o| Ours { code, ..*o })
+}
+
+/// A digest of each of ours, with what it binds and its other versions, by the program it stands for. `no_rays`: with the version for a card without rays,
+/// which no other's pack holds, and without the blended one, which its pack does not hold.
 pub(crate) fn digests(no_rays: bool) -> BTreeMap<u64, [u8; 32]> {
     let mut all = BTreeMap::<u64, blake3::Hasher>::new();
     let mut part = |hash: u64, b: &[u8]| {
@@ -136,7 +143,7 @@ pub(crate) fn digests(no_rays: bool) -> BTreeMap<u64, [u8; 32]> {
         }
         [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(o.hash, t.unwrap_or_default().as_bytes()));
     }
-    for (hash, code) in RAW.iter().chain(PACKED) {
+    for (hash, code) in RAW.iter().chain(PACKED).chain(BLEND.iter().filter(|_| !no_rays)) {
         part(*hash, code);
     }
     for o in NATIVE {
@@ -474,6 +481,21 @@ mod tests {
         let first = psv.as_ptr() as usize - o.code.as_ptr() as usize + 4 + psv[0] as usize + 8;
         other[first + 8..first + 16].fill(9);
         assert!(why(&other, b"what it binds", false).starts_with("it binds register"));
+    }
+
+    #[test]
+    fn the_two_programs_of_the_reflected_sun_have_a_blended_version_with_the_same_bindings() {
+        // (They want waves of 32 lanes.)
+        let _guard = crate::tests::CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::set_card("nvidia-32+half".parse().unwrap());
+        assert_eq!(BLEND.iter().map(|b| b.0).collect::<Vec<_>>(), [0x0873_f80d_d84a_3c5c, 0x51ad_a146_938b_49a2]);
+        assert!(blend(1).is_none());
+        for (hash, code) in BLEND {
+            let (usual, soft) = (OURS.iter().find(|o| o.hash == *hash && o.stage == "compute").unwrap(), blend(*hash).unwrap());
+            assert!(soft.code == *code && soft.code != usual.code && soft.views == usual.views && soft.no_rays.is_some(), "{hash:016x}");
+            let [there, own] = [usual.code, soft.code].map(|code| bindings::declared(code).unwrap());
+            assert!(own.len() == there.len() && own.iter().all(|d| there.iter().any(|t| t.has(d))), "{hash:016x}");
+        }
     }
 
     #[test]

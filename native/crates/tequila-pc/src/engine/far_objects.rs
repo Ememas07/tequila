@@ -1,14 +1,16 @@
 //! `LARP_RT_FAR_OBJECTS` (off by default; `1`: enabled): cars and people come into the ray-traced reflections from farther away.
 //!
 //! The engine takes a moving object into the ray-traced scene once its radius fills an angle from the camera, and all of it at once: its reflection
-//! was not there, and in the next frame it is. The angle goes by the quality of the ray-tracing structures: 2 degrees at Low, 1.5
-//! from Medium to Ultra. For a car that is about 75 and 100 m, where one sees it happen on a wet road. (A large truck fills the angle much farther
-//! away.) The engine has a fifth level with 1 degree, which is about 150 m for a car; none of its settings leads there.
+//! was not there, and in the next frame it is. For cars and people the angle is 1.5 degrees at every quality of the ray-tracing structures from Low to
+//! Ultra. For a car that is about 90 m, where one sees it happen on a wet road. (A large truck fills the angle much farther away. And the engine
+//! multiplies the angle by a number of its own for each kind before it uses it.) The engine has a fifth level with 1 degree, which is about 130 m for a
+//! car; none of its settings leads there.
 //!
 //! Here every quality has that fifth level's angle for moving objects, and nothing else of it: the angles for all that stands still, the distances,
 //! the counts and the size of the pool stay as the quality says. More objects are in the scene for it, at most as many as the pool has places.
 //!
-//! The table is one of 15 angles, one for each kind of object, in the scene at [`TABLE`]; two of them are the moving objects' ([`MOVING`]). The
+//! The table is one of 15 angles, one for each kind of object, in the scene at [`TABLE`]; two of them are the moving objects' ([`MOVING`]), by the same
+//! numbers as in [`super::steady_reflections`]. (The ninth and the tenth are plants'.) The
 //! function that fills it ([`FILL`]) is reached by one jump, at the start and whenever the player changes the quality. Scenes with numbers of their
 //! own (cutscenes, the photo mode) are filled elsewhere and stay as they are.
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -23,12 +25,12 @@ const _: () = assert!(JUMP + 5 + 0x15e == FILL);
 /// Where the engine keeps the address of its scene, and the table in it.
 const SCENE: usize = 0x852_7DC8;
 const TABLE: usize = 0x140;
-/// The moving objects' two in the table: those the engine marks as near and the others.
-const MOVING: [usize; 2] = [9, 10];
+/// People and vehicles in the table: the engine's scan takes the angle of an object's kind from it.
+const MOVING: [usize; 2] = [1, 4];
 /// The fifth level's, in degrees.
 const ANGLE: f32 = 1.0;
 
-/// What must be there as well: the function's start, the one that says where the table is, and the two places that read ours of the scene's copy.
+/// What must be there as well: the function's start, the one that says where the table is, and the places that take ours from the table for the scan.
 const GUARDS: &[(usize, &[u8])] = &[
     (JUMP, &JUMP_CODE),
     (
@@ -41,13 +43,16 @@ const GUARDS: &[(usize, &[u8])] = &[
         0x07B_5750,
         &[0x48, 0x8d, 0x81, 0x40, 0x01, 0x00, 0x00, 0xc3],
     ),
+    // (`vmovss xmm2, [rdi+4*kind]`, and where it goes in the phase of the ray-traced scene.)
+    (0x0A1_EEDD, &[0xc5, 0xfa, 0x10, 0x57, 0x04]),
     (
-        0x326_208E,
-        &[0xc5, 0x7a, 0x10, 0x86, 0xd4, 0x02, 0x00, 0x00],
+        0x0A1_EEF7,
+        &[0xc5, 0xfa, 0x11, 0x96, 0xa4, 0x07, 0x00, 0x00],
     ),
+    (0x0A1_EF43, &[0xc5, 0xfa, 0x10, 0x57, 0x10]),
     (
-        0x326_2126,
-        &[0xc5, 0xfa, 0x10, 0x86, 0xd8, 0x02, 0x00, 0x00],
+        0x0A1_EF5D,
+        &[0xc5, 0xfa, 0x11, 0x96, 0xb0, 0x07, 0x00, 0x00],
     ),
 ];
 
@@ -114,6 +119,18 @@ mod tests {
         assert!(farther(f32::NAN).is_nan());
     }
 
+    #[test]
+    fn the_moving_objects_are_the_kinds_the_scan_knows() {
+        // From the table to the phase: the guards' operands are four bytes a kind.
+        for (kind, [from, to]) in MOVING.into_iter().zip([[3, 4], [5, 6]]) {
+            assert_eq!(GUARDS[from].1[4] as usize, 4 * kind);
+            assert_eq!(
+                u32::from_le_bytes(GUARDS[to].1[4..].try_into().unwrap()) as usize,
+                0x7A0 + 4 * kind
+            );
+        }
+    }
+
     /// The engine's own function fills a scene of ours, with and without the change: two numbers differ, at the four qualities, and none at the fifth
     /// level.
     #[test]
@@ -147,7 +164,7 @@ mod tests {
             let to = ((base + JUMP + 1) as *const i32).read_unaligned();
             std::mem::transmute((base + JUMP + 5).wrapping_add_signed(to as isize))
         };
-        for (tier, angle) in [(0, 2.0f32), (1, 1.5), (2, 1.5), (3, 1.5), (4, ANGLE)] {
+        for (tier, angle) in [(0, 1.5f32), (1, 1.5), (2, 1.5), (3, 1.5), (4, ANGLE)] {
             let (was, now) = (run(tier, own), run(tier, ours));
             for (i, (&was, &now)) in was.iter().zip(&now).enumerate() {
                 if MOVING.contains(&i.wrapping_sub(TABLE / 4)) {

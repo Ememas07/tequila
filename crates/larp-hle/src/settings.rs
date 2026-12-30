@@ -574,6 +574,9 @@ fn ours_status(def: &Setting) -> String {
             return format!("HDR10 display peak used by the game is {peak:.0} nits.");
         }
     }
+    if def.target == Target::HdrPaperWhite && larp_gpu::hdr::mode() == larp_gpu::hdr::Mode::RenoDx {
+        return "Overlays only: the HUD goes by RenoDX UI brightness.".into();
+    }
     match def.target {
         Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()

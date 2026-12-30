@@ -13,6 +13,11 @@
 // - Words of a record that are read together come in one read. Handles of textures are read where they are used but for the first four:
 //   those together, or each texture waits for the one before.
 
+// Where the samplers of the program begin: those of a paint with patterns lie 256 further on.
+#ifndef SAMPLERS
+#define SAMPLERS 0u
+#endif
+
 cbuffer Root : register(b0, space0) { uint4 root[5]; };
 cbuffer Frame128 : register(b128, space1) { float4 cb128[4096]; };
 cbuffer Frame129 : register(b129, space1) { uint4 cb129[4096]; };
@@ -418,9 +423,9 @@ Output main(Input input)
     float coatDefault = CoatRough.Load<float>(308u + ((views >> 4u) & 12u));
     float4 frame12 = cb128[12u + bias];
     float2 uv = (asuint(cb128[1u + bias].y) == 0x3f800000u) ? input.uv0.xy : input.uv0.zw;
-    SamplerState smooth = SamplerDescriptorHeap[75u];
-    SamplerState surfaces = SamplerDescriptorHeap[67u];
-    SamplerState wrapped = SamplerDescriptorHeap[64u];
+    SamplerState smooth = SamplerDescriptorHeap[SAMPLERS + 75u];
+    SamplerState surfaces = SamplerDescriptorHeap[SAMPLERS + 67u];
+    SamplerState wrapped = SamplerDescriptorHeap[SAMPLERS + 64u];
     float2 baseSlope = heapTexture(handles48.x).Sample(smooth, uv).xy;
     float covered = heapTexture(handles48.y).Sample(surfaces, uv).w;
     float3 mask = heapTexture(handle0).Sample(smooth, uv).xyz;
@@ -637,7 +642,7 @@ Output main(Input input)
     float3 color = 0.0f;
     float keep = 1.0f;
     [branch] if ((features & 0x1000u) == 0u) {
-        SamplerState clamped = SamplerDescriptorHeap[71u];
+        SamplerState clamped = SamplerDescriptorHeap[SAMPLERS + 71u];
         float room = left;
         float open = 1.0f;
         [branch] if ((decalSet.z & 0xffffu) != 0u) {

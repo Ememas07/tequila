@@ -35,6 +35,10 @@ of this script.
 Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER Official
+Makes a release of the project itself: its launcher installs the project's later releases. Without it the
+launcher only tells of them, as they would replace the changes of a build of your own. The release action
+needs no switch for that. Not with -AllowDirty or -SkipBuild.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\tequila-fat
 #>
@@ -48,6 +52,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
+    [switch]$Official,
     [switch]$Help
 )
 
@@ -56,6 +61,7 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
+if ($Official -and ($AllowDirty -or $SkipBuild)) { throw '-Official makes a release from a clean checkout: not with -AllowDirty or -SkipBuild.' }
 
 function Find-Dxc {
     if ($env:DXC) {
@@ -335,6 +341,7 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @()
         CARGO_TARGET_DIR = $launcherTargetDir
         TEQUILA_BUILD_ID = $buildId
+        TEQUILA_OFFICIAL_RELEASE = if ($Official) { '1' } else { $null }
     }
     if ($env:TEQUILA_DISCORD_APP_ID) { $launcherEnv['TEQUILA_DISCORD_APP_ID'] = $env:TEQUILA_DISCORD_APP_ID }
     if ($env:TEQUILA_DISCORD_CONFIG_URL) { $launcherEnv['TEQUILA_DISCORD_CONFIG_URL'] = $env:TEQUILA_DISCORD_CONFIG_URL }
@@ -465,7 +472,7 @@ $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 $rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus|RenoDX|faster-startup)-LICENSE)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|RenoDX4-NOTICE|OFL-(Archivo|Unbounded)|(D3D12|libdeflate|opus|RenoDX|faster-startup|NIS|Yellowtail)-LICENSE)\.txt$'
     'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
@@ -482,6 +489,11 @@ $copies = [ordered]@{
     'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
     'licenses/RenoDX-LICENSE.txt' = 'third-party\renodx\LICENSE'
     'licenses/faster-startup-LICENSE.txt' = 'native\third-party\faster-startup\LICENSE'
+    'licenses/RenoDX4-NOTICE.txt' = 'shaders\reno4\NOTICE.txt'
+    'licenses/NIS-LICENSE.txt' = 'native\crates\tequila-pc\shaders\nis\LICENSE.txt'
+    'licenses/OFL-Archivo.txt' = 'launcher\src\fonts\OFL.txt'
+    'licenses/OFL-Unbounded.txt' = 'launcher\src\fonts\OFL-Unbounded.txt'
+    'licenses/Yellowtail-LICENSE.txt' = 'launcher\src\fonts\LICENSE-Yellowtail.txt'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -724,4 +736,5 @@ if ($stalePins) {
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
 $listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"
+$updateNote = if ($Official -or $SkipBuild) { '' } else { ' Its launcher tells of new releases and does not install them (-Official: a release of the project).' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote$updateNote"

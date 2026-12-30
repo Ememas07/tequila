@@ -12,7 +12,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
@@ -21,6 +21,7 @@ use super::compiled::Name;
 use super::created;
 use super::desc::Pipeline;
 use super::pack::Pack;
+use super::soon::Soon;
 
 /// This PC's own list, and the programs: behind a tag of eight bytes each one behind its length.
 pub(super) const PIPELINES: &str = "created.bin";
@@ -74,15 +75,17 @@ impl Met {
         }
     }
 
-    /// Writes down what is new, into `folder`, until the process ends. `lists`: those there are, with this PC's own. `make` has it made.
-    pub(super) fn work(&self, folder: &Path, lists: Arc<Vec<created::List>>, make: &dyn Fn(&Pipeline)) {
+    /// Writes down what is new, into `folder`, until the process ends. `lists`: those there are, with this PC's own. `make` has it made, and what a list knows if it
+    /// was created during play (then `true` beside it).
+    pub(super) fn work(&self, folder: &Path, lists: Arc<Vec<created::List>>, make: &dyn Fn(&Pipeline, bool)) {
         // SAFETY: a plain call on the thread itself.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let book = Book::open(folder, &lists);
         drop(lists);
+        let mut soon = super::soon::on().then(Soon::default);
         match book {
             Ok(mut book) => loop {
-                self.look(&mut book, make);
+                self.look(&mut book, make, |n| soon.as_mut().is_some_and(|s| s.came(n, Instant::now()) && super::frames::world_drawn()));
                 let new = self.new.lock().unwrap_or_else(PoisonError::into_inner);
                 drop(self.more.wait_timeout_while(new, OFTEN, |new| new.is_empty()));
             },
@@ -96,13 +99,19 @@ impl Met {
         }
     }
 
-    fn look(&self, book: &mut Book, make: &dyn Fn(&Pipeline)) {
+    /// `plays`: whether so many created at once are during play.
+    fn look(&self, book: &mut Book, make: &dyn Fn(&Pipeline, bool), plays: impl FnOnce(usize) -> bool) {
         let new = std::mem::take(&mut *self.new.lock().unwrap_or_else(PoisonError::into_inner));
         // (Without a list all of the engine's would be new, tens of thousands at the start.)
         let listed = book.listed;
-        for of in new.iter().filter_map(|words| book.pipeline(words)) {
-            if self.unheard.fetch_add(1, Relaxed) < AT_ONCE && listed {
-                make(&of);
+        let plays = !new.is_empty() && plays(new.len());
+        for (of, unheard) in new.iter().filter_map(|words| book.pipeline(words)) {
+            if !unheard {
+                if plays {
+                    make(&of, true);
+                }
+            } else if self.unheard.fetch_add(1, Relaxed) < AT_ONCE && listed {
+                make(&of, false);
             }
         }
         let programs = std::mem::take(&mut self.without.lock().unwrap_or_else(PoisonError::into_inner).1);
@@ -149,17 +158,17 @@ impl Book {
         Ok(Book { pipelines, known, listed, programs: (folder.join(PROGRAMS), HashSet::new()) })
     }
 
-    /// What is in no list. It is in this one from now on.
-    fn pipeline(&mut self, words: &[u8]) -> Option<Pipeline> {
+    /// The pipeline, and whether it is in no list. It is in this one from now on.
+    fn pipeline(&mut self, words: &[u8]) -> Option<(Pipeline, bool)> {
         let of = created::pipeline(words).ok()?;
         if !self.known.insert(name_of(&of, false)) {
-            return None;
+            return Some((of, false));
         }
         let mut record = (words.len() as u32).to_le_bytes().to_vec();
         record.extend(words);
         // (Not written: the next run meets it anew.)
         let _ = self.pipelines.write_all(&record);
-        Some(of)
+        Some((of, true))
     }
 
     fn program(&mut self, hash: u64, code: &[u8]) {
@@ -224,22 +233,29 @@ mod tests {
         let hashes = || created::pipelines(&own).unwrap().iter().map(|p| p.compute.unwrap()).collect::<Vec<_>>();
         let there = Arc::new(pack("met", &[(7, 3, 0, Vec::new(), Vec::new())]));
         let asked = std::cell::RefCell::new(Vec::new());
-        let make = |of: &Pipeline| asked.borrow_mut().push(of.compute.unwrap());
+        let make = |of: &Pipeline, listed: bool| asked.borrow_mut().push((of.compute.unwrap(), listed));
         let run = |of: &[u64], code: &[(u8, u64, &[u8])]| {
             let met = Met::new(there.clone());
             let mut book = Book::open(&folder, &lists).unwrap();
             for &hash in of {
                 met.pipeline(&compute(hash));
-                met.look(&mut book, &make);
+                met.look(&mut book, &make, |_| false);
             }
             code.iter().for_each(|(stage, hash, code)| met.program(*stage, *hash, code));
-            met.look(&mut book, &make);
+            met.look(&mut book, &make, |_| false);
             met.line()
         };
         let line = run(&[1, 2, 3, 2], &[]);
         assert!(line.starts_with("4 pipelines created, 2 of them in no list so far, 0 programs"), "{line}");
         assert_eq!(hashes(), [2, 3]);
-        assert_eq!(asked.take(), [2, 3], "each is made as soon as it is created");
+        assert_eq!(asked.take(), [(2, false), (3, false)], "each is made as soon as it is created");
+        // During play that goes for what a list has too, and the list stays as it is.
+        let (met, mut book) = (Met::new(there.clone()), Book::open(&folder, &lists).unwrap());
+        [1, 2].iter().for_each(|&hash| met.pipeline(&compute(hash)));
+        met.look(&mut book, &make, |n| n == 2);
+        assert_eq!(asked.take(), [(1, true), (2, true)]);
+        assert_eq!(hashes(), [2, 3]);
+        drop(book);
         // Both readers see the same snapshot, even if the shipped list is replaced during startup.
         std::fs::write(&lists[0].path, created::TAG).unwrap();
         assert_eq!(lists[0].get().unwrap()[0].compute, Some(1));

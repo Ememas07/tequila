@@ -66,13 +66,21 @@ fn steady_leaves_asked(said: Option<&str>) -> bool {
     said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// What the pipelines are made for.
-fn name(card: &str, folder: &Path) -> String {
-    name_with(card, folder, steady_leaves_asked(std::env::var("LARP_STEADY_LEAVES").ok().as_deref()))
+/// Whether `LARP_STEADY_FULL_ROUND` leaves the steady light's builds with a full round, as `tequila_pc::render::renewed::full_round` reads it: on
+/// unless off.
+fn steady_round_asked(said: Option<&str>) -> bool {
+    !said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// [`name`]; `leaves`: with the build for leaves. Without it the name is what it was before there was one.
-fn name_with(card: &str, folder: &Path, leaves: bool) -> String {
+/// What the pipelines are made for.
+fn name(card: &str, folder: &Path) -> String {
+    let said = |name: &str| std::env::var(name).ok();
+    name_with(card, folder, steady_leaves_asked(said("LARP_STEADY_LEAVES").as_deref()), steady_round_asked(said("LARP_STEADY_FULL_ROUND").as_deref()))
+}
+
+/// [`name`]; `leaves`: with the build for leaves, `round`: with those of a full round. Without the one and with the other the name is what it was before
+/// there was a choice.
+fn name_with(card: &str, folder: &Path, leaves: bool, round: bool) -> String {
     let file = |name: &str| {
         let is = std::fs::metadata(folder.join(name)).ok();
         let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
@@ -81,6 +89,9 @@ fn name_with(card: &str, folder: &Path, leaves: bool) -> String {
     let mut of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
     if leaves {
         of.push_str("\nleaves=1");
+    }
+    if !round {
+        of.push_str("\nround=0");
     }
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
@@ -519,8 +530,12 @@ mod tests {
         assert!(!["", "0", "off", "false", "2"].iter().any(|said| steady_leaves_asked(Some(said))));
         assert!(["1", " On ", "true", "yes"].iter().all(|said| steady_leaves_asked(Some(said))));
         let at = Scratch::new("leaves");
-        let [off, on] = [false, true].map(|leaves| name_with("card", &at.0, leaves));
+        let [off, on] = [false, true].map(|leaves| name_with("card", &at.0, leaves, true));
         assert_ne!(off, on);
+        let [long, both] = [false, true].map(|leaves| name_with("card", &at.0, leaves, false));
+        assert!(long != off && long != on && both != off && both != on && both != long);
+        assert!([None, Some(""), Some("1"), Some("2")].iter().all(|said| steady_round_asked(*said)));
+        assert!(["0", " Off ", "false", "no"].iter().all(|said| !steady_round_asked(Some(said))));
         // Nobody who did not ask for them prepares anew.
         let file = |name: &str| {
             let is = std::fs::metadata(at.0.join(name)).ok();

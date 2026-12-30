@@ -34,15 +34,20 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
+            (12, 2) if ops[2] == super::Bin::Or as u64 => read(0) | read(1),
             (12, 2) if ops[2] == super::Bin::Xor as u64 => read(0) ^ read(1),
             (12, 2) if ops[2] == super::Bin::AShr as u64 => (read(0) as i32 >> read(1)) as u32,
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::OLT) => u32::from(f(0) < f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::SGT) => u32::from((read(0) as i32) > (read(1) as i32)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
             (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
             (12, 29) => read(usize::from(read(2) == 0)),
             (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
+            (12, 34) if read(4) == 35 => f(5).max(f(6)).to_bits(),
+            (12, 34) if read(4) == 36 => f(5).min(f(6)).to_bits(),
             (12, 10) => return,
             (12, _) => panic!("unexpected scalar instruction {code}: {ops:?}"),
             _ => return,
@@ -104,6 +109,25 @@ fn only_the_programs_named_take_no_set_bit_for_nought() {
         for mut dxil in [off, on] {
             validator.validate(&mut dxil).expect("first bit DXIL");
         }
+    }
+}
+
+#[test]
+fn a_bright_channel_of_the_bloom_is_capped_and_not_dropped() {
+    for (x, want) in [
+        (0.5f32, 0.5f32),
+        (0.0, 0.0),
+        (-3.0, 0.0),
+        (70000.0, 65504.0),
+        (f32::INFINITY, 65504.0),
+        (f32::NEG_INFINITY, 0.0),
+        (f32::NAN, 0.0),
+    ] {
+        let got = scalar_bits(|s, c| {
+            let v = s.m.f32(x.to_bits());
+            super::hdr::finite_bloom_channel(s, c, v)
+        });
+        assert_eq!(f32::from_bits(got), want, "{x}");
     }
 }
 

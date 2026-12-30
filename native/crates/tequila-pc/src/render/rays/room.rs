@@ -30,15 +30,15 @@ const WAY: usize = 0x0840_D8E2;
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 
 /// For how many corners of moving objects a frame has room, and how many are taken in this one so far.
-const CORNERS: usize = 0x0842_07DC;
-const CORNERS_TAKEN: usize = 0x0840_D90C;
+pub(in crate::render) const CORNERS: usize = 0x0842_07DC;
+pub(in crate::render) const CORNERS_TAKEN: usize = 0x0840_D90C;
 /// Takes them: `(corners, geometries) -> whether there was room`.
 const TAKE_CORNERS: usize = 0x0007_51C0;
 /// The room at Low, and at Medium and High.
 const LOW: u32 = 0x10_0000;
 const MEDIUM: u32 = 0x30_0000;
 /// What makes it safe to change: the two numbers `SETUP` writes, the two buffers made from them, who asks for room, and who counts what is taken.
-const CORNERS_CODE: &[(usize, &[u8])] = &[
+pub(in crate::render) const CORNERS_CODE: &[(usize, &[u8])] = &[
     (0x0325_E759, &[0xC7, 0x05, 0x79, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x10, 0x00]),
     (0x0325_E7D0, &[0xC7, 0x05, 0x02, 0x20, 0x1C, 0x05, 0x00, 0x00, 0x30, 0x00]),
     (0x00BF_B18E, &[0x8B, 0x15, 0x48, 0x56, 0x82, 0x07]),
@@ -175,6 +175,20 @@ unsafe extern "system" fn setup(level: u32) {
     }
 }
 
+/// Looks whether the engine's numbers of the corners are where they are read ([`Fill::look`]). For every card, whoever sizes the pool; and before
+/// [`install`], which changes the room at Low only if they are.
+///
+/// # Safety
+/// The retail image is mapped at `base` and has not started yet.
+pub(in crate::render) unsafe fn watch(base: usize) {
+    // SAFETY: by contract, all of them are in the program.
+    let other = CORNERS_CODE.iter().find(|(rva, code)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != *code);
+    if let Some((rva, _)) = other {
+        tracing::warn!("RT room: the room for corners of moving objects is as the engine has it and not looked at, other code at +{rva:#x}");
+    }
+    CORNERS_KNOWN.store(other.is_none(), Ordering::Release);
+}
+
 /// Replaces the single call to `SETUP` at `CALL` so levels 1 and 2 get Ultra's room on 9 GiB+ GPUs.
 ///
 /// # Safety
@@ -187,12 +201,6 @@ pub(in crate::render) unsafe fn install(base: usize) -> Result<(), String> {
         return Err(format!("RT room: unexpected call bytes at +{CALL:#x}: {actual:02x?}"));
     }
     IMAGE.store(base, Ordering::Release);
-    // SAFETY: the same.
-    let other = CORNERS_CODE.iter().find(|(rva, code)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != *code);
-    if let Some((rva, _)) = other {
-        tracing::warn!("RT room: corners of moving objects keep the engine's room, other code at +{rva:#x}");
-    }
-    CORNERS_KNOWN.store(other.is_none(), Ordering::Release);
     if has_bytes(crate::render::card_memory()) {
         // SAFETY: by contract.
         match unsafe { more_bytes(base) } {
@@ -307,7 +315,11 @@ mod tests {
         assert_eq!(read(CORNERS_TAKEN), LOW, "it is full, though 148,576 were left");
 
         // SAFETY: nothing of the image runs.
-        unsafe { install(base) }.unwrap();
+        unsafe {
+            watch(base);
+            install(base).unwrap();
+        }
+        assert!(CORNERS_KNOWN.load(Ordering::Acquire));
         // SAFETY: what the call goes to now.
         let ours: unsafe extern "system" fn(u32) = unsafe {
             let to = ((base + CALL + 1) as *const i32).read_unaligned();

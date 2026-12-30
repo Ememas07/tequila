@@ -60,10 +60,9 @@ fn default_remote_url() -> String {
     if let Some(url) = BUILD_CONFIG_URL.map(str::trim).filter(|u| !u.is_empty()) {
         return url.to_owned();
     }
-    format!(
-        "https://raw.githubusercontent.com/{}/main/discord-rpc.json",
-        updater::REPO
-    )
+    // (A build without updates has no repository of its own to ask.)
+    let repo = if updater::REPO.is_empty() { updater::OFFICIAL_REPO } else { updater::REPO };
+    format!("https://raw.githubusercontent.com/{repo}/main/discord-rpc.json")
 }
 
 fn effective_remote_url(config: &DiscordConfig) -> String {

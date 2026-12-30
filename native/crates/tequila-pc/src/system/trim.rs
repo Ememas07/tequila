@@ -217,6 +217,11 @@ fn files(all: bool) -> Vec<Stretch> {
     list
 }
 
+/// Which stretch of the list goes back next: the last, or while the driver's have to wait (`quiet`: they need not) the last that is not the driver's.
+fn next_of(list: &[Stretch], quiet: bool) -> Option<usize> {
+    list.iter().rposition(|s| quiet || !s.driver)
+}
+
 /// Takes all of the driver's files with programs out of this process' memory, at once. Nothing is lost: Windows keeps the pages for as long as nobody
 /// else wants the room, and they are read again where the driver looks. How many bytes of them are open. (Only while no pipeline is being made: the driver
 /// holds a lock while it reads.)
@@ -304,15 +309,14 @@ fn work() {
         }
         let began = Instant::now();
         while began.elapsed() < LOOKS && !crate::render::compiles() {
-            let Some(next) = list.last_mut() else { break };
-            if next.driver && busy.elapsed() < if pressed { PRESSED_QUIET } else { FILES_QUIET } {
-                break;
-            }
+            let quiet = if pressed { PRESSED_QUIET } else { FILES_QUIET };
+            let Some(i) = next_of(&list, busy.elapsed() >= quiet) else { break };
+            let next = &mut list[i];
             let bytes = next.bytes.min(AT_A_TIME);
             let taken = take(next.at, bytes);
             (next.at, next.bytes) = (next.at + bytes, next.bytes - bytes);
             if next.bytes == 0 {
-                list.pop();
+                list.remove(i);
                 pressed &= !list.is_empty();
             }
             WENT.fetch_add(taken, Relaxed);
@@ -347,6 +351,16 @@ mod tests {
         assert_eq!(runs([1, 1, 0, 1 | 1 << 22, 1, 1 | 1 << 23, 1, 1].into_iter()), [(0, 2), (4, 1), (6, 2)]);
         assert!(of_the_driver(r"\Device\HarddiskVolume3\Users\a\AppData\Local\NVIDIA\DXCache\12ab.nvph") && !of_the_driver(r"\Device\HarddiskVolume3\a\render.pack"));
         assert_eq!(["driver-cache", "soft", "whole", "off", "what"].map(Mode::named), [Some(Mode::Driver), Some(Mode::Files), Some(Mode::Whole), Some(Mode::Off), None]);
+    }
+
+    #[test]
+    fn other_files_go_back_while_the_drivers_have_to_wait() {
+        let stretch = |at, driver| Stretch { at, bytes: PAGE, driver };
+        // (As `work` has them: the driver's last, for the end goes first.)
+        let list = [stretch(1, false), stretch(2, false), stretch(3, true), stretch(4, true)];
+        assert_eq!((next_of(&list, true), next_of(&list, false)), (Some(3), Some(1)));
+        assert_eq!((next_of(&list[2..], true), next_of(&list[2..], false)), (Some(1), None));
+        assert_eq!(next_of(&[], true), None);
     }
 
     #[test]

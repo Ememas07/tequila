@@ -7,7 +7,7 @@
 cbuffer Camera : register(b128, space1) { float4 camera[4096]; }
 
 uint drawWord(uint at) {
-    const Buf draws = buf(tables.Load(((c[2].x >> 5) << 2) + 344));
+    const Buf draws = buf(tables.Load(((rootRow(2).x >> 5) << 2) + 344));
     return draws.L(min(at, LIMIT - draws.base));
 }
 uint thingWord(uint word, uint which) {

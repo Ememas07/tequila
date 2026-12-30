@@ -24,6 +24,7 @@
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
 //! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
 //! * `LARP_PC_SL_KEEP_ON_CUT=0`: a camera cut restarts DLSS's warmup for three presents instead of keeping DLSS-G on with a history reset.
+//! * `LARP_PC_SL_RESIZE_WAIT=0`: the window's buffers change without waiting until the pictures' inputs were read ([`resizing`]).
 //! * `LARP_PC_FG_FILL_GAPS`: a late frame leaves no gap on the screen, also at a camera cut ([`super::gaps`]).
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
@@ -638,8 +639,8 @@ pub(super) fn has_window() -> bool {
 pub(super) fn window_is(its: bool) {
     if !its {
         *GIVEN.lock().unwrap_or_else(PoisonError::into_inner) = Options::default();
-        // The presenting queue has been settled before the proxy is dropped.
-        *INPUTS.lock().unwrap_or_else(PoisonError::into_inner) = Tagged::default();
+        // The presenting queue has been settled before the proxy is dropped. Streamline's own reads may not be over ([`resizing`]).
+        INPUTS.lock().unwrap_or_else(PoisonError::into_inner).window_goes();
     }
     WINDOW.store(its, Relaxed);
 }
@@ -1235,9 +1236,11 @@ type Textures = [Option<ID3D12Resource>; 5];
 struct Tagged {
     current: Option<Textures>,
     pending: VecDeque<(ID3D12Fence, u64, Textures)>,
+    /// The last frame with tags that were not taken back.
+    frame: Option<u64>,
 }
 
-static INPUTS: Mutex<Tagged> = Mutex::new(Tagged { current: None, pending: VecDeque::new() });
+static INPUTS: Mutex<Tagged> = Mutex::new(Tagged { current: None, pending: VecDeque::new(), frame: None });
 
 impl Tagged {
     fn consumed_at(&mut self, fence: &ID3D12Fence, value: u64) {
@@ -1250,13 +1253,54 @@ impl Tagged {
         // Untaken tags belong to an off/warmup present. Never carry them to
         // the next state query. Poll only, never stall the presenting thread.
         self.current = None;
-        while self.pending.front().is_some_and(|(fence, value, _)| {
+        // (Each by itself: what an earlier window left unread, with a fence of its own, holds up nothing.)
+        self.pending.retain(|(fence, value, _)| {
             // SAFETY: the flight retains its own reference to the SDK fence.
-            unsafe { fence.GetCompletedValue() >= *value }
-        }) {
-            self.pending.pop_front();
+            unsafe { fence.GetCompletedValue() < *value }
+        });
+    }
+
+    /// The window's chain is gone, and its tags with it. What is not read yet keeps its textures until a later present finds it read.
+    fn window_goes(&mut self) {
+        self.presented();
+        self.frame = None;
+    }
+
+    /// Waits until everything that was presented is read, but no longer than `limit`: whether it is. What is not keeps its textures.
+    fn finishes(&mut self, limit: Duration) -> bool {
+        let began = Instant::now();
+        loop {
+            self.presented();
+            if self.pending.is_empty() {
+                return true;
+            }
+            if began.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+fn resource_tag(resource: *mut Resource, kind: u32, lifecycle: u32, extent: Extent) -> ResourceTag {
+    ResourceTag {
+        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+        resource,
+        kind,
+        lifecycle,
+        extent,
+    }
+}
+
+/// Takes back what frame `frame` was tagged with: a tag without a texture.
+fn untag(api: &Api, frame: u64) {
+    let Some(token) = token(api, frame) else { return };
+    let tags = [BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS, BUFFER_UI_ALPHA, BUFFER_DISTORTION]
+        .map(|kind| resource_tag(std::ptr::null_mut(), kind, lifecycle(), Extent::default()));
+    let viewport = viewport();
+    // SAFETY: filled structures that live for the call. No tag has a texture, so none needs a list.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    said("slSetTagForFrame without textures", result);
 }
 
 /// Tells it what frame `frame`'s pictures are made of. Never send a partial set of the requested tags.
@@ -1285,22 +1329,20 @@ pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tag
     .filter_map(|(tag, kind)| tag.map(|tag| (tag.resource(), kind, tag.extent)))
     .collect();
     let lifecycle = lifecycle();
-    let one = |resource: *mut Resource, kind, extent| ResourceTag {
-        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-        resource,
-        kind,
-        lifecycle,
-        extent,
-    };
+    let one = |resource: *mut Resource, kind, extent| resource_tag(resource, kind, lifecycle, extent);
     // (Of the window's buffer it knows by itself which one it is.)
     let window = of.window.map(|extent| one(std::ptr::null_mut(), BUFFER_BACKBUFFER, extent));
     let tags: Vec<ResourceTag> = resources.iter_mut().map(|(resource, kind, extent)| one(resource, *kind, *extent)).chain(window).collect();
     let viewport = viewport();
     // SAFETY: filled structures that live for the call; the caller's list.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
-    if result == RESULT_OK && lifecycle == VALID_UNTIL_PRESENT {
-        let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.ui_alpha, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
-        INPUTS.lock().unwrap_or_else(PoisonError::into_inner).current = Some(keep);
+    if result == RESULT_OK {
+        let mut inputs = INPUTS.lock().unwrap_or_else(PoisonError::into_inner);
+        inputs.frame = Some(frame);
+        if lifecycle == VALID_UNTIL_PRESENT {
+            let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.ui_alpha, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
+            inputs.current = Some(keep);
+        }
     }
     said("slSetTagForFrame", result);
     if result != RESULT_OK && of.ui_alpha.is_some() {
@@ -1469,11 +1511,36 @@ pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
 
 /// The window's buffers are about to be others, or to go: DLSS's pictures are off, for it to let go of those there are. That is what the next present is told,
 /// and nothing else: what it hears twice for one it warns of.
+///
+/// It reads what its pictures are made of on a queue of its own, which our queues' fences say nothing of: that is waited for here, up to
+/// [`READS_END`], and then the tags are taken back. If it takes longer, everything goes on as without the wait, and nobody waits again in this run.
+/// The textures not read yet are kept as ever. The order of it is from NEAT 7134b152 (GPL-3.0-or-later).
 pub(super) fn resizing() {
-    if let Some(api) = set_up() {
-        options(api, false, 1, false);
+    let Some(api) = set_up() else { return };
+    options(api, false, 1, false);
+    static WAITS: AtomicBool = AtomicBool::new(true);
+    if !WAITS.load(Relaxed) || !says("LARP_PC_SL_RESIZE_WAIT") {
+        return;
+    }
+    let began = Instant::now();
+    let (over, frame) = {
+        let mut inputs = INPUTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let over = inputs.finishes(READS_END);
+        (over, if over { inputs.frame.take() } else { None })
+    };
+    if !over {
+        WAITS.store(false, Relaxed);
+        tracing::warn!("Streamline: it still reads what its pictures are made of after {} ms; the window's buffers change all the same", began.elapsed().as_millis());
+        return;
+    }
+    if let Some(frame) = frame {
+        untag(api, frame);
+        tracing::debug!("Streamline: all it was given is read ({} ms), and the tags are taken back", began.elapsed().as_millis());
     }
 }
+
+/// So long the window's buffers wait for that at the most.
+const READS_END: Duration = Duration::from_secs(2);
 
 /// Nobody asks for DLSS's pictures any more, and the card is through with the last: what it kept for them goes.
 pub(super) fn free() {
@@ -1910,6 +1977,67 @@ mod tests {
         assert!(tags.current.is_none() && tags.pending.len() == 1);
         // SAFETY: this test owns the fence and advances its value.
         unsafe { fence.Signal(2) }.unwrap();
+        tags.presented();
+        assert!(tags.pending.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_the_window_waits_for_the_reads_but_not_for_ever() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+        assert!(Tagged::default().finishes(Duration::ZERO), "nothing was presented: nothing to wait for");
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // SAFETY: an independent test fence signalled by the CPU.
+        let fence: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut tags = Tagged::default();
+        for value in 1..=2 {
+            tags.current = Some(Default::default());
+            tags.consumed_at(&fence, value);
+        }
+        // SAFETY: this test owns the fence and advances its value.
+        unsafe { fence.Signal(1) }.unwrap();
+        let began = Instant::now();
+        assert!(!tags.finishes(Duration::from_millis(30)));
+        assert!(began.elapsed() >= Duration::from_millis(30));
+        assert_eq!(tags.pending.len(), 1, "what is still read keeps its textures");
+        let signaller = fence.clone();
+        let reads = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: as above.
+            unsafe { signaller.Signal(2) }.unwrap();
+        });
+        assert!(tags.finishes(Duration::from_secs(10)));
+        assert!(tags.pending.is_empty());
+        reads.join().unwrap();
+    }
+
+    #[test]
+    fn what_is_still_read_when_the_window_goes_keeps_its_textures() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // SAFETY: independent test fences signalled by the CPU.
+        let [old, new]: [ID3D12Fence; 2] = std::array::from_fn(|_| unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
+        let signal = |fence: &ID3D12Fence, value| {
+            // SAFETY: as above.
+            unsafe { fence.Signal(value) }.unwrap();
+        };
+        let mut tags = Tagged::default();
+        for value in 1..=2 {
+            tags.current = Some(Default::default());
+            tags.consumed_at(&old, value);
+        }
+        tags.current = Some(Default::default());
+        tags.frame = Some(7);
+        signal(&old, 1);
+        tags.window_goes();
+        assert!(tags.current.is_none() && tags.frame.is_none());
+        assert_eq!(tags.pending.iter().map(|p| p.1).collect::<Vec<_>>(), [2], "only what is read goes");
+        // The next window's own go as they are read, whatever the old one's do.
+        tags.current = Some(Default::default());
+        tags.consumed_at(&new, 1);
+        signal(&new, 1);
+        tags.presented();
+        assert_eq!(tags.pending.iter().map(|p| p.1).collect::<Vec<_>>(), [2]);
+        signal(&old, 2);
         tags.presented();
         assert!(tags.pending.is_empty());
     }

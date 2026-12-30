@@ -157,14 +157,30 @@ float3 decode_oct_snorm2(float2 e)
     return normalize(float3(xy, nz));
 }
 
-float3 decode_oct24(float3 rgb)
+float2 oct24(float3 rgb)
 {
     uint3 n8 = uint3(255.0f * rgb);
     // The middle UNORM8 byte straddles the two 12-bit coordinates.
     uint lo = n8.x | ((n8.y & 15u) << 8u);
     uint hi = (n8.y >> 4u) | (n8.z << 4u);
-    float2 e = mad(0.000488400517f, float2(lo, hi), -1.0f);
-    return decode_oct_snorm2(e);
+    return mad(0.000488400517f, float2(lo, hi), -1.0f);
+}
+
+float3 decode_oct24(float3 rgb)
+{
+    return decode_oct_snorm2(oct24(rgb));
+}
+
+// The film of water's facing. Its 12 bits a direction are steps of 0.028 degrees, and the middle of a
+// puddle is flat but for a wave of a step or two: stairs, each turning what is mirrored by some three
+// pixels at 3840x2160, which shimmer with one raw ray a pixel. A wave below 3 steps is none here, from
+// 12 on it is as it was, and between it comes in smoothly. (Found by larpsandwich, native v0.2.1-beta
+// b598945, GPL-3.0-or-later. The translation has the same: larp-shader, by_hash/added.rs.)
+float3 decode_film(float3 rgb)
+{
+    float2 e = oct24(rgb);
+    float  way = saturate(mad(length(e), 2047.5f / 9.0f, -3.0f / 9.0f));
+    return decode_oct_snorm2(e * (way * way * mad(way, -2.0f, 3.0f)));
 }
 
 uint pack_oct24(float3 n)
@@ -519,7 +535,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         [branch]
         if ((wetMask > 0.0f) | ((matFlags & 9216u) != 0u))
         {
-            Nwet = decode_oct24(gb1.xyz);
+            Nwet = decode_film(gb1.xyz);
         }
         float3 specSq  = gbSpec.xyz * gbSpec.xyz;
         float3 baseAlb = specSq * (2.0f - specSq);

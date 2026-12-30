@@ -5,7 +5,12 @@
 //! personal paths are cut down to their file name, and anything that looks
 //! like a token, webhook or password is replaced by `<REDACTED>`.
 
-use std::{fmt::Write as _, fs, path::Path};
+use std::{
+    fmt::Write as _,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
 
 use anyhow::{Context, Result};
 
@@ -255,6 +260,9 @@ fn redact_ids(line: &str) -> String {
             (r"\b(?:192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", "<IP>"),
             (r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d{2,5})\b", "<IP>${1}"),
             (r"(?i)(`xbox\.id`, value: `)[^`]*", "${1}<ID>"),
+            // (How logs up to 0.8.3-rc1 name the profile that plays: the id stays.)
+            (r"(\bPlayer profile: ).+( \((?:main|p\d{1,3})\))", "${1}<PLAYER>${2}"),
+            (r"(\bprofile (?:main|p\d{1,3}) of \d+ plays \().*(\), with its saves in )", "${1}<PLAYER>${2}"),
             (r#"(?i)\b(serial(?:[ _-]?(?:number|no))?|gamer_?tag|xuid|machine_?guid|hwid)("?\s*[:=]\s*"?)[^\s",;}]+"#, "${1}${2}<ID>"),
         ]
         .map(|(rule, with)| (Regex::new(rule).expect("a rule of ours"), with))
@@ -359,16 +367,23 @@ fn redact_bearer(line: &str) -> String {
 }
 
 fn read_end(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    read_last(path, LOG_READ_BYTES as u64).ok()
+}
+
+fn read_last(path: &Path, most: u64) -> io::Result<String> {
     // Only the end matters; logs can grow large over many sessions.
-    let start = bytes.len().saturating_sub(LOG_READ_BYTES);
-    let text = String::from_utf8_lossy(&bytes[start..]);
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(most);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
     // Start on a whole line.
     let text = match (start > 0, text.find('\n')) {
         (true, Some(at)) => &text[at + 1..],
         _ => &text[..],
     };
-    Some(text.to_owned())
+    Ok(text.to_owned())
 }
 
 /// The last game session in `log`: from its last `Play` line, or all of it.
@@ -563,8 +578,12 @@ pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
     let _ = writeln!(s, "== Launcher settings ==");
     match (inputs.config, &inputs.config_error) {
         (Some(config), _) => {
+            let mut launch = serde_json::to_value(&config.launch).unwrap_or_default();
+            if let Some(own) = launch.get_mut("mfgUnlocker") {
+                *own = file_name_only(&config.launch.mfg_unlocker).into();
+            }
             let json = serde_json::to_string_pretty(&serde_json::json!({
-                "launch": &config.launch,
+                "launch": launch,
                 "theme": &config.theme,
                 "paths": {
                     "gameDir": file_name_only(&config.paths.game_dir),
@@ -735,7 +754,8 @@ pub fn collect(
         log_name: "launcher.log",
         log: read_end(&logs.join("launcher.log")).map(|log| digest(&log, LOG_TAIL_LINES)),
     };
-    let anonymizer = Anonymizer::from_env();
+    let identity = Anonymizer::from_env();
+    let anonymizer = crate::report::hiding_folders(&identity, base, config.as_ref());
     let mut text = build(&inputs, &anonymizer);
     if let Some(native) = config.as_ref().and_then(|config| native_section(config, &logs)) {
         text += &(anonymizer.clean(&native) + "\n");
@@ -743,7 +763,8 @@ pub fn collect(
     fs::create_dir_all(&logs).context("Creating the logs folder")?;
     let path = logs.join("support-bundle.txt");
     fs::write(&path, &text).context("Saving support-bundle.txt")?;
-    let shown = anonymizer.clean(&path.display().to_string());
+    // (For the player alone, who has to find it.)
+    let shown = identity.clean(&path.display().to_string());
     Ok((text, shown))
 }
 
@@ -778,6 +799,46 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(!text.contains("OF-THE-GAME"));
+    }
+
+    #[test]
+    fn a_bundle_has_no_path_on_another_drive() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut config = Config::default();
+        config.launch.mfg_unlocker = r"D:\Real Name\Tools\MFGUnlocker.dll".into();
+        config.save(base).unwrap();
+        fs::create_dir_all(base.join("logs")).unwrap();
+        fs::write(
+            base.join("logs").join("launcher.log"),
+            "[launcher] Player profile: Real Name (p2)\n[launcher] error: E:\\Real Name\\Mods\\a.asi is gone\n",
+        )
+        .unwrap();
+        let (text, _) = collect(base, &crate::hardware::detect(), &[], "b").unwrap();
+        assert!(!text.contains("Real Name"), "{text}");
+        assert!(text.contains("MFGUnlocker.dll") && text.contains("a.asi is gone"), "{text}");
+    }
+
+    #[test]
+    fn the_name_of_a_player_profile_is_taken_out() {
+        let a = Anonymizer::new(None, None);
+        for (line, clean) in [
+            ("[launcher] Player profile: Jane (x) Doe (p2)", "[launcher] Player profile: <PLAYER> (p2)"),
+            ("[launcher] Player profile: p2", "[launcher] Player profile: p2"),
+            ("INFO x: profile main of 2 plays (Jane), with its saves in data", "INFO x: profile main of 2 plays (<PLAYER>), with its saves in data"),
+        ] {
+            assert_eq!(a.clean(line), clean);
+        }
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_log_is_read_from_a_whole_line_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("launcher.log");
+        fs::write(&log, "first\nsecond\nthird\n").unwrap();
+        assert_eq!(read_last(&log, 9).unwrap(), "third\n");
+        assert_eq!(read_last(&log, 100).unwrap(), "first\nsecond\nthird\n");
+        assert!(read_end(&temp.path().join("none.log")).is_none());
     }
 
     #[test]

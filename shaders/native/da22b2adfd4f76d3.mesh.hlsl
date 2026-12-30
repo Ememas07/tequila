@@ -30,7 +30,9 @@ float along(float3 v, float3 at) { return mad(v.z, at.z, mad(v.x, at.x, v.y * at
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a1 = (c[2].y >> 5) << 2, shift = (c[4].z >> 28) & 12;
+    // The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names.
+    const uint zero = c[4].y;
+    const uint a1 = (c[2 + zero].y >> 5) << 2, shift = (c[4 + zero].z >> 28) & 12;
     const uint3 words = tables.Load3(a1 + 12);   // The mesh and, behind a word of no use here, the jitter.
     const uint2 views = tables.Load2(a1 + 32);   // The camera and the plane.
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
@@ -39,7 +41,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 
     const Buf mesh = buf(words.x), cam = cbv(views.x);
     const float4 plane = row4(cbv(views.y), 0);
-    const Piece p = tablePiece(mesh, group.x, tid);
+    const Piece p = tablePiece(c[3 + zero].y, mesh, group.x, tid);
 
     const uint corners = mesh.L(min(p.triAt, LIMIT - mesh.base));
     ByteAddressBuffer meshData = ResourceDescriptorHeap[mesh.slot];

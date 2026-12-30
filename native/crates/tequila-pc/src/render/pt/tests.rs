@@ -73,14 +73,20 @@ fn steady_rays_have_a_way_back() {
     // Not one of the flags the passes know already, nor the history of the half-size occlusion.
     let taken = AO_SR_HISTORY | (15 << AO_HISTORY_SHIFT) | ((SUN_CLOUDS_BOUND << 1) - 1);
     assert_eq!(STEADY_SAMPLES & taken, 0);
+    assert_eq!(SUN_CLOUDS_COVER & (taken | STEADY_SAMPLES), 0);
+    assert_eq!(SUN_AIR_CLEAR & (taken | STEADY_SAMPLES | SUN_CLOUDS_COVER), 0);
+    let taken = taken | STEADY_SAMPLES | SUN_CLOUDS_COVER | SUN_AIR_CLEAR;
+    assert_eq!(CONTACT_ONCE & taken, 0);
+    assert_eq!(BOUNCE_LAMPS & (taken | CONTACT_ONCE), 0);
+    assert_eq!(BOUNCE_HAIR_SHELLS & (taken | CONTACT_ONCE | BOUNCE_LAMPS), 0);
 }
 
 #[test]
 fn a_file_sets_every_parameter() {
     let text = "\u{feff}# showcase\n[pt]\nmode = \"Sweep\"\nENABLE_SUN = on\nsun_clouds = off\nplant_shadows = off\nsun_spp=9 ; note\nsun_radius_deg = 1.5\n\
-                sun_override = zero\nenable_gi = 0\ngi_spp = 2\ngi_radius = 8\ngi_strength = 0.25\n\
+                sun_override = zero\nsun_far_gap = off\nsun_far_rule = 90\nsun_far_all = on\nsun_hair_shells = on\nsun_even = 2\nsun_near_gap = 2\nsun_reach = 120\nenable_gi = 0\ngi_spp = 2\ngi_radius = 8\ngi_strength = 0.25\n\
                 gi_override = ONE\ncontact_mask = 0x58\ngi_bounce_strength = 1.25\ngi_bounce_albedo = 0.5\n\
-                gi_bounce_radius = 5\nbounce_sun = off\n\
+                gi_bounce_radius = 5\nbounce_sun = off\nbounce_sun_clouds = off\nbounce_air = on\ncontact_once = on\nbounce_lamps = on\n\
                 enable_guide_fill = no\nguide_roughness = 0.5\nsplit_x = 0.125\n\
                 rtao_radius = 1.6\nrtao_strength = 0.75\nao_receiver_begin = 50\nao_receiver_end = 80\n";
     assert_eq!(
@@ -93,6 +99,13 @@ fn a_file_sets_every_parameter() {
             sun_spp: 9,
             sun_radius_deg: 1.5,
             sun_override: Override::Zero,
+            sun_far_gap: false,
+            sun_far_rule: 90.0,
+            sun_far_all: true,
+            sun_hair_shells: true,
+            sun_even: Even::Frames,
+            sun_near_gap: 2.0,
+            sun_reach: 120.0,
             enable_gi: false,
             gi_spp: 2,
             gi_radius: 8.0,
@@ -103,6 +116,10 @@ fn a_file_sets_every_parameter() {
             gi_bounce_albedo: 0.5,
             gi_bounce_radius: 5.0,
             bounce_sun: false,
+            bounce_sun_clouds: false,
+            bounce_air: true,
+            contact_once: true,
+            bounce_lamps: true,
             enable_guide_fill: false,
             guide_roughness: 0.5,
             split_x: 0.125,
@@ -126,6 +143,13 @@ fn the_defaults_are_the_shipped_settings() {
             sun_spp: 2,
             sun_radius_deg: 0.27,
             sun_override: Override::None,
+            sun_far_gap: false,
+            sun_far_rule: 0.0,
+            sun_far_all: false,
+            sun_hair_shells: false,
+            sun_even: Even::Blocks,
+            sun_near_gap: 0.0,
+            sun_reach: 0.0,
             enable_gi: true,
             gi_spp: 2,
             gi_radius: 1.75,
@@ -136,6 +160,10 @@ fn the_defaults_are_the_shipped_settings() {
             gi_bounce_albedo: 0.3,
             gi_bounce_radius: 8.0,
             bounce_sun: true,
+            bounce_sun_clouds: true,
+            bounce_air: false,
+            contact_once: false,
+            bounce_lamps: false,
             enable_guide_fill: true,
             guide_roughness: 0.25,
             split_x: 0.5,
@@ -173,6 +201,20 @@ fn every_number_is_clamped_to_its_range() {
 }
 
 #[test]
+fn the_spread_of_the_suns_rays_has_three_values() {
+    for (text, even) in [
+        ("0", Even::No),
+        ("off", Even::No),
+        ("1", Even::Blocks),
+        ("on", Even::Blocks),
+        ("2", Even::Frames),
+    ] {
+        let params = Params::default().with_file(&format!("sun_even = {text}"));
+        assert_eq!(params.map(|p| p.sun_even), Ok(even), "{text}");
+    }
+}
+
+#[test]
 fn values_that_are_not_usable_are_refused() {
     for text in [
         "contact_mask = 0",
@@ -185,6 +227,9 @@ fn values_that_are_not_usable_are_refused() {
         "mode = best",
         "enable_gi = 2",
         "sun_override = half",
+        "sun_even = 3",
+        "sun_far_all = 2",
+        "sun_hair_shells = 2",
         "x = 1",
         "mode",
     ] {
@@ -207,6 +252,13 @@ fn every_named_environment_value_reaches_its_parameter() {
             "LARP_PT_GI_BOUNCE_ALBEDO" => "0.125",
             "LARP_PT_GI_BOUNCE_RADIUS" => "6",
             "LARP_PT_BOUNCE_SUN" => "0",
+            "LARP_PT_BOUNCE_SUN_CLOUDS" => "0",
+            "LARP_PT_BOUNCE_AIR" => "1",
+            "LARP_PT_CONTACT_ONCE" => "1",
+            "LARP_PT_BOUNCE_LAMPS" => "1",
+            "LARP_PT_SUN_FAR_ALL" => "1",
+            "LARP_PT_SUN_HAIR_SHELLS" => "1",
+            "LARP_PT_SUN_EVEN" => "0",
             "LARP_PT_GUIDE_ROUGHNESS" => "0.5",
             "LARP_PT_GI_STRENGTH" => "0.5",
             "LARP_PT_CONTACT_MASK" => "88",
@@ -228,6 +280,13 @@ fn every_named_environment_value_reaches_its_parameter() {
         gi_bounce_albedo: 0.125,
         gi_bounce_radius: 6.0,
         bounce_sun: false,
+        bounce_sun_clouds: false,
+        bounce_air: true,
+        contact_once: true,
+        bounce_lamps: true,
+        sun_far_all: true,
+        sun_hair_shells: true,
+        sun_even: Even::No,
         guide_roughness: 0.5,
         ..Params::default()
     };
@@ -657,7 +716,29 @@ fn no_profile_does_not_install_or_record_tracing() {
     assert_eq!(super::lighting_enabled(123), [false, false]);
     assert!(!super::bindless_hit_scene_needed());
     assert!(!super::sun::needed());
+    assert!(!super::hit_scene_needed() && !super::live_inputs_needed());
     assert!(super::guide_scene(0).is_none());
+}
+
+#[test]
+fn the_bounced_light_keeps_its_inputs_without_the_suns_rays() {
+    use super::switches::{asks, gates};
+    // What a mode asks for, and by that: the hit records, and the live inputs with the table of the slots.
+    for (enable_sun, gi_bounce_strength, wanted) in
+        [(false, 0.0, [false, false]), (false, 0.75, [false, true]), (true, 0.0, [true, true]), (true, 0.75, [true, true])]
+    {
+        let params = Params { enable_sun, gi_bounce_strength, ..Params::of_profile(ProfileMode::Full) };
+        for mode in [ProfileMode::Lite, ProfileMode::Full] {
+            assert_eq!(asks(mode as u8, || params), [enable_sun, gi_bounce_strength > 0.0]);
+            assert_eq!(gates(false, asks(mode as u8, || params)), wanted, "{enable_sun} {gi_bounce_strength}");
+        }
+        // Off, nobody even reads the settings.
+        assert_eq!(gates(false, asks(0, || panic!("read"))), [false; 2]);
+        // The real bounce and the probe of hits need both.
+        assert_eq!(gates(true, asks(0, || params)), [true; 2]);
+        // No indirect light, no bounce.
+        assert!(!asks(1, || Params { enable_gi: false, ..params })[1]);
+    }
 }
 
 #[test]

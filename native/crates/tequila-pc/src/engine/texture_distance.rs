@@ -19,6 +19,13 @@ const READ: [u8; 9] = [0xC5, 0xFA, 0x10, 0x05, 0x38, 0xD1, 0x13, 0x05, 0xC3];
 const PACE: f32 = 0.25;
 const AWAY: Duration = Duration::from_secs(2);
 const CALM: Duration = Duration::from_secs(8);
+/// So long a shortage may last at the first step down.
+const GRACE: Duration = Duration::from_secs(5);
+/// The most levels there are to gain (4x).
+const MOST: f32 = 2.0;
+/// After a shortage the boost stays so many levels below where it was, and gets them back one such step at a time.
+const BELOW: f32 = 0.5;
+const REMEMBER: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Distance {
@@ -62,7 +69,7 @@ impl Hook {
 static HOOK: OnceLock<Hook> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static BIAS: AtomicU32 = AtomicU32::new((MIP_STABLE as f32).to_bits());
-static GLIDE: Mutex<Glide> = Mutex::new(Glide { last: None, tight: None, requested: None });
+static GLIDE: Mutex<Glide> = Mutex::new(Glide::new());
 
 pub(crate) fn sharper(value: Option<f64>) {
     ENABLED.store(value != Some(0.0), Relaxed);
@@ -116,34 +123,69 @@ pub(super) fn saving() -> f32 {
     thrift(crate::render::card_memory(), crate::render::card_memory_pressure())
 }
 
-#[derive(Default)]
+/// What the boost falls to when memory runs short: 2x on cards of 16 GB and more (they say a little less), 1x on smaller ones.
+fn first_step(dedicated: u64) -> f32 {
+    if dedicated >= 15 << 30 { 1.0 } else { 0.0 }
+}
+
+/// The shortage under way, or the last one while the boost waits.
+#[derive(Clone, Copy)]
+struct Shortage {
+    began: Instant,
+    last: Instant,
+}
+
 struct Glide {
     last: Option<(f32, Instant)>,
-    tight: Option<Instant>,
+    tight: Option<Shortage>,
+    /// How far the boost may climb after a shortage, and since when.
+    ceiling: Option<(f32, Instant)>,
     requested: Option<(f32, f32)>,
 }
 
 impl Glide {
+    const fn new() -> Self {
+        Self { last: None, tight: None, ceiling: None, requested: None }
+    }
+
     /// Work directly in mips. Saving half of two levels means 2x instead of 4x.
-    /// Give up the boost immediately on pressure, then wait for sustained headroom
-    /// and ease back in even if a load screen interrupted the frame callbacks.
-    fn step(&mut self, now: Instant, target: f32, saved: f32) -> f32 {
+    /// Pressure takes the boost down to `floor` at once, and to nothing if it lasts.
+    /// Then wait for sustained headroom and ease back in, even if a load screen interrupted
+    /// the frame callbacks, but not up to the level at which memory ran short.
+    fn step(&mut self, now: Instant, target: f32, saved: f32, floor: f32) -> f32 {
         if saved == 1.0 {
-            self.tight = Some(now);
+            let began = self.tight.filter(|t| now.saturating_duration_since(t.last) < AWAY).map_or(now, |t| t.began);
+            self.tight = Some(Shortage { began, last: now });
         }
+        if let Some((most, since)) = &mut self.ceiling {
+            if now.saturating_duration_since(*since) >= REMEMBER {
+                *most += BELOW;
+                *since = now;
+            }
+        }
+        self.ceiling = self.ceiling.filter(|&(most, _)| most < MOST);
         let recovering = self.tight.is_some();
-        let level = if self.tight.is_some_and(|at| now.saturating_duration_since(at) < CALM) {
-            0.0
-        } else {
-            self.tight = None;
-            let to = target * (1.0 - saved);
-            match self.last {
-                Some((was, at)) if now.saturating_duration_since(at) < AWAY => {
-                    let limit = PACE * now.saturating_duration_since(at).as_secs_f32();
-                    (was + (to - was).clamp(-limit, limit)).min(2.0 * (1.0 - saved))
+        let level = match self.tight.filter(|t| now.saturating_duration_since(t.last) < CALM) {
+            Some(t) => {
+                let was = self.last.map_or(target, |(was, _)| was);
+                let floor = if t.last.saturating_duration_since(t.began) < GRACE { floor } else { 0.0 };
+                if was > floor {
+                    self.ceiling = Some(((was - BELOW).max(floor), now));
                 }
-                _ if recovering || saved > 0.0 => 0.0,
-                _ => to,
+                was.min(floor).min(target)
+            }
+            None => {
+                self.tight = None;
+                let to = (target * (1.0 - saved)).min(self.ceiling.map_or(MOST, |(most, _)| most));
+                match self.last {
+                    Some((was, at)) if now.saturating_duration_since(at) < AWAY => {
+                        let limit = PACE * now.saturating_duration_since(at).as_secs_f32();
+                        (was + (to - was).clamp(-limit, limit)).min(MOST * (1.0 - saved))
+                    }
+                    Some((was, _)) if recovering => was.min(floor).min(to),
+                    _ if saved > 0.0 => 0.0,
+                    _ => to,
+                }
             }
         };
         self.last = Some((level, now));
@@ -158,7 +200,7 @@ extern "system" fn levels() -> f32 {
     let target = hook.target(ENABLED.load(Relaxed), f32::from_bits(BIAS.load(Relaxed)));
     let saved = saving();
     let mut glide = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
-    let level = glide.step(Instant::now(), target, saved);
+    let level = glide.step(Instant::now(), target, saved, first_step(crate::render::card_memory()));
     if glide.requested.replace((target, saved)) != Some((target, saved)) {
         drop(glide);
         tracing::info!(
@@ -253,8 +295,8 @@ mod tests {
     #[test]
     fn a_mode_switch_moves_a_quarter_mip_per_second_in_either_direction() {
         let start = Instant::now();
-        let mut glide = Glide::default();
-        let mut at = |ms, target| glide.step(start + Duration::from_millis(ms), target, 0.0);
+        let mut glide = Glide::new();
+        let mut at = |ms, target| glide.step(start + Duration::from_millis(ms), target, 0.0, 0.0);
         assert_eq!(at(0, 1.5), 1.5);
         assert_eq!(at(1000, 0.0), 1.25);
         assert_eq!(at(1500, 2.0), 1.375);
@@ -268,8 +310,8 @@ mod tests {
     #[test]
     fn pressure_sheds_the_boost_immediately_and_waits_before_recovery() {
         let start = Instant::now();
-        let mut glide = Glide::default();
-        let mut at = |secs, saved| glide.step(start + Duration::from_secs(secs), 2.0, saved).exp2();
+        let mut glide = Glide::new();
+        let mut at = |secs, saved| glide.step(start + Duration::from_secs(secs), 2.0, saved, 0.0).exp2();
         let normal = thrift(16 << 30, (false, false));
         let small = thrift(8 << 30, (false, false));
         let tight = thrift(16 << 30, (false, true));
@@ -284,10 +326,51 @@ mod tests {
         assert_eq!(at(9, tight), 1.0);
         assert_eq!(at(16, normal), 1.0);
         for i in 1..=8 {
-            assert_eq!(at(16 + i, small), (0.25 * i as f32).min(1.0).exp2());
+            assert_eq!(at(16 + i, small), (0.25 * i as f32).min(0.5).exp2(), "half a level below where it ran short");
         }
         assert_eq!(at(25, tight), 1.0);
         assert_eq!(at(45, normal), 1.0);
+    }
+
+    #[test]
+    fn a_boost_that_does_not_fit_settles_below_it_instead_of_swinging() {
+        // Memory runs short above 1.5 levels, for as long as the boost is there and a second more.
+        let start = Instant::now();
+        let mut glide = Glide::new();
+        let floor = first_step(24_142 << 20);
+        let (mut short_until, mut drops, mut was) = (0u64, vec![], 1.95);
+        for ms in (0..1_200_000u64).step_by(20) {
+            let saved = if ms < short_until { 1.0 } else { 0.0 };
+            let level = glide.step(start + Duration::from_millis(ms), 1.95, saved, floor);
+            assert!(level >= 1.0, "below the steady 2x at {ms} ms");
+            if level < was - 0.1 {
+                drops.push(ms);
+            }
+            if level > 1.5 {
+                short_until = ms + 1000;
+            }
+            was = level;
+        }
+        // The first, and then one at the most for each time it tries for more.
+        assert!((1..=4).contains(&drops.len()), "{drops:?}");
+        assert!(drops.windows(2).all(|two| two[1] - two[0] >= 290_000), "{drops:?}");
+    }
+
+    #[test]
+    fn a_large_card_gives_up_the_rest_only_when_the_shortage_lasts() {
+        assert_eq!([8 << 30, 12 << 30, 16_045 << 20, 24_142 << 20].map(first_step), [0.0, 0.0, 1.0, 1.0]);
+        let start = Instant::now();
+        let mut glide = Glide::new();
+        let mut at = |secs, target, saved| glide.step(start + Duration::from_secs(secs), target, saved, 1.0);
+        assert_eq!(at(0, 1.95, 0.0), 1.95);
+        for secs in 1..=5 {
+            assert_eq!(at(secs, 1.95, 1.0), 1.0);
+        }
+        assert_eq!(at(6, 1.95, 1.0), 0.0);
+        assert_eq!(at(13, 1.95, 0.0), 0.0);
+        assert_eq!(at(14, 1.95, 0.0), 0.25);
+        // Switched off in the menu while memory is short: nothing is held up.
+        assert_eq!(at(15, 0.0, 1.0), 0.0);
     }
 
     #[test]

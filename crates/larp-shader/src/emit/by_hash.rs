@@ -12,7 +12,8 @@
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
 //!   that path holds. Code replaced to keep more in LDS than the title's build of the program
-//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]). Where the new code is longer than
+//!   what it replaces, it stands behind the program's end and is jumped to ([`Added`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -65,6 +66,47 @@ pub(crate) struct Code {
 
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
+
+/// Code added to one program: the words `was` at `at` become a jump behind the program's end,
+/// where `words` stand (with those of `was` that are still wanted) before a jump back. For what
+/// has no room in the place of what it replaces ([`Code`]). The program's other code keeps its
+/// place, and with it every rule by offset. As many `words` as `was` has stand in their place, with
+/// no jump.
+pub(crate) struct Added {
+    /// The hash the program is known by, for the recipe of a pack ([`added_programs`]).
+    pub program: u64,
+    /// The key, as [`Code`]'s.
+    pub len: usize,
+    pub fnv: u64,
+    pub at: usize,
+    /// What the title has there: with other words nothing is added.
+    pub was: Vec<u32>,
+    pub words: Vec<u32>,
+}
+
+/// What builds the entries, and their switches.
+#[path = "by_hash/added.rs"]
+mod added;
+pub use added::{steady_windows, still_water, water_cells};
+
+fn added_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Added> {
+    added::all().iter().filter(move |a| a.len == len && a.fnv == fnv)
+}
+
+/// Whether the program with this code, as stored, has code added.
+pub(super) fn adds_code(code: &[u8]) -> bool {
+    added_for(code.len(), code_key(code)).next().is_some()
+}
+
+/// The programs that have code added in this process, by hash, each with a digest of it: a pack
+/// with another one, or none, has them made again.
+pub fn added_programs() -> std::collections::BTreeMap<u64, u64> {
+    let mut all = std::collections::BTreeMap::<u64, Feed>::new();
+    for a in added::all() {
+        feed_added(all.entry(a.program).or_insert_with(|| Feed(blake3::Hasher::new())), a);
+    }
+    all.into_iter().map(|(program, f)| (program, u64::from_be_bytes(*f.0.finalize().as_bytes().first_chunk().expect("thirty-two are more")))).collect()
+}
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
@@ -234,8 +276,42 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_for(code.len(), code_key(code))
 }
 
+/// Pixel programs the native version has a hand-written one for, which goes in the place of a translation with the very bindings it was written for
+/// (`tequila-pc`, `render/pack.rs` and `pack/night.rs`). Their translations take their samplers as before ([`super::with_samplers_by_texture`]):
+/// asking the texture binds more, and ours would be refused without a word.
+const OVERRIDDEN_PIXELS: [u64; 64] = [
+    0x06d8_cea6_aafd_5613, 0x0ae8_7df5_7872_cddb, 0x0d28_ae16_0c9e_5a6b, 0x0e67_2d60_a143_115e, 0x1442_4944_0a4b_420e, 0x15c3_4c90_6ac8_b908,
+    0x166f_b96b_4a45_84e0, 0x1702_071f_810b_ed34, 0x1b76_b94a_7050_f184, 0x345d_cf88_8279_7846, 0x3711_fdad_4565_38a1, 0x3847_458f_4ceb_b0ba,
+    0x3bdb_7917_05ef_14e0, 0x3c0e_9845_3749_9224, 0x3ec6_2eca_bb36_f1d2, 0x488b_335d_556e_f168, 0x48e7_4d16_cbfa_45e3, 0x573d_1857_e903_fab5,
+    0x59b1_ba49_4f18_c894, 0x5ab3_a670_d8e6_5f7f, 0x60aa_3af5_24b8_e3d4, 0x612d_f297_5f09_11b8, 0x62f7_61fb_777f_c811, 0x6495_2657_564a_c80b,
+    0x64ea_0f34_28db_6a24, 0x6539_386a_badf_88c7, 0x6578_e645_5aa7_bedc, 0x6800_ca45_31a4_15e8, 0x687c_4d95_8d91_8550, 0x6e3d_d0a7_22db_7fbd,
+    0x7333_603e_0e1b_4e90, 0x7bde_fdfd_e461_f6e3, 0x7c64_9c42_2f62_08e4, 0x81f2_3cdc_52f5_9a69, 0x84fa_3f0e_36ec_63f4, 0x8764_9fe3_f22a_8ade,
+    0x87e1_b24c_2ba5_f304, 0x8866_d7d1_9733_564c, 0x94d2_8115_1ca5_8b4f, 0x983a_4ff5_b7f5_e8b6, 0x9b75_e0fb_dd13_c3aa, 0x9c4c_292a_e0e2_57c9,
+    0x9e67_b86c_ed35_7358, 0xaddd_6405_1900_9bb3, 0xb0e2_93b1_b8fa_5a77, 0xb36c_288f_ccc7_67b0, 0xb375_6505_5f2f_7d3b, 0xb3d0_5023_ed08_e15e,
+    0xb3fa_b6a7_f39d_1a6a, 0xb8ca_32a6_899b_87fb, 0xc516_14f3_ef3d_aea4, 0xc5d4_ff74_b695_d1f2, 0xc944_3dc5_23f5_1e29, 0xc94c_4c7b_5775_cc2b,
+    0xd4f7_cbbb_f181_e452, 0xd9fc_b8a4_425f_c59b, 0xe070_816c_3b88_9df0, 0xe5a6_ec76_5799_0b89, 0xe5e9_af2b_bd2c_006a, 0xe819_d0b3_1c21_3166,
+    0xea86_89d4_263d_085e, 0xee41_ebc3_eb3f_bbdc, 0xee8a_4445_86df_e30d, 0xf95c_2dcd_205a_0f5f,
+];
+
+/// Whether `hash` is one of them.
+pub fn overridden_pixels(hash: u64) -> bool {
+    OVERRIDDEN_PIXELS.binary_search(&hash).is_ok()
+}
+
+/// The five programs of the light scattered under skin that find their tile by the picture's size (`code.rs`, "The light scattered
+/// under skin"; from Mandy, underlight3d, e9e64e5, GPL-3.0-or-later), by the key of their code.
+const SKIN_TILES: [u64; 5] =
+    [0x3cef_8a40_3016_1a36, 0x3bbb_6549_5896_407a, 0x9dd2_9952_fc07_0b5d, 0xe473_eb23_b40f_8710, 0x9896_7a3b_3b7e_6eea];
+
+/// `LARP_SKIN_TILES=0` (or off/false) leaves them the title's whole number of tiles.
+fn skin_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sun_tile_requested(std::env::var("LARP_SKIN_TILES").ok().as_deref()))
+}
+
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
+        .filter(|r| !SKIN_TILES.contains(&r.fnv) || skin_tiles())
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
         .chain(aberration_rules(len, fnv, no_aberration))
 }
@@ -256,9 +332,35 @@ fn code_rules_with(
 }
 
 /// Apply the active rules to the program's GFX10 code as stored.
-pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+pub(crate) fn replace_code(code: &mut Vec<u8>) {
+    let (len, fnv) = (code.len(), code_key(code));
+    let rules: Vec<&Code> = code_rules_for(len, fnv).collect();
+    let added: Vec<&Added> = added_for(len, fnv).collect();
     apply_code_rules(code, rules);
+    add_code(code, &added);
+}
+
+/// All of `added`, or none where one does not find its words.
+fn add_code(code: &mut Vec<u8>, added: &[&Added]) {
+    let there = |a: &Added| code.get(a.at..a.at + 4 * a.was.len()).is_some_and(|c| c.chunks_exact(4).zip(&a.was).all(|(c, w)| *c == w.to_le_bytes()));
+    if !added.iter().all(|a| there(a)) {
+        return;
+    }
+    // (`s_branch` counts in words from the one behind it.)
+    let jump = |from: usize, to: usize| 0xBF82_0000 | u32::from(((to as i64 - from as i64) / 4 - 1) as i16 as u16);
+    for a in added {
+        if a.words.len() == a.was.len() {
+            code[a.at..].chunks_exact_mut(4).zip(&a.words).for_each(|(c, w)| c.copy_from_slice(&w.to_le_bytes()));
+            continue;
+        }
+        let (behind, back) = (code.len(), a.at + 4 * a.was.len());
+        for (at, word) in (a.at..back).step_by(4).zip(std::iter::once(jump(a.at, behind)).chain(std::iter::repeat(S_NOP))) {
+            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        code.extend(a.words.iter().flat_map(|w| w.to_le_bytes()));
+        let end = code.len();
+        code.extend(jump(end, back).to_le_bytes());
+    }
 }
 
 fn apply_code_rules(code: &mut [u8], rules: impl IntoIterator<Item = &'static Code>) {
@@ -1782,6 +1884,11 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
     let mut any = feed_replacements(f, code_rules_for(len, fnv));
+    // [`Added`], by the same code
+    for a in added_for(len, fnv) {
+        feed_added(f, a);
+        any = true;
+    }
     // [`LDS_BYTES`], by the same code
     if let Some(bytes) = lds_rule(len, fnv) {
         f.u64(10);
@@ -1789,6 +1896,16 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
         any = true;
     }
     any
+}
+
+fn feed_added(f: &mut Feed, a: &Added) {
+    let Added { program: _, len, fnv, at, was, words } = a;
+    f.u64(u64::from_le_bytes(*b"codeadds"));
+    f.usize(*len);
+    f.u64(*fnv);
+    f.usize(*at);
+    f.list(was, |f, &w| f.u32(w));
+    f.list(words, |f, &w| f.u32(w));
 }
 
 fn feed_replacements(f: &mut Feed, rules: impl Iterator<Item = &'static Code>) -> bool {
@@ -1853,6 +1970,9 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod added_tests;
 
 #[cfg(test)]
 mod reflection_tests;

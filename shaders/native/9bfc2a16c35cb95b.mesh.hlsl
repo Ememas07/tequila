@@ -11,7 +11,7 @@ ByteAddressBuffer shifts : register(t3, space2);
 ByteAddressBuffer draws : register(t4, space2);
 
 uint drawWord(uint at) {
-    const uint base = (c[4].z >> 20) & 12;
+    const uint base = (rootRow(4).z >> 20) & 12;
     return draws.Load(min(at, LIMIT - base) + base);
 }
 uint thingWord(uint word, uint which) {

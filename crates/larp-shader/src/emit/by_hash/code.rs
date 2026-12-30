@@ -3005,6 +3005,202 @@ const _: () = {
             0xFA00_0040, 0xBE8D_0380,
         ],
     },
+    // The far trees and plants, six programs that choose them in batches. Each group of 64 threads
+    // adds the plants it keeps to its batch's draw arguments (`buffer_atomic_add` on the count),
+    // then its first lane alone takes the group off the batch's count of groups still at work, and
+    // the group that was the last one packs the counts (plants, by 16, to instances). On the
+    // console the group is one wave: every lane's adds come before the first lane's. In two host
+    // waves of 32 the first half must not take the group off while the second still has plants to
+    // add: the counts are then packed too early, and up to 16 plants of a batch go missing for a
+    // frame (in larp-more-better 0.8.1, where nothing stood before the count: about 1 frame in 12
+    // for a batch watched, 0 in 1064 with the halves waiting). Here the halves met in both places
+    // already, for the result goes through LDS (`lds_meetings`), but with a fence for LDS alone
+    // (`MEETING_MODE`), which says nothing of the buffer the adds and the count are in. The
+    // program's own `s_barrier` fences both, and stays whatever is left out of those meetings: before
+    // the first lane's branch, in the room of the wait before `ds_write_b32` (which the translation
+    // drops), and in place of `s_waitcnt_vscnt` before the result is read.
+    // From manupa14's pull request 571 of larp-more-better, by way of Suspect 2.3.0, Visix (six6336,
+    // 264fcd5) and Darner (ae9378c5), GPL-3.0-or-later.
+    // The usual one (1c4b3c0547e3e6fa).
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4ee8,
+        to: 0x4f1c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5108, // s_add_i32 s8, s8, s81
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4f30,
+        to: 0x4f34,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // For the flat stand-ins alone (651c3e09492461e5).
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x26c8,
+        to: 0x26fc,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_2723, // s_add_i32 s8, s35, s39
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_4A08, // s_add_i32 s8, s8, s74
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x2710,
+        to: 0x2714,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // For reflections (038bdace6570bb21).
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // Without leaving any out (508bd37c5156bbe2).
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // With a check of each plant (a80875c42562d595).
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4808,
+        to: 0x483c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4850,
+        to: 0x4854,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // The other of the two with a check (67988243e32ad516).
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4800,
+        to: 0x4834,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4848,
+        to: 0x484c,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
     // Power cables, drawn as a strip of triangles along the wire. The mesh programs make a thin one up to
     // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one), and the
     // pixel programs take pixels back out of it by a noise that changes with every frame, against its
@@ -3065,6 +3261,39 @@ const _: () = {
         every_host: true,
         words: &[0x5668_3480], // v_fmac_f32 v52, 0, v26
     },
+    // The light scattered under skin (five programs). Before it reads the light at a place beside the pixel, each looks into
+    // a mask that has one bit for each tile of 16 x 16 pixels, set where there is skin. It finds the tile as the place (0 to 1)
+    // times the number of tiles, and that number is a whole one, rounded up: a picture of 1,080 rows has 67.5 tiles and counts
+    // 68, so the tile looked at runs ahead of the place, by half a tile at the bottom. Light is then taken from beside the skin,
+    // or left out on it: steps of 16 pixels where clothes begin. Here it is the place times the picture's size / 16. Where the
+    // size is a multiple of 16 that is the same number.
+    //
+    // The read of the two counts (+0x14 across, +0x18 down) makes room for 1/16, in a register nothing reads again before it is
+    // written; the two conversions become products with the size as a float (+0x44 of the view's constants, held in s32 and s33,
+    // or s64 and s65, from the program's start on). Nothing else reads the counts, and nothing but the search of the tile reads
+    // what the conversions give. (From Mandy, underlight3d, e9e64e5, GPL-3.0-or-later.)
+    // (the two that draw)
+    // e070816c3b889df0
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x15c8, to: 0x15d0, words: &[0x7E52_02FF, 0x3D80_0000] }, // v_mov_b32 v41, 1/16
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x1604, to: 0x1608, words: &[0x1056_5221] }, // v_mul_f32 v43, s33, v41
+    Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x166c, to: 0x1670, words: &[0x104C_5220] }, // v_mul_f32 v38, s32, v41
+    // 3fda18401a281695
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x15c8, to: 0x15d0, words: &[0x7E52_02FF, 0x3D80_0000] }, // v_mov_b32 v41, 1/16
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x1604, to: 0x1608, words: &[0x1056_5221] }, // v_mul_f32 v43, s33, v41
+    Code { len: 6848, fnv: 0x3bbb_6549_5896_407a, every_host: true, from: 0x166c, to: 0x1670, words: &[0x104C_5220] }, // v_mul_f32 v38, s32, v41
+    // (the three that compute)
+    // 71467c35bb721a24
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x1448, to: 0x1450, words: &[0x7E58_02FF, 0x3D80_0000] }, // v_mov_b32 v44, 1/16
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x14c0, to: 0x14c4, words: &[0x1056_5840] }, // v_mul_f32 v43, s64, v44
+    Code { len: 6848, fnv: 0x9dd2_9952_fc07_0b5d, every_host: true, from: 0x14e4, to: 0x14e8, words: &[0x1058_5841] }, // v_mul_f32 v44, s65, v44
+    // 0606143b82b98517
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x1448, to: 0x1450, words: &[0x7E58_02FF, 0x3D80_0000] }, // v_mov_b32 v44, 1/16
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x14c0, to: 0x14c4, words: &[0x1056_5840] }, // v_mul_f32 v43, s64, v44
+    Code { len: 6848, fnv: 0xe473_eb23_b40f_8710, every_host: true, from: 0x14e4, to: 0x14e8, words: &[0x1058_5841] }, // v_mul_f32 v44, s65, v44
+    // eb0509de8210a2ee
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x1460, to: 0x1468, words: &[0x7E58_02FF, 0x3D80_0000] }, // v_mov_b32 v44, 1/16
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x14d8, to: 0x14dc, words: &[0x1056_5840] }, // v_mul_f32 v43, s64, v44
+    Code { len: 6912, fnv: 0x9896_7a3b_3b7e_6eea, every_host: true, from: 0x14fc, to: 0x1500, words: &[0x1058_5841] }, // v_mul_f32 v44, s65, v44
     // Light probes: the program that places them and sends out their rays. It asks whether one of the eight cells about a point is free, in two places,
     // and gives the flags 8 if so. The title's compiler has written that question out for every way the eight can be inside, outside, used and free, which
     // makes 13,500 of the program's 13,900 blocks and 320 of its 326 KiB. AMD's compiler runs out of registers over them and keeps 5.6 KB a lane in

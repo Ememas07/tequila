@@ -49,6 +49,7 @@ pub(crate) mod hudless;
 #[allow(dead_code)]
 pub(crate) mod nvapi;
 pub mod nvprofile;
+pub mod smooth_motion;
 #[allow(dead_code)]
 pub(crate) mod pacing;
 #[allow(dead_code)]

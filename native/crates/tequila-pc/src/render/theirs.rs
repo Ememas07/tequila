@@ -111,9 +111,14 @@ pub(super) fn instead(hash: u64) -> bool {
 /// Another text for another choice; nothing for the usual one. (The card and its driver stand for the fault of theirs. What a compiler crashed on is
 /// named: who has such a list from before has the title's own compiled before play, too.)
 pub(super) fn named() -> String {
-    let Asked { all, some, meshes } = asked();
+    named_with(asked(), super::hdr::wants_programs())
+}
+
+/// `reno4`: the programs of the new RenoDX run in the place of the usual ones ([`super::hdr_hooks`]). (Without them the text is the one of before.)
+fn named_with(Asked { all, some, meshes }: &Asked, reno4: bool) -> String {
     let meshes = if *meshes { "meshes" } else { "" };
-    if *all { "titles".into() } else { some.iter().map(|hash| format!("{hash:016x}")).chain([meshes.to_owned()]).chain(crashed().map(|hash| format!("crashed {hash:016x}"))).collect() }
+    let named: String = if *all { "titles".into() } else { some.iter().map(|hash| format!("{hash:016x}")).chain([meshes.to_owned()]).chain(crashed().map(|hash| format!("crashed {hash:016x}"))).collect() };
+    if reno4 { named + "reno4" } else { named }
 }
 
 /// Those of [`EDGES`] whose title's own stand in for what the compiler crashes on.
@@ -188,6 +193,15 @@ mod tests {
         assert!(some.wants(0xab) && !some.wants(0xac));
         let edges = of(&[("LARP_STEADY_SHADOW_EDGES", "0")]);
         assert!(!edges.all && EDGES.iter().all(|&hash| edges.wants(hash)));
+    }
+
+    /// The pipelines of the RenoDX that is chosen are compiled before play, and those of the usual programs count as they did.
+    #[test]
+    fn another_renodx_is_another_choice() {
+        for asked in [Asked::default(), of(&[("LARP_PC_RENDER_TITLES", "1")]), of(&[("LARP_PC_RENDER_TITLES", "cd")])] {
+            assert_ne!(named_with(&asked, true), named_with(&asked, false));
+        }
+        assert_eq!(named_with(&Asked::default(), false), crashed().map(|hash| format!("crashed {hash:016x}")).collect::<String>());
     }
 
     /// (dreedpro's RTX 5070 Ti with 616.64: 922e1d0ee1e19a85 and be6ce5d849d51127, and people in blocks of light.)

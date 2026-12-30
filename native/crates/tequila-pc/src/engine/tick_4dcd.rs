@@ -4,7 +4,8 @@
 //! triangles of boxes and hulls into its twelve fields. For each triangle the game calls `+0x4DE98B0`, which puts ten registers on the stack and
 //! only then asks whether the triangle shows its front; of a closed body about half do not. Here that question is asked before the call, with the
 //! same operations. Who shows its front goes to the game's own function as before, so what is written is written by the game's own code. Where
-//! something may reach behind the eye the game's loop does all of it: it asks there already.
+//! something may reach behind the eye the game's loop does all of it: it asks there already. With AVX-512 both functions are [`super::avx512`]'s, which
+//! goes in later and does more at once; then the two calls stay as they are, for this loop would go round it.
 //!
 //! **A filter of the mixer's** (`+0x4DCD7D0`), 256 samples a call, four at a time. Its loop waits for itself: four samples need the four before them.
 //! The game keeps both halves of a sum in one register of eight and moves values between the halves twice in each turn, at three cycles a move. Here
@@ -200,9 +201,13 @@ unsafe extern "system" fn filter(samples: *mut f32, in0: f32, in1: f32, in2: f32
 
 /// Call before the game runs.
 pub(super) fn install(base: usize) {
+    if super::avx512::wanted("LARP_AVX512_OCCLUSION") {
+        tracing::info!("the engine: triangles that hide things: left to the functions for AVX-512");
+    } else {
+        // SAFETY: the mapped program of the build, before any thread of the game runs.
+        title_code::guard(SWITCH, "triangles that hide things", "they take longer", || unsafe { place_sort(base) });
+    }
     // SAFETY: the mapped program of the build, before any thread of the game runs.
-    title_code::guard(SWITCH, "triangles that hide things", "they take longer", || unsafe { place_sort(base) });
-    // SAFETY: as above.
     title_code::guard(SWITCH, "a filter of the mixer's", "it takes longer", || unsafe { place_filter(base) });
 }
 

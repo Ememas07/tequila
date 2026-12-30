@@ -88,25 +88,20 @@ bool is_finite_f(float v)
     return (asuint(v) & 0x7fffffffu) < 0x7f800000u;
 }
 
-bool all_finite_rgb(float3 v)
-{
-    uint3 b = asuint(v) & 0x7fffffffu;
-    return max(max(b.x, b.y), b.z) < 0x7f800000u;
-}
-
-// HDR color: non-finite pixel -> 0; finite values capped at 65504 (negative values kept).
+// The guards take each channel for itself: a texel that is bright in one channel keeps the others
+// (recompdev/tequila #372, dark blocks around the sun).
+// HDR color: NaN and -Inf -> 0; the rest, +Inf too, capped at 65504 (negative values kept).
 float3 finite_hdr(float3 v)
 {
-    return select(all_finite_rgb(v), min(v, 65504.0f), 0.0f.xxx);
+    uint3 bits = asuint(v);
+    bool3 drop = or((bits & 0x7fffffffu) > 0x7f800000u, bits == 0xff800000u);
+    return select(drop, 0.0f, min(v, 65504.0f));
 }
 
-// Bloom: non-finite (including +Inf) or negative texel -> 0; finite values capped at 65504.
-// Previously image_value clamped +Inf bloom to 65504 (white blowout) and kept negative ringing.
-// In IEEE-754 uint ordering, [0x00000000, 0x7f7fffff] is exact finite [+0.0, +FLT_MAX]; -0.0 maps to +0.0.
+// Bloom: NaN or negative -> 0; the rest, +Inf too, capped at 65504.
 float3 finite_bloom(float3 v)
 {
-    uint3 b = asuint(v);
-    return select(max(max(b.x, b.y), b.z) < 0x7f800000u, min(v, 65504.0f), 0.0f.xxx);
+    return select((asuint(v) & 0x7fffffffu) > 0x7f800000u, 0.0f, clamp(v, 0.0f, 65504.0f));
 }
 
 // Auto-exposure blurred scene average: zero NaN and clamp negatives/Inf without collapsing +Inf
@@ -370,9 +365,7 @@ float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter
     float3 glow = finite_bloom(bloomSample);
     float3 x = max(0.0f, mad(c[4].x, gain * glow, local * color) * tc.z);
     // FMax with zero leaves +Inf as the only non-finite possibility.
-    // Signed ordering also accepts -0 without changing its bits.
-    int3 bits = asint(x);
-    x = select(max(max(bits.x, bits.y), bits.z) < 0x7f800000, min(x, 65504.0f), 0.0f.xxx);
+    x = min(x, 65504.0f);
     if (asuint(c[82].y) != 0u)
     {
         float3 normalized = guarded_mul(x, rcp(c[82].x).xxx);

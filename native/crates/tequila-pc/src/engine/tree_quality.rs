@@ -526,6 +526,10 @@ const NEIGHBORS: &[(usize, usize)] = &[
     (0x0646_d1e0, 0x04e6_56e0),
     (0x0646_d850, 0x04e6_56e0),
     (0x0646_deb0, 0x04ed_f480),
+    // With stock tree detail the selectors stay in place, but model_detail can still wrap them.
+    (0x0646_d1e8, DRAW),
+    (0x0646_d858, DRAW),
+    (0x0646_deb8, DRAW_ALT),
 ];
 
 enum Edit {
@@ -725,7 +729,9 @@ pub(super) unsafe fn install(hash: &str, base: usize) -> Result<bool, String> {
     let quality = larp_game::settings::SETTINGS
         .iter()
         .find(|s| s.key == "tree_quality")
-        .and_then(|s| crate::settings::wanted(s.target));
+        .and_then(|s| crate::settings::wanted(s.target))
+        // (Held at the title's own level by the switch, trees keep its reach too, unless `LARP_TREE_REACH` asks for more.)
+        .filter(|_| super::enabled("LARP_TREES_ABOVE_RETAIL"));
     let times = initial_reach(quality, std::env::var("LARP_TREE_REACH").ok().as_deref());
     let detail = multiplier(std::env::var("LARP_TREE_DISTANCE").ok().as_deref());
     // SAFETY: startup contract above.

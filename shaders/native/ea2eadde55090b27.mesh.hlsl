@@ -23,8 +23,11 @@ struct Out {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
-    const uint shift = (c[4].z >> 28) & 12;
+    // The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names.
+    const uint zero = c[4].y;
+    const uint2 draw = c[3 + zero].yz;
+    const uint a0 = (c[2 + zero].x >> 5) << 2, a1 = (c[2 + zero].y >> 5) << 2, a2 = (c[2 + zero].z >> 5) << 2;
+    const uint shift = (c[4 + zero].z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
@@ -35,8 +38,8 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
     const uint instance = buf(streams.x).L(20);
     const float fallback = row1(cbv(wK), 0);
-    const uint slot = paletteSlot(meta.x, c[3].z + 4);
-    const Piece p = pieceAt(head, promoted.Load2(shift + 12 + (pieceOf(c[3].y, group.x, head.x) << 4)), tid);
+    const uint slot = paletteSlot(meta.x, draw.y + 4);
+    const Piece p = pieceAt(head, promoted.Load2(shift + 12 + (pieceOf(draw.x, group.x, head.x) << 4)), tid);
 
     const uint prop = props.L(min(instance * 48, LIMIT - props.base));
     const uint corners = promoted.Load(shift + p.triAt);

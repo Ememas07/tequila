@@ -635,3 +635,27 @@ fn longer_reach_takes_over_from_the_tree_transition_hooks() {
         &theirs.to_le_bytes()[..]
     );
 }
+
+#[test]
+fn stock_detail_still_checks_the_three_model_callbacks() {
+    let image = super::super::title_code::image::Image::new(&[]);
+    let base = image.base;
+    for &(at, bytes) in GUARDS {
+        image.write(at, bytes);
+    }
+    for &(at, target) in NEIGHBORS {
+        image.write(at, &(base + target).to_le_bytes());
+    }
+    image.write(HANDOFF, &STOCK);
+    let plan = edits(base, 1.0, Some(1.0));
+    let slots = [(0x0646_deb8, DRAW_ALT), (0x0646_d1e8, DRAW), (0x0646_d858, DRAW)];
+    for (at, original) in slots {
+        image.write(at, &(base + original).to_le_bytes());
+    }
+    assert_eq!(mismatch(base, 1.0, &plan), None);
+    for (at, original) in slots {
+        image.write(at, &(base + SCALAR).to_le_bytes());
+        assert_eq!(mismatch(base, 1.0, &plan), Some(at));
+        image.write(at, &(base + original).to_le_bytes());
+    }
+}

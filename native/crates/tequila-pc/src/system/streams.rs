@@ -2,7 +2,7 @@
 //! of them are done. Each was a queue of the console's storage service. The engine only ever calls a stream's functions, so what a stream is made
 //! of is ours.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use super::files::GameFile;
@@ -203,7 +203,8 @@ extern "system" fn reads_for(_device: usize, _stream: *mut Stream, file: *const 
 extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
-    if stream.count != 0 {
+    // (The count is nought too if somebody was told that all is there after these were put in. They were left out then, for good.)
+    if stream.count != 0 || (keeps_queued() && !stream.new.is_empty()) {
         let new = std::mem::take(&mut stream.new);
         stream.left.add(new.len());
         if !new.is_empty() {
@@ -215,11 +216,18 @@ extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
     1
 }
 
-/// Whether everything handed in is there. (The stream can take new reads then, but it counts as handed in until somebody waits for it.)
+/// Reads that are put in but not handed in yet are waited for (`LARP_STREAM_KEEP_QUEUED=0`: an answer about the former ones drops them).
+/// From vodka-continued (Sinkleberg, GPL-3.0-or-later), commit 8ae467a; that they are handed in whatever the count says is from NEAT (clemthohere), ff5fba5.
+fn keeps_queued() -> bool {
+    static KEEPS: LazyLock<bool> = LazyLock::new(|| reads::enabled("LARP_STREAM_KEEP_QUEUED"));
+    *KEEPS
+}
+
+/// Whether everything is handed in and there. (The stream can take new reads then, but it counts as handed in until somebody waits for it.)
 extern "system" fn done(_device: usize, this: *mut Stream) -> u8 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
-    if !stream.handed_in || !stream.left.none() {
+    if !stream.handed_in || !stream.left.none() || (keeps_queued() && !stream.new.is_empty()) {
         stream.left.ask();
         return 0;
     }

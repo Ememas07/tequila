@@ -4,7 +4,7 @@ use crate::render::pt::config::Params;
 use crate::render::testgpu::{Gpu, committed};
 use windows::core::Interface;
 
-const SIZE: [u32; 2] = [32, 32];
+pub(super) const SIZE: [u32; 2] = [32, 32];
 const PIXELS: usize = 32 * 32;
 
 fn build(gpu: &Gpu, inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> ID3D12Resource {
@@ -28,9 +28,17 @@ fn build(gpu: &Gpu, inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS
 }
 
 /// An occluder over one half of a flat receiver: some rays reach it and some do not.
-fn half_covered(gpu: &Gpu) -> [ID3D12Resource; 2] {
+pub(super) fn half_covered(gpu: &Gpu) -> [ID3D12Resource; 2] {
+    one_triangle(gpu, [[0., -40., 1.4], [0., 40., 1.4], [40., 0., 1.4]], 0xff)
+}
+
+/// How far away a cover lies that is close before everything there is to see, all of which is about 1.96 m away.
+const COVER: f32 = 1.7;
+
+/// A scene of one opaque triangle that rays of `mask` see from both sides.
+pub(super) fn one_triangle(gpu: &Gpu, corners: [[f32; 3]; 3], mask: u8) -> [ID3D12Resource; 2] {
     let data = Mapped::new(&gpu.device, 256).unwrap();
-    unsafe { (data.cpu as *mut [[f32; 3]; 3]).write([[0., -40., 1.4], [0., 40., 1.4], [40., 0., 1.4]]) };
+    unsafe { (data.cpu as *mut [[f32; 3]; 3]).write(corners) };
     let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
@@ -56,7 +64,7 @@ fn half_covered(gpu: &Gpu) -> [ID3D12Resource; 2] {
     unsafe {
         (data.cpu as *mut D3D12_RAYTRACING_INSTANCE_DESC).write(D3D12_RAYTRACING_INSTANCE_DESC {
             Transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
-            _bitfield1: 0xff00_0000,
+            _bitfield1: u32::from(mask) << 24,
             _bitfield2: (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE.0 as u32) << 24,
             AccelerationStructure: blas.GetGPUVirtualAddress(),
         });
@@ -74,7 +82,7 @@ fn half_covered(gpu: &Gpu) -> [ID3D12Resource; 2] {
 }
 
 /// The title's irradiance cache with one probe that is as bright everywhere, and an exposure of one.
-fn bright_probe(device: &ID3D12Device, cpu: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE) -> Mapped {
+pub(super) fn bright_probe(device: &ID3D12Device, cpu: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE) -> Mapped {
     let data = Mapped::new(device, 2304).unwrap();
     let words = unsafe { std::slice::from_raw_parts_mut(data.cpu as *mut u32, 2304 / 4) };
     words.fill(0);
@@ -105,6 +113,18 @@ fn bright_probe(device: &ID3D12Device, cpu: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR
     data
 }
 
+/// A texture of that size with the same pixel everywhere.
+pub(super) fn painted(gpu: &Gpu, format: DXGI_FORMAT, pixel: &[u8]) -> ID3D12Resource {
+    let tex = passes::texture(&gpu.device, SIZE, format).unwrap();
+    let upload = Mapped::new(&gpu.device, 32 * 256).unwrap();
+    for at in 0..PIXELS {
+        let to = upload.cpu as usize + at / 32 * 256 + at % 32 * pixel.len();
+        unsafe { std::ptr::copy_nonoverlapping(pixel.as_ptr(), to as *mut u8, pixel.len()) };
+    }
+    gpu.copy_rows(&tex, &upload.resource, format, SIZE, 256, true);
+    tex
+}
+
 /// Mean of all frames, and how far a running average over about eight of them still moves about it.
 fn settled(frames: &[Vec<f32>]) -> (f32, f32) {
     const WARM: usize = 24;
@@ -132,16 +152,7 @@ fn indirect_rays_of_successive_frames_add_up() {
     if supported(device).is_err() {
         return;
     }
-    let make = |format, pixel: &[u8]| {
-        let tex = passes::texture(device, SIZE, format).unwrap();
-        let upload = Mapped::new(device, 32 * 256).unwrap();
-        for at in 0..PIXELS {
-            let to = upload.cpu as usize + at / 32 * 256 + at % 32 * pixel.len();
-            unsafe { std::ptr::copy_nonoverlapping(pixel.as_ptr(), to as *mut u8, pixel.len()) };
-        }
-        gpu.copy_rows(&tex, &upload.resource, format, SIZE, 256, true);
-        tex
-    };
+    let make = |format, pixel: &[u8]| painted(&gpu, format, pixel);
     let format = Lane::Indirect.format();
     let depth = make(DXGI_FORMAT_R32_FLOAT, &0.5f32.to_le_bytes());
     let facing = make(DXGI_FORMAT_R8G8B8A8_UNORM, &[128, 255, 255, 255]);
@@ -177,12 +188,15 @@ fn indirect_rays_of_successive_frames_add_up() {
         positions: [unsafe { pool.GetGPUVirtualAddress() }; 3],
         flags: 0,
     };
+    let scene = std::cell::Cell::new(scene);
     let reads = [(&depth, DXGI_FORMAT_R32_FLOAT), (&facing, DXGI_FORMAT_R8G8B8A8_UNORM), (&stock, format)];
     let out = passes::texture(device, SIZE, format).unwrap();
     let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
     let mut slot = Slot::new(device, Lane::Indirect, SIZE).unwrap();
     let target = slot.target(device, &reads, &out).unwrap();
     write_views(device, reads, (&target, format), cpu);
+    // A list of lamps in the program's own words, if there is one.
+    let lamps = std::cell::Cell::new(0u64);
     let mut frames = |shader: usize, extra: u32| -> Vec<Vec<f32>> {
         slot.programs = vec![Arc::new(make_pass(device, LIVE_SHADERS[shader].1).unwrap())];
         let mut params = Params::default();
@@ -214,7 +228,7 @@ fn indirect_rays_of_successive_frames_add_up() {
                 let prepared = Prepared {
                     words: frame.words(),
                     sun: [slot.upload.va; 8],
-                    bindless: [0; 4],
+                    bindless: [lamps.get(), 0, 0, 0],
                     bounce,
                     reuse: None,
                     shader,
@@ -224,7 +238,7 @@ fn indirect_rays_of_successive_frames_add_up() {
                     let read = reads.map(|r| r.0).into_iter().chain([&atlas]);
                     read.clone().for_each(|t| turn(list, t, Is::Home, Is::Read));
                     turn(list, &target, Is::Home, Is::Written);
-                    prepared.encode(list, &slot, scene, [0, 1, 2, 3].map(card));
+                    prepared.encode(list, &slot, scene.get(), [0, 1, 2, 3].map(card));
                     read.for_each(|t| turn(list, t, Is::Read, Is::Home));
                     turn(list, &target, Is::Written, Is::Home);
                     slot.finish(list, &target, &out);
@@ -246,6 +260,39 @@ fn indirect_rays_of_successive_frames_add_up() {
         println!("{}: each frame anew {:?}, one sequence {:?}", LIVE_SHADERS[shader].0, of[0], of[1]);
         (shader, of)
     });
+    // What a bounced ray hit shades only what the ray did not replace: a little more light, and hardly more noise.
+    let twice = measured[1].1[1];
+    let once = settled(&frames(3, camera::STEADY_SAMPLES | camera::CONTACT_ONCE));
+    println!("bounce: the corner counted twice {twice:?}, once {once:?}");
+    assert!(once.0 > twice.0 && once.0 < 1.03 * twice.0, "{twice:?} {once:?}");
+    assert!(once.1 < 1.1 * twice.1, "{twice:?} {once:?}");
+    // The rays come down on the occluder. A lamp above it lights what they hit; one that shines away and an empty list change nothing at all. One below has the
+    // occluder in its way. (Without positions a hit faces back along its ray, so at a slant a few places lie closer to the triangle than a lamp's ray begins.)
+    let list = Mapped::new(device, 2048).unwrap();
+    lamps.set(list.va);
+    let with_lamp = [Some((6.0, -1.0)), Some((-3.0, 1.0)), Some((6.0, 1.0)), None].map(|lamp| {
+        let words = unsafe { std::slice::from_raw_parts_mut(list.cpu as *mut u32, 512) };
+        words.fill(0);
+        if let Some((height, aim)) = lamp {
+            words[0] = 1;
+            let of: [f32; 12] = [5., 0., height, 60., 0., 0., aim, 0., 50., 50., 50., 1.];
+            words[4..16].copy_from_slice(&of.map(f32::to_bits));
+        }
+        settled(&frames(3, camera::STEADY_SAMPLES | camera::CONTACT_ONCE | camera::BOUNCE_LAMPS))
+    });
+    println!("bounce: with a lamp above, below, turned away, none {with_lamp:?}");
+    let [above, below] = [0, 1].map(|n| with_lamp[n].0 - once.0);
+    assert!(above > 0.03 * once.0 && below < 0.05 * above, "{once:?} {with_lamp:?}");
+    assert_eq!(with_lamp[2..], [once; 2]);
+    assert!(with_lamp[0].1 < 1.1 * once.1, "{once:?} {with_lamp:?}");
+    // Covered all over close by, every ray is replaced in part and what it hit shades the rest as before: the same light.
+    let [cover, _cover] = one_triangle(&gpu, [[-4000., -4000., COVER], [4000., -4000., COVER], [0., 8000., COVER]], 0xff);
+    scene.set(Scene { roots: [unsafe { cover.GetGPUVirtualAddress() }; 2], ..scene.get() });
+    let [before, now] = [0, camera::CONTACT_ONCE].map(|extra| settled(&frames(3, camera::STEADY_SAMPLES | extra)));
+    println!("bounce: under a cover, before {before:?}, now {now:?}");
+    assert!((now.0 / before.0 - 1.0).abs() < 0.005, "{before:?} {now:?}");
+    // (A ray's share and its shade go together now, which two rays to a pixel show a little: 1.13 times the noise on an RTX 4090, 0.3 percent of the light.)
+    assert!(now.1 < 1.2 * before.1 && now.1 < 0.004 * now.0, "{before:?} {now:?}");
     for (shader, [each, steady]) in measured {
         assert!(each.1 > 0.0, "{shader}: the scene has no noise");
         // The same light, and calmer. (Measured on an RTX 4080: 0.76 and 0.70 of the noise.)

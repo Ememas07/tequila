@@ -25,12 +25,13 @@
 //
 // Finish both grading gradients before loading scene RGB and the tonemap mode.
 //
-// NaN/Inf guards (one non-finite texel from the HDR chain must not reach the 3D LUTs or the display):
-// - color is sanitized right after pre-exposure (non-finite -> 0, capped at 65504), so scene luminance and
+// NaN/Inf guards (one non-finite texel from the HDR chain must not reach the 3D LUTs or the display), each
+// channel for itself: a texel that is bright in one channel keeps the others (recompdev/tequila #372, dark
+// blocks around the sun):
+// - color is sanitized right after pre-exposure (NaN and -Inf -> 0, capped at 65504), so scene luminance and
 //   the local-exposure grid lookup never see NaN; capping cannot move the LUT coordinate, which reaches
 //   the LUT edge near 59.
-// - finite_bloom: a bloom texel with a non-finite or negative channel contributes nothing; finite ones
-//   are capped at 65504.
+// - finite_bloom: a NaN or negative channel of the bloom contributes nothing; the others are capped at 65504.
 // - The composite (local exposure * color + bloom) is sanitized the same way before grading.
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
@@ -73,20 +74,19 @@ uint raw_shift(uint index)
     return ((ud[2].w >> (index * 2u)) & 3u) << 2u;
 }
 
-// HDR color: a texel with any non-finite channel is 0; finite values are capped at 65504 (in-range values,
+// HDR color, by channel: NaN and -Inf are 0; the rest, +Inf too, is capped at 65504 (in-range values,
 // including negative ones, are unchanged).
 float3 finite_hdr(float3 c)
 {
-    bool ok = all(isfinite(c));
-    return ok ? min(c, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+    uint3 bits = asuint(c);
+    bool3 drop = or((bits & 0x7fffffffu) > 0x7f800000u, bits == 0xff800000u);
+    return select(drop, 0.0f, min(c, 65504.0f));
 }
 
-// Bloom: a texel with any non-finite or negative channel contributes nothing; finite ones are capped
-// at 65504.
+// Bloom, by channel: NaN and negative ones contribute nothing; the rest, +Inf too, is capped at 65504.
 float3 finite_bloom(float3 b)
 {
-    bool ok = all(isfinite(b)) & all(b >= 0.0f);
-    return ok ? min(b, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+    return select((asuint(b) & 0x7fffffffu) > 0x7f800000u, 0.0f, clamp(b, 0.0f, 65504.0f));
 }
 
 float med3(float x, float a, float b)

@@ -1047,10 +1047,24 @@ fn stage_fmp_adapter(runtime: &Path) -> std::io::Result<PathBuf> {
     let folder = runtime.join("tequila-fmp-v7").join(blake3::hash(BYTES).to_hex().as_str());
     fs::create_dir_all(&folder)?;
     let path = folder.join("sixm.dll");
-    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut f) => f.write_all(BYTES)?,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+    // (A start that was cut off while it wrote left the beginning of the file, before this wrote under another name first. Any other file is not ours.)
+    let write = match fs::symlink_metadata(&path) {
+        Ok(there) => there.is_file() && there.len() < BYTES.len() as u64 && BYTES.starts_with(&fs::read(&path)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
         Err(e) => return Err(e),
+    };
+    if write {
+        let part = folder.join("sixm.dll.part");
+        let put = || {
+            let mut file = fs::File::create(&part)?;
+            file.write_all(BYTES)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&part, &path)
+        };
+        put().inspect_err(|_| {
+            let _ = fs::remove_file(&part);
+        })?;
     }
     if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != BYTES
         || folder.join("sixm-mods").exists()
@@ -1702,6 +1716,14 @@ mod tests {
         assert_eq!(path, super::stage_fmp_adapter(&runtime).unwrap());
         assert!(path.starts_with(runtime.join("tequila-fmp-v7")));
         assert!(std::fs::read(&path).unwrap().starts_with(b"MZ"));
+        // What an interrupted start left is made whole.
+        let whole = std::fs::read(&path).unwrap();
+        for left in [0, whole.len() / 2] {
+            std::fs::write(&path, &whole[..left]).unwrap();
+            assert_eq!(path, super::stage_fmp_adapter(&runtime).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), whole);
+        }
+        assert!(!path.with_file_name("sixm.dll.part").exists());
         std::fs::write(&path, "other file").unwrap();
         assert!(super::stage_fmp_adapter(&runtime).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"other file");

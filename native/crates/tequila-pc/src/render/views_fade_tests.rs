@@ -142,7 +142,7 @@ impl Bench {
         let mut desc = [0; 16];
         (desc[0], desc[1], desc[2], desc[4], desc[5]) = (80, 4, 0x1688, first, u32::MAX);
         (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
-        self.views.describe(slot, &Says::Placed { unordered: false, resource: self.key, desc });
+        self.views.describe(slot, &Says::Placed { unordered: false, resource: self.key, desc, bare: false });
     }
 
     fn gets(&self, slot: u32, index: u32, first: u32) -> u64 {
@@ -169,19 +169,49 @@ impl Bench {
     }
 
     fn read(&self, heaps: [Option<ID3D12DescriptorHeap>; 2], handle: D3D12_GPU_DESCRIPTOR_HANDLE) -> Found {
+        self.gpu.run(|l| self.records(l, heaps, handle));
+        self.found()
+    }
+
+    fn records(&self, l: &ID3D12GraphicsCommandList, heaps: [Option<ID3D12DescriptorHeap>; 2], handle: D3D12_GPU_DESCRIPTOR_HANDLE) {
         // SAFETY: heaps, views and memory that live until the list has run.
-        self.gpu.run(|l| unsafe {
+        unsafe {
             l.SetDescriptorHeaps(&heaps);
             l.SetComputeRootSignature(&self.signature);
             l.SetPipelineState(&self.state);
             l.SetComputeRootDescriptorTable(0, handle);
             l.SetComputeRootUnorderedAccessView(1, self.space.va(OUT));
             l.Dispatch(1, 1, 1);
-        });
+        }
+    }
+
+    fn found(&self) -> Found {
         let (buffer, at) = self.space.place(OUT).expect("memory");
         let words: Vec<u32> = self.gpu.read_buffer(buffer, at, 24).chunks(4).map(|w| u32::from_le_bytes(w.try_into().expect("four"))).collect();
         let float = |n: usize| f32::from_bits(words[n]);
         Found { finest: float(0), coarser: float(1), loaded: float(2), gathered: float(3), width: words[4], levels: words[5] }
+    }
+
+    /// What a list finds in a slot that was sent to the card before `change`, and that the card begins only after it.
+    fn sent_before(&self, slot: u32, change: impl FnOnce()) -> Found {
+        // SAFETY: a list of our own, run to its end before anything it uses goes. The gate opens before anybody looks at what came of it.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = self.gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("list");
+            self.records(&list, self.views.heaps(), self.views.card(slot));
+            list.Close().expect("the list closes");
+            super::super::mapper::tests::before(&self.gpu.device, &self.gpu.queue);
+            let gate: ID3D12Fence = self.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            self.gpu.queue.Wait(&gate, 1).expect("a wait");
+            self.gpu.queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            self.gpu.queue.Signal(&gate, 2).expect("a signal");
+            change();
+            let before = gate.GetCompletedValue();
+            gate.Signal(1).expect("the gate opens");
+            gate.SetEventOnCompletion(2, Default::default()).expect("wait");
+            assert_eq!(before, 0, "the list ran before the change");
+        }
+        self.found()
     }
 
     #[track_caller]
@@ -429,6 +459,37 @@ fn deferred_heaps_keep_earlier_views_until_rotation() {
     assert_eq!(b.gpu.complaints(), Vec::<String>::new());
 }
 
+/// A slot is read by its number and has one view at a time. So a list the card has not run yet finds what was written after it was sent: with one
+/// heap for all frames, by a fade as by any other change. A fade takes the jump of levels out of that: such a list finds the level it was recorded
+/// for, or the next step. With a heap for each frame (`LARP_PC_DEFER_VIEWS=1`) the steps do not reach it either.
+#[test]
+fn a_list_on_its_way_finds_no_jump_of_levels() {
+    for defer in [false, true] {
+        let Some(b) = Bench::with(Options { defer, ..Options::new() }) else { return };
+        let fades = b.views.fades.is_some();
+        let at = |found: Found, level: f32| assert!(near(found, right(level)), "deferred {defer}: level {level} expected, read {found:?}");
+        b.gets(50, 1, 3);
+        // The finer texture takes the slot in the middle of a frame.
+        let found = b.sent_before(50, || _ = b.gets(50, 1, 0));
+        at(found, if fades { 3.0 } else { 0.0 });
+        if !fades {
+            continue;
+        }
+        // A step at the end of a frame, and the last one.
+        at(b.sent_before(50, || b.frame(125)), if defer { 3.0 } else { 1.5 });
+        at(b.sent_before(50, || b.frame(250)), if defer { 1.5 } else { 0.0 });
+        // The coarser texture takes the slot only once the finer one shows no more than that has.
+        at(b.sent_before(50, || _ = b.gets(50, 1, 3)), 0.0);
+        b.frame(375);
+        at(b.sent_before(50, || b.frame(499)), if defer { 1.5 } else { 2.988 });
+        let found = b.sent_before(50, || b.frame(500));
+        assert!((found.finest - shade(3)).abs() < 1.5 / 255.0, "deferred {defer}: {found:?}");
+        b.is_at(50, 3.0);
+        assert_eq!(b.totals(), (0, 0));
+        assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+    }
+}
+
 #[test]
 fn at_most_512_slots_and_the_rest_immediate() {
     let Some(b) = Bench::new() else { return };
@@ -487,4 +548,30 @@ fn streamed_view_cost() {
     b.frame(250);
     assert_eq!(b.totals(), (0, 0));
     assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn a_pending_texture_replaces_a_short_address_in_both_tables() {
+    let Some(b) = Bench::new() else { return };
+    let v = &b.views;
+    let slot = 56;
+    let address = (9u64 << 30) + 0x1_2300;
+    b.space.hold(address, 65536).expect("held");
+    v.describe(slot, &Says::Constant { address, size: 256 });
+    assert!(v.is_short(slot));
+    let handle = b.asked(42, 2);
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[4], desc[5]) = (80, 4, 0x1688, 2, u32::MAX);
+    (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+    v.describe(slot, &Says::Placed { unordered: false, resource: b.key, desc, bare: true });
+    assert!(v.is_coming(slot));
+    // SAFETY: the test owns both mapped tables.
+    let table = |offset| unsafe { ((v.tables.cpu + 4 * (slot + offset) as usize) as *const u32).read_volatile() };
+    let packed = if marks_bare() { slot | 1 << 28 } else { slot };
+    assert_eq!((v.word(slot, false), v.word(slot, true), v.va(slot)), (slot, packed, 0));
+    assert_eq!((table(0), table(TITLE)), (slot, packed));
+    b.files.settle();
+    assert_eq!((table(0), table(TITLE)), (slot, packed));
+    b.is_at(slot, 2.0);
+    b.space.let_go(address, 65536);
 }

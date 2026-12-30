@@ -473,7 +473,9 @@ impl History {
             index: frame.index,
             epoch: super::current_epoch(),
             lost: LOST.load(Relaxed),
-            switch: [reservoir::switch_state(), radiance_cache::switch_state()],
+            // The top bit: what was gathered with the sun dimmed the other way is of no use.
+            switch: [reservoir::switch_state(), radiance_cache::switch_state()]
+                .map(|state| state ^ u64::from(frame.params.bounce_sun_clouds) << 63),
             size: frame.size,
             frame: crate::render::frames::now(),
             anchor,

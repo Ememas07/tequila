@@ -404,6 +404,8 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DLSS_PRESET"),
     },
     Start { key: "hdr", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "HDR10"), ("2", "RenoDX HDR")], first: Some("LARP_HDR") },
+    // Which RenoDX that is: the fourth in the game's own programs, or the curve before it (`crate::render::hdr`), from the next start.
+    Start { key: "renodx_version", store: Store::Menu, values: &[("4", "look.renodx.new"), ("old", "look.renodx.previous")], first: Some("LARP_RENODX_VERSION") },
     Start { key: "dolby_vision", store: Store::Menu, values: &[("off", "menu.choice.off"), ("auto", "menu.choice.auto"), ("on", "menu.choice.on")], first: Some("LARP_DOLBY_VISION") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
     // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
@@ -702,7 +704,12 @@ pub(super) const STARTS: &[Start] = &[
     // Shown by default, unlike the rows above: off (`LARP_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },
-    Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
+    Start {
+        key: "fog_filter",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "look.start.fog_filter.current"), ("2", "look.start.fog_filter.improved")],
+        first: Some("LARP_FOG_FILTER"),
+    },
     Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
     Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
@@ -991,6 +998,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     }
     let v = value.trim();
     match var {
+        "LARP_FOG_FILTER" => crate::rows::fog_value(v).map(str::to_owned),
         "LARP_DLSS_PRESET" => Some(crate::panels::f1::base::gpu::dlss::preset_label(v).to_ascii_lowercase()),
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
         "LARP_DLSS_RR_PRESET" | "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {

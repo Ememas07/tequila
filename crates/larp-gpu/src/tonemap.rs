@@ -350,13 +350,16 @@ pub(crate) fn joined(hash: &str) -> bool {
 
 pub(crate) fn layer_words(reno4: bool) -> [u32; 36] {
     if reno4 {
-        let active = crate::hdr::is_renodx() && crate::hdr::title_display_info().is_some();
-        let mut words = crate::reno4::constants(active, peak_in_use(), crate::hdr::lut_white(), crate::hdr::ui_nits());
-        words[3] = larp_shader::emit::heap_view_slot();
-        return words;
+        return reno4_words(crate::hdr::is_renodx() && crate::hdr::title_display_info().is_some());
     }
     let mut words = [0; 36];
     words[..32].copy_from_slice(&constants());
+    words
+}
+
+pub(crate) fn reno4_words(active: bool) -> [u32; 36] {
+    let mut words = crate::reno4::constants(active, peak_in_use(), crate::hdr::LUT_WHITE, crate::hdr::ui_nits());
+    words[3] = larp_shader::emit::heap_view_slot();
     words
 }
 

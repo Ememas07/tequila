@@ -656,6 +656,19 @@ impl Pairing<'_> {
         }
     }
 
+    /// Names the half `op` reads, where it is a dword of a 64-lane ballot: dword 0 is the first
+    /// lanes' ballot, dword 1 the second lanes', each in dword 0 of its own. A ballot is taken
+    /// where all lanes are, but its dwords may be read inside a per-lane region too.
+    fn ballot_dword(&self, op: &mut Op) -> bool {
+        if let Op::Extract(V::Inst(agg), k) = *op
+            && let Some(halves) = self.ballots.get(&agg)
+        {
+            *op = Op::Extract(halves[k as usize], 0);
+            return true;
+        }
+        false
+    }
+
     /// One block all 64 lanes run together, starting with `out`; and, when its branch is one
     /// each lane takes for itself, the region behind it.
     fn block(&mut self, b: usize, mut out: Vec<u32>) -> Result<(), Why> {
@@ -724,7 +737,9 @@ impl Pairing<'_> {
             let cx = copy[&x];
             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = second(self, *v));
+                if !self.ballot_dword(&mut op) {
+                    map_operands(&mut op, |v| *v = second(self, *v));
+                }
                 if let Op::Phi(inc) = &mut op {
                     for e in inc.iter_mut() {
                         e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
@@ -744,7 +759,9 @@ impl Pairing<'_> {
             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
             for &i in self.m.blocks[x].phis.iter().chain(&body) {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = self.at(*v, 0));
+                if !self.ballot_dword(&mut op) {
+                    map_operands(&mut op, |v| *v = self.at(*v, 0));
+                }
                 self.m.insts[i as usize].op = op;
             }
             self.m.blocks[x].body = body;
@@ -774,7 +791,7 @@ impl Pairing<'_> {
     /// One instruction where all 64 lanes are: once if it is uniform and has no effect, else
     /// once per lane of the thread; a wave operation as the 64-lane wave's.
     fn inst(&mut self, i: u32, out: &mut Vec<u32>) -> Result<(), Why> {
-        let inst = self.m.insts[i as usize].clone();
+        let mut inst = self.m.insts[i as usize].clone();
         let code = self.m.dx_code(i);
         if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
             return Ok(()); // named before (`map`)
@@ -784,11 +801,8 @@ impl Pairing<'_> {
             out.push(i);
             return Ok(());
         }
-        if let Op::Extract(V::Inst(agg), k) = inst.op
-            && let Some(&halves) = self.ballots.get(&agg)
-        {
-            // dword 0 is the first lanes' ballot, dword 1 the second lanes'
-            self.m.insts[i as usize].op = Op::Extract(halves[k as usize], 0);
+        if self.ballot_dword(&mut inst.op) {
+            self.m.insts[i as usize].op = inst.op;
             out.push(i);
             return Ok(());
         }
@@ -1191,5 +1205,56 @@ mod tests {
             m.global("more", arr, GROUP_SPACE);
         });
         assert_eq!(other_only, Err(MEMORY), "other group memory");
+    }
+
+    #[test]
+    fn a_ballot_read_inside_a_per_lane_branch_keeps_its_halves() {
+        for in_region in [false, true] {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+            let arr = m.array(128, i32t);
+            let lds = m.global("lds", arr, GROUP_SPACE);
+            let (entry, region, join) = (m.new_block(), m.new_block(), m.new_block());
+            let k_lane = m.i32(WAVE_LANE_INDEX as u32);
+            let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
+            let (i1t, i32t2) = (m.int(1), m.int(32));
+            let four = m.named_struct("dx.types.fouri32", vec![i32t2; 4]);
+            let (k16, k40, k8) = (m.i32(16), m.i32(40), m.i32(8));
+            let here = m.cmp(entry, pred::IULT, lane, k40);
+            let f = m.dx_func("waveActiveBallot", Attr::NoUnwind, four, &[i1t]);
+            let code = m.i32(WAVE_BALLOT as u32);
+            let ballot = m.call(entry, V::Func(f), vec![code, here]);
+            let some = m.cmp(entry, pred::IULT, lane, k16);
+            m.terminate(entry, Term::CondBr(some, region, join));
+            let at = if in_region { region } else { join };
+            let dwords = [m.extract(at, ballot, 0), m.extract(at, ballot, 1)];
+            for (k, x) in dwords.into_iter().enumerate() {
+                let base = m.i32(64 * k as u32);
+                let slot = m.bin(at, Bin::Add, lane, base);
+                let slot = m.bin(at, Bin::Add, slot, k8);
+                let ptr = m.element(at, lds, slot);
+                if !in_region || k == 1 {
+                    m.store(at, ptr, x);
+                }
+            }
+            m.terminate(region, Term::Br(join));
+            m.terminate(join, Term::Ret);
+            m.pair_lanes(None).expect("a ballot's dwords pair in a per-lane branch");
+            let ballots = m
+                .blocks
+                .iter()
+                .flat_map(|b| b.body.iter().copied())
+                .filter(|&i| m.dx_code(i) == Some(WAVE_BALLOT))
+                .count();
+            assert_eq!(ballots, 2, "one ballot of each half");
+            let extracts: Vec<u32> = m
+                .insts
+                .iter()
+                .filter_map(|i| if let Op::Extract(_, k) = i.op { Some(k) } else { None })
+                .collect();
+            assert!(!extracts.is_empty(), "the ballot dwords are read");
+            assert!(extracts.iter().all(|&k| k == 0), "in the region: {in_region}, {extracts:?}");
+        }
     }
 }

@@ -1,8 +1,9 @@
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 //! Compute programs share Native's shader-visible heap and submission lifetime.
 use super::{
-    Lane,
+    Lane, bounce_lamps,
     camera::{self, Frame},
+    config::{Even, Params},
     live_shaders, probe_timing, reservoir, reuse, scene, slot_table,
 };
 use crate::render::{
@@ -11,11 +12,21 @@ use crate::render::{
     views::{Mapped, Views},
 };
 use std::{
+    collections::HashMap,
     mem::ManuallyDrop,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Instant,
 };
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+#[cfg(test)]
+mod cloud_tests;
+#[cfg(test)]
+mod far_sun_tests;
+#[cfg(test)]
+mod gap_tests;
 #[cfg(test)]
 mod steady_tests;
 const PASSES: usize = 4;
@@ -152,6 +163,58 @@ pub(super) fn make_pass_on(
         root: root.clone(),
         pso: pso?,
     })
+}
+
+/// The programs of a device once they are made. They outlive the pool, so tracing that is switched off and on again finds them.
+struct Made {
+    device: usize,
+    programs: HashMap<&'static str, Arc<Mutex<Option<Arc<Pass>>>>>,
+}
+static MADE: Mutex<Option<Made>> = Mutex::new(None);
+
+/// The program of that name, made here if nobody has. Who asks while another thread makes it waits for that one.
+fn made(device: &ID3D12Device, (name, code): (&'static str, &[u8])) -> Result<Arc<Pass>, String> {
+    let of = windows::core::Interface::as_raw(device) as usize;
+    let place = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let made = made.get_or_insert_with(|| Made { device: of, programs: HashMap::new() });
+        if made.device != of {
+            *made = Made { device: of, programs: HashMap::new() };
+        }
+        made.programs.entry(name).or_default().clone()
+    };
+    let mut place = place.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pass) = &*place {
+        return Ok(pass.clone());
+    }
+    let pass = Arc::new(make_pass(device, code).map_err(|e| format!("{name}: {e}"))?);
+    *place = Some(pass.clone());
+    Ok(pass)
+}
+
+/// Makes the usual programs of path tracing, or of the occlusion alone, on a thread of their own before the first frame needs them.
+/// Once for each device. What it has not made by then is made or waited for where it is needed.
+pub(super) fn make_ahead(device: &ID3D12Device, path_tracing: bool) {
+    static BEGUN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    let of = windows::core::Interface::as_raw(device) as usize;
+    let begun = &BEGUN[usize::from(path_tracing)];
+    if begun.load(Relaxed) == of || begun.swap(of, Relaxed) == of {
+        return;
+    }
+    let programs = if path_tracing { 0..4 } else { 4..7 };
+    let device = device.clone();
+    let make = move || {
+        let began = Instant::now();
+        for program in programs.clone() {
+            if let Err(why) = made(&device, LIVE_SHADERS[program]) {
+                tracing::warn!(why, "Native PT program");
+            }
+        }
+        tracing::info!(count = programs.len(), ms = began.elapsed().as_millis() as u64, "Native PT: programs made ahead");
+    };
+    if let Err(why) = std::thread::Builder::new().name("pc-pt-programs".into()).spawn(make) {
+        tracing::warn!(%why, "Native PT: programs are made when they are needed");
+    }
 }
 
 pub(super) fn depth_view(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -472,7 +535,6 @@ struct Half {
 #[derive(Default)]
 struct Pool {
     flights: Vec<Slot>,
-    programs: std::collections::HashMap<&'static str, Arc<Pass>>,
     slots: slot_table::Looks,
     reach: slot_table::Reach,
     /// The slot that showed the material table last.
@@ -480,20 +542,16 @@ struct Pool {
     halves: [Option<Half>; 2],
     history: [reuse::History; 2],
     split: [Option<Split>; 2],
+    lamps: [bounce_lamps::Choice; 2],
 }
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
 impl Pool {
-    fn program(&mut self, device: &ID3D12Device, (name, code): (&'static str, &[u8])) -> Result<Arc<Pass>, String> {
-        if let Some(pass) = live_shaders::select(name) {
-            return Ok(pass);
+    fn program(&mut self, device: &ID3D12Device, program: (&'static str, &[u8])) -> Result<Arc<Pass>, String> {
+        match live_shaders::select(program.0) {
+            Some(pass) => Ok(pass),
+            None => made(device, program),
         }
-        if let Some(pass) = self.programs.get(name) {
-            return Ok(pass.clone());
-        }
-        let pass = Arc::new(make_pass(device, code).map_err(|e| format!("{name}: {e}"))?);
-        self.programs.insert(name, pass.clone());
-        Ok(pass)
     }
     fn take(&mut self, device: &ID3D12Device, lane: Lane, size: [u32; 2]) -> Result<Slot, String> {
         if let Some(i) = self
@@ -812,6 +870,38 @@ fn valid(meta: &[scene::PtSlotMeta], slot: u32, kind: u8, len: u32) -> bool {
     slot != 0 && meta.get(slot as usize).is_some_and(|m| is(m, kind, len))
 }
 
+/// What the sun's program is told of the player's choices (`sun_bias_bound` and the numbers after it in pt_common.hlsli).
+fn sun_choices(params: &Params, words: &mut [u32; camera::WORDS]) {
+    for (on, bit) in [
+        (params.sun_far_gap, 32),
+        // The program knows itself whether it has a map with sound numbers.
+        (params.sun_clouds, 64),
+        (params.sun_even == Even::No, 128),
+        (params.sun_even == Even::Frames, 256),
+        (params.sun_far_all, 512),
+        (params.sun_hair_shells, 1024),
+    ] {
+        words[47] |= if on { bit } else { 0 };
+    }
+    words[54] = params.sun_near_gap.to_bits();
+    words[55] = params.sun_reach.to_bits();
+    words[59] = params.sun_far_rule.to_bits();
+}
+
+/// The numbers of the map of the clouds and its projection on the card, or why the map cannot be used.
+fn cloud_map(r: &Renderer, meta: &[scene::PtSlotMeta], live: &sun::Inputs) -> Result<[u64; 2], sun::Gap> {
+    use sun::Gap;
+    if live.cloud_texture == 0 {
+        return Err(live.cloud_gap);
+    }
+    if !valid(meta, live.cloud_texture, scene::PT_SLOT_KIND_TEX2D, 0) {
+        return Err(Gap::BadSlot);
+    }
+    // Only what the program reads has to be there. `capture` takes no buffers that are shorter.
+    let there = |i: usize, bytes| address(r, live.cloud_buffers[i].0, bytes).ok_or(Gap::Unbacked);
+    Ok([there(0, sun::CLOUD_BUF_MIN_BYTES)?, there(1, sun::CLOUD_PROJ_MIN_BYTES)?])
+}
+
 struct Prepared {
     words: [u32; camera::WORDS],
     sun: [u64; 8],
@@ -857,6 +947,7 @@ fn prepare(
         Lane::Indirect => 1,
     };
     if matches!(shader, 0 | 3 | 7 | 8) {
+        sun::tell_light(r, frame, &live);
         let hit = scene::select_hit_scene(hit).filter(|h| h.tlas_roots == s.roots && h.is_valid_for_probe());
         let records = hit.and_then(|h| address(r, h.hit_records_title_va, h.hit_records_bytes));
         let exp = exposure(r, exp);
@@ -882,8 +973,9 @@ fn prepare(
             let line = |slot: u32| meta.get(slot as usize).copied().unwrap_or_default();
             (meta, live.bounce.map(line))
         };
-        for ((slot, known), (kind, min)) in live.bounce.iter_mut().zip(&mut known).zip(expected) {
-            if *slot == 0 || kind == 0 || !is(known, kind, min) {
+        for (i, ((slot, known), (kind, min))) in live.bounce.iter_mut().zip(&mut known).zip(expected).enumerate() {
+            // The air is a Texture1D, which has no kind in the table: `sun::for_depth` has checked it.
+            if i != 6 && (*slot == 0 || !is(known, kind, min)) {
                 (*slot, *known) = Default::default();
             }
         }
@@ -896,6 +988,7 @@ fn prepare(
             return Err("PT probe cache unavailable".into());
         }
         if shader == 0 {
+            sun_choices(frame.params, &mut words);
             if let (Some(hit), Some(records)) = (hit, records)
                 && !meta.is_empty()
             {
@@ -903,6 +996,8 @@ fn prepare(
                 sun[1] = slot.tell_slots(device, &mut pool.reach, meta, |n| !v.there(n as u32, 0), None)?;
                 words[43] = u32::from(hit.hit_record_count);
                 words[46] = meta.len() as u32;
+            } else {
+                super::frontdoor::record_sun_without_cutouts();
             }
             for (i, min) in [212, 312, 68, 32].into_iter().enumerate() {
                 let (at, bytes) = live.buffers[i];
@@ -925,49 +1020,25 @@ fn prepare(
                     words[48 + i] = slot;
                 }
             }
-            if frame.params.sun_clouds {
-                words[47] |= 16;
-                let tex_ok = valid(meta, live.cloud_texture, TEX, 0);
-                let buf_bytes = live.cloud_buffers[0].1;
-                let proj_bytes = live.cloud_buffers[1].1;
-                let buf_addr = (buf_bytes >= sun::CLOUD_BUF_MIN_BYTES)
-                    .then(|| address(r, live.cloud_buffers[0].0, sun::CLOUD_BUF_MIN_BYTES))
-                    .flatten();
-                let proj_addr = (proj_bytes >= sun::CLOUD_PROJ_MIN_BYTES)
-                    .then(|| address(r, live.cloud_buffers[1].0, sun::CLOUD_PROJ_MIN_BYTES))
-                    .flatten();
-                if tex_ok
-                    && let (Some(cloud_buf), Some(cloud_proj)) = (buf_addr, proj_addr)
-                {
-                    sun[6] = cloud_buf;
-                    sun[7] = cloud_proj;
-                    words[47] |= 8;
-                    words[53] = live.cloud_texture;
-                    static CLOUD_OK: std::sync::Once = std::sync::Once::new();
-                    CLOUD_OK.call_once(|| {
-                        tracing::info!(
-                            tex = live.cloud_texture,
-                            tiled = live.cloud_from_tiled,
-                            buf_bytes,
-                            proj_bytes,
-                            "Native PT: sun cloud shadows bound"
-                        );
-                    });
-                } else {
-                    static CLOUD_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if CLOUD_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4 {
-                        tracing::warn!(
-                            tex = live.cloud_texture,
-                            tex_ok,
-                            tiled = live.cloud_from_tiled,
-                            buf_bytes,
-                            proj_bytes,
-                            buf_addr = buf_addr.is_some(),
-                            proj_addr = proj_addr.is_some(),
-                            "Native PT: sun cloud shadows unavailable, retaining stock sun shadow mask"
-                        );
-                    }
-                }
+            let clouds = frame.params.sun_clouds.then(|| cloud_map(r, meta, &live));
+            if let Some(Ok([cloud_buf, cloud_proj])) = clouds {
+                sun[6] = cloud_buf;
+                sun[7] = cloud_proj;
+                words[47] |= 8;
+                words[53] = live.cloud_texture;
+                static CLOUD_OK: std::sync::Once = std::sync::Once::new();
+                CLOUD_OK.call_once(|| {
+                    tracing::info!(
+                        tex = live.cloud_texture,
+                        tiled = live.cloud_from_tiled,
+                        buf_bytes = live.cloud_buffers[0].1,
+                        proj_bytes = live.cloud_buffers[1].1,
+                        "Native PT: sun cloud shadows bound"
+                    );
+                });
+            }
+            if let Some(clouds) = clouds {
+                sun::tell_gaps(clouds.err(), live.program);
             }
         } else {
             words[23] |= scene.flags;
@@ -985,6 +1056,18 @@ fn prepare(
                         v.card(persistent)
                     };
                 }
+                // The air is read at the height of what is lit. (The sun's program counts its records in this word.)
+                let eye_height = frame.eye.map_or(0.0, |eye| eye[2]);
+                words[43] = eye_height.to_bits();
+                if live.bounce[6] != 0 {
+                    static AIR_OK: std::sync::Once = std::sync::Once::new();
+                    AIR_OK.call_once(|| {
+                        tracing::info!(slot = live.bounce[6], eye_height, "Native PT: the sun's air bound")
+                    });
+                }
+                if frame.params.bounce_air && live.bounce[6] == 0 {
+                    words[23] |= camera::SUN_AIR_CLEAR;
+                }
                 if ic && exp.is_some() {
                     words[23] |= camera::IC_BOUND;
                 } else {
@@ -996,6 +1079,22 @@ fn prepare(
                             "Native PT diffuse bounce lacks live inputs, using contact shadows"
                         )
                     });
+                }
+                if frame.params.contact_once {
+                    words[23] |= camera::CONTACT_ONCE;
+                }
+                if let Some(eye) = frame.eye.filter(|_| frame.params.bounce_lamps && words[23] & camera::IC_BOUND != 0) {
+                    let choice = &mut pool.lamps[viewport];
+                    choice.follow(super::lights::staged_lights().as_deref(), crate::render::frames::now(), eye, s.near_radius);
+                    if let Some(lamps) = choice.words(eye) {
+                        let memory = slot.lights(device, size_of_val(&lamps))?;
+                        // SAFETY: private to this flight until its last submission retires, and as long as the words.
+                        unsafe { std::ptr::copy_nonoverlapping(lamps.as_ptr(), memory.cpu as *mut u32, lamps.len()) };
+                        bindless[0] = memory.va;
+                        words[23] |= camera::BOUNCE_LAMPS;
+                    }
+                } else {
+                    pool.lamps[viewport] = Default::default();
                 }
                 for (i, flag) in [
                     (4, camera::ALBEDO_BOUND),
@@ -1065,6 +1164,12 @@ fn prepare(
                 work = pool.history[viewport].prepare(device, frame, cb, slot, mode, split)?;
                 bindless[2] = slot.lights.as_ref().map_or(constants, |m| m.va);
             }
+            if frame.params.bounce_sun_clouds && words[23] & camera::SUN_CLOUDS_BOUND != 0 {
+                words[23] |= camera::SUN_CLOUDS_COVER;
+            }
+            if frame.params.sun_hair_shells {
+                words[23] |= camera::BOUNCE_HAIR_SHELLS;
+            }
         }
     }
     if let Some(work) = &work {
@@ -1112,6 +1217,9 @@ impl Prepared {
                         for (root, handle) in (11..).zip(self.bounce) {
                             list.SetComputeRootDescriptorTable(root, handle);
                         }
+                        // The lamps, or any buffer: the program looks at none without `BOUNCE_LAMPS`.
+                        let lamps = if self.bindless[0] != 0 { self.bindless[0] } else { slot.upload.va };
+                        list.SetComputeRootShaderResourceView(21, lamps);
                     } else {
                         list.SetComputeRootConstantBufferView(11, slot.upload.va + 256);
                         for (root, va) in (12..).zip(self.bindless) {
@@ -1858,7 +1966,7 @@ mod tests {
         // Verify cloud shadow attenuation in pt_sun_shadow:
         // 1. Camera-relative projection with non-zero eye (must ignore sun_eye).
         // 2. Out-of-bounds fallback to k.x.
-        // 3. Safety-net: SUN_CLOUDS_REQUIRED without SUN_CLOUDS_VALID preserves stock mask.
+        // 3. SUN_CLOUDS_WANTED without SUN_CLOUDS_VALID: the stock mask gives the clouds.
         let cloud_tex = make(
             DXGI_FORMAT_R16G16B16A16_FLOAT,
             &[0x00, 0x00, 0x00, 0x3c, 0x00, 0x49, 0x00, 0x00], // (0.0, 1.0, 10.0, 0.0)
@@ -1878,7 +1986,7 @@ mod tests {
         for (label, clouds_valid, in_bounds, kx, ky, expected_mask) in [
             ("cam_rel_nonzero_eye", true, true, 0.9f32, 0.0f32, (-2.0f32).exp().sqrt()),
             ("oob_fallback_kx", true, false, 0.25f32, 0.0f32, 0.5f32),
-            ("required_without_valid_keeps_stock", false, true, 0.9f32, 0.0f32, 51.0f32 / 255.0f32),
+            ("wanted_without_valid_keeps_stock", false, true, 0.9f32, 0.0f32, 51.0f32 / 255.0f32),
         ] {
             let sun_in = if clouds_valid { &stock_sun } else { &stock_dark };
             let reads_sun = [
@@ -1925,7 +2033,7 @@ mod tests {
                 standalone: None,
             };
             let mut words = frame.words();
-            words[47] |= if clouds_valid { 8 | 16 } else { 16 };
+            words[47] |= if clouds_valid { 8 | 64 } else { 64 };
             words[53] = cloud_slot;
             for (w, v) in words[56..59].iter_mut().zip([100.0f32, 0.0, 100.0]) {
                 *w = v.to_bits();

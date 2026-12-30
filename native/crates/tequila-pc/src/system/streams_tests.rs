@@ -45,6 +45,34 @@ fn a_stream_goes_round_as_the_engine_has_it() {
     end(0, std::ptr::null_mut());
 }
 
+/// Reads that are put in after the former ones are there, and asked about, or waited for, before they are handed in.
+#[test]
+fn a_question_does_not_drop_the_reads_that_are_not_handed_in() {
+    threads();
+    let s = make(0, 0x100, 0, 0, 1);
+    let piece = word(2, Piece { stored: 16, step: 16, bytes: 16, packed: false });
+    let sources = [*b"first read bytes", *b"other read bytes", *b"third read bytes"];
+    let mut outs = [[0xCCu8; 16]; 3];
+    for (i, (source, out)) in sources.iter().zip(&mut outs).enumerate() {
+        // An empty one, handed in and asked about: it counts as handed in still.
+        assert_eq!((hand_in(0, s), done(0, s), count(s)), (1, 1, (0, true)));
+        assert_eq!(read(0, s, source.as_ptr() as usize, 0, out.as_mut_ptr() as usize, 0, piece, 2), 1);
+        if i < 2 {
+            for _ in 0..2 {
+                assert_eq!((done(0, s), count(s)), (0, (1, true)));
+            }
+        } else {
+            // (Somebody who waits is told of the former ones too.)
+            assert_eq!((wait(0, s), count(s)), (1, (0, false)));
+        }
+        assert_eq!(*out, [0xCC; 16]);
+        assert_eq!((hand_in(0, s), count(s)), (1, (if i < 2 { 2 } else { 1 }, true)));
+        assert_eq!((wait(0, s), count(s)), (1, (0, false)));
+        assert_eq!(*out, *source);
+    }
+    end(0, s);
+}
+
 /// The word that describes a piece of kind 2, 3 or 4.
 fn word(kind: u8, piece: Piece) -> u64 {
     let unused = u64::from(piece.step - piece.stored);

@@ -83,7 +83,19 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
             key: "sharper_textures", page: Page::Picture, label: "Sharper Textures",
             about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full. Requires Native.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
+            default_detail: Some("auto"), at_launch: false, free: None,
+        },
+        FileSetting {
+            key: "hair_shaders", page: Page::Picture, label: "Hair Shaders (Experimental)",
+            about: "Draws finer strands of hair with DLSS, so that hair looks less blurry. Requires Native and DLSS.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
+        },
+        FileSetting {
+            key: "renodx_version", page: Page::Picture, label: "RenoDX version",
+            about: "New is RenoDX 4, graded inside the game, with its own options in the F10 menu. Previous is the simpler curve and HUD of before. Requires Native. Applies at the next launch.",
+            choices: TitleChoices::Fixed(&[Choice { text: "4", value: 4.0 }, Choice { text: "old", value: 0.0 }]),
+            default_detail: Some("4"), at_launch: false, free: None,
         },
         FileSetting {
             key: "f10_style", page: Page::Picture, label: "F10 menu style",
@@ -258,7 +270,7 @@ fn native_ray_tracing() -> [FileSetting; 12] {
         native(
             "distant_rt_shadows",
             "Distant RT shadows",
-            "Off: far lights throw no shadows by rays, which is a little faster.",
+            "Shadows of the sun and moon on what is far away, by rays. Off: a little faster, but the last ones may stay in the picture.",
             SWITCH,
             "on",
         ),
@@ -721,6 +733,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("path_tracing", "off"),
     ("standalone_rtao", "off"),
     ("sharper_textures", "off"),
+    ("hair_shaders", "off"),
     // Max Ray Tracing goes with Ray Reconstruction (`ps5_pro_values_for`): without it the
     // edges of car windows fray and reflections smear while the camera turns.
     ("beer_rr", "on"),
@@ -982,6 +995,16 @@ fn backup_path(data_dir: &Path) -> std::path::PathBuf {
     path(data_dir).with_file_name("settings-old.ini")
 }
 
+/// The SHA-256 of the file as the last preset wrote it.
+fn preset_mark_path(data_dir: &Path) -> std::path::PathBuf {
+    path(data_dir).with_file_name("settings-preset.sha256")
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub fn has_settings_backup(data_dir: &Path) -> Result<bool> {
     let backup = backup_path(data_dir);
     match fs::metadata(&backup) {
@@ -1181,9 +1204,12 @@ const PICTURE_QUALITY: &[&str] = &[
     "neural_rendering_scale",
     "texture_detail",
     "sharper_textures",
+    "hair_shaders",
     "full_reflections",
     "scaling_mode",
     "taa",
+    "tree_quality",
+    "imposter_quality",
     "steady_indirect_light",
 ];
 
@@ -1226,7 +1252,7 @@ fn apply_tuned_preset(data_dir: &Path, preset: Values) -> Result<Values> {
     {
         *rr = RR_FORCE.into();
     }
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    write_preset(data_dir, &values)
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
@@ -1245,18 +1271,33 @@ pub fn valid_choice(key: &str, value: &str) -> bool {
 /// Saves the current settings.ini to settings-old.ini, then applies `changes`
 /// like [`save`] (other lines of the file are kept).
 pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
-    backup_and_write(data_dir, |text| rewrite(text, changes))
+    backup_and_write(data_dir, false, |text| rewrite(text, changes))
 }
 
 /// Saves the current settings.ini to settings-old.ini, then puts every option the launcher or the native version's menu
-/// writes there back to its default. Other lines of the file are kept.
-pub fn reset(data_dir: &Path) -> Result<Values> {
+/// writes there back to its default. Other lines of the file are kept. `None`: there is nothing to reset, in the launch
+/// options neither (`launch_too`: there is), and both files stay as they are. The backup is then still the one of the
+/// reset before, with the player's own settings.
+pub fn reset(data_dir: &Path, launch_too: bool) -> Result<Option<Values>> {
     let values: Values =
         file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    let defaults = |text: &str| rewrite(&without_native_quality(text), &values);
+    if !launch_too {
+        let nothing = read_optional(&path(data_dir)).is_ok_and(|now| defaults(&now).is_ok_and(|after| after == now));
+        if nothing {
+            return Ok(None);
+        }
+    }
+    backup_and_write(data_dir, false, defaults).map(Some)
 }
 
-fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
+/// Writes a preset. One that follows another without any change between them keeps the backup made before the first:
+/// it has the player's own settings, and the file only a preset's.
+fn write_preset(data_dir: &Path, values: &Values) -> Result<Values> {
+    backup_and_write(data_dir, true, |text| rewrite(&without_native_quality(text), values))
+}
+
+fn backup_and_write(data_dir: &Path, preset: bool, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
     let current = path(data_dir);
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
@@ -1264,8 +1305,18 @@ fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
     let after = new(&String::from_utf8_lossy(&before))?;
-    atomic_write(&backup_path(data_dir), &before)?;
+    let mark = preset_mark_path(data_dir);
+    let own_kept = preset
+        && backup_path(data_dir).is_file()
+        && fs::read_to_string(&mark).is_ok_and(|mark| mark.trim() == sha_hex(&before));
+    if !own_kept {
+        atomic_write(&backup_path(data_dir), &before)?;
+    }
     atomic_write(&current, after.as_bytes())?;
+    // (Without the mark the next preset makes a new backup.)
+    if preset && let Err(error) = atomic_write(&mark, sha_hex(after.as_bytes()).as_bytes()) {
+        eprintln!("launcher: the preset could not be marked as one: {error:#}");
+    }
     Ok(parse(&after))
 }
 
@@ -1296,6 +1347,7 @@ fn console_values(console: &str) -> Values {
     values.insert("path_tracing".into(), "off".into());
     values.insert("standalone_rtao".into(), "off".into());
     values.insert("sharper_textures".into(), "off".into());
+    values.insert("hair_shaders".into(), "off".into());
     // PS5 Pro RT turns it on.
     values.insert("steady_indirect_light".into(), DEFAULT.into());
     if console == "series-x" {
@@ -1310,8 +1362,7 @@ fn console_values(console: &str) -> Values {
 
 pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
     ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
-    let values = console_values(console);
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    write_preset(data_dir, &console_values(console))
 }
 
 /// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
@@ -1588,10 +1639,13 @@ mod tests {
             assert_eq!(preset["path_tracing"], "off");
             assert_eq!(preset["standalone_rtao"], "off");
             assert_eq!(preset["sharper_textures"], "off");
+            assert_eq!(preset["hair_shaders"], "off");
         }
         for mode in ["off", "on"] {
             let changes = Values::from([("sharper_textures".into(), mode.into())]);
             assert_eq!(parse(&rewrite("[picture]\nsharper_textures = on # keep\n", &changes).unwrap()), changes);
+            let changes = Values::from([("hair_shaders".into(), mode.into())]);
+            assert_eq!(parse(&rewrite("[picture]\nhair_shaders = on # keep\n", &changes).unwrap()), changes);
         }
     }
 
@@ -1980,6 +2034,31 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_after_a_preset_keeps_the_players_own_settings_to_go_back_to() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = "[picture]\r\npath_tracing = full\r\nbvh_quality = ultra\r\nupscaler_mode = performance\r\n";
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        apply_console_preset(dir, "series-s").unwrap();
+        apply_console_preset(dir, "series-x").unwrap();
+        apply_ps5_pro_preset_for(dir, None).unwrap();
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read(path(dir)).unwrap(), own.as_bytes());
+
+        // What the player changed after a preset is their own again.
+        apply_console_preset(dir, "series-s").unwrap();
+        save(dir, &Values::from([("reflex".into(), "boost".into())])).unwrap();
+        let changed = fs::read(path(dir)).unwrap();
+        apply_console_preset(dir, "series-x").unwrap();
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), changed);
+
+        // An import of a file backs up what there is, a preset or not.
+        let preset = fs::read(path(dir)).unwrap();
+        save_with_backup(dir, &Values::from([("reflex".into(), "off".into())])).unwrap();
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), preset);
+    }
+
+    #[test]
     fn ps5_pro_preset_restores_defaults_when_no_settings_existed() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -2012,7 +2091,7 @@ mod tests {
             "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
         );
         atomic_write(&path(dir), own.as_bytes()).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().unwrap().values().all(|value| value == DEFAULT));
         let text = fs::read_to_string(path(dir)).unwrap();
         assert!(load(dir).unwrap().values().all(|value| value == DEFAULT), "{text}");
         assert!(!text.contains("rr_preset"), "{text}");
@@ -2021,11 +2100,31 @@ mod tests {
         }
         restore_settings_backup(dir).unwrap();
         assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
-        // Without a file there is nothing to put back.
+        // Without a file there is nothing to reset, and nothing to put back.
         fs::remove_file(path(dir)).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().is_none());
+        assert!(!path(dir).exists() && !backup_path(dir).exists());
+        // With launch options to reset, both are of that moment.
+        assert!(reset(dir, true).unwrap().unwrap().values().all(|value| value == DEFAULT));
         restore_settings_backup(dir).unwrap();
         assert!(load(dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_reset_leaves_the_players_own_settings_in_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = "; mine\r\n[picture]\r\nhdr = on\r\n";
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        assert!(reset(dir, false).unwrap().is_some());
+        let after = fs::read(path(dir)).unwrap();
+        for _ in 0..2 {
+            assert!(reset(dir, false).unwrap().is_none());
+            assert_eq!(fs::read_to_string(backup_path(dir)).unwrap(), own);
+            assert_eq!(fs::read(path(dir)).unwrap(), after);
+        }
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
     }
 
     #[test]

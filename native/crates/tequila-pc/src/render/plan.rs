@@ -23,6 +23,10 @@ pub enum Source {
     QuadMask,
     /// Two bits for each promoted raw view: its byte shift behind a multiple of 16, divided by four.
     RawShifts,
+    /// How wide a strand of hair is to be at least, as a part of the game's own least ([`super::hair`]).
+    Strands,
+    /// So many metres of the way to a mirror do not count for how finely it shows things ([`super::hit_levels`]).
+    NearMirrors,
     /// The first group in x of the dispatch.
     FirstGroupX,
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up

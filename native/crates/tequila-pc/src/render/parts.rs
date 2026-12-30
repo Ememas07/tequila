@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+use super::pipelines::Own;
 use super::plan::{Plan, Source};
 use crate::d3d::err;
 
@@ -135,7 +136,7 @@ pub(super) fn of(plan: &Plan, hash: Option<u64>, across: Option<u32>) -> u32 {
 /// What cuts them.
 pub(super) struct Parts {
     signature: ID3D12RootSignature,
-    program: ID3D12PipelineState,
+    program: Own,
     pub(super) numbers: ID3D12Resource,
     next: AtomicU64,
 }
@@ -168,7 +169,7 @@ impl Parts {
             };
             let program = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
             ManuallyDrop::drop(&mut desc.pRootSignature);
-            Ok(Parts { signature, program: program.map_err(err("the program for the parts"))?, numbers: numbers.ok_or("no memory for the parts of dispatches")?, next: AtomicU64::new(0) })
+            Ok(Parts { signature, program: Own::new(program.map_err(err("the program for the parts"))?), numbers: numbers.ok_or("no memory for the parts of dispatches")?, next: AtomicU64::new(0) })
         }
     }
 
@@ -188,7 +189,7 @@ impl Parts {
         // SAFETY: the caller's; objects that live as long as the renderer does.
         unsafe {
             list.SetComputeRootSignature(&self.signature);
-            list.SetPipelineState(&self.program);
+            self.program.set(list);
             list.SetComputeRootShaderResourceView(0, from);
             list.SetComputeRootUnorderedAccessView(1, self.numbers.GetGPUVirtualAddress() + at);
             list.SetComputeRoot32BitConstant(2, pairs.into(), 0);

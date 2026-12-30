@@ -708,7 +708,7 @@ fn is_settings_file(path: &Path) -> bool {
 const NATIVE_PACK_TAG: &[u8; 8] = b"HUSTLER2";
 const NATIVE_PIPELINE_CACHE_TAG: &[u8; 8] = b"HPCPIPE1";
 const NATIVE_PIPELINE_HEAD_LEN: usize = 64;
-const NATIVE_PACK_STEP_VERSION: &str = "1";
+const NATIVE_PACK_STEP_VERSION: &str = "2";
 
 fn read_exact_head<const N: usize>(path: &Path) -> Option<[u8; N]> {
     use std::io::Read;
@@ -2097,7 +2097,7 @@ mod tests {
         fs::write(old_native.join("render.pack"), &pack_bytes).unwrap();
         fs::write(
             old_native.join("render.pack.from"),
-            format!("{} nvidia-32 1 {} abcdef\n", crate::native::BUILD, pack_bytes.len()),
+            format!("{} nvidia-32 2 {} abcdef\n", crate::native::BUILD, pack_bytes.len()),
         )
         .unwrap();
         fs::write(old_native.join("render.pipelines"), b"VICPSOS1_LIST").unwrap();
@@ -2118,8 +2118,14 @@ mod tests {
         let bad_dir = tmp.path().join("bad-native");
         fs::create_dir_all(&bad_dir).unwrap();
         fs::write(bad_dir.join("render.pack"), &pack_bytes).unwrap();
-        fs::write(bad_dir.join("render.pack.from"), format!("deadbeef nvidia-32 1 {}\n", pack_bytes.len())).unwrap();
+        fs::write(bad_dir.join("render.pack.from"), format!("deadbeef nvidia-32 2 {}\n", pack_bytes.len())).unwrap();
         assert!(is_compatible_native_pack(&bad_dir).is_none());
+        // So is a step the native version does not run with.
+        for (version, taken) in [("1", false), ("2", true), ("3", false)] {
+            let note = format!("{} nvidia-32 {version} {}\n", crate::native::BUILD, pack_bytes.len());
+            fs::write(bad_dir.join("render.pack.from"), note).unwrap();
+            assert_eq!(is_compatible_native_pack(&bad_dir).is_some(), taken, "{version}");
+        }
 
         // Interactive preview detects compatible shaders.
         let new_data = new_inst.join("data");

@@ -850,7 +850,7 @@ mod host {
             let id = ID | NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let buttons = parser.buttons(BUTTON_PAGE);
             tracing::info!(
-                path = %lower,
+                device = %crate::pads::kind(&lower),
                 name = %name,
                 id = %format!("{vendor:04X}:{product:04X}"),
                 values = %shape.describe(),

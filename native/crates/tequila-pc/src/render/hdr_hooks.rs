@@ -1,6 +1,7 @@
 //! mqhaji v0.8.1-renodx.4, larp-shader-abi/src/emit/hdr_join.rs.
 //! Matches the packer's 160 supported programs. A matching hash alone never
-//! opts into a CBV. VSH5 bit 2 must also confirm the actual DXIL binding.
+//! opts into a CBV. VSH5 bit 2 must also confirm the actual DXIL binding, and
+//! only form 87 of the pack has it: the usual form beside it is the program without RenoDX.
 use super::desc::Stage;
 
 pub(super) const PROGRAMS: &[u64] = &[
@@ -79,6 +80,11 @@ pub(super) const FOOTAGE: &[u64] = &[
     0xfea2_7da1_835f_17f4,
 ];
 
+/// Those without which the picture is graded wrongly: what makes the tables of colours, and what puts the picture together.
+pub(super) fn is_graded(hash: u64) -> bool {
+    [PROGRAMS, BLITS, LUT_BAKERS].iter().any(|group| group.contains(&hash))
+}
+
 pub(super) fn accepts(hash: u64, stage: Stage) -> bool {
     match stage {
         Stage::Compute => LUT_BAKERS.contains(&hash) || BILATERAL_GRIDS.contains(&hash),
@@ -88,6 +94,11 @@ pub(super) fn accepts(hash: u64, stage: Stage) -> bool {
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(super) fn all() -> impl Iterator<Item = u64> {
+    [PROGRAMS, BLITS, LUT_BAKERS, UI_BLITS, CALIBRATION, SCREENSHOTS, UI_BLURS, LATE_COMPOSITES, BILATERAL_GRIDS, FOOTAGE].into_iter().flatten().copied()
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::dlss_inputs::vram_trim;
 use super::super::fast::Map;
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Edge, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, By, Edge, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::rays::{MAX_GEOMETRIES, Prebuild};
 pub(super) use super::super::rays::structures_opt;
 use super::super::records;
@@ -158,6 +158,21 @@ fn rt_scratch_trim_preserves_a_warm_bench_and_rechecks_its_return_time() {
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
+
+/// From vodka-continued (Sinkleberg, pull request 638, GPL-3.0-or-later): a structure of instances reads the ones of geometry it names, so
+/// where a group goes from one kind to the other, the next build waits for those before it. (The engine asks for one kind in a call.)
+/// `LARP_PC_RT_LEVEL_BARRIER=0`: they run beside each other.
+fn waits_for(before: u32, next: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (before == TOP) != (next == TOP) && *ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_RT_LEVEL_BARRIER"))
+}
+
+#[test]
+fn only_another_kind_of_structure_waits_for_the_builds_before_it() {
+    let kinds = [1, 1, TOP, TOP, 1, TOP];
+    let waits: Vec<bool> = kinds.windows(2).map(|k| waits_for(k[0], k[1])).collect();
+    assert_eq!(waits, [false, true, false, true, true]);
+}
 
 /// Keep the previous decode table, scratch reservations and position/build ordering with LARP_PC_RT_BATCH_OPT=0.
 fn batch_opt() -> bool {
@@ -461,7 +476,11 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &
         unsafe {
             if last != Some(kind) {
                 last = Some(kind);
-                list.SetPipelineState(wide.unwrap_or_else(|| rays.program(run.step)));
+                match wide {
+                    // (Each recorder has one of its own.)
+                    Some(state) => list.SetPipelineState(state),
+                    None => rays.program(run.step).set(list),
+                }
             }
             list.SetComputeRoot32BitConstants(0, run.words.len() as u32, run.words.as_ptr().cast(), 0);
             // All PSOs here share the bound root signature. Start afresh for each phase.
@@ -655,7 +674,7 @@ fn completed_builds_lend_empty_storage_without_changing_deferred_descriptors() {
     descriptors.resize_with(2, Default::default);
     let first = descriptors.as_ptr();
     let mut queued = vec![vec![Build {
-        to: 0, of: Inputs::of_nothing(), again: false, instances: 0, geometries: descriptors, notes: 0, size: None,
+        to: 0, of: Inputs::of_nothing(rays::BOTTOM), again: false, instances: 0, geometries: descriptors, notes: 0, size: None,
     }]];
     let other = spare.descriptions(1);
     assert_ne!(first, other.as_ptr());
@@ -669,7 +688,7 @@ fn completed_builds_lend_empty_storage_without_changing_deferred_descriptors() {
 
 #[test]
 fn descriptions_are_kept_by_size_and_never_beyond_the_bound() {
-    let build = |geometries| Build { to: 0, of: Inputs::of_nothing(), again: false, instances: 0, geometries, notes: 0, size: None };
+    let build = |geometries| Build { to: 0, of: Inputs::of_nothing(rays::BOTTOM), again: false, instances: 0, geometries, notes: 0, size: None };
     for opt2 in [true, false] {
         let mut spare = Spare { opt2: Opt2(opt2), ..Default::default() };
         // As many as they need, in an order that made short lists grow: the second time nothing is allocated.
@@ -802,8 +821,9 @@ impl Renderer {
             if title >= crate::render::space::SPAN { return None }
             self.space.va(title)
         };
-        let (_, built) = self.rays.at(at)?;
-        Some((at, built?.sum))
+        // (Not its [`Inputs::sum`]: that one tells numbers of instances apart, and a scene that is built anew in place between two looks is the same one.)
+        let built = self.rays.scene_at(at).flatten()?.flags;
+        Some((at, built.into()))
     }
 }
 
@@ -893,12 +913,13 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    self.structures(&[Job { of: Inputs::of_nothing(rays::BOTTOM), to, again: false, size_to: 0, of_file: false }]);
                     continue;
                 }
                 debug_assert!(room != 0);
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                r.rays.made_small(from, to);
+                r.rays.made_small_by(from, to, self.number);
+                Self::owes(&mut self.open, self.number, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
             rays::build_barrier(&list, Edge::Compacted, self.compute_queue);
@@ -918,8 +939,8 @@ impl Recorder {
         // SAFETY: the caller's.
         let Some(at) = (unsafe { self.structure_named(n, i, entry) }) else { return r.rays.nothing };
         // Nerr / beef-71 0950df6 (GPL-3.0-or-later). Classify a single snapshot, preserving Tequila's diagnostics.
-        match r.rays.at(at) {
-            Some((_, Some(_))) => return at,
+        match r.rays.scene_at(at) {
+            Some(Some(_)) => return at,
             Some(_) if r.rays.on() => {
                 r.rays.counts.early.fetch_add(1, Relaxed);
             }
@@ -973,7 +994,7 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(job.of.kind), to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }
@@ -1054,6 +1075,13 @@ impl Recorder {
         space.va(address)
     }
 
+    /// What is said to be at this address from now on is there only if the open list, number `list`, runs.
+    fn owes(open: &mut Option<Open>, list: u64, to: u64) {
+        if let Some(open) = open {
+            open.builds.push((to, list));
+        }
+    }
+
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
     unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
         let mut geometries = std::mem::take(&mut batch.geometry);
@@ -1078,9 +1106,8 @@ impl Recorder {
         let geometries = &geometries[..];
         let sum = job.of.sum(geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical bottom-level `PERFORM_UPDATE` refits:
-        // for `!top`, `before.sum == sum` guarantees geometry count, flags, formats, and vertex/index counts match.
-        // (`top` ignores `job.of.count` in `Inputs::sum`, so it always re-queries.)
+        // Reuse a bottom-level update size only for a matching shape. Changed counts must go
+        // through the full build's destination check. Instance builds still query their own sizes.
         let cached_scratch = if !top && again { all.update_scratch(job.to) } else { 0 };
         let (update_scratch, notes) = if cached_scratch != 0 {
             (cached_scratch, cached_scratch.max(256).next_multiple_of(256))
@@ -1152,7 +1179,10 @@ impl Recorder {
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let same = before == Some(is);
-        let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
+        let by = By { list: self.number, again };
+        let place = if (reuse && again && !top) || (opt && same) { all.updated_by(job.to, is, kept, top, by) } else { all.built_by(job.to, is, kept, top, by) };
+        // (Also of one that waits for a list of its own: this one unpacks what it reads.)
+        Self::owes(&mut self.open, self.number, job.to);
         all.set_update_scratch(job.to, update_scratch);
         // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
         let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
@@ -1419,6 +1449,8 @@ impl Recorder {
     pub(super) unsafe fn build_apart(&mut self, mut open: Open) {
         let mut groups = std::mem::take(&mut self.apart);
         let r = self.shared();
+        // (They go by the number of the list that was just sent: [`Self::owes`].)
+        open.builds.extend(groups.iter().flatten().map(|b| (b.to, self.number)));
         open.name = listing::number();
         work::begins(&open);
         self.open = Some(open);
@@ -1435,10 +1467,11 @@ impl Recorder {
         }
         work::ends(&open);
         trail::ends(&open);
-        // SAFETY: a list of ours, recorded on this thread.
-        if let Err(e) = unsafe { open.list.Close() } {
+        #[cfg(test)]
+        super::tests::FAIL_CLOSE.set(super::tests::FAIL_APART.replace(false));
+        if let Err(e) = Self::close_work(&open) {
             r.why(&format!("a list of builds that does not close: {e}"));
-            r.lists.waste(open);
+            self.discard(open);
             return;
         }
         crash::sent(&mut open);
@@ -1610,7 +1643,7 @@ impl Recorder {
             let detailed = !rays::rt_opt() || crash::on() || trail::on();
             let mut previous = None;
             for (i, b) in builds.iter().enumerate() {
-                if at_once.is_some_and(|most| i != 0 && i % most == 0) {
+                if i != 0 && (at_once.is_some_and(|most| i % most == 0) || waits_for(builds[i - 1].of.kind, b.of.kind)) {
                     rays::build_barrier(list, Edge::Built, compute);
                 }
                 let top = b.of.kind == TOP;

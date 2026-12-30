@@ -238,7 +238,6 @@ Output main(Input input)
             uint slotDepth = views.Load(table + 24u) & 0xfffffffu, slotMark = views.Load(table + 20u) & 0xfffffffu;
             Texture2D<float4> around = ResourceDescriptorHeap[min(slotDepth, 999999u)];
             uint4 rest = gather[2u + zero];
-            uint4 grid = gather[1u + zero];
             float2 place = float2(uint2(size.xy * (size.zw * middle)));
             float start = mad(gradient(float((rest.x + 9u) & 63u), place), 0.20000002f, 0.4f);
             float turn = gradient(float((rest.x + 5u) & 63u), place);
@@ -278,7 +277,9 @@ Output main(Input input)
                 uint k;
                 [unroll] for (k = 0u; k != 2u; ++k) {
                     p[k] = float2(mad(guarded(c[k], scale.x), r[k], size.z * middle.x), mad(guarded(s[k], scale.y), r[k], size.w * middle.y));
-                    cell[k] = uint2(floor(p[k] * float2(grid.yz)));
+                    // (by the picture's size and not by the number of tiles, a whole one rounded up, which runs ahead
+                    // of the place where the size is no multiple of 16: as by_hash/code.rs has it, from Mandy, underlight3d)
+                    cell[k] = uint2(floor(p[k] * (0.0625f * size.xy)));
                     counts[k] = (lit.Load(int3(cell[k] >> 2u, 0)).x & (1u << (((cell[k].y << 2u) & 12u) | (cell[k].x & 3u)))) != 0u;
                     texels[k] = around.SampleLevel(samp0, p[k], mip);
                 }

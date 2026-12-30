@@ -29,7 +29,8 @@ pub(super) const FRAMES: u64 = 6;
 /// At frame six Ends normally checks lists begun through frame three (BEHIND = 3).
 /// Keep that recording window even if the card finishes those lists sooner.
 const RECORDING: u64 = 3;
-/// Under pressure try two frames sooner. Age alone never passes the checkpoint.
+/// Under pressure try two frames sooner. Age alone never passes the checkpoint. (Not while the list of places keeps structures that were given back,
+/// [`super::rays::fades`]: a scene that still found one could be traced while its memory is somebody else's.)
 const EARLY: u64 = 4;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
@@ -355,7 +356,7 @@ impl Field {
 
     fn sweep(&self, now: u64, most: usize, pressure: impl FnOnce() -> bool) {
         // Renderer::frame has already sampled the capped budget. No extra DXGI query.
-        let lists = self.lists().map(|lists| (lists, tight(Some(card::seen()))));
+        let lists = self.lists().map(|lists| (lists, !super::rays::fades() && tight(Some(card::seen()))));
         self.retire(now, most, pressure, lists);
     }
 

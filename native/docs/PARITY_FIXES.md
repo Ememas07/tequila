@@ -288,7 +288,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 357 | FG readout counts presented only | there | `render/frames.rs` `given`/`with_generated`, `screen_generated.rs` |
 | 360, 376 | Hair shell; 8x8 blocks above low | there | `settings/held.rs` RULES hold both shadow settings; same two override switches as classic. |
 | 363-370 | Measurements | - |  |
-| 375a | Assertion 0x80000003 at +0x31f50 | open | Nothing in either code names it, and no native run has shown it. |
+| 375a | Assertion 0x80000003 at +0x31f50 | done | `engine/early.rs`: a thread that asks a frame heap before it is laid out waits for it (`LARP_PC_EARLY_HEAPS`). |
 | 375b | DLSS-G crash at exit | not needed | `system/ending.rs` ends the process after saves, nothing torn down; DLSS-G by NGX (`render/dlssg.rs`), not Streamline. |
 
 ## v0.1.0 and v0.2.0

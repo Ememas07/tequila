@@ -39,6 +39,18 @@ fn serialize(mut parts: Vec<(u64, Made)>) -> Result<Vec<u8>> {
     bytes.extend(data);
     Ok(bytes)
 }
+/// Removes the packs that other sources, another recipe or another card gave before, with their marks. One that a running game has open stays until the next time.
+fn forget_others(cache: &Path, key: &str) {
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = path.extension().is_some_and(|e| e == "pack" || e == "sum")
+            && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.len() == 64 && s != key && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn compile(p: &Profile, folder: &Path, card: Card, recipe: &str) -> Result<String> {
     let mut sum = blake3::Hasher::new();
     sum.update(b"tequila-overlay-v1\0")
@@ -99,6 +111,7 @@ fn compile(p: &Profile, folder: &Path, card: Card, recipe: &str) -> Result<Strin
     fs::create_dir_all(&cache)?;
     super::put(&pack, &data).context("writing overlay")?;
     super::put(&mark, blake3::hash(&data).to_hex().as_bytes())?;
+    forget_others(&cache, &key);
     println!(
         "native         Converted {} shader sources for {}",
         p.sources.len(),
@@ -133,4 +146,26 @@ pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
         }
     }
     result.join(";")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_other_packs_and_their_marks_go() {
+        let at = std::env::temp_dir().join(format!("tequila-modpacks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&at);
+        fs::create_dir_all(&at).unwrap();
+        let (now, before) = ("a".repeat(64), "b".repeat(64));
+        let stay = [format!("{now}.pack"), format!("{now}.sum"), format!("{before}.txt"), "notes.pack".to_owned()];
+        let go = [format!("{before}.pack"), format!("{before}.sum")];
+        for name in stay.iter().chain(&go) {
+            fs::write(at.join(name), "x").unwrap();
+        }
+        forget_others(&at, &now);
+        assert!(stay.iter().all(|name| at.join(name).is_file()));
+        assert!(!go.iter().any(|name| at.join(name).exists()));
+        fs::remove_dir_all(&at).unwrap();
+    }
 }

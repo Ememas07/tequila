@@ -2078,7 +2078,7 @@ mod host {
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
             if !full_reports(handle, pad, &mut reports.feature) {
-                tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
+                tracing::debug!(device = %crate::pads::kind(&lower), pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
@@ -2121,7 +2121,7 @@ mod host {
             };
             let Some(id) = id else {
                 if !RELEASING.load(Ordering::Acquire) {
-                    tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
+                    tracing::info!(device = %crate::pads::kind(&lower), pad = name, bluetooth, "PlayStation pad already open over the other transport");
                     if let Some(mac) = mac {
                         TWINS
                             .lock()
@@ -2133,7 +2133,7 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            tracing::info!(device = %crate::pads::kind(&lower), pad = name, bluetooth, "PlayStation pad connected");
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
             if pad == Sony::DualSense {
                 CONNECTED_DUALSENSE.store(true, Ordering::Release);

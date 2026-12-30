@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
@@ -162,13 +162,19 @@ fn now_on(output: Option<&IMMDevice>) -> Now {
 /// Windows' name for the output the engine plays on; none while it has none.
 static PLAYING: Mutex<Option<String>> = Mutex::new(None);
 
+/// The engine is about to hear of a change: until it has begun anew nobody knows what it plays on, and it hears of everything.
+fn tell(listener: usize) {
+    *lock(&PLAYING) = None;
+    program::heard_a_change(listener);
+}
+
 /// Whether the engine has to hear that the output `id` is gone.
 fn is_lost(playing: Option<&str>, id: Option<&str>) -> bool {
     playing.zip(id).is_none_or(|(playing, id)| playing.eq_ignore_ascii_case(id))
 }
 
 /// Whether it has to hear that `id` is the usual device now. `sound`: for playing, not for recording. Not if it plays there already, or where the player
-/// wants it.
+/// wants it. (Windows says it once for each role; the engine asks for the output of [`eConsole`] alone.)
 fn is_another(playing: Option<&str>, chosen: Option<&str>, sound: bool, id: Option<&str>) -> bool {
     let plays_on = |id: Option<&str>| playing.zip(id).is_some_and(|(playing, id)| playing.eq_ignore_ascii_case(id));
     sound && !plays_on(id) && !plays_on(chosen)
@@ -203,7 +209,7 @@ pub unsafe extern "system" fn state_changed(this: *mut c_void, id: *const u16, s
             hears
         });
         if hears {
-            program::heard_a_change(this as usize);
+            tell(this as usize);
         }
     }
     0
@@ -213,19 +219,19 @@ pub unsafe extern "system" fn state_changed(this: *mut c_void, id: *const u16, s
 ///
 /// # Safety
 /// Windows' arguments.
-pub unsafe extern "system" fn usual_changed(this: *mut c_void, flow: i32, _role: i32, id: *const u16) -> i32 {
+pub unsafe extern "system" fn usual_changed(this: *mut c_void, flow: i32, role: i32, id: *const u16) -> i32 {
     let hears = guard(true, || {
         // SAFETY: Windows' text, for as long as this call.
         let id = unsafe { text(id) };
         let chosen = choice::output();
-        let hears = hears_all() || is_another(lock(&PLAYING).as_deref(), chosen.as_ref().map(|c| c.id.as_str()), flow == eRender.0, id.as_deref());
+        let hears = hears_all() || is_another(lock(&PLAYING).as_deref(), chosen.as_ref().map(|c| c.id.as_str()), flow == eRender.0 && role == eConsole.0, id.as_deref());
         if !hears {
-            tracing::info!("sound: Windows has another usual device (flow {flow}), and the sound goes on as it is");
+            tracing::info!("sound: Windows has another usual device (flow {flow}, role {role}), and the sound goes on as it is");
         }
         hears
     });
     if hears {
-        program::heard_a_change(this as usize);
+        tell(this as usize);
     }
     0
 }

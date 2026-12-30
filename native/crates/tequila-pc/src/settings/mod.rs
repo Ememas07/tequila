@@ -19,6 +19,8 @@ pub(crate) mod sound;
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
 pub(crate) use held::{begins_async, trees_mended};
+#[cfg(test)]
+pub(crate) use held::trees_are_mended;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -142,6 +144,13 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     }
     if of.target == Target::Hdr {
         return hdr_mode(text).map(|n| Some(n as usize));
+    }
+    if of.target == Target::RenoDxVersion {
+        return match text.trim().to_ascii_lowercase().as_str() {
+            "4" | "new" => Some(Some(0)),
+            "old" | "previous" | "0" => Some(Some(1)),
+            _ => None,
+        };
     }
     if of.target == Target::HdrUiNits {
         let n = text.parse::<f64>().ok().filter(|v| v.is_finite())?.clamp(48.0, 500.0);
@@ -661,6 +670,7 @@ fn tell(o: &Opt) {
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
         Target::SharperTextures => engine::texture_distance::sharper(value),
+        Target::HairShaders => crate::render::hair::want(value == Some(1.0)),
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
@@ -685,6 +695,7 @@ fn tell(o: &Opt) {
         Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
         Target::Reno4(field) => crate::reno4::set(field, value.map(|v| v as f32)),
         Target::HdrUiNits => crate::render::hdr::set_ui_nits(value.unwrap_or(203.0) as f32),
+        Target::RenoDxVersion => crate::render::hdr::set_version(value != Some(0.0)),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
@@ -875,6 +886,8 @@ pub(crate) struct Shown {
     pub(crate) running: Option<usize>,
     /// An environment variable says it: the value, and which.
     pub(crate) fixed: Option<(String, &'static str)>,
+    /// The engine gets another value than that: which, and the key of the text that says why ([`held::instead`]).
+    pub(crate) held: Option<(String, &'static str)>,
 }
 
 /// Reflect Native's active streaming hook and the renderer's default upscaler mode.
@@ -902,6 +915,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
         fixed: o.env.map(|v| (o.text(v), variable(o.def.env.unwrap_or_default()))),
+        held: held::instead(o.def.key, o.value(), o.own, output).map(|(v, why)| (o.text(v), why)),
     });
     all.collect()
 }
@@ -934,23 +948,18 @@ pub(crate) fn reset_reno4() -> Result<(), String> {
         if o.env.is_some() {
             continue;
         }
-        let value = match o.def.target {
-            // Explicit diffuse white prevents inheriting an unrelated overlay white.
-            Target::Reno4(2) => "203",
-            Target::Reno4(_) | Target::HdrUiNits => "default",
-            _ => continue,
-        };
-        let pick = choice(o.def, value).ok_or_else(|| format!("Invalid default for {}", o.def.key))?;
-        lines.push((o.def.key, value));
-        changes.push((i, pick));
+        if matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits) {
+            lines.push((o.def.key, "default"));
+            changes.push(i);
+        }
     }
     if changes.is_empty() {
         return Err("All RenoDX settings are locked".into());
     }
     keep_lines(&s.path, &lines, "picture").map_err(|e| e.to_string())?;
-    for (i, pick) in changes {
+    for i in changes {
         let o = &mut s.opts[i];
-        o.select(pick);
+        o.select(None);
         tell(o);
     }
     Ok(())
@@ -1694,7 +1703,7 @@ mod tests {
         let text = file::default_text();
         for (key, default) in [
             ("color_temperature", "0%"), ("darkening_strength", "custom"), ("nr_passes", "1"),
-            ("nr_color_tone", "100%"), ("sharper_textures", "off"),
+            ("nr_color_tone", "100%"), ("sharper_textures", "off"), ("hair_shaders", "off"),
         ] {
             let def = setting(key);
             assert!(text.contains(&format!("{key} = default")));
@@ -1705,8 +1714,8 @@ mod tests {
                 assert_eq!(named(key, c.text), Ok(Some(i)), "{key} = {}", c.text);
             }
         }
-        let mut all = opts("color_temperature = 46%\ndarkening_strength = 0.13\nnr_passes = 10\nnr_passes = 11\nnr_color_tone = 55%\nsharper_textures = on");
-        for (key, expected) in [("color_temperature", 0.46), ("darkening_strength", 0.13), ("nr_passes", 10.0), ("nr_color_tone", 0.55), ("sharper_textures", 1.0)] {
+        let mut all = opts("color_temperature = 46%\ndarkening_strength = 0.13\nnr_passes = 10\nnr_passes = 11\nnr_color_tone = 55%\nsharper_textures = on\nhair_shaders = on");
+        for (key, expected) in [("color_temperature", 0.46), ("darkening_strength", 0.13), ("nr_passes", 10.0), ("nr_color_tone", 0.55), ("sharper_textures", 1.0), ("hair_shaders", 1.0)] {
             assert_eq!(opt(&mut all, key).value(), Some(expected), "{key}");
         }
         for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
@@ -2094,6 +2103,15 @@ mod tests {
             ("overlay_key", "off", Some(0.0)),
             ("overlay_key", "F10", None),
             ("first_person_key", "off", Some(0.0)),
+            ("renodx_version", "4", Some(4.0)),
+            ("renodx_version", "New", Some(4.0)),
+            ("renodx_version", "OLD", Some(0.0)),
+            ("renodx_version", "previous", Some(0.0)),
+            ("renodx_version", "3", None),
+            ("hdr_ui_nits", "1", Some(48.0)),
+            ("hdr_ui_nits", "178", Some(178.0)),
+            ("hdr_ui_nits", "999", Some(500.0)),
+            ("hdr_ui_nits", "NaN", None),
             ("hdr_paper_white", "203", Some(203.0)),
             ("hdr_paper_white", "9000", Some(500.0)),
             ("upscaler_mode", "0.5", Some(0.5)),

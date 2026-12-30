@@ -8,7 +8,7 @@
 //! | word | constants | buffers | textures |
 //! |---|---|---|---|
 //! | 0 | [`TAG`] | | |
-//! | 1 | kind, whether it has a description, the dimension, raw or not, the persistent place | | |
+//! | 1 | kind, whether it has a description, the dimension, raw or not, the persistent place | | also how sharp it is to be read ([`BELOW`]) |
 //! | 2, 3 | the address | the object's address (48 bits) and turn, or the memory's address | the same or the loader's name for it, and the number of the memory's description |
 //! | 4 | the size | format, the first element's upper 8 bits, the stride | format, the order of the channels |
 //! | 5, 6 | | the first element's lower 32 bits, the number of elements | levels and slices, 13 bits each |
@@ -34,6 +34,11 @@ const PLACED_SHADER: u32 = 4;
 const PLACED_UNORDERED: u32 = 5;
 const DESCRIBED: u32 = 1 << 3;
 const RAW: u32 = 1 << 8;
+/// From this bit on, three of them: how many steps the view's `TexturePerfModulation` lies below the highest, which nearly all have. (Of a placed
+/// texture programs read. This and what reads it from Darner, CarpetHead, d9f131d1, PR 1367, GPL-3.0-or-later.)
+const BELOW: u32 = 9;
+/// The word of a placed view's description with that number, from -4 to 3.
+const MODULATION: usize = 15;
 
 /// View dimensions, the same number for shader and unordered views where both have it.
 const BUFFER: u32 = 1;
@@ -71,7 +76,8 @@ pub(crate) enum Decoded<R, const N: usize> {
     Shader { resource: Name, desc: Option<[u32; 10]> },
     Unordered { resource: Name, desc: Option<[u32; 10]> },
     /// Of memory without an object: `resource` describes what lies there; its address is in words 10 and 11 of `desc`.
-    Placed { unordered: bool, resource: R, desc: [u32; N] },
+    /// `bare`: a texture that has nothing of what an upscaler adds to the samplers' levels (its `TexturePerfModulation` is -4, the lowest).
+    Placed { unordered: bool, resource: R, desc: [u32; N], bare: bool },
 }
 
 // The last four placed words were always zero padding. The layout is fixed at build time.
@@ -280,9 +286,10 @@ pub(crate) fn placed<R: From<Shape>>(shapes: &Numbers<Shape, R>, unordered: bool
     // (Of a buffer nothing but that it is one: the view says which bytes.)
     let shape = if resource[0] == BUFFER { 0 } else { shapes.number(&resource)? };
     let is_buffer = desc[1] == BUFFER;
+    let below = if unordered || is_buffer { 0 } else { (3 - desc[MODULATION].cast_signed().clamp(-4, 3)).cast_unsigned() << BELOW };
     ((resource[0] == BUFFER) == is_buffer).then_some([
         TAG,
-        head(if unordered { PLACED_UNORDERED } else { PLACED_SHADER }, origin) | says,
+        head(if unordered { PLACED_UNORDERED } else { PLACED_SHADER }, origin) | says | below,
         at as u32,
         (at >> 32) as u32 | u32::from(shape) << 16,
         a,
@@ -347,10 +354,10 @@ pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
         NativeRecord::Constant { address, size } => Says::Constant { address, size },
         NativeRecord::Shader { resource, desc } => Says::Shader { resource, desc },
         NativeRecord::Unordered { resource, desc } => Says::Unordered { resource, desc },
-        NativeRecord::Placed { unordered, resource, desc } => {
+        NativeRecord::Placed { unordered, resource, desc, bare } => {
             let mut words = [0; 16];
             words[..desc.len()].copy_from_slice(&desc);
-            Says::Placed { unordered, resource: resource[..].try_into().expect("shape"), desc: words }
+            Says::Placed { unordered, resource: resource[..].try_into().expect("shape"), desc: words, bare }
         }
     };
     Some(record)
@@ -377,7 +384,7 @@ fn decode<R: Clone + From<Shape>, const N: usize>(shapes: &Numbers<Shape, R>, w:
             desc[..10].copy_from_slice(&view);
             let at = unfold(at);
             (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
-            Decoded::Placed { unordered, resource, desc }
+            Decoded::Placed { unordered, resource, desc, bare: !unordered && view[1] != BUFFER && w[1] >> BELOW & 7 == 7 }
         }
         _ => return None,
     })
@@ -430,8 +437,9 @@ mod tests {
             let mut desc = [0; 16];
             desc[..10].copy_from_slice(&d);
             (desc[10], desc[11]) = (0x8765_4321, 1 << 30 | 0xff);
+            desc[MODULATION] = 3;
             let w = placed(&shapes, unordered, &shape, &desc, 1).unwrap();
-            let Some(Compact::Placed { resource, desc: got, unordered: kind }) = decode(&shapes, &w) else { panic!("missing placed view") };
+            let Some(Compact::Placed { resource, desc: got, unordered: kind, bare: false }) = decode(&shapes, &w) else { panic!("missing placed view") };
             assert_eq!((kind, *resource, &got[..]), (unordered, shape, &desc[..12]));
             if shape[0] == BUFFER {
                 assert!(resource.0.is_none());
@@ -440,6 +448,39 @@ mod tests {
             }
         }
         assert_eq!(decode(&shapes, &constants(100, 16, 0)), Some(Compact::Constant { address: 100, size: 16 }));
+    }
+
+    /// The engine has 3 there for nearly all textures and -4 for those with a fine pattern that repeats.
+    #[test]
+    fn a_record_keeps_how_sharp_the_engine_wants_the_texture_read() {
+        let shapes = Shapes::new(4);
+        let mut resource = [0; 14];
+        (resource[0], resource[8]) = (3, 71);
+        let mut desc = [0; 16];
+        (desc[0], desc[1], desc[2], desc[5], desc[10]) = (71, 4, ORDER, u32::MAX, 0x1000);
+        let mut of = |unordered: bool, modulation: i32| {
+            desc[MODULATION] = modulation.cast_unsigned();
+            if unordered {
+                (desc[2], desc[5]) = (0, 0);
+            }
+            let w = placed(&shapes, unordered, &resource, &desc, 606_781).unwrap();
+            assert_eq!((origin(&w), w[1] & 0xff, w[1] & RAW), (Some(606_781), 4 << 4 | DESCRIBED | if unordered { PLACED_UNORDERED } else { PLACED_SHADER }, 0));
+            let Some(Says::Placed { bare, desc: said, .. }) = read(&shapes, &w) else { panic!("no placed view") };
+            assert_eq!(said[..12], desc[..12]);
+            (3 - (w[1] >> BELOW & 7).cast_signed(), bare, sum(&w))
+        };
+        let all: Vec<_> = (-4..=3).map(|m| (m, of(false, m))).collect();
+        assert!(all.iter().all(|&(m, (kept, bare, _))| kept == m && bare == (m == -4)));
+        assert_eq!(all.iter().map(|a| a.1.2).collect::<std::collections::HashSet<_>>().len(), 8, "each is a record of its own");
+        // (Nothing the engine says; the bits have no room for it.)
+        assert_eq!([-9, 40].map(|m| of(false, m).0), [-4, 3]);
+        assert!(!of(true, -4).1, "what shaders write has none");
+        let mut buffer = [0u32; 16];
+        (buffer[1], buffer[7], buffer[10], buffer[15]) = (BUFFER, 4, 0x1000, (-4i32).cast_unsigned());
+        let d = descriptions().into_iter().find(|d| !d.0 && d.1[1] == BUFFER).unwrap().1;
+        buffer[..10].copy_from_slice(&d);
+        let w = placed(&shapes, false, &BUFFER_SHAPE, &buffer, 5).unwrap();
+        assert!(w[1] >> BELOW & 7 == 0 && matches!(read(&shapes, &w), Some(Says::Placed { bare: false, .. })));
     }
 
     #[test]
@@ -464,14 +505,14 @@ mod tests {
             desc[..10].copy_from_slice(&d);
             (desc[10], desc[11]) = (0x8765_4321, 0x7abc);
             let w = placed(&shapes, unordered, &resource, &desc, 5).unwrap_or_else(|| panic!("no room for {d:?}"));
-            assert_eq!(read(&shapes, &w), Some(Says::Placed { unordered, resource, desc }));
+            assert_eq!(read(&shapes, &w), Some(Says::Placed { unordered, resource, desc, bare: false }));
             assert_eq!(super::origin(&w), Some(5));
         }
         // A texture under the name the loader gave it.
         let resource = [3, 0, 0, 0, 640, 0, 480, 6 | 11 << 16, 71, 1, 0, 0x11b, 4, 0];
         let desc = [28, 4, ORDER, 0, 0, 1, 0, 0, 0, 0, 0xffff_ffff, 1 << 30 | 0xff, 0, 0, 0, 0];
         let w = placed(&shapes, false, &resource, &desc, 5).expect("room for a name");
-        assert_eq!(read(&shapes, &w), Some(Says::Placed { unordered: false, resource, desc }));
+        assert_eq!(read(&shapes, &w), Some(Says::Placed { unordered: false, resource, desc, bare: false }));
         for high in [1 << 15, 1 << 31, 1 << 30 | 1 << 16] {
             let mut desc = desc;
             desc[11] = high;

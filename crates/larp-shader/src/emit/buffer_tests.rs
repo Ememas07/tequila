@@ -128,6 +128,47 @@ fn check_selection(body: &[u32], lds_bytes: u32, loop_barrier: bool) -> HostShad
     })
 }
 
+/// A program that stores `v0` as `body` leaves it, with `LARP_F16_NEAREST` on or off.
+fn halves(body: &[u32], nearest: bool) -> HostShader {
+    let native = compute(body, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, &native).expect("IO");
+    let shader = super::with_f16_nearest(nearest, || {
+        with_translation_setting(&lower::TEST_HOST_WAVE32, Some(true), || {
+            super::emit(&EMPTY, &native, &p, &st, &io, &res).expect("emit")
+        })
+    });
+    validate(&shader);
+    shader
+}
+
+/// Whether a program has the constant `value`, of LLVM's record `code` (4 an integer, 6 a float).
+fn has_constant(shader: &HostShader, code: u64, value: u64) -> bool {
+    let mut found = false;
+    lower::int_image_load_tests::dxil_records(&shader.dxil, |block, c, ops| {
+        found |= (block, c, ops) == (11, code, &[value][..]);
+    });
+    found
+}
+
+#[test]
+fn a_stored_half_is_rounded_to_nearest_and_a_cut_one_cut() {
+    // 2^-24, the unit of the halves below the smallest normal one: rounding alone needs it.
+    const UNIT: u64 = 0x3380_0000;
+    // -8192, a half's bits of an f32, as LLVM writes a negative constant.
+    const CUT: u64 = 8192 << 1 | 1;
+    let nearest = [0x7E00_1501]; // v_cvt_f16_f32 v0, v1
+    let (on, off) = (halves(&nearest, true), halves(&nearest, false));
+    assert!(has_constant(&on, 6, UNIT) && !has_constant(&off, 6, UNIT));
+    let cut = [0x5E00_0501]; // v_cvt_pkrtz_f16_f32 v0, v1, v2
+    let (on, off) = (halves(&cut, true), halves(&cut, false));
+    assert_ne!(on.dxil, off.dxil);
+    assert!(has_constant(&on, 4, CUT));
+    assert!(!has_constant(&on, 6, UNIT) && !has_constant(&off, 6, UNIT));
+}
+
 /// Save EXEC and jump past the head on the first iteration. On subsequent
 /// iterations s[12:13] excludes lanes that have already left.
 const HEAD: [u32; 4] = [

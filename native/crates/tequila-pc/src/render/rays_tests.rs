@@ -8,6 +8,21 @@ use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use super::*;
 use crate::render::testgpu::{Gpu, committed};
 
+/// The books alone, where it does not matter which list a build is recorded in.
+impl Rays {
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
+        self.updated_by(address, built, beside, top, By { list: 0, again: false })
+    }
+
+    pub(in crate::render) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+        self.built_by(address, built, beside, varies, By { list: 0, again: false })
+    }
+
+    pub(in crate::render) fn made_small(&self, from: u64, to: u64) {
+        self.made_small_by(from, to, 0)
+    }
+}
+
 fn rays() -> Option<(Gpu, Rays)> {
     let gpu = Gpu::get()?;
     let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
@@ -315,7 +330,8 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
-    let Some((_gpu, r)) = rays() else { return };
+    let Some((_gpu, mut r)) = rays() else { return };
+    r.fades = true;
     let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
@@ -329,11 +345,102 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_ne!(more, first);
     r.made_small(a, b);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
-    // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
+    // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none
+    // some frames later, and before the memory goes.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
     r.given_back(b, "");
+    for _ in 1..FADES {
+        r.frame();
+        assert_eq!(place(b), UNKEPT, "a list of instances on its way still finds it");
+    }
+    r.frame();
     assert_eq!(place(b), NOWHERE);
+    assert_ne!(r.take(4096).unwrap(), b, "its memory is nobody's yet");
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+}
+
+/// The engine deals pieces of its stretch out again sooner than we do: what fades there is struck out when something else comes to lie over it, and
+/// what was built there since stays.
+#[test]
+fn what_was_given_back_fades_and_what_is_built_there_since_stays() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    r.fades = true;
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    // SAFETY: the mapping of the test's own.
+    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let piece = |at: u64, bytes: u64| assert!(r.piece(at, bytes));
+    let build = |at: u64| _ = r.built(at, is, 0, false);
+    let back = |at: u64| assert!(!r.given_back(at, ""), "the engine's books have to hear of it");
+    let stretch = r.take_stretch(1 << 20).unwrap();
+
+    // Dealt out again at the same place: the old one until the new one is built, and then that one for good.
+    piece(stretch, 1024);
+    build(stretch);
+    back(stretch);
+    piece(stretch, 1024);
+    assert_eq!(place(stretch), UNKEPT);
+    build(stretch);
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(place(stretch), UNKEPT, "the new one's");
+
+    // Another one over its middle.
+    piece(stretch + 1024, 1024);
+    build(stretch + 1024);
+    back(stretch + 1024);
+    piece(stretch + 1536, 1024);
+    assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
+
+    // A smaller one is built where it began, and the next piece lies over the rest of it.
+    let at = stretch + 0x4000;
+    piece(at, 4096);
+    build(at);
+    back(at);
+    piece(at, 256);
+    build(at);
+    piece(at + 1024, 1024);
+    assert_eq!(place(at), UNKEPT, "the smaller one is there");
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(place(at), UNKEPT);
+
+    // A smaller one that is never built and goes again says nothing about how long the first was, or since when it fades.
+    let at = stretch + 0x8000;
+    for over in [true, false] {
+        piece(at, 4096);
+        build(at);
+        back(at);
+        piece(at, 256);
+        r.frame();
+        back(at);
+        assert_eq!(place(at), UNKEPT);
+        if over {
+            piece(at + 1024, 1024);
+        } else {
+            (2..FADES).for_each(|_| r.frame());
+            assert_eq!(place(at), UNKEPT);
+            r.frame();
+        }
+        assert_eq!(place(at), NOWHERE);
+    }
+    assert!(r.fading().is_empty());
+}
+
+/// Instances of instances do not exist, not even made smaller; and `LARP_PC_RT_FADING=0` strikes out at once.
+#[test]
+fn a_smaller_structure_of_instances_is_no_place_and_without_fading_all_goes_at_once() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    r.fades = false;
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    // SAFETY: the mapping of the test's own.
+    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let [a, b, c] = std::array::from_fn(|_| r.take(4096).unwrap());
+    assert_ne!(r.built(a, is, 100, true), NOWHERE);
+    r.made_small(a, b);
+    assert!(place(b) == NOWHERE && r.beside(b).is_some());
+    r.built(c, is, 0, false);
+    assert_eq!(place(c), UNKEPT);
+    assert!(r.given_back(c, "copied away"));
+    assert_eq!((place(c), r.counts.carried.load(Relaxed)), (NOWHERE, 1));
+    assert!(r.fading().is_empty() && r.line().contains("; 1 of files copied away after they were built;"), "{}", r.line());
 }
 
 #[test]
@@ -459,7 +566,7 @@ fn run(gpu: &Gpu, r: &Rays, which: Program, source: &[u8], words: &[u32], groups
     // SAFETY: buffers of the test's; a program of ours, with its parameters.
     gpu.run(|l| unsafe {
         l.SetComputeRootSignature(&r.signature);
-        l.SetPipelineState(r.program(which));
+        r.program(which).set(l);
         l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());
         l.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress());
@@ -590,4 +697,60 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn refit_keys_cover_the_shapes_used_to_size_the_structure() {
+    let flags = ALLOW_UPDATE | FAST_TRACE;
+    let instances = |n| Inputs::new(TOP, flags, n, 0x1000).sum(&[]);
+    assert_ne!(instances(1), instances(32));
+    let bottom = |g| Inputs::new(BOTTOM, flags, 1, 0).sum(&[g]);
+    let boxes = |n| Geometry([1, n, 0x10000, 24, 0, 0, 0]);
+    assert_ne!(bottom(boxes(1)), bottom(boxes(32)));
+    let triangle = |stride, at| triangles([0, 6], [0, 3], 0, at, stride);
+    assert_ne!(bottom(triangle(12, 0x400)), bottom(triangle(16, 0x400)));
+    assert_ne!(bottom(triangle(12, 0x400)), bottom(triangle(12 | 0x8000, 0x400)));
+    assert_eq!(bottom(triangle(12, 0x400)), bottom(triangle(12, 0x800)));
+}
+
+#[test]
+fn a_build_is_revoked_with_its_own_list_only() {
+    let Some((gpu, r)) = rays() else { return };
+    let (a, b, small) = (r.take(4096).unwrap(), r.take(4096).unwrap(), r.take(4096).unwrap());
+    let is = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 9, small: false };
+    let lists: [u64; 4] = std::array::from_fn(|_| super::super::listing::number());
+    let by = |i: usize, again| By { list: lists[i], again };
+    let there = |at: u64| r.at(at).unwrap().1.is_some();
+    // SAFETY: the test owns this mapping.
+    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let key = (0x1000, 32, 64, false);
+
+    // Built whole, and brought up to date by two lists after it. The one in the middle is no loss: the last starts from the first as well.
+    r.built_by(a, is, 256, false, by(0, false));
+    let kept = place(a);
+    r.cached_ib(a, 0, key, 256, false, lists[0]).unwrap();
+    ran(lists[0]);
+    r.updated_by(a, is, 256, false, by(1, true));
+    r.updated_by(a, is, 256, false, by(2, true));
+    r.set_update_scratch(a, 512);
+    r.never_ran(&[(a, lists[1]), (b, lists[1]), (0x1230_0000, lists[1])]);
+    assert!(there(a) && r.cached_ib_hit(a, 0, key, 256, lists[3]).is_some());
+    r.never_ran(&[(a, lists[2]), (a, lists[2])]);
+    assert!(!there(a) && r.cached_ib_hit(a, 0, key, 256, lists[3]).is_none());
+    assert_eq!((r.update_scratch(a), place(a), r.counts.unbuilt.load(Relaxed)), (0, NOWHERE, 1));
+    // What was kept beside it serves the next one.
+    assert_eq!(r.built_by(a, is, 256, false, by(3, false)), kept);
+    assert_eq!(place(a), kept);
+    r.never_ran(&[(a, lists[0]), (a, lists[1]), (a, lists[2])]);
+    assert!(there(a));
+
+    // Made smaller in a list that never runs: the first one is still there.
+    r.made_small_by(a, small, lists[2]);
+    r.never_ran(&[(small, lists[2])]);
+    assert_eq!((there(a), there(small), place(small)), (true, false, NOWHERE));
+
+    [a, b, small].iter().for_each(|&at| assert!(r.given_back(at, "")));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.ib_cache.bytes().0, 0);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }

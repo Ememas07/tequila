@@ -30,8 +30,10 @@ struct Detail {
 }
 
 fn detail(height: u32, models: Option<&str>, buildings: Option<&str>, people: Option<&str>) -> Detail {
-    let models = factor(models, 2.0).unwrap_or_else(|| (height as f32 / 1080.0).clamp(1.0, 2.0));
-    Detail { models, buildings: factor(buildings, 3.0).unwrap_or(1.0), people: factor(people, 2.0).unwrap_or(models) }
+    let lines = (height as f32 / 1080.0).clamp(1.0, 2.0);
+    // Each has its own switch: turning the models off leaves the people as they are.
+    let [models, people] = [models, people].map(|raw| factor(raw, 2.0).unwrap_or(lines));
+    Detail { models, buildings: factor(buildings, 3.0).unwrap_or(1.0), people }
 }
 
 struct Table {
@@ -193,10 +195,10 @@ mod tests {
     #[test]
     fn overrides_and_independent_rollbacks() {
         for off in ["0", "1", "1.0x", " OFF ", "Game"] {
-            assert_eq!(detail(2160, Some(off), Some(off), None), Detail { models: 1.0, buildings: 1.0, people: 1.0 });
+            assert_eq!(detail(2160, Some(off), Some(off), None), Detail { models: 1.0, buildings: 1.0, people: 2.0 });
             assert_eq!(detail(2160, None, Some("3"), Some(off)), Detail { models: 2.0, buildings: 3.0, people: 1.0 });
         }
-        assert_eq!(detail(720, Some(" 1.25X "), Some("2.75x"), None), Detail { models: 1.25, buildings: 2.75, people: 1.25 });
+        assert_eq!(detail(720, Some(" 1.25X "), Some("2.75x"), None), Detail { models: 1.25, buildings: 2.75, people: 1.0 });
         assert_eq!(detail(1440, Some("off"), None, Some("2x")), Detail { models: 1.0, buildings: 1.0, people: 2.0 });
         for invalid in ["", "auto", "garbage", "nan", "inf", "-2", "0.9", "4", "2xx"] {
             assert_eq!(detail(1620, Some(invalid), Some(invalid), Some(invalid)), Detail { models: 1.5, buildings: 1.0, people: 1.5 });

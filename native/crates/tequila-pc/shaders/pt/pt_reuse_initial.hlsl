@@ -124,7 +124,7 @@ float3 DirectLight(PathLight light, Surface hit, float3 V, inout uint state, ino
     if (light.has_sun && NoL > 0.0 && dot(hit.Ng, to_sun) > 0.0) {
         float visible = 0.0;
         float3 origin = hit.P + hit.Ng * max(0.015, 0.0018 * length(hit.P));
-        if (TraceVisibility(origin, to_sun, NEAR_RAY, SUN_MASK, visible) == PT_STATUS_UNKNOWN) {
+        if (TraceVisibility(origin, to_sun, NEAR_RAY, SunKinds(), visible) == PT_STATUS_UNKNOWN) {
             PtCount(counts, STAT_REAL_VIS_UNKNOWN, true);
         } else if (visible > 0.0) {
             PtCount(counts, STAT_REAL_SUN_LIT, true);

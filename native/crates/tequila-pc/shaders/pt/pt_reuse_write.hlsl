@@ -22,6 +22,10 @@ bool Incoming(uint2 px, float depth, out float3 incoming) {
     int2 center = int2(px >> 1u);
     float plane_limit = max(0.025, 0.015 * z);
     float weight_sum = 0.0;
+    // A thin thing can have no tap of its own in some of the frames, as the taps move.
+    // Then it takes the light of the nearest one, not the stock light for that frame.
+    float3 nearest = 0.0;
+    float nearest_weight = 0.0;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
@@ -37,18 +41,31 @@ bool Incoming(uint2 px, float depth, out float3 incoming) {
             if (!(tap_z > 0.0) || !isfinite(tap_z)) continue;
             float3 tap_P = Position(tap, tap_z);
             float plane_dist = abs(dot(tap_P - P, N));
-            if (!(plane_dist <= plane_limit)) continue;
+            if (!(plane_dist <= 8.0 * plane_limit)) continue;
             float3 tap_N = DecodeTitleNormal(in_normal.Load(int3(tap, 0)).yzw);
-            float normal_weight = saturate((dot(N, tap_N) - 0.8) * 5.0);
-            float weight = normal_weight * tent;
+            float facing = dot(N, tap_N);
+            float3 light = pt_unpack_rgb9e5(filtered_radiance[tap_index]);
+            float normal_weight = saturate((facing - 0.8) * 5.0);
+            float weight = plane_dist <= plane_limit ? normal_weight * tent : 0.0;
             if (weight > 0.0) {
-                incoming += weight * pt_unpack_rgb9e5(filtered_radiance[tap_index]);
+                incoming += weight * light;
                 weight_sum += weight;
+            }
+            float off = plane_dist / plane_limit;
+            float loose = tent * saturate(facing) / (1.0 + off * off);
+            if (loose > nearest_weight) {
+                nearest = light;
+                nearest_weight = loose;
             }
         }
     }
-    if (!(weight_sum > 0.0)) return false;
-    incoming *= PT_GI_RADIANCE_SCALE / weight_sum;
+    if (weight_sum > 0.0) {
+        incoming *= PT_GI_RADIANCE_SCALE / weight_sum;
+    } else if (nearest_weight > 0.0) {
+        incoming = nearest * PT_GI_RADIANCE_SCALE;
+    } else {
+        return false;
+    }
 #else
     incoming = pt_unpack_rgb9e5(path_radiance[px.y * size.x + px.x]) * PT_GI_RADIANCE_SCALE;
 #endif

@@ -128,16 +128,21 @@ impl Scene {
 
     /// Instances (an identity moved along x, its number, its structure) and a structure of them, bound to the program.
     fn top(&mut self, instances: &[(f32, u32, u64)]) {
+        let (record, to) = self.instances(instances);
+        // SAFETY: records of the test's.
+        unsafe { self.d.rec.build(&[record], &[to], &[]) };
+        self.show(to);
+    }
+
+    /// The record of such a structure, and its memory.
+    fn instances(&mut self, instances: &[(f32, u32, u64)]) -> (usize, u64) {
         for (i, &(x, number, of)) in instances.iter().enumerate() {
             let rows = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
             let mut words = rows.to_vec();
             words.extend([number | 0xff << 24, 0, of as u32, (of >> 32) as u32]);
             self.d.write(INSTANCES + 64 * i as u64, &words);
         }
-        let (record, to) = self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0);
-        // SAFETY: records of the test's.
-        unsafe { self.d.rec.build(&[record], &[to], &[]) };
-        self.show(to);
+        self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0)
     }
 
     /// The view of a structure, bound to the program.
@@ -166,6 +171,64 @@ fn corners(x: f32, z: f32) -> [[f32; 3]; 3] {
 }
 fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
     Hit { far: z + 10.0, what, all, corners: corners(x, z) }
+}
+
+/// The card builds a scene after the engine gave back a structure in it: the object is still hit, and no more some frames later. (As before, it is
+/// gone at once with `LARP_PC_RT_FADING=0`.)
+#[test]
+fn a_structure_given_back_is_hit_by_lists_on_their_way() {
+    let Some(mut s) = Scene::new("rays-fading") else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = s.record(4, &[own], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[a], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    // (The list with both builds has not run yet.)
+    assert!(s.d.r.rays.given_back(at, "copied away"));
+    let fades = crate::render::dlss_inputs::says("LARP_PC_RT_FADING");
+    // With builds beside the graphics queue a list may have ended before; without them it is the case that is asked for.
+    if fades || !crate::render::recorder::structures::beside_on() {
+        assert_eq!(s.hits()[0], if fades { hit(10000, 5.0, 1, 0.0) } else { MISS });
+    }
+    s.d.rec.end();
+    (0..8).for_each(|_| s.d.r.frame());
+    s.top(&[(0.0, 2, at)]);
+    assert_eq!(s.hits()[0], MISS);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// Where a structure was given back a structure of instances may lie next. An instance that still names the first is left out then, and the others are
+/// hit. (After relaymlg's test, Darner pull 1323, GPL-3.0-or-later.)
+#[test]
+fn an_instance_of_a_structure_of_instances_is_left_out() {
+    let Some(mut s) = Scene::new("rays-nested") else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = s.record(4, &[own], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[a], &[at], &[0]) };
+    let (record, of_instances) = s.instances(&[(2.0, 1, at)]);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[record], &[of_instances], &[]) };
+    s.show(of_instances);
+    assert_eq!(s.hits()[1].what, 10000);
+    s.top(&[(0.0, 2, of_instances), (2.0, 3, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (MISS, hit(30000, 5.0, 1, 0.0)));
+    // Of the very one that is built.
+    let (record, to) = s.instances(&[(0.0, 4, 0), (2.0, 5, at)]);
+    s.d.write(INSTANCES + 56, &[to as u32, (to >> 32) as u32]);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[record], &[to], &[]) };
+    s.show(to);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (MISS, hit(50000, 5.0, 1, 0.0)));
+    s.d.rec.segment();
+    s.d.quiet();
 }
 
 /// Builds that end with their list run beside the ones that follow. By then the card may have other corners where they were, and the instances may
@@ -266,6 +329,27 @@ fn a_structure_asked_for_twice_is_built_in_order() {
     s.top(&[(0.0, 3, at)]);
     assert_eq!(s.hits()[0], hit(30000, 9.0, 1, 0.0));
     s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// A structure of instances in the same call as the geometry it names is of that geometry, also where that is built again.
+/// (After vodka-continued's test, pull request 638.)
+#[test]
+fn instances_in_one_call_with_their_geometry_wait_for_it() {
+    let Some(mut s) = Scene::new("rays-levels") else { return };
+    let at = HIGH + 0x100;
+    let one = s.geometry([0, 6], [0, 3], 0, 0, at, 12);
+    let (bottom, bottom_at) = s.record(ALLOW_UPDATE | 4, &[one], 0);
+    let (top, top_at) = s.instances(&[(0.0, 7, bottom_at)]);
+    for (again, z) in [(0, 5.0), (1, 7.5)] {
+        s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        // SAFETY: records of the test's.
+        unsafe { s.d.rec.build(&[bottom, top], &[bottom_at, top_at], &[again, 0]) };
+        s.show(top_at);
+        let got = s.hits();
+        assert_eq!(got[0], hit(70000, z, 1, 0.0));
+        assert_eq!(got[1..], [MISS; 7]);
+    }
     s.d.quiet();
 }
 
@@ -689,6 +773,224 @@ fn dynamic_packed_blas_reuses_unpacked_indices_and_update_scratch() {
     let got = s.hits();
     assert_eq!((got[0], got[1]), (hit(40000, 9.0, 2, 0.0), hit(40001, 10.0, 2, 2.0)));
 
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+#[test]
+fn an_old_scene_slot_is_retired_on_reuse_but_not_on_an_adjacent_allocation() {
+    use crate::render::rays::Built;
+    let Some(d) = Desk::new("ray-reused-scene", &[], &[]) else { return };
+    if !crate::render::scenes::on() || !d.r.rays.on() {
+        return;
+    }
+    let (r, views) = (&d.r.rays, &d.r.views);
+    let start = r.take_stretch(65536).unwrap();
+    let built = Built { flags: ALLOW_COMPACTION | 4, sum: 42, small: false };
+    // Only the records and their marks are inspected. No rays are dispatched.
+    for (case, offset) in [0, 1024, 4096].into_iter().enumerate() {
+        let at = start + 8192 * case as u64;
+        let slot = 140 + case as u32;
+        assert!(r.piece(at, 4096));
+        let desc = [0, 11, 0x1688, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0];
+        let record = records::of_object(false, Name::default(), Some(&desc), slot).unwrap();
+        // SAFETY: the record is live for this call.
+        unsafe { views.record(slot, record.as_ptr() as u64) };
+        r.built(at, built, 0, true);
+        assert_eq!(d.r.pt_structure(at), Some((at, built.flags.into())));
+        // The next frame's scene in the same place, of another number of instances: whoever took the first one for a frame still finds it.
+        r.built(at, Built { sum: 43, ..built }, 0, true);
+        assert_eq!(d.r.pt_structure(at), Some((at, built.flags.into())));
+        assert!(views.scene_marked(slot));
+        assert!(!r.given_back(at, "test"));
+        assert!(views.scene_marked(slot));
+        assert!(r.piece(at + offset, 4096));
+        r.built(at + offset, built, 0, false);
+        assert_eq!(views.scene_marked(slot), offset == 4096);
+        assert!(d.r.pt_structure(at + offset).is_none());
+    }
+    // Replacing a live scene by compacted geometry must also remove its mark.
+    let target = start + 4 * 8192;
+    assert!(r.piece(target, 4096));
+    r.built(target, built, 0, true);
+    let target_view = [0, 11, 0x1688, 0, target as u32, (target >> 32) as u32, 0, 0, 0, 0];
+    let record = records::of_object(false, Name::default(), Some(&target_view), 150).unwrap();
+    // SAFETY: the record is live for this call.
+    unsafe { views.record(150, record.as_ptr() as u64) };
+    assert!(views.scene_marked(150));
+    r.made_small(start, target);
+    assert!(!views.scene_marked(150));
+    assert!(d.r.pt_structure(target).is_none());
+    // Geometry becoming a scene at a live address must relinquish its unpacked indices.
+    let key = (0x1000, 2, 6, false);
+    let list = crate::render::listing::number();
+    r.cached_ib(target, 0, key, 256, false, list).unwrap();
+    r.set_update_scratch(target, 4096);
+    r.built(target, built, 0, true);
+    assert!(r.cached_ib_hit(target, 0, key, 256, list).is_none());
+    assert_eq!(r.update_scratch(target), 0);
+    assert!(views.scene_marked(150));
+    assert!(!r.given_back(start, "test"));
+    assert!(r.given_back(start, "test"));
+}
+
+/// A record of a slot that names the structure at `at`, as a lamp's does.
+fn lamp(d: &Desk, slot: u32, at: u64) {
+    let desc = [0, 11, 0x1688, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0];
+    let record = records::of_object(false, Name::default(), Some(&desc), slot).unwrap();
+    // SAFETY: the record is live for this call.
+    unsafe { d.r.views.record(slot, record.as_ptr() as u64) };
+}
+
+/// Which of the lists that end next does not close.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fails {
+    /// The one the builds were asked for in.
+    Itself,
+    /// The one they run in by themselves, beside the graphics queue.
+    Beside,
+    /// The first kind, of a context of a compute queue.
+    Compute,
+}
+
+impl Scene {
+    /// Ends the list without its work, and forgets that it was told of.
+    fn fail(&mut self, which: Fails) {
+        let counts = |d: &Desk| {
+            let ran = d.ran.lock().unwrap();
+            (ran.tokens.len(), ran.wasted)
+        };
+        let (sent, wasted) = counts(&self.d);
+        if which == Fails::Beside { &FAIL_APART } else { &FAIL_CLOSE }.set(true);
+        self.d.rec.end();
+        assert!(!FAIL_CLOSE.get() && !FAIL_APART.get(), "{which:?}: no such list ended");
+        let now = counts(&self.d);
+        assert_eq!(now.0 - sent, usize::from(which == Fails::Beside), "{which:?}");
+        assert!(now.1 > wasted);
+        assert!(self.d.rec.open.is_none());
+        assert!(!std::mem::take(&mut *self.d.r.whys.lock().unwrap()).is_empty());
+    }
+}
+
+/// Lists that did not close, or never came to a queue: what they were to build is not there. Neither the first time, nor where something was before.
+#[test]
+fn what_a_dropped_list_was_to_build_is_not_there() {
+    let Some(mut s) = Scene::new("rays-dropped") else { return };
+    let floats = |z: f32| corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let verts = HIGH + 0x100;
+    let packed = HIGH + 0x504;
+    s.d.write(packed, &[1, 1, 0, 0, 0, 0, 0, 1 << 7 | 2 << 14, 1 << 16, 2]);
+    for (i, fails) in [Fails::Itself, Fails::Beside, Fails::Compute].into_iter().enumerate() {
+        if fails == Fails::Beside && !crate::render::recorder::structures::beside_on() {
+            continue;
+        }
+        let slot = 160 + i as u32;
+        s.d.write(verts, &floats(5.0));
+        let own = s.geometry([53, 6], [3, 3], 0, packed, verts, 12);
+        let (a, at) = s.record(ALLOW_UPDATE | 4, &[own], 0);
+        let (record, scene) = s.instances(&[(0.0, 1, at)]);
+        lamp(&s.d, slot, scene);
+        let there = |s: &Scene| [at, scene].map(|a| s.d.r.rays.at(a).unwrap().1.is_some());
+        let marked = |s: &Scene| (s.d.r.views.scene_marked(slot), s.d.r.pt_structure(scene).is_some());
+        let shown = crate::render::scenes::on();
+
+        // The first build of both.
+        s.d.rec.compute_queue = fails == Fails::Compute;
+        // SAFETY: records of the test's.
+        unsafe {
+            s.d.rec.build(&[a], &[at], &[0]);
+            s.d.rec.build(&[record], &[scene], &[]);
+        }
+        assert_eq!((there(&s), marked(&s)), ([true; 2], (shown, true)));
+        s.fail(fails);
+        s.d.rec.compute_queue = false;
+        assert_eq!((there(&s), marked(&s)), ([false; 2], (false, false)), "{fails:?}");
+        assert_eq!(s.d.r.rays.update_scratch(at), 0);
+        // (Rays go through what stands in its place. The card would not come back from the memory itself.)
+        s.show(scene);
+        assert_eq!(s.hits()[0], MISS);
+        // One made of it now leaves it out.
+        s.top(&[(0.0, 2, at)]);
+        assert_eq!(s.hits()[0], MISS);
+
+        // The engine wants it brought up to date: there is nothing to start from.
+        let anew = s.d.r.rays.counts.anew.load(Relaxed);
+        s.d.write(verts, &floats(6.0));
+        s.instances(&[(0.0, 3, at)]);
+        // SAFETY: as above.
+        unsafe {
+            s.d.rec.build(&[a], &[at], &[1]);
+            s.d.rec.build(&[record], &[scene], &[]);
+        }
+        assert_eq!(s.d.r.rays.counts.anew.load(Relaxed), anew + 1);
+        s.show(scene);
+        assert_eq!(s.hits()[0], hit(30000, 6.0, 1, 0.0), "{fails:?}");
+        s.d.rec.end();
+        assert_eq!((there(&s), marked(&s)), ([true; 2], (shown, true)));
+
+        // Both again at the same place, from what is there.
+        s.d.write(verts, &floats(7.0));
+        s.d.rec.compute_queue = fails == Fails::Compute;
+        // SAFETY: as above.
+        unsafe {
+            s.d.rec.build(&[a], &[at], &[1]);
+            s.d.rec.build(&[record], &[scene], &[]);
+        }
+        s.fail(fails);
+        s.d.rec.compute_queue = false;
+        assert_eq!((there(&s), marked(&s)), ([false; 2], (false, false)), "{fails:?}");
+        // SAFETY: as above.
+        unsafe {
+            s.d.rec.build(&[a], &[at], &[1]);
+            s.d.rec.build(&[record], &[scene], &[]);
+        }
+        s.show(scene);
+        assert_eq!(s.hits()[0], hit(30000, 7.0, 1, 0.0), "{fails:?}");
+        s.d.rec.end();
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// The list is dropped when somebody else has built at its addresses already: that stays.
+#[test]
+fn a_dropped_list_leaves_what_another_built_since() {
+    use crate::render::rays::By;
+    let Some(mut s) = Scene::new("rays-dropped-late") else { return };
+    let verts = HIGH + 0x100;
+    s.d.write(verts, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, verts, 12);
+    let rays = s.d.r.rays.clone();
+    let stretch = rays.take_stretch(1 << 17).unwrap();
+    let (a, _) = s.record(ALLOW_UPDATE | 4, &[own], 0);
+    let (record, _) = s.instances(&[(0.0, 1, 0)]);
+    let [first, second, scene] = [0, 1, 2].map(|i| stretch + (i << 14));
+    assert!([first, second, scene].iter().all(|&at| rays.piece(at, 1 << 14)));
+    lamp(&s.d, 170, scene);
+    // SAFETY: records of the test's.
+    unsafe {
+        s.d.rec.build(&[a, a], &[first, second], &[0, 0]);
+        s.d.rec.build(&[record], &[scene], &[]);
+    }
+    let was = rays.at(first).unwrap().1.unwrap();
+    let of_scene = rays.at(scene).unwrap().1.unwrap();
+    // Given back, dealt out again and built by another list; the second only brought up to date there, from what the first list was to build.
+    let other = listing::number();
+    for at in [first, scene] {
+        rays.given_back(at, "test");
+        assert!(rays.piece(at, 1 << 14));
+    }
+    rays.built_by(first, was, 64, false, By { list: other, again: false });
+    rays.updated_by(second, was, 64, false, By { list: other, again: true });
+    rays.built_by(scene, of_scene, 4, true, By { list: other, again: false });
+    s.fail(Fails::Itself);
+    assert_eq!([first, second, scene].map(|at| rays.at(at).unwrap().1.is_some()), [true, false, true]);
+    assert!(s.d.r.pt_structure(scene).is_some());
+    assert_eq!(s.d.r.views.scene_marked(170), crate::render::scenes::on());
+    // And that one's end is its own.
+    rays.never_ran(&[(first, other), (scene, other)]);
+    assert_eq!([first, scene].map(|at| rays.at(at).unwrap().1.is_some()), [false; 2]);
+    assert!(!s.d.r.views.scene_marked(170));
     s.d.rec.segment();
     s.d.quiet();
 }

@@ -381,9 +381,8 @@ pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
     vec![("gameinput.dll", "#1", gameinput_shim::game_input_create as *const () as usize)]
 }
 
-/// The end: motors off, the pads' light as it was, triggers released, and nothing turns them on again, whatever the game still asks for. For every
-/// way out of the program, while its threads still run; more than once does no harm. A pad that does not answer is waited for a quarter of a
-/// second.
+/// Request silence, restore the lights and release the triggers on shutdown. Repeated calls are harmless.
+/// Waiting for the rumble worker, for the last motor writes and for SDL each has a separate 250 ms limit.
 pub fn shut_down() {
     haptics::stop();
     rumble::stop();

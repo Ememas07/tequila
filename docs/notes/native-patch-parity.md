@@ -116,7 +116,7 @@ holds them by the same rules (`settings/held.rs`, `RULES`), with the same switch
 | Setting | Held | Why | Released by |
 | --- | --- | --- | --- |
 | `alpha_transmission` | not above the engine's own | coloured noise on faces | `LARP_THIN_LIGHT_ABOVE_RETAIL=1` |
-| `tree_quality`, `imposter_quality` | not above the engine's own, unless `tree_quality.rs` is in | trees vanish | `LARP_TREES_ABOVE_RETAIL=1` |
+| `tree_quality`, `imposter_quality` | not above the engine's own, unless `tree_quality.rs` is in | trees vanish | `LARP_TREES_ABOVE_RETAIL=1`; Native: `0` holds them all the same |
 | `rt_local_shadows` | not above the engine's own on a Radeon, Native only (`held::LAMPS_ON_RADEON`) | the card stops answering | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `global_illumination_quality` | Ultra by the rule in `clamp_gi_ultra` | white fog, mirrors blown out | `LARP_RT_GI_ULTRA` |
 | `directional_screen_space_shadow_quality` | off | shadows cut off on cars, people and edges | `LARP_SSS_ABOVE_OFF=1` |
@@ -225,7 +225,7 @@ holds them by the same rules (`settings/held.rs`, `RULES`), with the same switch
 | `barriers.rs`, `memory.rs` | the engine's waits; raw addresses | yes | `render/recorder.rs`, `turns.rs`, `space.rs` | - |
 | `cardmem*`, `residency.rs`, `coldtargets.rs`, `hostmem.rs` | the card's memory as one budget | own way | `render/limit.rs`, `space.rs`, `card.rs`, `system/trim.rs` | - |
 | `cardmem/commit.rs` | memory refused: give back, try once more | yes | `render/card.rs` (`again`): asked for once more after giving back | - |
-| `nvprofile.rs` | driver profile | yes | `render/driver_profile.rs` | - |
+| `nvprofile.rs` | driver profile | yes | `render/driver_profile.rs` (both say when NVIDIA Smooth Motion is on, and turn it off only with `LARP_PC_SMOOTH_MOTION=off`: `crates/larp-gpu/src/smooth_motion.rs`) | - |
 | `drivercache.rs`, `ramtrim.rs`, `cache_space.rs` | working set and disk caches | own way | `system/trim.rs` | - |
 | `pipeline/make.rs` (`87c56864`) | "Precompiling shaders" goes on if a driver stands still | own way | `render/prepare.rs`: another process compiles, and it is ended when nothing more is heard of it for `LARP_STARTUP_STALL_S` (240); the game goes on in any case | present |
 | `pipeline*`, other | caches, catalogues, canonical forms | not needed | P; own ones: `compiled.rs`, `finished.rs`, `cached.rs` | - |

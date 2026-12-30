@@ -1,7 +1,7 @@
 //! Two things around the game the player may want otherwise (docs/PC_SYSTEM.md, "The window"): whether the screen stays on, and whether the window's
 //! title bar is dark. Both change while the game runs, from any thread. From Darner's `awake.rs` and `theme.rs` (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -15,10 +15,13 @@ use super::window;
 
 /// What asks Windows to keep the screen on; nought: nothing does.
 static AWAKE: Mutex<usize> = Mutex::new(0);
+/// What the player wants, also where Windows refused the request. On until the settings are read, as their first choice.
+static STAYS_ON: AtomicBool = AtomicBool::new(true);
 
 /// The screen stays on and the PC awake, or both go by the player's power plan. (Somebody with a gamepad touches neither keys nor mouse.)
 pub(crate) fn keep_awake(on: bool) {
     let mut held = lock(&AWAKE);
+    STAYS_ON.store(on, Relaxed);
     match (on, *held) {
         (true, 0) => match asks_for_it() {
             Ok(request) => *held = request as usize,
@@ -32,6 +35,11 @@ pub(crate) fn keep_awake(on: bool) {
         }
         _ => {}
     }
+}
+
+/// Whether the screen is to stay on: the window then refuses Windows' screen saver and screen-off, and else leaves both to Windows.
+pub(super) fn stays_on() -> bool {
+    STAYS_ON.load(Relaxed)
 }
 
 fn asks_for_it() -> std::io::Result<HANDLE> {
@@ -105,8 +113,13 @@ mod tests {
         let held = *lock(&AWAKE);
         keep_awake(true);
         assert!(held != 0 && *lock(&AWAKE) == held);
+        assert!(stays_on());
         keep_awake(false);
         keep_awake(false);
         assert_eq!(*lock(&AWAKE), 0);
+        assert!(!stays_on());
+        keep_awake(true);
+        assert!(stays_on());
+        keep_awake(false);
     }
 }

@@ -63,6 +63,8 @@ struct Wall<'a> {
     written: [Vec<ID3D12Resource>; 2],
     groups: u32,
     frame: u32,
+    /// The shifts of the raw views, whose bit 31 is the switch of `LARP_FAR_LIGHT`.
+    shifts: u32,
 }
 
 fn texture(gpu: &Gpu, size: [u32; 2], whole: bool) -> ID3D12Resource {
@@ -232,7 +234,7 @@ impl<'a> Wall<'a> {
                     gpu.device.CreateUnorderedAccessView(&written[turn][i], None, None, place(turn * (READS + WRITES) + READS + i));
                 }
             }
-            Wall { gpu, size, signature, pipeline, heap, stride, buffers, read, written, groups: size[1] / group, frame: 0 }
+            Wall { gpu, size, signature, pipeline, heap, stride, buffers, read, written, groups: size[1] / group, frame: 0, shifts: 0 }
         }
     }
 
@@ -251,7 +253,7 @@ impl<'a> Wall<'a> {
     /// The last frame `times` over, from the same history.
     fn again(&self, times: u32) {
         let turn = ((self.frame - 1) % 2) as usize;
-        let user = [0u32; 8];
+        let user = [0, 0, 0, 0, 0, 0, 0, self.shifts];
         // SAFETY: a list that runs to its end before what it uses goes.
         self.gpu.run(|l| unsafe {
             l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
@@ -315,7 +317,10 @@ fn ours() -> &'static [u8] {
 
 /// The card, if its waves can be 32 wide.
 fn card() -> Option<Gpu> {
-    let gpu = Gpu::get()?;
+    wide(Gpu::get()?)
+}
+
+fn wide(gpu: Gpu) -> Option<Gpu> {
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: a plain query.
     unsafe { gpu.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.ok()?;
@@ -695,7 +700,9 @@ fn left_behind(gpu: &Gpu, code: &[u8], group: u32, speed: f32, step: f32, times:
 #[test]
 fn probe_specular_history_ignores_previous_ray_pixels() {
     let Some(gpu) = card() else { return };
-    for (name, code) in [("steady", ours()), ("short", super::LIGHT_SHORT), ("leaves", super::LIGHT_LEAVES)] {
+    let others = [("rays apart", super::STEADY_RAYS), ("leaves, rays apart", super::LEAVES_RAYS), ("long", super::LIGHT_LONG), ("long, leaves", super::LONG_LEAVES),
+        ("long, rays apart", super::LONG_RAYS), ("long, leaves, rays apart", super::LONG_LEAVES_RAYS)];
+    for (name, code) in [("steady", ours()), ("short", super::LIGHT_SHORT), ("leaves", super::LIGHT_LEAVES)].into_iter().chain(others) {
         let mut wall = Wall::new(&gpu, code, 4, 0.0);
         let pixels = (SIZE[0] * SIZE[1]) as usize;
         // Frame 0: establish valid normal/meta/history state at level 1.0.
@@ -773,6 +780,89 @@ fn what_a_vehicle_leaves_beside_the_packs_own() {
             println!("flash, view {step}, {name}: {:.4?}", unrest(&gpu, code, *group, step));
         }
     }
+}
+
+/// Rows of the wall had a ray in the last frame and what it found, eight times as bright, is in that frame's picture. What the glossy light is of
+/// pixels the probes light now: in the rows, in a row that has half its history from there, and far from them. `rays`: none had one.
+fn beside_rays(gpu: &Gpu, code: &[u8], group: u32, rays: bool) -> [Vec<f32>; 2] {
+    [0.0, 0.5].map(|step| {
+        let mut wall = Wall::new(gpu, code, group, step);
+        for n in 0..8 {
+            wall.draw(&grain(SIZE, n, 1.0));
+        }
+        let turn = ((wall.frame - 1) % 2) as usize;
+        let ray = |x: u32| rays && (64..80).contains(&x);
+        let was = wall.seen(9);
+        let at = |x: u32, y: u32| was[(y * SIZE[0] + x) as usize];
+        fill(gpu, SIZE, &wall.written[turn][0], false, &lit(SIZE, |x, _| if ray(x) { FAR } else { -FAR }));
+        fill(gpu, SIZE, &wall.written[turn][9], false, &lit(SIZE, |x, y| if ray(x) { 8.0 } else { at(x, y) }));
+        wall.draw(&lit(SIZE, |_, _| 1.0))[1].clone()
+    })
+}
+
+/// (On WARP too where its waves can be as wide.)
+#[test]
+fn what_a_ray_found_leaves_no_stain_in_the_light_of_the_probes() {
+    for gpu in card().into_iter().chain(wide(super::super::testgpu::warp())) {
+        // (Which pixels the guard asks about their glossy light is all that differs.)
+        for (old, new) in [(ours(), super::STEADY_RAYS), (super::LIGHT_LONG, super::LONG_RAYS)] {
+            let [still, moving] = beside_rays(&gpu, new, 4, true);
+            let row = |all: &[f32], x: usize| all[16 * SIZE[0] as usize + x];
+            println!("{:.3?} {:.3?}", &still[16 * 256 + 60..][..24], &moving[16 * 256 + 60..][..24]);
+            // At most the grain's own brightest, never a share of the ray's eight.
+            for (x, all) in (56..88).flat_map(|x| [(x, &still), (x, &moving)]) {
+                assert!((0.5..1.5).contains(&row(all, x)), "{x}: {}", row(all, x));
+            }
+            // No history is left within the rows: the new light alone.
+            assert!((66..78).all(|x| (row(&still, x) - 1.0).abs() < 0.01));
+            let away = beside_rays(&gpu, new, 4, false);
+            assert!((100..130).all(|x| row(&away[0], x) == row(&still, x) && row(&away[1], x) == row(&moving, x)));
+            // Where no ray was, it is the old program to the bit.
+            assert!(beside_rays(&gpu, old, 4, false) == away);
+        }
+    }
+}
+
+/// `LARP_STEADY_FULL_ROUND=0`: a view at rest is as calm, and a change of light is followed sooner than with a full round.
+#[test]
+fn the_longer_history_is_calm_and_follows_the_light() {
+    let Some(gpu) = card() else { return };
+    for code in [super::LIGHT_LONG, super::LONG_RAYS] {
+        for step in [0.0, 1.0, 3.0] {
+            let all = unrest(&gpu, code, 4, step);
+            assert!(all.iter().all(|&[change, level]| change < 0.06 && (0.9..1.1).contains(&level)), "{step} pixels a frame: {all:?}");
+        }
+        let mut wall = Wall::seen_from(&gpu, code, 4, CEILING, REACH, [0.0; 2], 0.0);
+        let mut n = 0;
+        let mut run = |level: f32, frames: u32| {
+            let mut last = [0.0; 3];
+            for _ in 0..frames {
+                n += 1;
+                last = wall.draw(&grain(CEILING, n, level)).map(|l| spotted(&l)[1]);
+            }
+            last
+        };
+        run(1.0, 40);
+        let (on, off) = (run(8.0, 12), run(0.2, 16));
+        assert!(on.iter().all(|v| (5.6..9.6).contains(v)) && off.iter().all(|v| (0.1..0.4).contains(v)), "{on:?} {off:?}");
+    }
+}
+
+/// The program of Max Ray Tracing without the steady light: a surface whose probe was just renewed keeps a frame or two, but its full history where a
+/// pixel is wider than a leaf, unless that is switched off (`LARP_FAR_LIGHT=0`).
+#[test]
+fn light_far_away_keeps_its_history_with_max_ray_tracing_too() {
+    let Some(gpu) = card() else { return };
+    // (At 10 m a pixel is 8 mm wide with the first reach, and 16 cm with the second.)
+    let [near, far, off] = [([0.1; 2], 0), ([2.0; 2], 0), ([2.0; 2], 1 << 31)].map(|(reach, shifts)| {
+        let mut wall = Wall::seen_from(&gpu, super::LIGHT_SHORT, 4, SIZE, reach, [0.0; 2], 0.0);
+        wall.shifts = shifts;
+        let all: Vec<Vec<f32>> = (0..60).map(|n| wall.draw(&grain(SIZE, n, 1.0))[0].clone()).collect();
+        let changes = all[30..].windows(2).map(|w| inner(&w[0]).zip(inner(&w[1])).map(|(a, b)| (a - b).abs()).sum::<f32>() / inner(&w[0]).count() as f32);
+        changes.sum::<f32>() / 29.0
+    });
+    println!("near {near:.4}, far {far:.4}, far and switched off {off:.4}");
+    assert!(far * 3.0 < near && far * 3.0 < off, "{near} {far} {off}");
 }
 
 /// A small lamp that a patch of the wall sees in one of sixteen frames, the same ones in every round of 32, and a hundred times as bright as the rest. It must

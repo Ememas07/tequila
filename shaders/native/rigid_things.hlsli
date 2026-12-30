@@ -102,7 +102,7 @@ Shift2 shiftIn(uint prop, float which) {
     s.u = float3(1, 0, 0);
     s.v = float3(0, 1, 0);
     [branch] if (!(which < 0)) {
-        const uint base = (c[4].z >> 22) & 12, at = (prop >> 16) * 96 + (uint)which * 12, limit = LIMIT - base;
+        const uint base = (rootRow(4).z >> 22) & 12, at = (prop >> 16) * 96 + (uint)which * 12, limit = LIMIT - base;
         s.u = shifts.Load<float3>(min(at, limit) + base);
         s.v = shifts.Load<float3>(min(at + 48, limit) + base);
     }
@@ -131,7 +131,7 @@ struct Thing {
     bool hidden;
 };
 Thing thingAt(uint word, Buf hiding) {
-    const uint which = word & 65535u, a = (which << 6) + ((c[4].z >> 26) & 12), b = (which << 6) + ((c[4].z >> 24) & 12);
+    const uint which = word & 65535u, a = (which << 6) + ((rootRow(4).z >> 26) & 12), b = (which << 6) + ((rootRow(4).z >> 24) & 12);
     Thing t;
     t.word = word;
     t.looks = thingsNow.Load3(a + 52);
@@ -229,8 +229,8 @@ struct Draw {
 [numthreads(32, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, shift = (c[4].z >> 28) & 12;
-    const uint cmd = c[3].y, pack = cmd >> 29, first = (group.x & 33554431u) << pack;
+    const uint a0 = (rootRow(2).x >> 5) << 2, a1 = (rootRow(2).y >> 5) << 2, shift = (rootRow(4).z >> 28) & 12;
+    const uint cmd = rootRow(3).y, pack = cmd >> 29, first = (group.x & 33554431u) << pack;
     const uint3 named = tables.Load3(a1 + 20);
     const uint2 head = mesh.Load2(shift);
     Draw d;
@@ -250,14 +250,14 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 #endif
     const Buf hiding = buf(named.z);
 #ifdef WITH_SURFACE
-    const uint wWho = tables.Load(a1 + 8), wProps = tables.Load(a0 + 356), wK = tables.Load((c[2].z >> 5) << 2);
+    const uint wWho = tables.Load(a1 + 8), wProps = tables.Load(a0 + 356), wK = tables.Load((rootRow(2).z >> 5) << 2);
     const uint who = buf(wWho).L(20);
     const Buf props = buf(wProps);
     const float which = asfloat(cbv(wK).L(SHIFT_AT));
     const uint prop = props.L(min((who * 48) | 4, LIMIT - props.base));
 #endif
 #ifdef WITH_TINT
-    d.slot = paletteSlot(drawWord(c[3].z + TINT_AT));
+    d.slot = paletteSlot(drawWord(rootRow(3).z + TINT_AT));
     d.width = widthOf(d.slot);
 #else
     d.slot = d.width = 0;

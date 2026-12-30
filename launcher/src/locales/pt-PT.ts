@@ -2039,7 +2039,7 @@ export default {
   "Water & Reflections · {0}": "Água e reflexos · {0}",
   "LOD & Streaming · {0}": "Nível de detalhe e carregamento · {0}",
   "World, Vehicles & Peds · {0}": "Mundo, veículos e pessoas · {0}",
-  "Tessellation of trees. Off can reduce tree flicker and GPU load; needs a restart.": "Tesselação das árvores. Desligada pode reduzir a cintilação das árvores e a carga da GPU; requer reinício.",
+  "Tessellation of trees. Held at off because trees flicker with it; LARP_TREE_TESSELLATION_ALLOW=1 frees it. Needs a restart.": "Tesselação das árvores. Mantida desligada porque as árvores cintilam com ela; LARP_TREE_TESSELLATION_ALLOW=1 liberta-a. Requer reinício.",
   "Standard Runtimes & MFG-Unlocker": "Runtimes padrão e MFG-Unlocker",
   "No output yet. Launch the game or prepare shaders to stream live logs.": "Ainda não há saída. Inicie o jogo ou prepare os shaders para ver os registos em direto.",
   "{0} GB VRAM": "{0} GB de VRAM",

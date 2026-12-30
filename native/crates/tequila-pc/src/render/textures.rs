@@ -317,17 +317,27 @@ impl InPlace {
     }
 
     /// The title's memory there is shown to the card from now on, for as long as the engine has the texture. `Ok(false)`: not now, because the card
-    /// has memory of its own there yet.
+    /// has memory of its own there yet, or because the engine gave the texture up meanwhile ([`InPlace::given_up`]): then nobody may write there.
     pub(crate) fn show(&self, space: &Space) -> Result<bool, String> {
         if self.stage.load(Acquire) == Self::SHOWN {
             return Ok(true);
         }
-        let shown = space.show(self.rows.address, self.rows.bytes, Wants::Buffer)?;
-        if shown && self.stage.compare_exchange(Self::NOT_YET, Self::SHOWN, AcqRel, Acquire).is_err() {
-            // (Another list was first, or it was given up meanwhile.)
-            space.no_longer(self.rows.address, self.rows.bytes);
+        if !space.show(self.rows.address, self.rows.bytes, Wants::Buffer)? {
+            return Ok(false);
         }
-        Ok(shown)
+        Ok(self.settle(|| space.no_longer(self.rows.address, self.rows.bytes)))
+    }
+
+    /// The memory was shown for it just now. Whether it may be written; `again`: takes that one showing back.
+    fn settle(&self, again: impl FnOnce()) -> bool {
+        match self.stage.compare_exchange(Self::NOT_YET, Self::SHOWN, AcqRel, Acquire) {
+            Ok(_) => true,
+            Err(stage) => {
+                // (Another list was first, or it was given up meanwhile.)
+                again();
+                stage == Self::SHOWN
+            }
+        }
     }
 
     /// It is brought in `frame` (counted from 1), behind a word if that may be (`goes_late`). Whether it goes with its list instead, because it is one that
@@ -413,6 +423,8 @@ pub(crate) struct Tex {
     used: AtomicU64,
     /// The last active world-play frame something used it.
     play_used: AtomicU64,
+    /// It left the books and goes [`FRAMES`] later ([`Tex::in_books`]). Never taken back: what its object has after that is another texture.
+    retired: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -495,6 +507,12 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// One that was remembered from a list before, for a list that is recorded now. `None`: it is gone, or no object has it any more. Such a one is
+    /// there for [`FRAMES`] yet, which the lists begun before need; one begun with it now may come to the card after that. (Darner's `fdfb78aa`.)
+    pub(super) fn in_books(of: &Weak<Tex>) -> Option<Arc<Tex>> {
+        of.upgrade().filter(|t| !t.retired.load(Relaxed))
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
@@ -1014,7 +1032,9 @@ struct LiveShard(RwLock<Map<usize, Arc<Tex>>>);
 /// one cache-line-padded shard and never touch `index`.
 ///
 /// Lock order: a single shard lock is always acquired before `index`, and full-table scans
-/// visit shards one at a time without holding `index`.
+/// visit shards one at a time without holding `index`. Nobody ever has two shards. Under a
+/// shard come, in this order, `copied`, `cold_meta` and a texture's `Beside::twins`; none of
+/// those is held while a shard is asked for.
 struct LiveTable {
     shards: Box<[LiveShard]>,
     index: RwLock<Option<Index>>,
@@ -1119,9 +1139,12 @@ impl LiveTable {
             return;
         }
         drop(guard);
-        // No secondary index: verify liveness across shards one at a time (never holding index).
-        let is_live = self.shards.iter().any(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).values().any(|l| l.id == t.id));
-        if !is_live || t.lamps.get().is_some() {
+        // No secondary index: look through the shards one at a time (never holding index), and keep the one the texture is in
+        // until its bytes are what they will be. Whoever takes it out counts them once then and once when it is freed.
+        let its = |s: &'_ LiveShard| s.0.read().unwrap_or_else(|e| e.into_inner()).values().any(|l| l.id == t.id);
+        let Some(shard) = self.shards.iter().find(|s| its(s)) else { return };
+        let by_object = shard.0.read().unwrap_or_else(|e| e.into_inner());
+        if !by_object.values().any(|l| l.id == t.id) || t.lamps.get().is_some() {
             return;
         }
         // OnceLock::set guarantees at most one winner even if two threads race without index.
@@ -1656,6 +1679,7 @@ impl Textures {
             rests: false,
             used: AtomicU64::new(0),
             play_used: AtomicU64::new(self.play_frame.load(Relaxed)),
+            retired: AtomicBool::new(false),
         };
         self.name(&tex, std::iter::once(&tex.resource));
         if let Some(twins) = tex.twins() {
@@ -2291,6 +2315,7 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        t.retired.store(true, Relaxed);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -2584,16 +2609,10 @@ impl Textures {
             if !idle(&t) {
                 return true;
             }
-            let by_object = self.live.shard(*object).read().unwrap_or_else(|e| e.into_inner());
-            if !by_object.get(object).is_some_and(|o| o.id == t.id) {
-                return false;
-            }
-            drop(by_object);
-            // (Somebody may have asked for it just now.)
-            if !idle(&t) {
-                return true;
-            }
-            let Some(t) = self.live.remove(*object, t.id, self.opt2) else { return false };
+            #[cfg(test)]
+            tests::MEANWHILE.take().into_iter().for_each(|f| f());
+            // (Somebody may have asked for it just now. He marks it under the shard's lock, so it is looked at and taken out under one.)
+            let Some(t) = self.live.remove_if(*object, t.id, self.opt2, |t| idle(t)) else { return self.still(*object, t.id) };
             due.push((*object, t));
             false
         });
@@ -4097,6 +4116,73 @@ mod tests {
         assert!(all.to_write(1, &a));
         (0..FRAMES).for_each(|_| all.frame());
         says(&format!("twins_mib {mib} (1 made again, 0 refused; 1 evicted with {mib} MiB, 0 MiB of them on their way)"));
+    }
+
+    #[test]
+    fn rows_of_a_texture_given_up_while_they_are_shown_are_not_written() {
+        let of = || InPlace {
+            rows: Rows { address: 0, bytes: 0, footprint: D3D12_SUBRESOURCE_FOOTPRINT::default() },
+            name: Name::of(0),
+            copies: AtomicU32::new(0),
+            left: AtomicU32::new(0),
+            owed: AtomicU8::new(0),
+            stage: AtomicU8::new(InPlace::NOT_YET),
+            waited: AtomicU8::new(0),
+            last: AtomicU64::new(0),
+            often: AtomicBool::new(false),
+        };
+        let (p, back) = (of(), std::cell::Cell::new(0));
+        let settle = |p: &InPlace| p.settle(|| back.set(back.get() + 1));
+        assert!(settle(&p) && back.get() == 0, "the first list shows it");
+        assert!(settle(&p) && back.get() == 1, "the second one's showing goes back, and it may write");
+        assert!(p.give_up(), "it was shown for it");
+        assert!(!settle(&p) && back.get() == 2 && p.given_up(), "nobody writes there any more");
+        let p = of();
+        assert!(!p.give_up() && !settle(&p) && back.get() == 3, "given up before anybody had shown it");
+    }
+
+    #[test]
+    fn a_target_somebody_asks_for_while_it_is_looked_at_is_not_given_back() {
+        let Some(gpu) = Gpu::get() else { return };
+        let shape = words(3, 64, 32, 1, 1, 28, 1, TARGET);
+        for asked in [true, false] {
+            let all = Arc::new(Textures::new(&gpu.device).unwrap());
+            let t = all.of(1, &shape).unwrap();
+            all.resting.lock().unwrap().push((1, Arc::downgrade(&t)));
+            all.frame.store(REST_IDLE + 1, Relaxed);
+            let other = all.clone();
+            MEANWHILE.set(Some(Box::new(move || {
+                if asked {
+                    assert!(other.of(1, &shape).is_some());
+                }
+            })));
+            all.rest(REST_IDLE + 1);
+            assert_eq!(all.still(1, t.id), asked);
+            assert_eq!(all.resting.lock().unwrap().len(), usize::from(asked), "one that is in use again is looked at again");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_the_lamps_remember_counts_once_and_not_for_a_texture_that_is_gone() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (sharded, indexed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut all = Textures::new(&gpu.device).unwrap();
+            all.live = LiveTable::new(sharded, indexed);
+            let shape = words(3, 64, 32, 1, 1, 28, 1, TARGET);
+            let ts: Vec<_> = (0..40).map(|n| all.of(0x1000 + 0x100 * n, &shape).unwrap()).collect();
+            let before = all.bytes_there();
+            assert!(all.lamp_history(&ts[7]).is_some());
+            let more = ts[7].bytes() - ts[8].bytes();
+            assert!(more != 0 && all.lamp_history(&ts[7]).is_some());
+            assert_eq!(all.bytes_there(), before + more);
+            assert!(ts.iter().all(|t| all.numbered(t.id).is_some_and(|o| Arc::ptr_eq(&o, t))) && all.all().len() == 40);
+            all.let_go(0x1000 + 0x100 * 8, 0);
+            assert!(all.lamp_history(&ts[8]).is_none() && all.numbered(ts[8].id).is_none());
+            all.let_go(0x1000 + 0x100 * 7, 0);
+            assert_eq!(all.bytes_there(), (0..40).filter(|n| !matches!(n, 7 | 8)).map(|n| ts[n].bytes()).sum::<u64>());
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

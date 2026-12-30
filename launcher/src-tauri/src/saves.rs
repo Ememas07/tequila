@@ -81,6 +81,15 @@ fn directory(path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether an entry is a story slot: its folder (`SARC0001~` and 16 hex digits), or one in the old layout (`SARC0001`).
+/// Not what the game keeps beside the slots and never loads: `<slot>.damaged`, `.legacy` and `.gone`.
+fn story_slot(name: &str) -> bool {
+    let (readable, hash) = name.split_once('~').map_or((name, None), |(readable, hash)| (readable, Some(hash)));
+    readable.get(..4).is_some_and(|v| v.eq_ignore_ascii_case("SARC"))
+        && readable.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'%'))
+        && hash.is_none_or(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn walk(root: &Path, copy_to: Option<&Path>) -> Result<Stats> {
     let mut stats = Stats::default();
     let mut pending = vec![(root.to_owned(), copy_to.map(Path::to_owned))];
@@ -95,11 +104,7 @@ fn walk(root: &Path, copy_to: Option<&Path>) -> Result<Stats> {
                 path.display()
             );
             let name = entry.file_name();
-            if name
-                .to_string_lossy()
-                .get(..4)
-                .is_some_and(|v| v.eq_ignore_ascii_case("SARC"))
-            {
+            if story_slot(&name.to_string_lossy()) {
                 stats.story_slots += 1;
             }
             let out = dest.as_ref().map(|d| d.join(&name));
@@ -534,11 +539,33 @@ mod tests {
 
     fn fixture(data: &Path, bytes: &[u8]) -> PathBuf {
         let root = live(data);
-        let slot = root.join("0009000000000001/t/SARC0001~x/v1");
+        let slot = root.join("0009000000000001/t/SARC0001~0123456789abcdef/v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), bytes).unwrap();
         fs::write(root.join("SARC2"), bytes).unwrap();
         root
+    }
+
+    #[test]
+    fn what_is_kept_beside_the_slots_is_no_story_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fixture(tmp.path(), b"save");
+        let slots = root.join("0009000000000001/t");
+        for aside in ["damaged", "damaged.1", "legacy", "legacy.2", "gone"] {
+            let aside = slots.join(format!("SARC0001~0123456789abcdef.{aside}/v1"));
+            fs::create_dir_all(&aside).unwrap();
+            fs::write(aside.join("0"), b"old").unwrap();
+        }
+        fs::create_dir(slots.join("Player~0123456789abcdef")).unwrap();
+        let stats = walk(&root, None).unwrap();
+        // They are part of the folder all the same, and go along with an import or a backup.
+        assert_eq!((stats.story_slots, stats.total_files), (2, 7));
+        for good in ["SARC0001", "sarc0001", "SARC0001~0123456789ABCDEF"] {
+            assert!(story_slot(good), "{good}");
+        }
+        for other in ["SARC0001~x", "SARC0001.bak", "Player", "SAR", "SARC0001~0123456789abcdef.damaged"] {
+            assert!(!story_slot(other), "{other}");
+        }
     }
 
     #[test]

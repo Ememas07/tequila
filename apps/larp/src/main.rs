@@ -413,6 +413,9 @@ enum Command {
         /// Use this user's DXCache folder even when elevation changes LOCALAPPDATA.
         #[arg(long, value_name = "PATH")]
         dxcache_dir: Option<PathBuf>,
+        /// Turn NVIDIA Smooth Motion off for this program, as with `LARP_PC_SMOOTH_MOTION=off` (an elevated start loses the variable).
+        #[arg(long)]
+        turn_off_smooth_motion: bool,
     },
 }
 
@@ -587,8 +590,8 @@ fn main() -> Result<()> {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
-        Command::Nvprofile { dxcache_dir } => {
-            let status = larp_hle::nvprofile::command_with_dxcache(dxcache_dir);
+        Command::Nvprofile { dxcache_dir, turn_off_smooth_motion } => {
+            let status = larp_hle::nvprofile::command_with(dxcache_dir, turn_off_smooth_motion);
             larp_core::logging::flush();
             std::process::exit(status)
         }
@@ -632,10 +635,12 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None }), "{name}");
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None, turn_off_smooth_motion: false }), "{name}");
+            let cli = Cli::try_parse_from(["tequila", name, "--turn-off-smooth-motion"]).unwrap();
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None, turn_off_smooth_motion: true }));
             let dir = r"C:\Users\User A\AppData\Local\larp\dxcache";
             let cli = Cli::try_parse_from(["tequila", name, "--dxcache-dir", dir]).unwrap();
-            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: Some(path) } if path == PathBuf::from(dir)));
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: Some(path), .. } if path == PathBuf::from(dir)));
             assert!(Cli::try_parse_from(["tequila", name, "--dxcache-dir"]).is_err());
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");

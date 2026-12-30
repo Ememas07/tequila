@@ -25,13 +25,23 @@ pub const OFFICIAL_REPO: &str = "recompdev/tequila";
 /// Dev and release-candidate builds, asked only with "Allow dev updates" on (the default).
 pub const DEV_REPO: &str = "Ememas07/tequila";
 
-/// A build made with `TEQUILA_UPDATE_REPO` knows that repository alone.
+/// A build made with `TEQUILA_UPDATE_REPO` knows that repository alone, and with an empty one asks for no updates.
 const PINNED_REPO: Option<&str> = option_env!("TEQUILA_UPDATE_REPO");
 
 pub const REPO: &str = match PINNED_REPO {
     Some(r) => r,
     None => OFFICIAL_REPO,
 };
+
+/// Whether found updates may be installed: in a release of the project (the release action or `build-release.ps1 -Official`; `build.rs`), or where the build names the repository
+/// it is updated from. In a build of somebody's own the project's release would replace that build's changes unnoticed.
+fn installs_updates(official_build: bool, pinned: Option<&str>) -> bool {
+    pinned.map_or(official_build, |repo| !repo.is_empty())
+}
+
+fn custom_build() -> bool {
+    !installs_updates(env!("TEQUILA_OFFICIAL_BUILD") == "1", PINNED_REPO)
+}
 
 /// Where releases are published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +99,8 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     /// [`Source::name`] of the release.
     pub source: String,
+    /// [`custom_build`]: the update is told of, and not installed from here.
+    pub custom_build: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -397,6 +409,7 @@ pub fn check(allow_dev_updates: bool) -> Result<UpdateInfo> {
             asset_size: None,
             checksums_url: None,
             source: "Local".to_owned(),
+            custom_build: true,
         });
     }
     check_sources(allow_dev_updates && PINNED_REPO.is_none(), check_source)
@@ -483,6 +496,7 @@ fn github_page_info(source: Source, page: Response) -> Result<UpdateInfo> {
         asset_size: None,
         checksums_url: Some(format!("{releases}/download/{tag}/{CHECKSUMS_NAME}")),
         source: source.name.to_owned(),
+        custom_build: custom_build(),
     })
 }
 
@@ -744,6 +758,7 @@ fn release_info(source: Source, release: GitHubRelease, current: &str) -> Update
         },
         notes: release.body,
         source: source.name.to_owned(),
+        custom_build: custom_build(),
     }
 }
 
@@ -1176,6 +1191,29 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn same_program(a: &Path, b: &Path) -> bool {
+    a == b || same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Replaces the running launcher, and before it the one beside the updated `tequila.exe` where that is another
+/// (`beside`): it is the one that starts then. Where either fails, the other is as it was.
+fn replace_launchers(current_exe: &Path, beside: Option<&Path>, new_bytes: &[u8]) -> Result<()> {
+    let Some(beside) = beside else { return self_replace_executable(current_exe, new_bytes) };
+    let before = match fs::read(beside) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", beside.display())),
+    };
+    write_atomic_file(beside, new_bytes)
+        .and_then(|()| self_replace_executable(current_exe, new_bytes))
+        .inspect_err(|_| {
+            let _ = match &before {
+                Some(bytes) => write_atomic_file(beside, bytes),
+                None => fs::remove_file(beside).map_err(Into::into),
+            };
+        })
+}
+
 // Walk only the packaged trees. Retired shaders use the same rollback
 // journal as overwritten files. Never follow a symlink or junction.
 fn collect_retired_shaders(
@@ -1391,16 +1429,22 @@ pub fn install_release(
         asset_size: None,
         checksums_url: Some(checksums_url),
         source: source.name.to_owned(),
+        custom_build: custom_build(),
     };
     install_verified_info(app, base, core_exe, info)
 }
 
+/// What an update and a change of version have in common. (Both would replace a custom build, so neither goes past here in one.)
 fn install_verified_info(
     app: &AppHandle,
     base: &Path,
     core_exe: &Path,
     info: UpdateInfo,
 ) -> Result<UpdateInfo> {
+    ensure!(
+        !custom_build(),
+        "This launcher is a custom build, and an update would replace its changes. Download the release and unpack it yourself to switch"
+    );
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = if !core_exe.as_os_str().is_empty() {
         core_exe
@@ -1428,9 +1472,13 @@ fn install_verified_info(
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     let lock = install_lock(&install_dir)?;
     ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    // The launcher beside tequila.exe has to be the new one before the update counts: it is the one that starts, and
+    // takes everything back if it is not the one the journal names.
+    let canonical_launcher = install_dir.join("tequila-launcher.exe");
+    let beside = (!same_program(&canonical_launcher, &current_exe)).then_some(canonical_launcher.as_path());
     let applied = apply_archive(archive_file, &install_dir).and_then(|(launcher_bytes, installed)| {
         if let Some(new_launcher) = &launcher_bytes {
-            self_replace_executable(&current_exe, new_launcher)?;
+            replace_launchers(&current_exe, beside, new_launcher)?;
         }
         Ok((launcher_bytes, installed))
     });
@@ -1456,13 +1504,11 @@ fn install_verified_info(
         }
     }
 
-    let mut relaunch_target = current_exe.clone();
-    if let Some(new_launcher) = launcher_bytes {
-        let canonical_launcher = install_dir.join("tequila-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
-        }
+    let relaunch_target = beside.filter(|_| launcher_bytes.is_some()).unwrap_or(&current_exe);
+    let mut relaunch = process::command(relaunch_target);
+    if relaunch_target != current_exe {
+        // (In another folder it would look for its own settings.)
+        relaunch.arg(crate::PROFILE_ARGUMENT).arg(base);
     }
 
     emit_progress(
@@ -1473,7 +1519,7 @@ fn install_verified_info(
         None,
     );
 
-    process::command(&relaunch_target)
+    relaunch
         .spawn()
         .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
     app.exit(0);
@@ -1487,6 +1533,50 @@ mod tests {
     use tauri::http;
     use zip::write::SimpleFileOptions;
 
+
+    #[test]
+    fn only_a_release_or_a_named_repository_installs_updates() {
+        assert!(installs_updates(true, None));
+        assert!(!installs_updates(false, None));
+        for official in [true, false] {
+            assert!(installs_updates(official, Some("someone/tequila")));
+            assert!(!installs_updates(official, Some("")));
+        }
+        assert_eq!(serde_json::to_value(check_sources(false, |source| {
+            Ok(release_info(source, serde_json::from_value(release(source, "v99.0.0"))?, CURRENT_VERSION))
+        }).unwrap()).unwrap()["customBuild"], custom_build());
+    }
+
+    #[test]
+    fn both_launchers_are_replaced_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, other) = (dir.path().join("a").join("mine.exe"), dir.path().join("b").join("tequila-launcher.exe"));
+        fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        // The running one cannot be replaced (it is not there): the other goes back, or away again.
+        assert!(replace_launchers(&mine, Some(&other), b"new").is_err());
+        assert!(!other.exists());
+        fs::write(&other, b"old").unwrap();
+        assert!(replace_launchers(&mine, Some(&other), b"new").is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"old");
+        fs::write(&mine, b"old").unwrap();
+        replace_launchers(&mine, Some(&other), b"new").unwrap();
+        assert_eq!((fs::read(&mine).unwrap(), fs::read(&other).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        // Where the other one cannot be written, the running one stays.
+        let folder = dir.path().join("folder.exe");
+        fs::create_dir(&folder).unwrap();
+        assert!(replace_launchers(&mine, Some(&folder), b"newer").is_err());
+        assert_eq!(fs::read(&mine).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_launcher_named_in_another_way_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("tequila-launcher.exe");
+        assert!(!same_program(&dir.path().join("x.exe"), &exe));
+        fs::write(&exe, b"x").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        assert!(same_program(&dir.path().join("sub").join("..").join("tequila-launcher.exe"), &exe));
+    }
 
     #[test]
     fn shader_variant_folders_are_allowed() {

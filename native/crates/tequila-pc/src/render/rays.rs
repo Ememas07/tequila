@@ -18,7 +18,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -29,6 +29,7 @@ use super::card::Radeon;
 use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
+use super::pipelines::Own;
 use super::reaper::Reaper;
 use super::scenes::Change;
 use super::views::Mapped;
@@ -69,6 +70,12 @@ pub(super) fn cpu_opt2() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_CPU_OPT2"))
 }
 
+/// What was given back stays in the list of places for [`FADES`] frames. `LARP_PC_RT_FADING=0`: struck out at once.
+pub(super) fn fades() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_FADING"))
+}
+
 // The engine asks for sizes on several threads. Each lends its own lists to the next call.
 thread_local! {
     static ASKED: Cell<Vec<Geometry>> = const { Cell::new(Vec::new()) };
@@ -98,8 +105,15 @@ const SPAN: u64 = 2 << 30;
 const POOL: u64 = 4 << 30;
 /// "Nowhere", where a program looks for the triangles it hit.
 pub(super) const NOWHERE: u32 = u32::MAX;
-/// What the list of places says of a structure whose triangles are not kept. (Of memory without one it says [`NOWHERE`].)
+/// What the list of places says of a structure whose triangles are not kept. (Of memory without one, and of a structure of instances, it says
+/// [`NOWHERE`].)
 const UNKEPT: u32 = NOWHERE - 1;
+
+/// Counted frames the list of places keeps what was given back. By then the card is through with every list begun before the frame it was given back
+/// in ([`super::ends`]). And a scene that still found it is through as many frames later, when the memory goes ([`super::field::FRAMES`]): struck out
+/// only then, one could be traced while its memory is somebody else's.
+const FADES: u64 = 3;
+const _: () = assert!(2 * FADES <= super::field::FRAMES);
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
 pub(super) const TOP: u32 = 0;
@@ -151,9 +165,10 @@ fn as_asked() -> bool {
 }
 
 impl Inputs {
-    /// A structure rays go through without hitting anything.
-    pub(super) fn of_nothing() -> Inputs {
-        Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
+    /// A structure rays go through without hitting anything, of the kind that is asked for in its place: rays that begin in one of instances and
+    /// find one of geometry there can take the card down. (After Suspect 3.1.1 by way of Mandy, 8c0ff4c; GPL-3.0-or-later.)
+    pub(super) fn of_nothing(kind: u32) -> Inputs {
+        Inputs { kind, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
     }
 
     pub(super) fn new(kind: u32, flags: u32, count: u32, at: u64) -> Inputs {
@@ -196,11 +211,13 @@ impl Inputs {
         let mut sum = Sum::default();
         sum.write_u32(self.kind);
         sum.write_u32(self.wanted());
-        // (Instances come and go: a structure of them is always built.)
-        sum.write_u32(if self.kind == TOP { 0 } else { self.count });
+        // A refit must still fit the original build. Include instance and box counts as well as triangle layouts.
+        sum.write_u32(self.count);
         for g in geometries {
-            let [kind, transform, formats, counts, ..] = g.0;
-            [kind, u64::from(transform != 0), formats, counts].iter().for_each(|&w| sum.write_u64(w));
+            let [kind, transform_or_count, formats, counts, ..] = g.0;
+            let shape = if g.of_triangles() { u64::from(transform_or_count != 0) } else { transform_or_count };
+            let layout = g.stride() | (u64::from(g.turned()) << 15);
+            [kind, shape, formats, counts, layout].iter().for_each(|&w| sum.write_u64(w));
         }
         sum.finish()
     }
@@ -384,6 +401,43 @@ pub(super) fn ran(list: u64) {
     }
 }
 
+/// Whose build a structure is, by the lists' numbers ([`super::listing::number`]; 0: nobody said). They are never given out twice, so that a build of
+/// another list, or in memory that was dealt out again, is told apart from one that never ran.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct By {
+    pub(super) list: u64,
+    /// It is brought up to date: what an earlier list built is still what it is made from.
+    pub(super) again: bool,
+}
+
+/// See [`By`]. (Atomic, for a structure that is built the same way again only looks its entry up.)
+#[derive(Debug, Default)]
+struct Owner {
+    /// The list of the last build, and of the last one that was not made from the one before it.
+    last: AtomicU64,
+    whole: AtomicU64,
+}
+
+impl Clone for Owner {
+    fn clone(&self) -> Self {
+        Self { last: self.last.load(Relaxed).into(), whole: self.whole.load(Relaxed).into() }
+    }
+}
+
+impl Owner {
+    fn set(&self, by: By) {
+        self.last.store(by.list, Relaxed);
+        if !by.again {
+            self.whole.store(by.list, Relaxed);
+        }
+    }
+
+    /// Without `list` there is nothing at the address that can be used.
+    fn needs(&self, list: u64) -> bool {
+        self.last.load(Relaxed) == list || self.whole.load(Relaxed) == list
+    }
+}
+
 /// Memory of one structure.
 #[derive(Clone, Debug, Default)]
 struct Taken {
@@ -393,6 +447,7 @@ struct Taken {
     /// It lies among all others in place of a piece of the stretch that begins there ([`bvh_mem_eh`]), and goes with that at the latest.
     instead: Option<u64>,
     built: Option<Built>,
+    owner: Owner,
     /// The lookup table publishes a geometry offset here (instances publish NOWHERE).
     geometry: bool,
     /// What is kept beside it, in the pool: where, and how much.
@@ -476,9 +531,13 @@ pub(crate) struct Counts {
     pub(super) asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
+    /// Structures of files that were built and then copied away, to be brought up to date from then on.
+    carried: AtomicU64,
     refused: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// Structures that count as not built again, because the list they were built in never ran.
+    pub(super) unbuilt: AtomicU64,
     /// The engine's room for the corners of moving objects.
     pub(super) corners: room::Fill,
     /// Cumulative scratch pool diagnostics, recorded only when explicitly requested.
@@ -550,10 +609,14 @@ pub(crate) struct Rays {
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: RwLock<Map<u64, Taken>>,
     shared_reads: bool,
+    /// Given back, but still a structure for the card: since which frame, where, and its bytes. (Locked after `taken`, never before it.)
+    fading: Mutex<Vec<(u64, u64, u64)>>,
+    /// [`fades`]
+    fades: bool,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
-    programs: [ID3D12PipelineState; 4],
+    programs: [Own; 4],
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -773,7 +836,7 @@ impl Rays {
                 };
                 pipeline(device, &signature, code)
             };
-            let programs = [make(0)?, make(1)?, make(2)?, make(3)?];
+            let programs = [make(0)?, make(1)?, make(2)?, make(3)?].map(Own::new);
             (queue, signature, programs)
         };
         let make = || Field::new(device, mapper, SPAN, builds);
@@ -809,6 +872,8 @@ impl Rays {
             _numbers: reserved,
             taken: RwLock::default(),
             shared_reads: super::dlss_inputs::says("LARP_PC_RT_SHARED_READS"),
+            fading: Mutex::default(),
+            fades: fades(),
             dealt: Mutex::default(),
             signature,
             programs,
@@ -845,12 +910,16 @@ impl Rays {
         flags & !self.not_again | PERFORM_UPDATE
     }
 
-    pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
+    pub(super) fn program(&self, which: Program) -> &Own {
         &self.programs[which as usize]
     }
 
     fn taken(&self) -> RwLockWriteGuard<'_, Map<u64, Taken>> {
         self.taken.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fading(&self) -> MutexGuard<'_, Vec<(u64, u64, u64)>> {
+        self.fading.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // Nerr / beef-71 0950df6 (GPL-3.0-or-later). No guard escapes the lookup, including in the exclusive fallback.
@@ -966,11 +1035,25 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = {
+            let mut taken = self.taken();
+            // (What lay there and began elsewhere is overwritten soon. One that begins at the same place gets a new entry when it is built. And where
+            // something was built since, the entry is that one's, however long the one before it was.)
+            self.fading().retain(|&(_, from, len)| {
+                let over = from != at && from < at + bytes && at < from + len;
+                if over && taken.get(&from).is_none_or(|t| t.built.is_none()) {
+                    self.places.put((from / ALIGN) as u32, NOWHERE);
+                }
+                !over
+            });
+            taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() })
+        };
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
         }
+        // A title suballocation can overlap a retired scene before its normal grace period ends.
+        self.tells(Change::Reused(address, bytes));
         true
     }
 
@@ -986,6 +1069,9 @@ impl Rays {
         // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
         let gone = self.taken().remove(&at);
         if let Some(t) = gone {
+            if why == "copied away" && t.built.is_some() {
+                self.counts.carried.fetch_add(1, Relaxed);
+            }
             self.leaves(at, &t, now);
             return !t.dealt;
         }
@@ -1030,10 +1116,21 @@ impl Rays {
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
         if t.built.is_some() && !t.geometry {
-            self.tells(Change::Left(self.structures.va + at));
+            self.tells(Change::Left(self.structures.va + at, t.len));
         }
-        // (From here on no structure of instances is built with it.)
-        self.places.put((at / ALIGN) as u32, NOWHERE);
+        // The list of places keeps it for some frames ([`FADES`]): the card reads that list when it builds a scene, and may be a frame or two behind.
+        // A file's structure that is copied away was in the scene of the frame before. (From Darner 3059064f, GPL-3.0-or-later.)
+        if !self.fades {
+            self.places.put((at / ALIGN) as u32, NOWHERE);
+        } else if t.built.is_some() {
+            let mut fading = self.fading();
+            // (Only the engine deals a place out again before it is struck out. Hundreds of files' may go at once.)
+            if t.dealt {
+                fading.retain(|f| f.1 != at);
+            }
+            fading.push((now, at, t.len));
+        }
+        // (Where nothing was built, one that lay there before may still fade. Its bytes and its time count, not these.)
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
@@ -1054,6 +1151,14 @@ impl Rays {
     /// A streamed file can have the same numerical address as unused space inside the field.
     pub(super) fn known(&self, address: u64) -> bool {
         if separate_addresses() { self.at(address).is_some() } else { self.holds(address) }
+    }
+
+    /// A root for tracing must be a scene of instances, even when an old record names a new allocation.
+    pub(super) fn scene_at(&self, address: u64) -> Option<Option<Built>> {
+        if !self.holds(address) {
+            return None;
+        }
+        self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| t.built.filter(|_| !t.geometry)))
     }
 
     /// How much memory a structure's address has, and what was built there.
@@ -1086,25 +1191,34 @@ impl Rays {
     /// A rebuild or refit with unchanged metadata needs neither a new allocation nor a
     /// write to the mapped offset table. Recheck the kind and size under the same guard.
     /// This only reuses storage. The GPU still builds and writes the new contents.
-    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
+    /// `by`: see [`Self::built_by`].
+    pub(super) fn updated_by(&self, address: u64, built: Built, beside: u64, top: bool, by: By) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let place = self.inspect(|taken| {
             let t = taken.get(&at)?;
             let (place, bytes) = t.beside?;
-            (t.geometry != top && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
+            let same = t.geometry != top && t.built == Some(built) && serves(bytes, beside);
+            if same {
+                t.owner.set(by);
+            }
+            same.then_some(place as u32)
         });
         if let Some(place) = place {
             self.notes("built", at, built.flags.into());
+            if top {
+                self.tells(Change::Built(address, by.list));
+            }
             return place;
         }
         // Re-lookup under the writer lock, including on a previous allocation failure.
-        self.built(address, built, beside, top)
+        self.built_by(address, built, beside, top, by)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
     /// instances.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+    /// `by`: the list it is recorded for. It is taken to be built from here on, and no more if that list never runs ([`Self::never_ran`]).
+    pub(super) fn built_by(&self, address: u64, built: Built, beside: u64, varies: bool, by: By) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
@@ -1135,8 +1249,16 @@ impl Rays {
         if let Some((place, bytes)) = fresh.flatten() {
             self.pool.leave(place, bytes, now);
         }
+        if varies && t.geometry {
+            // A scene replacing geometry has no index data to refit.
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
+            }
+            t.update_scratch = 0;
+        }
         let was_top = t.built.is_some() && !t.geometry;
         t.built = Some(built);
+        t.owner.set(by);
         t.geometry = !varies;
         let place = t.beside.map(|(place, _)| place as u32);
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
@@ -1145,7 +1267,7 @@ impl Rays {
         // (Whoever hears of it writes views, and takes locks of its own.)
         drop(taken);
         if varies {
-            self.tells(Change::Built(address));
+            self.tells(Change::Built(address, by.list));
         } else if was_top {
             self.tells(Change::Replaced(address));
         }
@@ -1153,14 +1275,14 @@ impl Rays {
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
-    pub(super) fn made_small(&self, from: u64, to: u64) {
+    /// That is recorded in the list `list`. (That the first one's list ran need not be asked: the engine has read the size that one wrote.)
+    pub(super) fn made_small_by(&self, from: u64, to: u64, list: u64) {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
         let Some(source) = taken.get(&from).cloned() else { return };
-        if !taken.contains_key(&to) {
-            return;
-        }
+        let Some(target) = taken.get(&to) else { return };
+        let was_top = target.built.is_some() && !target.geometry;
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
             t.unpacked_ibs.clear();
@@ -1174,14 +1296,48 @@ impl Rays {
                 self.ib_cache.leave(entry.off, entry.bytes, now);
             }
             t.geometry = source.geometry;
+            t.owner.set(By { list, again: false });
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
             (t.update_scratch, t.unpacked_ibs) = (source.update_scratch, source.unpacked_ibs);
         }
-        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        // (No instance can be of a structure of instances: see [`Self::built`].)
+        self.places.put((to / ALIGN) as u32, if source.geometry { source.beside.map_or(UNKEPT, |(place, _)| place as u32) } else { NOWHERE });
         drop(taken);
         if source.built.is_some() && !source.geometry {
-            self.tells(Change::Built(self.structures.va + to));
+            self.tells(Change::Built(self.structures.va + to, list));
+        } else if was_top {
+            self.tells(Change::Replaced(self.structures.va + to));
         }
+    }
+
+    /// Lists that never ran had these builds in them: addresses, and the list each was recorded for. Nothing is at such an address, and it is taken for one
+    /// where nothing was built yet: rays go through a scene, and an instance of it is left out. What another list has built there since stays, unless it was
+    /// brought up to date from what is not there. (Never called with a lock of the lists' or the views' held.)
+    #[cold]
+    pub(super) fn never_ran(&self, builds: &[(u64, u64)]) {
+        let now = self.frame.load(Relaxed);
+        let mut scenes = Vec::new();
+        {
+            let mut taken = self.taken();
+            for &(address, list) in builds {
+                let at = address.wrapping_sub(self.structures.va);
+                let Some(t) = taken.get_mut(&at).filter(|t| t.built.is_some() && t.owner.needs(list)) else { continue };
+                t.built = None;
+                t.update_scratch = 0;
+                // (Its unpacked indices are the list's work, too, or go with the structure they were kept for. The place beside it serves the next build.)
+                for entry in t.unpacked_ibs.drain(..).flatten() {
+                    self.ib_cache.leave(entry.off, entry.bytes, now);
+                }
+                // The card reads this when it builds a scene: also one that is recorded already leaves it out.
+                self.places.put((at / ALIGN) as u32, NOWHERE);
+                self.counts.unbuilt.fetch_add(1, Relaxed);
+                if !t.geometry {
+                    scenes.push(Change::Lost(address, t.owner.last.load(Relaxed)));
+                }
+                self.notes("never built", at, list);
+            }
+        }
+        scenes.into_iter().for_each(|change| self.tells(change));
     }
 
     /// The scratch bytes an update of the structure at `address` takes, as last asked. 0: not known.
@@ -1277,6 +1433,18 @@ impl Rays {
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        // (Well before the memory is anybody's again. Where something was built since, the entry is that one's.)
+        if !self.fading().is_empty() {
+            self.inspect(|taken| {
+                self.fading().retain(|&(since, at, _)| {
+                    let stays = since + FADES > now;
+                    if !stays && taken.get(&at).is_none_or(|t| t.built.is_none()) {
+                        self.places.put((at / ALIGN) as u32, NOWHERE);
+                    }
+                    stays
+                });
+            });
+        }
         // Windows is asked at most once a frame, and only if one of them has memory to give back.
         let tight = LazyCell::new(super::field::pressure_trim);
         self.structures.collect(now, || *tight);
@@ -1343,9 +1511,9 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
+             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built, {} were in lists that never ran; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; {} MiB among all others in place of pieces",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; {} of files copied away after they were built; {} MiB among all others in place of pieces",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1369,6 +1537,7 @@ impl Rays {
             n(&c.given_back),
             n(&c.refused),
             n(&c.early),
+            n(&c.unbuilt),
             n(&c.on_compute),
             n(&c.disabled),
             n(&c.listed),
@@ -1378,6 +1547,7 @@ impl Rays {
             n(&c.repeated_files),
             n(&c.indices_reused[0]),
             n(&c.indices_reused[1]),
+            n(&c.carried),
             instead >> 20,
         )
     }

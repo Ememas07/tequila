@@ -1205,7 +1205,11 @@ impl State {
             24 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
             25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
-            27 => other(crate::engine::object_room::line()),
+            27 => {
+                other(crate::engine::object_room::line());
+                other(crate::engine::spare_jobs::notice());
+                other(crate::engine::bones::line());
+            }
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
                 let panics = self.panics.load(Relaxed);

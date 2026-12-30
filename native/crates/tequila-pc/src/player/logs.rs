@@ -198,7 +198,7 @@ fn decode_text(bytes: &[u8]) -> String {
 /// read is left out.
 fn add_text_file(entries: &mut Vec<zip::Entry>, zip_name: String, path: &Path) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = redact(&decode_text(&bytes), own_profile());
+        let clean = crate::system::private::clean(&redact(&decode_text(&bytes), own_profile()));
         entries.push((zip_name, clean.into_bytes()));
     }
 }

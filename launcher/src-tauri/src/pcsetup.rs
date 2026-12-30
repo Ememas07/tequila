@@ -18,7 +18,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::{Config, GAME_EXE}, process::command};
+use crate::{config::{Config, GAME_EXE}, large_pages::LargePageStatus, process::command};
+#[cfg(windows)]
+use crate::large_pages::EnableOutcome;
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
@@ -524,12 +526,12 @@ fn check_preset(
     })
 }
 
-fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de || !exe.is_file() {
+fn check_nvprofile(facts: &Facts, config: &Config, root: &Path) -> Option<Check> {
+    if facts.vendor != 0x10de || !config.paths.larp_exe.is_file() {
         return None;
     }
     let title = "NVIDIA shader cache profile";
-    let code = within(command(exe).current_dir(root).arg("nvprofile"), HELPER_LIMIT).ok()?.code();
+    let code = within(&mut crate::process::nvprofile_command(config, root), HELPER_LIMIT).ok()?.code();
     Some(match code {
         Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for tequila.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
@@ -647,6 +649,28 @@ fn hags_check(mode: Option<u32>, build: u32) -> Check {
             Check::new("hags", title, Status::Ok, "On by default in Windows 11 (needed for DLSS Frame Generation).")
         }
         _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
+    }
+}
+
+/// `granted`: this launcher was given the right for this account before ([`crate::large_pages::granted`]).
+fn large_pages_check(status: LargePageStatus, granted: bool) -> Option<Check> {
+    let (id, title) = ("largepages", "Large memory pages (optional)");
+    let info = |detail: &str| Some(Check::new(id, title, Status::Info, detail).fix("Allow", true, false));
+    match status {
+        LargePageStatus::Available => Some(Check::new(id, title, Status::Ok, "Allowed: the game keeps part of its own memory in 2 MB pages.")),
+        LargePageStatus::NeedsPrivilege => info(
+            "Lets the game keep part of its own memory in 2 MB pages, which may save a little CPU time. Windows needs your permission once (\"Lock pages in memory\"); then sign out and in again.",
+        ),
+        LargePageStatus::FilteredAdminToken if granted => {
+            Some(Check::new(id, title, Status::Info, "Allowed; used while the launcher runs as administrator, and the game and its mods then do too."))
+        }
+        LargePageStatus::ElevatedWithoutRight => info(
+            "Lets the game keep part of its own memory in 2 MB pages, which may save a little CPU time. Windows needs your permission once (\"Lock pages in memory\"); then sign out and in again. After that it only works while the launcher runs as administrator, as it does now.",
+        ),
+        LargePageStatus::FilteredAdminToken => info(
+            "Lets the game keep part of its own memory in 2 MB pages, which may save a little CPU time. Windows needs your permission once (\"Lock pages in memory\"); then sign out and in again. Your account is an administrator: Windows withholds this from programs it starts normally, so it only works while the launcher runs as administrator, and the game and its mods then do too.",
+        ),
+        LargePageStatus::Unknown => None,
     }
 }
 
@@ -1747,7 +1771,7 @@ pub fn run_checks(
     let mut checks = quiet_checks(config, root, console, texture, upscaler, upscaler_mode);
     // (After the pagefile.)
     let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
-    if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
+    if let Some(check) = check_nvprofile(&facts(), config, root) {
         checks.insert(at, check);
     }
     checks
@@ -1770,6 +1794,7 @@ pub fn quiet_checks(
     checks.push(check_pagefile(&facts));
     checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
+    checks.extend(large_pages_check(crate::large_pages::detect_status(), crate::large_pages::granted()));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -1786,7 +1811,6 @@ pub fn quiet_checks(
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
-    let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
             let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
@@ -1802,8 +1826,17 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             )?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
+        #[cfg(windows)]
+        "largepages" => match crate::large_pages::enable_for_current_user()? {
+            EnableOutcome::AlreadyAvailable => Ok("Large pages are allowed already.".into()),
+            EnableOutcome::EnabledNeedsSignOut => Ok("Large pages allowed. Sign out of Windows and in again to apply it.".into()),
+            EnableOutcome::GrantedRebootAndRunAsAdmin => {
+                Ok("Large pages allowed. Sign out of Windows and in again; they are used whenever the launcher runs as administrator.".into())
+            }
+            EnableOutcome::Canceled => bail!("Nothing was changed (administrator approval canceled)."),
+        },
         "nvprofile" => {
-            if crate::process::run_nvprofile_elevated(exe, root) {
+            if crate::process::run_nvprofile_elevated(config, root) {
                 Ok("NVIDIA shader cache profile applied.".into())
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
@@ -1931,41 +1964,14 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     found
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
-    fs::create_dir_all(to)?;
-    let mut copied = 0;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copied += copy_tree(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)?;
-            copied += 1;
-        }
-    }
-    Ok(copied)
-}
-
-/// Copies the saves of `source` (a `data` folder) into VK's `data_dir`,
-/// after moving VK's own saves to `saves-backup-<time>` beside them.
+/// Copies the saves of `source` (a `data` folder) into VK's `data_dir`. VK's own go to `saves-backup-<time>` beside
+/// them, once the copy is whole.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
         bail!("No saves in {}", source.display());
     }
-    let title = data_dir.join(TITLE);
-    fs::create_dir_all(&title)?;
-    let to = title.join("saves");
-    let mut note = String::new();
-    if to.exists() {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let backup = title.join(format!("saves-backup-{stamp}"));
-        fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-        note = format!(" Your previous TEQUILA saves were kept in {}.", backup.display());
-    }
-    let copied = copy_tree(&from, &to).context("Copying the saves")?;
-    Ok(format!("Imported {copied} save files.{note}"))
+    crate::saves::import_saves_universal(&from, data_dir)
 }
 
 #[cfg(test)]
@@ -2329,6 +2335,13 @@ mod tests {
         assert!(tequila.join(TITLE).join("saves").join("0009000000000001").is_dir());
         let backups = fs::read_dir(tequila.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
+
+        // One that cannot be imported leaves the player's own where they are.
+        let empty = temp.path().join("empty").join("data");
+        fs::create_dir_all(empty.join(TITLE).join("saves")).unwrap();
+        assert!(import_saves(&empty, &tequila).is_err());
+        assert!(tequila.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        assert_eq!(fs::read_dir(tequila.join(TITLE)).unwrap().count(), 2, "the saves and their backup alone");
     }
 
     #[test]
@@ -2484,6 +2497,23 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn large_pages_are_offered_and_never_a_warning() {
+        use LargePageStatus::*;
+        assert_eq!(large_pages_check(Available, false).unwrap().fix, None);
+        assert!(large_pages_check(Unknown, false).is_none());
+        for (status, administrator) in [(NeedsPrivilege, false), (FilteredAdminToken, true), (ElevatedWithoutRight, true)] {
+            let check = large_pages_check(status, false).unwrap();
+            assert_eq!((check.status, check.fix, check.admin), (Status::Info, Some("Allow"), true));
+            assert_eq!(check.detail.contains("runs as administrator"), administrator);
+        }
+        // Allowed before: there is nothing more to press, unless Windows shows that the right is not there.
+        let check = large_pages_check(FilteredAdminToken, true).unwrap();
+        assert_eq!((check.status, check.fix), (Status::Info, None));
+        assert!(check.detail.contains("runs as administrator"));
+        assert_eq!(large_pages_check(ElevatedWithoutRight, true).unwrap().fix, Some("Allow"));
     }
 
     #[test]

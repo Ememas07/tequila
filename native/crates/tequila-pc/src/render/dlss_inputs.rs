@@ -11,7 +11,9 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held, retired};
+use super::dlss::{held, retired};
+#[cfg(test)]
+use super::dlss::GONE;
 use super::passes::{Batch, Is, Pass, plain, texture, turn, turn_batch, turn_pair};
 use super::textures::Tex;
 

@@ -13,6 +13,18 @@ fn nvidia() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_TEXTURE_BIAS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("nvidia")))
 }
 
+/// Whether what the player `wanted` is no number of levels, but goes by what is drawn for the upscaler.
+fn is_mode(wanted: f32) -> bool {
+    [MIP_AUTO, MIP_AUTO_SOFT, MIP_STABLE].contains(&f64::from(wanted))
+}
+
+/// What is added for a texture the engine wants without what its upscaler adds (`super::views`, `BARE`): the levels the player chose by number, as those
+/// are for all surfaces, and nothing of what a mode works out for the upscaler. Of the engine's second number nothing either, below nought or above: the
+/// console's card scales it by the texture's `TexturePerfModulation`, which is the least there and leaves none of it.
+pub(super) fn chosen(wanted: f32) -> f32 {
+    if is_mode(wanted) || f64::from(wanted) == larp_game::settings::MIP_ZERO { 0.0 } else { wanted }
+}
+
 /// `wanted`: the player's levels or mode, nought for the engine's own; `part`: how much of the output's width is drawn for an upscaler of ours; `own` and
 /// `second`: the sampler's two numbers.
 pub(super) fn added(wanted: f32, part: Option<f32>, own: f32, second: f32) -> f32 {
@@ -30,8 +42,7 @@ pub(super) fn added(wanted: f32, part: Option<f32>, own: f32, second: f32) -> f3
         larp_game::settings::MIP_ZERO => 0.0,
         _ => wanted,
     };
-    let mode = [MIP_AUTO, MIP_AUTO_SOFT, MIP_STABLE].contains(&f64::from(wanted));
-    match (second < 0.0, mode) {
+    match (second < 0.0, is_mode(wanted)) {
         (true, true) => softer(second, part, nvidia()),
         (true, false) => softer(second, part, nvidia()) + level(own),
         (false, true) => second + level(own + second),

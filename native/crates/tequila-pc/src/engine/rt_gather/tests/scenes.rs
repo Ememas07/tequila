@@ -389,6 +389,17 @@ impl<'a> Maker<'a> {
             put(e + 0x33C, 0x40u8);
             put(e + 0x33D, 0u8);
             put(e + 0x32C, [60.0f32, 60.0]);
+        } else if self.n.chance(40) {
+            // One body or not by how large it looks: from there about as large as the angle asks, or the number of `mirror_trees` in its place.
+            put(e + 0x125, get::<u8>(e + 0x125) | 0x80);
+            put(e + 0x25C, 1.0f32);
+            put(e + 0x2A8, 2u8);
+            put(e + 0x2D0, self.n.of(&[0u8, 2]));
+            put(e + 0x320, self.some(100, |m| &m.merged));
+            put(e + 0x33C, 0x40u8);
+            put(e + 0x33D, 0u8);
+            let size = self.n.of(&[1.0f32, 3.0, 10.0, 30.0]);
+            put(e + 0x32C, [size * self.n.float(0.5, 1.5), 0.5]);
         }
         let levels = self.room.take(n.max(1));
         (0..n).for_each(|i| put(levels + i, self.n.of(&[0xFFu8, 0xFF, 0, 1, 2])));

@@ -17,7 +17,7 @@ use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
 use super::super::{rings, shelf};
-use super::super::textures::{Rows, Shape, Tex};
+use super::super::textures::{Rows, Shape, Tex, UNORDERED};
 use super::*;
 
 /// Memory the processor puts the bytes of its own copies into: pieces that go round.
@@ -290,6 +290,29 @@ fn whole_copy(to: &Tex, from: &Tex) -> bool {
     to.id != from.id && to.title == (Shape { flags: to.title.flags, format: to.title.format, ..from.title }) && family(to.format) == family(from.format)
 }
 
+/// Off unless `LARP_PC_COPY_EXACT=1`, as the engine's own copy (+0x4F4210) does the same: a copy between two textures of one shape is one of all there is as soon as either end names everything, whatever box or
+/// place it says, and the depth a copy into a volume begins at counts for nothing.
+fn copy_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var("LARP_PC_COPY_EXACT").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
+/// Whether a copy between two textures of this shape (levels, slices, planes) is one of all there is, by the engine's two subresource numbers.
+/// `part`: it goes to a place of its own, or takes a box out.
+fn all_of_it(n: [u32; 2], shape: [u32; 3], part: bool, exact: bool) -> bool {
+    // (Beside an end that names everything, the first plane stands for all: depth goes with its stencil.)
+    let every = |n: u32| {
+        let [mips, slices, planes] = parts(n, shape);
+        [mips, slices] == [[0, shape[0]], [0, shape[1]]] && planes[0] == 0
+    };
+    n.contains(&u32::MAX) && (!exact || !part && n.into_iter().all(every))
+}
+
+/// Whether a box (left, top, front, right, bottom, back) has all of a level of this size in it. (What has no depth need not say how deep.)
+fn covers(b: [u32; 6], size: [u32; 3]) -> bool {
+    b[..3] == [0; 3] && b[3] >= size[0] && b[4] >= size[1] && (size[2] <= 1 || b[5] >= size[2])
+}
+
 /// A subresource or rows, as the card's copy takes them.
 struct Spot<'a> {
     resource: &'a ID3D12Resource,
@@ -362,6 +385,19 @@ impl Side {
         match self {
             Side::Ours(t) => Some(&t.resource),
             Side::File(t, _) => Some(t.resource()),
+            Side::Rows(..) => None,
+        }
+    }
+    /// Width, height and depth of a level. (Of rows the engine says it for each: [`Recorder::spot`].)
+    fn size(&self, level: u32) -> Option<[u32; 3]> {
+        let of = |width: u64, height: u32, depth: u32| Some([width as u32, height, depth].map(|n| (n >> level).max(1)));
+        match self {
+            Side::Ours(t) => of(t.title.width, t.title.height, if t.title.volume() { t.title.depth } else { 1 }),
+            Side::File(t, _) => {
+                // SAFETY: a plain query of a live texture.
+                let d = unsafe { t.resource().GetDesc() };
+                of(d.Width, d.Height, if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u32::from(d.DepthOrArraySize) } else { 1 })
+            }
             Side::Rows(..) => None,
         }
     }
@@ -444,10 +480,18 @@ impl Recorder {
             self.barriers();
             let r = self.shared();
             let Some(list) = self.list() else { return };
+            // (As for a draw: a view may show something else than when it was bound.)
+            if (ctx!(self, at::PENDING, u64) | ctx!(self, at::DRAW_BITS, u64)) & engine::TARGETS != 0 {
+                self.targets_of = None;
+            }
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&format!("a clear: {why}"));
                 return;
             }
+            // A view whose words changed since it was bound gets a slot of its own below, and so does a target behind an empty one. What was
+            // bound may be written over: the card's list has taken it in. (The views are fetched below without a word to the tracker.)
+            self.targets.room();
+            self.bind_behind(targets);
             self.mark(clock::CLEARS, || "clears".into());
             self.tracker.emit_transfer(&list);
             let value = |view: usize| {
@@ -486,6 +530,28 @@ impl Recorder {
                 let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
                 self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
             }
+        }
+    }
+
+    /// Tells the tracker of those of `targets` that [`Self::bind_targets`] just left out: the ones behind an empty one, which no draw writes but a clear
+    /// does. They are targets beside those that are bound until the next binding sends them home. With none of them nothing is done.
+    ///
+    /// # Safety
+    /// See [`Self::begin`]; views the engine has bound.
+    unsafe fn bind_behind(&mut self, targets: &[usize]) {
+        let r = self.shared();
+        let Some((views, colours)) = self.targets_of else { return };
+        let mut all = Vec::new();
+        for &view in targets.iter().filter(|view| !views[..colours as usize].contains(view)) {
+            // SAFETY: the caller's. (Why a view cannot be had the clear itself says.)
+            if let Ok((tex, t)) = unsafe { self.targets.get(&r.textures, view, false) } {
+                all.extend(t.with(&tex).filter(|b| !self.bound.iter().any(|a| a.tex.id == b.tex.id && a.range == b.range)));
+            }
+        }
+        if !all.is_empty() {
+            r.counts.clears_behind.fetch_add(1, Relaxed);
+            all.extend(self.bound.iter().cloned());
+            self.tracker.bind(&all);
         }
     }
 
@@ -732,6 +798,10 @@ impl Recorder {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return false };
         let shown = p.show(&self.r.space);
+        // (It was given up while its rows were shown: the memory may be somebody else's by now, and there is no later frame to try it in.)
+        if p.given_up() {
+            return false;
+        }
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
         // written once would never get there.
@@ -968,12 +1038,24 @@ impl Recorder {
         unsafe {
             let from_side = self.side(get(from + end::OBJECT), Use::Read)?;
             let (n_to, n_from) = (get::<u32>(to + end::PART), get::<u32>(from + end::PART));
-            let all = n_to == u32::MAX || n_from == u32::MAX;
+            let [x, y, z] = get::<[u32; 3]>(to + end::BOX);
+            let b = get::<[u32; 6]>(from + end::BOX);
+            let cut = (b[0] != b[3] || b[1] != b[4] || b[2] != b[5]).then_some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] });
+            let exact = copy_exact();
+            // (A box with all of the level in it is none.)
+            let cut = cut.filter(|_| !exact || !from_side.size(parts(n_from, from_side.shape())[0][0]).is_some_and(|size| covers(b, size)));
+            let part = [x, y, z] != [0; 3] || cut.is_some();
+            // (It is one of all only if the two have the same shape: [`whole_copy`].)
+            let all = all_of_it([n_to, n_from], from_side.shape(), part, exact);
             let usage = match &from_side {
                 Side::Ours(t) if all && self.r.copy_overwrite => Use::Whole(t),
                 _ => Use::Write,
             };
             let to_side = self.side(get(to + end::OBJECT), usage)?;
+            // (What shaders wrote into it may not be there yet, and the engine does not always say so: see `waits_for_blocks`.)
+            if matches!(&from_side, Side::Ours(t) if t.title.flags & UNORDERED != 0) && block_waits() {
+                self.wait(Wait::PACKED);
+            }
             if all
                 && let (Side::Ours(a), Side::Ours(b)) = (&to_side, &from_side)
                 && whole_copy(a, b)
@@ -985,12 +1067,28 @@ impl Recorder {
                 self.leave(&sides);
                 return Ok(());
             }
-            let [x, y] = get::<[u32; 2]>(to + end::BOX);
-            let b = get::<[u32; 6]>(from + end::BOX);
-            let cut = (b[0] != b[3] || b[1] != b[4] || b[2] != b[5]).then_some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] });
             let (into, of) = (parts(n_to, to_side.shape()), parts(n_from, from_side.shape()));
             // As many as both have, from the first each names.
-            let counts: [u32; 3] = std::array::from_fn(|i| into[i][1].min(of[i][1]));
+            let mut counts: [u32; 3] = std::array::from_fn(|i| into[i][1].min(of[i][1]));
+            if exact && part {
+                // (A box and a place are in texels of one level.)
+                counts[0] = counts[0].min(1);
+            }
+            // Only a volume has depth. An engine's array names its slices by the subresource's number.
+            let deep = match &to_side {
+                Side::Ours(t) => t.title.volume(),
+                Side::Rows(object, ..) => get::<u8>(object + 0x3e) == 3,
+                Side::File(..) => false,
+            };
+            let front = if exact && deep { z } else { 0 };
+            if exact && (z != 0 || n_to.max(n_from) == u32::MAX && part) {
+                static TOLD: AtomicU32 = AtomicU32::new(0);
+                if TOLD.fetch_add(1, Relaxed) < 8 {
+                    tracing::info!("PC renderer: a copy of a part: subresource {n_from:#x} box {b:?} to subresource {n_to:#x} at {:?}, a volume: {deep}", [x, y, z]);
+                }
+            }
+            // How deep the first level of each end is.
+            let mut depths = None;
             let (into, of) = ([0, 1, 2].map(|i| [into[i][0], counts[i]]), [0, 1, 2].map(|i| [of[i][0], counts[i]]));
             let sides = [(&to_side, into), (&from_side, of)];
             let reuse = optimized();
@@ -1008,6 +1106,13 @@ impl Recorder {
                             && x != y
                         {
                             return Err(format!("texels of {y} bytes into some of {x}"));
+                        }
+                        if front != 0 && depths.is_none() {
+                            let depth = |side: &Side, spot: &Spot, level: u32| match &spot.rows {
+                                Some(rows) => rows.Footprint.Depth,
+                                None => side.size(level).map_or(1, |s| s[2]),
+                            };
+                            depths = Some([depth(&to_side, &a, into[0][0] + m), depth(&from_side, &b, of[0][0] + m)]);
                         }
                         if !reuse {
                             owners.push((a.resource.clone(), b.resource.clone()));
@@ -1030,12 +1135,18 @@ impl Recorder {
                 }
                 cut => cut,
             };
+            if let Some([into, of]) = depths {
+                let copied = cut.as_ref().map_or(of, |c| c.back.saturating_sub(c.front));
+                if front.checked_add(copied).is_none_or(|end| end > into) {
+                    return Err("a copy past the last slice of a volume".into());
+                }
+            }
             let list = self.visit(&sides)?;
             if matches!(to_side, Side::Rows(..)) {
                 self.release_for_write(Some(&list));
             }
             for (a, b) in &spots {
-                list.CopyTextureRegion(a, x, y, 0, b, cut.as_ref().map(std::ptr::from_ref));
+                list.CopyTextureRegion(a, x, y, front, b, cut.as_ref().map(std::ptr::from_ref));
             }
             if reuse {
                 give_back(&SPOTS, spots);
@@ -1715,6 +1826,28 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.entries.contains_key(&key(1)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_copy_is_of_all_only_if_both_ends_name_all_and_nothing_says_a_part() {
+        const ALL: u32 = u32::MAX;
+        let (one, many) = ([1, 1, 1], [4, 6, 1]);
+        for exact in [false, true] {
+            assert!(all_of_it([ALL, ALL], many, false, exact) && all_of_it([ALL, ALL], one, false, exact));
+            // The only subresource there is is all of them, and the first plane of depth takes the stencil along.
+            assert!(all_of_it([0, ALL], one, false, exact) && all_of_it([ALL, 0], [1, 1, 2], false, exact));
+            assert!(!all_of_it([0, 0], one, false, exact), "nobody named everything");
+            // A level or slice of many, the stencil alone, a box or a place.
+            assert_eq!(all_of_it([0, ALL], many, false, exact), !exact);
+            assert_eq!(all_of_it([ALL, 5], many, false, exact), !exact);
+            assert_eq!(all_of_it([ALL, 1], [1, 1, 2], false, exact), !exact);
+            assert_eq!(all_of_it([ALL, ALL], one, true, exact), !exact);
+        }
+        assert!(covers([0, 0, 0, 8, 8, 1], [8, 8, 1]) && covers([0, 0, 0, 4, 4, 1], [2, 1, 1]), "a block of a small level");
+        assert!(covers([0, 0, 0, 8, 8, 0], [8, 8, 1]) && covers([0, 0, 0, 8, 8, 4], [8, 8, 4]));
+        for part in [[1, 0, 0, 8, 8, 4], [0, 0, 1, 8, 8, 4], [0, 0, 0, 7, 8, 4], [0, 0, 0, 8, 8, 3]] {
+            assert!(!covers(part, [8, 8, 4]), "{part:?}");
+        }
     }
 
     #[test]

@@ -412,6 +412,7 @@ impl State {
         let shown = if each == 0 && self.generated.each != 0 { self.empties() } else { Ok(()) };
         let g = &mut self.generated;
         let now = (count, who, wanted);
+        super::super::driver_profile::watch_smooth_motion(matches!(now.2, Ok(n) if n > 0));
         if g.told.as_ref() != Some(&now) {
             match &now.2 {
                 Ok(0) if g.told.is_some() => tracing::info!("frame generation: off"),

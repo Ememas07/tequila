@@ -14,6 +14,7 @@ use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 use super::dlss_inputs::says;
 use super::files;
+use super::long_noise;
 use super::rings;
 use super::slow::{self, On};
 use super::space::{GRANULE, ShadowBacking, Space, Wants, Written};
@@ -1294,6 +1295,19 @@ fn unlock_range(s: &Seen, from: u64, bounds: [u64; 2], handed: u64) -> (u64, u64
     (off, 0, remaining)
 }
 
+/// Where in the lock's memory the words of the frame's number are, if all of them were handed out and written.
+fn noise_place(s: &Seen, from: u64, bounds: [u64; 2], handed: u64) -> Option<u64> {
+    let (first, end) = (long_noise::AT, long_noise::AT + size_of::<long_noise::Words>() as u64);
+    let holds = |begin: u64, last: u64| begin <= first && end <= last;
+    let (at, src, len) = unlock_range(s, from, bounds, handed);
+    // (What says a part of a buffer inside another's bytes narrows nothing there. It does here.)
+    if !holds(at, at + len) || bounds[0] < bounds[1] && !holds(bounds[0], bounds[1]) {
+        return None;
+    }
+    let place = src + first - at;
+    (handed == 0 || place + end - first <= handed).then_some(from + place)
+}
+
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
         Buffers {
@@ -1672,6 +1686,19 @@ impl Buffers {
         let began = Instant::now();
         // SAFETY: the caller's.
         let s = unsafe { self.seen(object) };
+        if s.len == long_noise::BLOCK && !s.texture() && long_noise::wanted() {
+            // SAFETY: the caller's lock.
+            let (bounds, handed) = unsafe { (get(lock + 0x20), get::<u32>(lock + 0x18)) };
+            if let Some(at) = noise_place(&s, from as u64, bounds, handed.into()) {
+                let at = at as *mut long_noise::Words;
+                // SAFETY: inside what the lock handed out and the engine has just written; it is still this thread's.
+                unsafe {
+                    if let Some(words) = long_noise::instead(object, at.read_unaligned()) {
+                        at.write_unaligned(words);
+                    }
+                }
+            }
+        }
         if self.space.in_arena(s.address) {
             // Only a lock on this very buffer can narrow the cached frame heap's write-back. In particular, keep texture rows whole.
             let range = if self.arena_parts && !s.texture() && self.space.title_address(from as u64) == s.address {
@@ -2016,6 +2043,35 @@ mod tests {
             s.flags = flag;
             assert_eq!(part(&s, [3, 36]), None);
         }
+    }
+
+    #[test]
+    fn the_frames_number_is_looked_for_only_in_what_was_written() {
+        let whole = Seen { address: 0x10000, len: 0x800, bind: CONSTANTS, flags: 0 };
+        let staged = 0x90_0000;
+        for from in [0x10000, staged] {
+            for (bounds, handed, there) in [
+                ([0, 0], 0, true),
+                ([0, 0], 0x800, true),
+                ([0, 0x800], 0x800, true),
+                ([0x5f0, 0x604], 0x800, true),
+                ([0, 0x604], 0, true),
+                ([0x5f4, 0x800], 0x800, false),
+                ([0, 0x600], 0x800, false),
+                ([0, 0], 0x600, false),
+                ([0, 0x800], 0x600, false),
+            ] {
+                assert_eq!(noise_place(&whole, from, bounds, handed), there.then_some(from + 0x5f0), "{from:#x} {bounds:x?} {handed:#x}");
+            }
+        }
+        // A pointer inside the buffer: its own offset counts.
+        assert_eq!(noise_place(&whole, 0x10100, [0x100, 0x800], 0x700), Some(0x105f0));
+        assert_eq!(noise_place(&whole, 0x10600, [0x600, 0x800], 0x200), None);
+        assert_eq!(noise_place(&whole, 0x10600, [0, 0], 0x200), None);
+        // Inside another's bytes the pointer is where it begins.
+        let inside = Seen { flags: INSIDE, ..whole };
+        assert_eq!(noise_place(&inside, staged, [0, 0], 0x800), Some(staged + 0x5f0));
+        assert_eq!(noise_place(&inside, staged, [0, 0x100], 0x800), None);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //
 // EnvBRDFApprox2 is the one NVIDIA's guide for it gives (after Ray Tracing Gems, chapter 32).
 // Surface capture, signed distances and virtual-image motion adapted from VK v0.9.2 (GPL-3.0-or-later).
+// The mirrored point's depth made a distance after Fidelity's crates/larp-gpu/src/rr/convert.hlsl (2751ac5, GPL-3.0-or-later), and roughness widened
+// by relief after LMB's toksvig_guides in crates/larp-gpu/src/rrdecode.rs (v0.9.1, 8e9044a, GPL-3.0-or-later).
 #define KEEP_WATER (1u << 13)
 #define WATER (1u << 14)
 #define KEEP_RAYS (1u << 15)
@@ -12,8 +14,18 @@
 #define WATER_RAYS (1u << 17)
 #define MOTION (1u << 18)
 #define OBJECTS (1u << 19)
+// t7 has the depth of the pane where the guides are those of glass (rr_glass.hlsl), 0 elsewhere. Only with MOTION.
+#define GLASS (1u << 20)
+// Fine relief is told as rougher than its pixels are.
+#define STEADY_ROUGH (1u << 21)
+// (Bit 22 is free.) t4 has how deep the mirrored point lies behind the eye, not how far the ray went. While rays are kept: that is what is kept.
+#define MIRROR (1u << 23)
+// While rays are kept: what lies below nought is a distance like any other, and no miss.
+#define UNSIGNED (1u << 24)
 #define MISS 65504.0
 #define LARP_SKY_HIT 64.0
+// For so many frames a snapshot of the rays still counts (AGE in rr_reflections.rs).
+#define RAYS_AGE 4.0
 #define LARP_ROUGH_CUTOFF 0.48
 #define LARP_FADE_START 0.36
 // Between these the engine itself goes from tracing every pixel to tracing none (its High quality; see TRACED_REACH in rr.rs).
@@ -50,9 +62,31 @@ float larp_linear_depth(float d, bool inverted, float near_plane, float far_plan
     return (near_plane * far_plane) / (near_plane + rz * (far_plane - near_plane));
 }
 
+// How deep a pixel lies, by the camera's own projection (`ab`) if it is known. 0: nothing is there.
+float larp_view_depth(float d, bool inverted, float near_plane, float far_plane, float2 ab)
+{
+    float z = larp_linear_depth(d, inverted, near_plane, far_plane);
+    if (ab.y > 0.0)
+        z = d > 1e-6 && d <= 1.0 ? ab.y / (d + ab.x) : 0.0;
+    return z > 0.0 && isfinite(z) ? z : 0.0;
+}
+
+// How far the ray went that shows a point `v` deep on a surface `z` deep: the engine adds the two. Its sign says only whether the pixel had the ray
+// this frame. 0: there is none, or it is of another surface than the one that is seen there.
+float larp_mirrored(float v, float z)
+{
+    v = abs(v);
+    if (!isfinite(v) || v <= 0.001 || !(z > 0.0))
+        return 0.0;
+    if (v >= MISS)
+        return MISS;
+    float d = v - z;
+    return d < -max(0.05, 0.01 * z) ? 0.0 : max(d, LARP_MIN_HIT);
+}
+
 // The hit distance at `id` of a `size` scene of roughness `rough` (see `crate::rrdecode`).
 float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, uint2 id, uint2 size, uint2 hit_size,
-    float rough, bool has_hit, bool has_depth, bool inverted, float near_plane, float far_plane)
+    float rough, bool has_hit, bool has_depth, bool inverted, float near_plane, float far_plane, bool mirror, float2 ab)
 {
     float hit = LARP_SKY_HIT;
     if (!has_hit || !(rough < larp_reach.y) || hit_size.x == 0u || hit_size.y == 0u)
@@ -78,6 +112,13 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
             float d = abs(raw);
             if (!isfinite(raw) || d <= 0.001)
                 continue;
+            [branch] if (mirror)
+            {
+                int2 at = int2(over[dx + 2].x, over[dy + 2].y);
+                d = has_depth ? larp_mirrored(raw, larp_view_depth(depth_tex.Load(int3(at, 0)), inverted, near_plane, far_plane, ab)) : 0.0;
+                if (d <= 0.0)
+                    continue;
+            }
             float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
             if (has_depth && zc > 0.0 && (dx != 0 || dy != 0))
             {
@@ -99,9 +140,11 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
 // `larp_hit_distance` of a scene with two texels to one of the snapshot each way (keep the two alike).
 // The texels it reads around the pixels of an 8x8 group are 8x8 in all: each thread reads one for the group.
 // MOTION keeps its own texels in the same memory: no dispatch does both. A group's memory counts against how many groups
-// run at once even in modes that never touch it. An RTX 4080 slows down from 2 KB on, and this is 1732 bytes.
+// run at once even in modes that never touch it. An RTX 4080 slows down from 2 KB on, and all of it is 2040 bytes.
 groupshared uint2 tile[144]; // larp_tap: the hit distance (0: does not count) and the linear depth there. MOTION: load_motion
 groupshared float tile_z[144];
+groupshared uint pane_low[72]; // GLASS: the lower halves of the distances of panes, two in a word
+groupshared uint pane_bits[5]; // GLASS: which texels are panes
 groupshared uint larp_glossy; // whether a pixel of the group takes them
 
 float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, uint2 hit_size,
@@ -158,7 +201,7 @@ cbuffer Constants : register(b0) {
     float3 back;
     // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
     // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 9: distances reach as far as
-    // the engine traces; 10: half-size hit input; 11: the picture has raw rays; 12: fill untraced raw hits here
+    // the engine traces; 10: half-size hit input; 11: the picture has raw rays; 12: fill untraced raw hits here; 21, 23 and 24 as named above
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -168,7 +211,7 @@ cbuffer Constants : register(b0) {
     uint turn;
     float2 pixel_scale;
     float2 old_lens;
-    float2 depth_ab;
+    float2 depth_ab; // of the camera's projection, 0 without one
     float4 old_right;
     float4 old_up;
     float4 old_back;
@@ -276,36 +319,18 @@ void capture(uint2 p) {
         hit_out[p] = water_depth_in[p];
         return;
     }
-    float2 traced = asfloat(frame_in.Load2(0));
     uint2 extent = uint2(width, height);
+    // (The program that has the mirrored point's depth reads it at the pixel itself.)
+    float2 traced = (flags & MIRROR) != 0u ? float2(extent) : asfloat(frame_in.Load2(0));
     uint2 grid = uint2(round(clamp(traced, 0.0, 16384.0)));
     bool valid = all(isfinite(traced)) && all(grid > 0u) && all(grid <= uint2(hit_width, hit_height))
         && (all(grid == extent) || all(grid == extent / 2) || all(grid == (extent + 1) / 2));
-    if (all(p == 0u)) albedo_out[p] = float4(valid ? grid : uint2(0, 0), stamp, 0);
+    if (all(p == 0u)) albedo_out[p] = float4(valid ? grid : uint2(0, 0), stamp, (flags & MIRROR) != 0u ? 1 : 0);
     if (valid && all(p < grid)) {
         float d = hit_in[p];
+        if ((flags & (MIRROR | UNSIGNED)) != 0u) d = abs(d);
         hit_out[p] = !isfinite(d) ? 0.0 : (d < 0.0 ? MISS : min(d, MISS));
     }
-}
-
-// Repair untraced pixels in ray space. Negative rays were sky misses, never nearby hits.
-float resolved(Texture2D<float> rays, float4 info, uint2 p) {
-    if (info.z != float(stamp) || any(info.xy <= 0.0)) return 0.0;
-    int2 grid = int2(info.xy);
-    int2 center = int2(p * uint2(grid) / uint2(width, height));
-    float d = rays[center];
-    if (d != 0.0) return d;
-    static const int2 offsets[8] = {
-        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
-        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
-    };
-    [loop] for (uint i = 0; i < 8; ++i) {
-        int2 q = center + offsets[i];
-        if (any(q < 0) || any(q >= grid)) continue;
-        d = rays[q];
-        if (d != 0.0) return d;
-    }
-    return 0.0;
 }
 
 // Reversed depth. The upper two alpha bits identify the prepass that wrote this texel.
@@ -316,6 +341,72 @@ bool water_at(uint2 p, float behind, out float4 texel, out float depth) {
     texel.a = float(bits & 63u) / 63.0;
     return (bits >> 6) == turn && any(texel.rgb) && texel.a > 0.0
         && depth > 0.0 && depth <= 1.0 && behind >= 0.0 && depth >= behind * 0.999;
+}
+
+// Which way the surface at `p` faces and how far away it is: the water's or that of solid things. Zeros: there is none.
+void surface_at(uint2 p, bool wet, out float3 n, out float z) {
+    n = 0.0;
+    z = 0.0;
+    float depth;
+    float3 packed;
+    [branch] if (wet) {
+        float4 water;
+        if (!water_at(p, depth_in[p], water, depth)) return;
+        packed = water.rgb;
+    } else {
+        float4 texel = normals_in[p];
+        if (!any(texel)) return;
+        packed = texel.gba;
+        depth = depth_in[p];
+    }
+    n = oct24(packed);
+    n *= rsqrt(max(dot(n, n), 1e-12));
+    z = larp_linear_depth(depth, (flags & 8u) != 0u, near_plane, far_plane);
+}
+
+// How far the kept ray of a cell went; 0: it has none.
+float kept_ray(Texture2D<float> rays, float4 info, int2 q) {
+    float d = rays[q];
+    [branch] if (info.w > 0.0 && d != 0.0) {
+        uint2 p = ((2u * uint2(q) + 1u) * uint2(width, height) - 1u) / (2u * uint2(info.xy));
+        float z = (flags & 4u) != 0u ? larp_view_depth(depth_in[p], (flags & 8u) != 0u, near_plane, far_plane, depth_ab) : 0.0;
+        d = larp_mirrored(d, z);
+    }
+    return d;
+}
+
+// How far the ray at `p` went. Where none was traced, a neighbour's of the same surface, or else the distance that
+// v0.8.1 gave such pixels. Never 0, which says that what is mirrored lies on the surface itself. Rays that met
+// nothing are MISS already and no nearby hits.
+float resolved(Texture2D<float> rays, float4 info, uint2 p, bool wet) {
+    float age = float(stamp) - info.z;
+    if (!(age >= 0.0 && age <= RAYS_AGE) || any(info.xy <= 0.0)) return LARP_SKY_HIT;
+    uint2 extent = uint2(width, height);
+    int2 grid = int2(info.xy);
+    int2 center = int2(p * uint2(grid) / extent);
+    float d = kept_ray(rays, info, center);
+    if (d != 0.0) return d;
+    float3 n;
+    float z;
+    surface_at(p, wet, n, z);
+    float eps = max(z * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN);
+    static const int2 offsets[8] = {
+        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
+        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
+    };
+    [loop] for (uint i = 0; i < 8; ++i) {
+        int2 q = center + offsets[i];
+        if (any(q < 0) || any(q >= grid)) continue;
+        d = kept_ray(rays, info, q);
+        if (d == 0.0) continue;
+        float3 other_n;
+        float other_z;
+        surface_at(((2u * uint2(q) + 1u) * extent - 1u) / (2u * uint2(grid)), wet, other_n, other_z);
+        // Without depth the way they face alone decides.
+        if ((flags & 4u) != 0u && (!(other_z > 0.0) || abs(other_z - z) > eps)) continue;
+        if (dot(n, other_n) >= 0.95) return d;
+    }
+    return LARP_SKY_HIT;
 }
 
 float surface_z(uint2 p, out bool wet) {
@@ -342,18 +433,58 @@ bool project(float3 ray, float k, float2 ndc, out float2 pixels) {
 
 // One 12x12 tile supplies all 64 overlapping 5x5 footprints. Negative Z marks water.
 // Out-of-range Texture2D loads return zero, including the halo of a partial group.
-// Normals and distances come from FP16 textures, so packing them as such again loses nothing.
-float4 load_motion(uint2 group, uint i, out float2 tap) {
+// Normals and distances come from FP16 textures, so packing them as such again loses nothing. A pane's distance is counted
+// from the pane and has all its 32 bits: the upper half is where the others have their FP16, the lower one in `pane_low`.
+
+// The pane's depth at `p`, 0 where there is none.
+float pane_at(uint2 p) {
+    float pane = 0.0;
+    [branch] if ((flags & GLASS) != 0u) pane = reactive_in[p];
+    return pane;
+}
+
+// Its guide says how far its ray went from what is drawn behind it. Counted from the pane again, so that all of a pane goes by one plane.
+float2 pane_ray(uint2 p, float pane, float d) {
+    float z = depth_ab.y / (pane + depth_ab.x);
+    if (!(z > 0.0) || !isfinite(z)) return 0.0;
+    float scene = depth_in[p];
+    float behind = scene > 0.0 ? depth_ab.y / (scene + depth_ab.x) : 0.0;
+    if (d < MISS && behind > z && isfinite(behind)) {
+        float2 ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
+        d += (behind - z) * length(float3(ndc / float2(scale_x, scale_y), -1.0));
+    }
+    return float2(z, d);
+}
+
+float4 load_motion(uint2 group, uint i, out float2 tap, out bool glass) {
     uint2 q = group * 8 + uint2(i % 12, i / 12) - 2;
     float4 nr = normals_in[q];
     float d = hit_in[q];
     float z = 0.0;
-    [branch] if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
+    float pane = pane_at(q);
+    glass = pane > 0.0;
+    [branch] if (glass) {
+        float2 ray = pane_ray(q, pane, d);
+        z = ray.x;
+        d = ray.y;
+    } else if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
         bool wet;
         z = surface_z(q, wet);
         z = z > 0.0 && isfinite(z) ? (wet ? -z : z) : 0.0;
     }
-    tile[i] = f32tof16(nr.xy) | f32tof16(float2(nr.z, d)) << 16;
+    // (What another texel has in the same word stays: the memory is not cleared before.)
+    [branch] if ((flags & GLASS) != 0u) {
+        uint bit = 1u << (i & 31);
+        [branch] if (glass) {
+            uint shift = (i & 1) * 16;
+            InterlockedOr(pane_bits[i / 32], bit);
+            InterlockedAnd(pane_low[i / 2], 0xffff0000u >> shift);
+            InterlockedOr(pane_low[i / 2], (asuint(d) & 0xffffu) << shift);
+        } else {
+            InterlockedAnd(pane_bits[i / 32], ~bit);
+        }
+    }
+    tile[i] = uint2(f32tof16(nr.x) | f32tof16(nr.z) << 16, f32tof16(nr.y) | (glass ? asuint(d) & 0xffff0000u : f32tof16(d) << 16));
     tile_z[i] = z;
     tap = float2(z, d);
     return nr;
@@ -391,26 +522,33 @@ float3 object_motion(uint2 p, float3 ray, float z, float d, float3 normal) {
 }
 
 struct Mirror {
-    float2 surface; // the title's vector
+    float2 surface; // the title's vector, or how the pane itself moves
     float2 ndc;
     float3 ray;
     float fallback;
 };
 
 // Whether the pixel gets motion of its own. If not, `surface` is the answer.
-bool mirrors(uint2 p, float4 nr, float z, out Mirror m) {
+bool mirrors(uint2 p, float4 nr, float z, bool glass, out Mirror m) {
     m = (Mirror)0;
     float2 surface = albedo_in[p].xy;
     if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return false;
     m.surface = surface;
     bool wet = z < 0.0;
     z = abs(z);
-    if (z == 0.0 || (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u) return false;
+    if (z == 0.0 || (!glass && (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u)) return false;
     m.ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
     m.ray = float3(m.ndc / float2(scale_x, scale_y), -1.0);
     m.fallback = saturate((nr.a - 0.45) / 0.20);
-    // A moving reflector or glass needs the title vector. On water that vector describes the ground.
-    if (!wet) {
+    // The title's vector is that of what lies behind a pane: what is not told of its ray goes by the pane itself, which stands still.
+    [branch] if (glass) {
+        float2 rigid;
+        if (!project(m.ray, rcp(z), m.ndc, rigid)) return false;
+        m.surface = rigid / pixel_scale;
+        if (m.fallback >= 1.0) return false;
+    }
+    // A moving reflector or glass without guides of its own needs the title vector. On water that vector describes the ground.
+    if (!wet && !glass) {
         float2 rigid;
         if (transparency_in[p] > 0.1 || !project(m.ray, rcp(z), m.ndc, rigid)) return false;
         m.fallback = max(m.fallback, smoothstep(0.75, 1.25, length(rigid - surface * pixel_scale)));
@@ -419,7 +557,7 @@ bool mirrors(uint2 p, float4 nr, float z, out Mirror m) {
     return true;
 }
 
-float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, Mirror m) {
+float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, bool glass, Mirror m) {
     int center = (at.y + 2) * 12 + at.x + 2;
     float2 surface = m.surface;
     float2 ndc = m.ndc;
@@ -434,11 +572,16 @@ float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, Mirror m) {
     [unroll] for (int y = -2; y <= 2; ++y) {
         [unroll] for (int x = -2; x <= 2; ++x) {
             if (x == 0 && y == 0) continue;
-            int i = center + y * 12 + x;
+            uint i = center + y * 12 + x;
             [branch] if (abs(tile_z[i] - tap.x) <= 0.02 * z) {
                 uint2 other = tile[i];
-                if (dot(nr.xyz, float3(f16tof32(other), f16tof32(other.x >> 16))) >= 0.95) {
-                    float other_d = f16tof32(other.y >> 16);
+                bool alike = dot(nr.xyz, float3(f16tof32(other), f16tof32(other.x >> 16))) >= 0.95;
+                float other_d = f16tof32(other.y >> 16);
+                [branch] if ((flags & GLASS) != 0u) {
+                    alike = alike && (pane_bits[i / 32] >> (i & 31) & 1u) == (glass ? 1u : 0u);
+                    if (glass) other_d = asfloat((other.y & 0xffff0000u) | (pane_low[i / 2] >> (i & 1) * 16 & 0xffffu));
+                }
+                if (alike) {
                     sum += other_d >= MISS ? 0.0 : rcp(z + other_d * inv_length);
                     count += 1.0;
                 }
@@ -447,12 +590,62 @@ float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, Mirror m) {
     }
     float2 pixels;
     float k = sum / count;
-    [branch] if (!wet && (flags & OBJECTS) != 0u && d < MISS) {
+    // (The hits of the solid things' trace are not those of glass.)
+    [branch] if (!wet && !glass && (flags & OBJECTS) != 0u && d < MISS) {
         ray += k * object_motion(p, ray, z, d, nr.xyz);
     }
     if (!project(ray, k, ndc, pixels)) return surface;
     float2 mv = pixels / pixel_scale;
     return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, m.fallback) : surface;
+}
+
+// Where the surface at `p` lies, as seen from the eye. Its depth is given in `z`; 0: nothing is there.
+float3 seen_from_eye(uint2 p, out float z) {
+    z = larp_linear_depth(depth_in[p], (flags & 8u) != 0u, near_plane, far_plane);
+    float2 ndc = float2(((float)p.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)p.y + 0.5) / height * 2.0);
+    return z * (ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+}
+
+// Relief finer than a pixel shows another normal each frame, and a sharp highlight jumps with it. Where the normals around a pixel of the same surface
+// differ, the surface is told as rougher (Toksvig). Never as smoother, and the normal stays: other programs compare it.
+float steady_rough(uint2 p, float3 n, float rough) {
+    float z;
+    float3 position = seen_from_eye(p, z);
+    if (!(z > 0.0) || !all(isfinite(position))) return rough;
+    static const int2 taps[8] = {
+        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
+        int2(-1,-1), int2(-1,1), int2(1,-1), int2(1,1)
+    };
+    float tolerance = max(0.025, 0.015 * z);
+    float3 sum = 2.0 * n;
+    float total = 2.0;
+    [loop] for (uint i = 0; i < 8; ++i) {
+        int2 q = int2(p) + taps[i];
+        if (any(q < 0) || any(q >= int2(width, height))) continue;
+        float4 texel = normals_in[q];
+        if (!any(texel) || !all(isfinite(texel)) || any(texel < 0.0)) continue;
+        float r = texel.r;
+        [branch] if ((flags & ROUGH_IN_NORMAL) == 0u) r = rough_in[q].r;
+        float other_z;
+        float3 other = seen_from_eye(q, other_z);
+        float off_plane = abs(dot(n, other - position));
+        if (!(other_z > 0.0) || !(off_plane < tolerance) || !isfinite(r)) continue;
+        float3 other_n = oct24(texel.gba);
+        other_n *= rsqrt(max(dot(other_n, other_n), 1e-12));
+        float weight = saturate((dot(n, other_n) - 0.72) / 0.28) * saturate((0.25 - abs(1.0 - saturate(r) - rough)) / 0.18)
+            * (1.0 - off_plane / tolerance) * (i < 4 ? 1.0 : 0.70710678);
+        sum += weight * other_n;
+        total += weight;
+    }
+    float3 mean = sum / total;
+    float len = length(mean);
+    float variance = saturate((1.0 - len) / max(len, 0.25));
+    // (A flat wall stays bit by bit what it was.)
+    if (!(variance > 0.01)) return rough;
+    float wide = sqrt(saturate(rough * rough + 0.15 * (variance - 0.01)));
+    float grazing = saturate((0.85 - abs(dot(mean / len, normalize(position)))) / 0.55);
+    float amount = saturate((0.65 - rough) / 0.20) * max(0.96 * grazing, 0.85 * saturate(14.0 * variance));
+    return lerp(rough, max(rough, wide), amount);
 }
 
 // Return linear roughness for the hit filter and bias mask. Sky returns 2.
@@ -467,8 +660,8 @@ float convert(uint3 id, out bool wet) {
             albedo_out[id.xy] = float4(0, 0, 0, 1);
             specular_out[id.xy] = float4(EnvBRDFApprox2(0.02, water.a * water.a, angle), 1);
             normals_out[id.xy] = float4(n, water.a);
-            float hit = 0.0;
-            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_grid[uint2(0,0)], id.xy);
+            float hit = LARP_SKY_HIT;
+            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_grid[uint2(0,0)], id.xy, true);
             hit_out[id.xy] = hit;
             wet = true;
             return water.a;
@@ -517,15 +710,20 @@ float convert(uint3 id, out bool wet) {
     } else if (mat_id == 6u) {
         specular = (0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))).xxx;
     }
+    float told = roughness;
+    // (Not for skin, hair, cloth and what has a scale of its own.)
+    [branch] if ((flags & STEADY_ROUGH) != 0u && (flags & 4u) != 0u && camera != 0 && normal_ok && roughness < 0.65
+        && mat_id != 6u && mat_id != 19u && mat_id != 21u && mat_id != 22u)
+        told = steady_rough(id.xy, n, roughness);
     float n_dot_v = view_angle(id.xy, n);
-    specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+    specular = EnvBRDFApprox2(specular, told * told, n_dot_v);
     // The BRDF fit overshoots unity on a smooth white mirror at normal
     // incidence. These are reflectances, unlike the HDR radiance in color_in.
     albedo_out[id.xy] = float4(saturate(albedo), 1.0);
     specular_out[id.xy] = float4(saturate(larp_valid3(specular)), 1.0);
-    normals_out[id.xy] = float4(n, roughness);
+    normals_out[id.xy] = float4(n, told);
     [branch] if ((flags & SCENE_RAYS) != 0u)
-        hit_out[id.xy] = resolved(hit_in, scene_grid[uint2(0,0)], id.xy);
+        hit_out[id.xy] = resolved(hit_in, scene_grid[uint2(0,0)], id.xy, false);
     return roughness;
 }
 
@@ -538,22 +736,24 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         // a group of nothing else does not read the 80 texels around it.
         if (index == 0u) larp_glossy = 0u;
         float2 tap;
-        float4 nr = load_motion(group.xy, (at.y + 2) * 12 + at.x + 2, tap);
+        bool glass;
+        float4 nr = load_motion(group.xy, (at.y + 2) * 12 + at.x + 2, tap, glass);
         Mirror m;
         bool inside = id.x < width && id.y < height;
-        bool own = mirrors(id.xy, nr, tap.x, m) && inside;
+        bool own = mirrors(id.xy, nr, tap.x, glass, m) && inside;
         GroupMemoryBarrierWithGroupSync();
         if (own) InterlockedOr(larp_glossy, 1u);
         GroupMemoryBarrierWithGroupSync();
         [branch] if (larp_glossy != 0u) {
             [loop] for (uint i = index; i < 80; i += 64) {
                 float2 unused;
-                load_motion(group.xy, halo(i), unused);
+                bool pane;
+                load_motion(group.xy, halo(i), unused, pane);
             }
         }
         GroupMemoryBarrierWithGroupSync();
         float2 motion = m.surface;
-        [branch] if (own) motion = reflected(id.xy, at.xy, nr, tap, m);
+        [branch] if (own) motion = reflected(id.xy, at.xy, nr, tap, glass, m);
         if (inside) albedo_out[id.xy] = float4(motion, 0, 0);
         return;
     }
@@ -603,7 +803,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         hit = larp_hit_shared(at.xy, zc, rough, has_depth);
     } else {
         hit = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
-            rough, (flags & 1u) != 0u, has_depth, inverted, near_plane, far_plane);
+            rough, (flags & 1u) != 0u, has_depth, inverted, near_plane, far_plane, (flags & MIRROR) != 0u, depth_ab);
     }
     if (rough <= 1.0) {
         hit_out[id.xy] = hit;

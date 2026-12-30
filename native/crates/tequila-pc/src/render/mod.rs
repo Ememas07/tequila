@@ -42,6 +42,8 @@ pub(crate) mod cvv;
 mod driver;
 mod driver_cache_eh;
 mod driver_profile;
+#[path = "../../../../../crates/larp-gpu/src/smooth_motion.rs"]
+mod smooth_motion;
 pub(crate) mod startup_profiles;
 pub(crate) mod created;
 pub mod desc;
@@ -67,6 +69,7 @@ pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
 mod rr_hit;
+pub(crate) mod rt_distant;
 pub mod values;
 pub(crate) mod decode;
 mod ends;
@@ -87,6 +90,7 @@ pub mod frames;
 pub(crate) mod fsr;
 mod fsrfg;
 mod gaps;
+pub(crate) mod hair;
 #[path = "handles.rs"]
 mod handle_api;
 // Keep the file identity at the two ends of a streamed handle's lifetime.
@@ -96,6 +100,7 @@ pub(crate) mod handles {
 }
 pub(crate) mod hdr;
 mod hdr_hooks;
+mod hit_levels;
 mod hitch_chain;
 mod hooks;
 pub use hooks::{handset_geometry, handset_texture};
@@ -108,6 +113,7 @@ mod list_bias;
 mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+mod long_noise;
 pub(crate) mod mapper;
 #[path = "mod_reaper.rs"]
 mod reaper;
@@ -156,6 +162,7 @@ mod scenes;
 mod sizes;
 pub(crate) mod slow;
 pub(crate) mod smooth;
+mod soon;
 pub(crate) mod space;
 mod sides;
 mod start;
@@ -197,6 +204,8 @@ mod barriers_cost;
 mod indirect_cost;
 #[cfg(test)]
 mod space_cost;
+#[cfg(test)]
+mod water_cells_tests;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};

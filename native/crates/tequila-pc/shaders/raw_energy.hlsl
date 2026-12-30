@@ -29,6 +29,9 @@ cbuffer Set : register(b0) {
     float rough_cutoff;
     /// So many of the 81 pixels around one at least face and shine as it does, or it keeps the engine's too (0: none do).
     uint min_alike;
+    /// Half the width of a soft edge about `rough_cutoff` and about `min_alike` (both 0: hard edges, as before; `LARP_RR_RAW_BLEND`).
+    float soft_rough;
+    float soft_alike;
 };
 static const float max_rough_diff = 0.1;
 Texture2D<float4> samples : register(t0);
@@ -56,6 +59,15 @@ groupshared uint tile_even[144];
 /// First the least and the most in each 4x4 of the tile, then for each pixel its first weight over the mean of those around it.
 groupshared uint tile_kept[1024];
 groupshared uint tile_has_traced;
+
+float3 unpack_title_rgb9e5(uint word) {
+    return float3(word & 511u, (word >> 9u) & 511u, (word >> 18u) & 511u) * exp2(float(word >> 27u) - 24.0);
+}
+
+/// How much of the raw sample a surface takes that has `far` on the raw side of an edge, which is `2 * soft` wide.
+float raw_share(float far, float soft) {
+    return smoothstep(-soft, soft, far);
+}
 
 uint hash_u32(uint x) {
     x ^= x >> 16;
@@ -262,6 +274,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     uint2 first = gid.xy * 16u + place;
     uint own_at = (8u + place.y) * 48u + 8u + place.x;
     float3 rgbs[4];
+    // (As the texture has it, and not as the tile's half float.)
+    float roughs[4];
     // The pixels that are weighed, and those of them that are not too rough for it.
     uint weighed = 0u;
     uint written = 0u;
@@ -272,11 +286,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         tile_y[own_at + 48u * p] = c.y;
         tile_nr[own_at + 48u * p] = c.nr;
         rgbs[p] = c.rgb;
+        roughs[p] = c.roughness;
         if (c.traced && valid_params) {
             weighed |= 1u << p;
-            // One raw ray a pixel on a rough surface is more noise than Ray Reconstruction smooths away: brushed metal and rough paint turn grainy.
-            // There the engine's own result, which it has just written, stays.
-            if (!(rough_cutoff < 1.0 && c.roughness > rough_cutoff)) written |= 1u << p;
+            // Only if asked for (`LARP_RR_RAW_ROUGH`): above the cutoff the engine's own result, which it has just written, stays. With Max Ray
+            // Tracing its passes over neighbours and earlier frames do not run, so that result is hardly smoothed either.
+            if (!(rough_cutoff < 1.0 && c.roughness > rough_cutoff + soft_rough)) written |= 1u << p;
         } else if (c.inside) {
             // What is not weighed is stored as it is. An endless one would be packed as 65408: a white dot that is a number like any other, which
             // nothing behind this takes out again.
@@ -423,13 +438,33 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
     [unroll]
     for (uint t = 0u; t < 4u; ++t) {
-        // A small or thin thing (a door handle, a hinge, a screw) has too few pixels alike for Ray Reconstruction to gather what one raw ray each
-        // leaves out, and stays grainy where a wall or a railing of the same metal does not. It keeps the engine's own as well.
-        if ((written >> t & 1u) == 0u || cnts[t] < float(min_alike)) continue;
+        if ((written >> t & 1u) == 0u) continue;
+        float r0 = roughs[t];
+        float share = 1.0;
+        if (rough_cutoff < 1.0 && soft_rough > 0.0) share = raw_share(rough_cutoff - r0, soft_rough);
+        // Only if asked for (`LARP_RR_RAW_ALIKE`): a small or thin thing (a door handle, a hinge, a screw), which has few pixels alike for Ray
+        // Reconstruction to gather, keeps the engine's own as well.
+        if (min_alike != 0u) {
+            if (cnts[t] < float(min_alike) - soft_alike) continue;
+            if (soft_alike > 0.0) share *= raw_share(cnts[t] - float(min_alike), soft_alike);
+        }
         float w2_0 = tile_y[own_at + 48u * t];
         float w2_m = cnts[t] > 0.0 ? (sums[t] / cnts[t]) : w2_0;
         float w1_ratio = asfloat(tile_kept[(place.y + t) * 32u + place.x]);
-        float factor = w1_ratio * (w2_0 / w2_m) * out_mul;
-        store_sample(first + uint2(0u, t), rgbs[t] * factor);
+        // In a smooth mirror the pixels around one show other things and no other samples of the same light: weighed against a dark street a lamp
+        // would lose most of its light, and the street beside it gain some. (As in LarpSandwich Native.)
+        float much = smoothstep(0.05, 0.15, r0);
+        float factor = lerp(1.0, w1_ratio * (w2_0 / w2_m), much) * out_mul;
+        float3 raw = rgbs[t] * factor;
+        uint2 at = first + uint2(0u, t);
+        // Between the two, some of each: what the engine has just written is still there. Both have the same light on average, so only the grain
+        // and the sharpness change, and a surface whose roughness or size on the screen drifts over an edge does not switch from one to the other.
+        [branch]
+        if (share < 1.0) {
+            lit[at] = pack_title_rgb9e5(lerp(unpack_title_rgb9e5(lit[at]), raw, share));
+            if (two != 0u) second_lit[at] = pack_title_rgb9e5(lerp(unpack_title_rgb9e5(second_lit[at]), raw, share));
+        } else {
+            store_sample(at, raw);
+        }
     }
 }

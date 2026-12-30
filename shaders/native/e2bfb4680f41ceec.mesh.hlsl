@@ -2,8 +2,9 @@
 // BINDS: e2945e848282a3a1
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -WX -Qstrip_reflect -Fo e2bfb4680f41ceec.mesh.dxil shaders/native/e2bfb4680f41ceec.mesh.hlsl
 #define STREAM t3
-#define COMMAND c[3].y
-#define SHIFTS c[4].z
+#define COMMAND rootRow(3).y
+#define ZERO c[4].y
+#define SHIFTS rootRow(4).z
 #define CAMERA 4
 #define TEXTURED
 #include "rigid_depth_one.hlsli"

@@ -14,6 +14,8 @@ export function allowsNative(
 
 export function upscalerModeChoices(choices: string[], saved: string, native: boolean): string[]
 
+export function settingsForInstalledDlssFg(frameGeneration: string | undefined): Record<string, string>
+
 export function recommendedPresetFor(
   vramBytes: number,
   resolution: string,

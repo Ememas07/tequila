@@ -17,7 +17,16 @@ programs written by hand (`shaders/replace`) of the classic version, so both dra
   the classic version (`unbounded_promoted_cbv`).
 * **Joined pairs** are made by `emit::link_mesh` and `emit::link_pixel`; `larp-pack/src/handed.rs` only finds which belong together.
 * **`larp_pack::identity(card)`** is a digest of the translator, its `LARP_*` switches in the environment, our programs and the maker: a pack made under
-  another one is out of date.
+  another one is out of date. What is made again stands in `larp_pack::recipe`: all of it if its first line is another one, else the programs whose lines
+  differ. The translator's stretches for single programs (`larp-shader/src/emit/by_hash/code.rs`) are in no line by themselves: whoever
+  changes one names its programs in `STRETCHES` (`larp-pack/src/lib.rs`), and those alone are made again.
+* **Tessellation** is worked out twice, by a compute program (`MSTS_VS_..`) and a mesh program (`MST_DS_..`) that have to agree to the last bit.
+  `larp-pack/src/exact.rs` names both halves of every pair, takes the driver's freedom to reorder (`fast`) from their finished translations and has the
+  translator fuse no product and sum the title has apart. The translator itself is as it was, so the classic version, which uses it directly, is not
+  changed by this. A new version of the game may bring other names: list its programs of those two kinds again. The fused sums themselves (`FMad`) are
+  not marked `precise`.
+* **The paint of cars** (55 programs, `larp-pack/src/patterns.rs`) takes its samplers from a second set, 256 slots on. The console's code is changed for
+  that before it is translated, so neither the translator nor any other program is touched; each has a line of its own in the recipe.
 
 ### Packed pairs
 
@@ -99,6 +108,12 @@ no program of a stage the renderer has. All 88,977 pipelines of a list recorded 
 With packed pairs: 13,883 more programs, 1.59 GB, none refused; what stands under the forms there were is the same as before. At the usual spot by day (4K, DLSS
 Quality, Ray Reconstruction) a frame takes 25.6 ms instead of 26.4 (three pairs of runs in turns: 25.58/26.42, 25.58/26.32, 25.62/26.50).
 
+### Code added to single programs
+
+Where a fault of the game's program takes more words than it leaves room for, `larp-shader` puts them behind the program's end, with a jump there and back,
+or changes a register in its place (`emit/by_hash/added.rs`): the thirteen programs of lit windows, `f0c91b4d2578f5bf` and `5dc3b25986622949`. Every form that is translated has the change.
+The recipe beside a pack has a line for each of these programs (`emit::added_programs`), so a change of the code, or a switch, makes these alone again.
+
 ### Second forms (80 to 95)
 
 A setting can want a program otherwise than the pack's usual form. Such a one stands in the pack whole, with bindings of its own, under the hash and
@@ -111,10 +126,13 @@ stage of the usual form: `Pack::second(hash, stage, form)`.
 | 81 `RAW_SHADOWS`, the lamps' | `96ccb14ef981fd85`, `0e64f14fae060d04`, `002e93a6cc2aa355`, `dbdbf36298727135`, `b1eb5db361c10621`, `c07823591d4c66c0` | `LARP_RAW_SHADOWS=1`, while Ray Reconstruction upscales |
 | 82 `TITLES`, the title's own | all 140 compute and 10 pixel programs of `shaders/replace` that the pack takes, but for the seven named below | see below |
 | 83 `NATIVE`, 84 `NATIVE_PACKED` | the mesh programs of `shaders/native`, for the place of form 0 and of form 3 | on; `LARP_NATIVE_MESHES=0` |
+| 87 `RENO4`, RenoDX 4 joined in | the 160 programs of `render/hdr_hooks.rs` (compute, pixel and rectangles), with flag 4 in the bindings: they read b13, space 50 | `renodx_version = 4` with `hdr = renodx` and HDR on; `old` runs form 0 |
+| 86 `BLEND`, the reflected sun's soft hand-over | `0873f80dd84a3c5c`, `51ada146938b49a2` | on; `shadow_blend = off` in `reflections.ini`, while the game runs |
 
 * **80** is made with the keep mask `0x444`, the classic version's; another one (`LARP_RR_RAW_KEEP`, diagnostics alone) needs another pack. The five go
   together, and only with the passes the classic version adds around them (`larp-gpu/src/rrraw*`): alone they are a noisier picture. The stock form of
   the material program must be form 82 while they run (the classic version leaves ours out then, `skip_for_beer`).
+  With `LARP_RR_RAW_MASK` (on unless `0`) the material program runs in form 82 beside the other four in form 80.
 * **81**: a chain goes raw as a whole or not at all, the sun's and the lamps' each for itself, and some passes behind them are skipped (`raw_shadows.rs`).
   Off by default.
 * **82** is for `LARP_SHADER_REPLACE_SKIP`, for `LARP_STEADY_SHADOW_EDGES=0` (`191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127`), and for
@@ -122,6 +140,11 @@ stage of the usual form: `Pack::second(hash, stage, form)`.
 
   There is none for `002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `caf96a3229145fa6`, `dbdbf36298727135` and
   `e4a9f58e3acfcf7b`: their translations read the game's memory by address, which the renderer does not serve, or do not translate.
+* **87** is made with the translator's joins on (`emit::with_layer_join`); every other form is made with them off, and is byte for byte what it was before
+  there were any. The two LUT builders and the calibration picture have their views in the tables in this form alone. A program has it for all of its stages
+  or not at all; where the join finds no place, the maker says "it has no form with RenoDX" and the usual form stands alone. One of the 160
+  (`6c948c6e56430fb7`) is not in the game's files looked at here, so a pack holds 315 of these forms for 159 programs. A mod's or our own version of a
+  program is not asked: this form is always the title's, joined.
 
 Not carried: the screen effects taken out of programs (`with_postfx_strips`: depth of field, vignette, dark edges, heat haze), so the pack has the
 title's effects; and the classic version's trimming of mesh programs for each pixel program at run time (`meshtrim`).
@@ -241,6 +264,10 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 4. A program that fails is written down with its reason (`render.pack.missing.txt`) and left out; the rest goes on. Only a fault of the disk ends it.
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
+Beside a pack stands what it was made with (`larp_pack::recipe`): a first line of all programs, then a line for each program that can change alone (ours,
+and those with form 87). With the same first line only the programs whose lines differ are made again, the rest is taken over. A changed translator changes
+the first line, and then all are made again.
+
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
 (`nvidia-32+half`: its maker, the lanes, and what else the translator asks of a card), and is made again when another is put in.
 
@@ -285,8 +312,6 @@ Not measured: what each is worth on the card, and whether the first shows as bri
 
 Not known without a run of the game: whether the picture is right, and what the views in the root signature are worth on the card.
 
-## Fine hair experiment (form 85)
+Finer hair (`hair_shaders`, `LARP_HAIR_SHADERS`; `LARP_PC_RENDER_HAIR=1` is its older name) is chosen while the game runs and needs no form of its own in the pack.
 
-In Launcher → Debug, set `LARP_PC_RENDER_HAIR=1` before preparing shaders and keep it set for play. Restart and let Native update the pack. Remove the line and restart to disable it. Ordinary packs and Classic are unchanged by default.
-
-Only the strand vertex program and the hair blur pixel program get additional forms. Native selects them for DLSS (including DLAA) once their pipelines are ready. The original programs stay available for other upscalers, quad masking, shader overrides, and packs missing either matching form. To compare, use the same camera and resolution, checking fine strands close up and shimmer in motion.
+Three switches count when the pack is made, and changing them makes it again: `LARP_F16_NEAREST=1` (the 16-bit values compute programs keep in memory are rounded to nearest), `LARP_TEXTURE_SHARPNESS=0` (pixel programs do not ask how sharp a texture is to be read) and `LARP_SKIN_TILES=0` (the five programs of the light under skin keep the title's whole number of tiles).

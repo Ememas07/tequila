@@ -12,6 +12,7 @@ mod discord_rpc;
 mod foreground;
 mod game_state;
 mod hardware;
+mod large_pages;
 mod marketplace;
 mod migrate;
 mod mods;
@@ -63,6 +64,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 #[derive(Clone)]
 struct Launcher {
     base: PathBuf,
+    /// A profile of an earlier launcher that is there and not used.
+    other_profile: Option<PathBuf>,
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
@@ -120,7 +123,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
                 Ok(false) => {}
                 Err(error) => eprintln!("launcher: Force Ray Reconstruction stays a switch of its own: {error:#}"),
             }
-            (config, None)
+            (config, state.other_profile.as_deref().and_then(|other| other_profile_notice(&state.base, other)))
         }
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
@@ -299,9 +302,9 @@ fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: 
 }
 
 #[tauri::command(async)]
-fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf, launch_too: bool) -> Reply<Option<Values>> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir, launch_too)))
 }
 
 #[tauri::command(async)]
@@ -748,6 +751,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("kofi", "https://buymeacoffee.com/recompdev"),
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
+    ("tequila-releases", "https://github.com/recompdev/tequila/releases"),
+    ("tequila-dev-releases", "https://github.com/Ememas07/tequila/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("discord-dev", "https://discord.com/developers/applications"),
     // Shown on the Mods page in Chinese only (src/mods/community.js).
@@ -890,6 +895,7 @@ fn with_saves<T>(state: &Launcher, access: SaveAccess, action: impl FnOnce() -> 
 fn save_replacement_excludes_launch_and_scan_until_rollback_finishes() {
     let state = Launcher {
         base: PathBuf::new(),
+        other_profile: None,
         operations: Arc::default(),
         settings_io: Arc::default(),
         runner: process::Runner::default(),
@@ -1078,14 +1084,15 @@ struct SupportBundle {
 }
 
 #[tauri::command]
-fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
-    reply((|| {
+async fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
         let hardware = hardware::detect();
         let env = state.runner.last_launch_env();
-        let (text, saved_to) =
-            support::collect(&state.base, &hardware, &env, env!("TEQUILA_BUILD_ID"))?;
-        Ok(SupportBundle { text, saved_to })
-    })())
+        reply(support::collect(&state.base, &hardware, &env, env!("TEQUILA_BUILD_ID")).map(|(text, saved_to)| SupportBundle { text, saved_to }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Makes the zip of "Report a problem". It stays on this PC until the player pastes or sends it somewhere.
@@ -1214,6 +1221,88 @@ fn play_flag_is_found_among_the_arguments_only() {
     }
 }
 
+/// Goes before a folder with the launcher's settings: an update that goes on with the launcher of another folder
+/// ([`updater::install_and_restart`]) hands its own to it.
+const PROFILE_ARGUMENT: &str = "--profile";
+
+fn given_profile(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<PathBuf> {
+    let mut args = args.into_iter().skip(1).skip_while(|arg| !arg.eq_ignore_ascii_case(PROFILE_ARGUMENT));
+    args.next()?;
+    args.next().map(PathBuf::from).filter(|dir| dir.is_absolute() && dir.join("launcher-config.json").is_file())
+}
+
+/// The profile that launchers up to 1.0.1-rc1 made on any drive F: with a folder `UserData`, if there is one, and whether
+/// it is used on: only on a drive that stays in the PC and with none in the usual place, as its config names the programs
+/// that are started, and a stick could bring one. One that is not used is told of ([`other_profile_notice`]).
+fn old_shared_profile(user_data: &Path, stays: bool, usual: &Path) -> Option<(PathBuf, bool)> {
+    let profile = user_data.join("tequila-launcher");
+    let kept = |dir: &Path| dir.join("launcher-config.json").is_file();
+    kept(&profile).then(|| (profile, stays && !kept(usual)))
+}
+
+/// Says once that the profile `other` is there and not used, and how to go on with it. (The window puts the path of the
+/// settings in use behind it.)
+fn other_profile_notice(base: &Path, other: &Path) -> Option<String> {
+    let told = base.join("other-profile-told");
+    if told.exists() {
+        return None;
+    }
+    if let Err(error) = fs::write(&told, b"") {
+        eprintln!("launcher: the notice of another profile will come again: {error}");
+    }
+    Some(format!(
+        "Settings of an earlier launcher are in {} and are not used. If they are yours and you want them back, close the launcher and copy all files of that folder over those beside the settings in use:",
+        other.display()
+    ))
+}
+
+/// Whether the drive with the root `root` (`F:\`) is one of the PC's own disks.
+#[cfg(windows)]
+fn fixed_drive(root: &str) -> bool {
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: the string lives through the call and ends in a zero.
+    unsafe { GetDriveTypeW(&HSTRING::from(root)) == DRIVE_FIXED }
+}
+
+#[cfg(not(windows))]
+fn fixed_drive(_: &str) -> bool {
+    false
+}
+
+#[test]
+fn a_folder_on_another_drive_is_no_profile_by_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (user_data, usual) = (tmp.path().join("UserData"), tmp.path().join("usual"));
+    let profile = user_data.join("tequila-launcher");
+    fs::create_dir_all(&profile).unwrap();
+    fs::create_dir_all(&usual).unwrap();
+    assert_eq!(old_shared_profile(&user_data, true, &usual), None);
+    fs::write(profile.join("launcher-config.json"), b"{}").unwrap();
+    assert_eq!(old_shared_profile(&user_data, false, &usual), Some((profile.clone(), false)));
+    assert_eq!(old_shared_profile(&user_data, true, &usual), Some((profile.clone(), true)));
+    fs::write(usual.join("launcher-config.json"), b"{}").unwrap();
+    assert_eq!(old_shared_profile(&user_data, true, &usual), Some((profile.clone(), false)));
+    // One that is not used is told of, once.
+    assert!(other_profile_notice(&usual, &profile).unwrap().contains(&*profile.to_string_lossy()));
+    assert_eq!(other_profile_notice(&usual, &profile), None);
+}
+
+#[test]
+fn a_profile_is_handed_over_only_where_there_is_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let given = |args: &[&str]| given_profile(args.iter().map(std::ffi::OsString::from));
+    let (exe, flag) = ("tequila-launcher.exe", PROFILE_ARGUMENT);
+    assert_eq!(given(&[exe, flag, dir]), None);
+    fs::write(tmp.path().join("launcher-config.json"), b"{}").unwrap();
+    assert_eq!(given(&[exe, flag, dir]), Some(tmp.path().to_owned()));
+    assert_eq!(given(&[exe, "--play", flag, dir]), Some(tmp.path().to_owned()));
+    for args in [&[][..], &[exe], &[exe, flag], &[exe, dir], &[exe, flag, "relative"]] {
+        assert_eq!(given(args), None);
+    }
+}
+
 /// What `--play` needs of the runner's `process-status`.
 #[derive(Deserialize)]
 struct PlayStatus {
@@ -1288,23 +1377,35 @@ fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
     std::hint::black_box(BUILD_ID);
+    // (This program started again as administrator, for the one right that PC Setup asks for.)
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--grant-large-pages") {
+        std::process::exit(large_pages::apply_elevated_grant_exit_code(&args.next().unwrap_or_default()) as i32);
+    }
     let play = wants_play(std::env::args_os());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             updater::recover_installation()?;
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
+            let mut other_profile = None;
+            let base = if let Some(dir) = given_profile(std::env::args_os()) {
                 dir
-            } else if user_data.is_dir() {
-                user_data.join("tequila-launcher")
+            } else if let Some(dir) = portable {
+                dir
             } else {
-                app.path().app_config_dir()?
+                let usual = app.path().app_config_dir()?;
+                match old_shared_profile(Path::new("F:/UserData"), fixed_drive("F:\\"), &usual) {
+                    Some((dir, true)) => dir,
+                    other => {
+                        other_profile = other.map(|(dir, _)| dir);
+                        usual
+                    }
+                }
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
@@ -1321,8 +1422,10 @@ fn main() {
                 playtime.clone(),
             );
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
+            large_pages::set_record(base.join("large-pages-granted"));
             app.manage(Launcher {
                 base,
+                other_profile,
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),

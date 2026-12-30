@@ -58,6 +58,16 @@ pub(crate) fn trees_mended() {
     TREES.store(true, Release);
 }
 
+#[cfg(test)]
+pub(crate) fn trees_are_mended() -> bool {
+    TREES.load(Acquire)
+}
+
+/// Whether `key` is one of the trees' two levels, and they may run (`mended`).
+fn trees_free(key: &str, mended: bool) -> bool {
+    mended && matches!(key, "tree_quality" | "imposter_quality")
+}
+
 fn yes(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| opted_in(name, &v))
 }
@@ -88,28 +98,67 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
         TOLD.store(on.into(), Relaxed);
         return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), automatic(on, checked_policy()));
     }
-    if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
-        // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
+    if bias_goes(key, chosen, own) {
         return Some(0.0);
     }
     if let Some(step) = tex_upgrades::floor(key, chosen, own) {
         return Some(step);
     }
-    // (The engine without its own anti-aliasing does not shake its camera, and an upscaler of ours needs that.)
-    if key == "taa" && chosen == Some(0.0) && ours_makes_it_large() && !switch("LARP_ALLOW_TAA_OFF", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1")) {
+    if taa_stays(key, chosen) {
         return Some(1.0);
     }
     // (The card is chosen long before the engine makes its first settings current, and this one only counts then.)
     if key == LAMPS_ON_RADEON.key {
         return lamps(crate::render::is_radeon(), chosen, own, |free| switch(free, yes));
     }
-    let trees = TREES.load(Acquire) && matches!(key, "tree_quality" | "imposter_quality");
+    let trees = trees_free(key, TREES.load(Acquire));
     let now = by_rules(key, chosen, own, |free| trees || switch(free, yes));
     match key {
         "directional_shadow_quality" if switch("LARP_SUN_SHADOWS_MEDIUM", yes) || switch("LARP_SUN_SHADOWS_ABOVE_MEDIUM", no) => at_most(now, own, 1.0),
         "shadow_soft_shadows" if switch("LARP_SOFT_SHADOWS_LOW", yes) || switch("LARP_SOFT_SHADOWS_ABOVE_LOW", no) => at_most(now, own, 0.0),
         _ => now,
     }
+}
+
+/// What the engine gets in the place of what was chosen for `key`, or of its own where nothing was, and the key of the text that says why. None: it
+/// gets just that. For a menu, which asks for every row as often as it is drawn: unlike [`held`] this keeps nothing and names no rule in the log.
+pub(super) fn instead(key: &'static str, chosen: Option<f64>, own: Option<f64>, output: Option<(u32, u32)>) -> Option<(f64, &'static str)> {
+    let trees = trees_free(key, TREES.load(Acquire));
+    let (now, why) = if key == "lens_flares_screen_res_div_exponent" {
+        (lens_flares_held_with(chosen, own?, output, ours_makes_it_large(), lens_flares_free()), BREAKS)
+    } else if let Some(v) = crate::render::raw::holds(key) {
+        (Some(v), MAX_RT)
+    } else if bias_goes(key, chosen, own) {
+        (Some(0.0), UPSCALER)
+    } else if taa_stays(key, chosen) {
+        (Some(1.0), UPSCALER)
+    } else {
+        let free = |free| trees || switch(free, yes);
+        let made = if key != LAMPS_ON_RADEON.key {
+            ruled(key, chosen, own, free)
+        } else if crate::render::is_radeon() {
+            made(&LAMPS_ON_RADEON, chosen, own, free)
+        } else {
+            None
+        };
+        (made?.0, BREAKS)
+    };
+    // (Not of what is held as it would be anyway.)
+    now.filter(|&is| chosen.or(own) != Some(is)).map(|is| (is, why))
+}
+
+const BREAKS: &str = "menu.f10.held.picture";
+const UPSCALER: &str = "menu.f10.held.upscaler";
+const MAX_RT: &str = "menu.f10.held.max_rt";
+
+/// (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
+fn bias_goes(key: &str, chosen: Option<f64>, own: Option<f64>) -> bool {
+    key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out()
+}
+
+/// (The engine without its own anti-aliasing does not shake its camera, and an upscaler of ours needs that.)
+fn taa_stays(key: &str, chosen: Option<f64>) -> bool {
+    key == "taa" && chosen == Some(0.0) && ours_makes_it_large() && !switch("LARP_ALLOW_TAA_OFF", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Asked once a frame: whether the engine has to hear anew how many textures it may sharpen a frame, as the room on the card changed and the player
@@ -208,8 +257,9 @@ fn at_most(chosen: Option<f64>, own: Option<f64>, most: f64) -> Option<f64> {
     if chosen.or(own).is_some_and(|v| v > most) { Some(most) } else { chosen }
 }
 
-fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
-    RULES.iter().find(|rule| rule.key == key).map_or(chosen, |rule| by_rule(rule, chosen, own, free))
+/// What one of the [`RULES`] makes of a value, and which. None: no rule changes it.
+fn ruled(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<(Option<f64>, &'static Rule)> {
+    made(RULES.iter().find(|rule| rule.key == key)?, chosen, own, free)
 }
 
 /// How far the lamps' shadows are traced ([`LAMPS_ON_RADEON`]).
@@ -217,7 +267,8 @@ fn lamps(radeon: bool, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'st
     if radeon { by_rule(&LAMPS_ON_RADEON, chosen, own, free) } else { chosen }
 }
 
-fn by_rule(rule: &Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+/// What this rule makes of a value. None: it stays.
+fn made(rule: &'static Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<(Option<f64>, &'static Rule)> {
     let now = match rule.held {
         Held::AtMost(most) => at_most(chosen, own, most),
         Held::Always(most) => at_most(chosen, own, most).or(Some(most)),
@@ -226,9 +277,15 @@ fn by_rule(rule: &Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'s
             _ => chosen,
         },
     };
-    if now == chosen || free(rule.free) {
-        return chosen;
-    }
+    (now != chosen && !free(rule.free)).then_some((now, rule))
+}
+
+fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+    RULES.iter().find(|rule| rule.key == key).map_or(chosen, |rule| by_rule(rule, chosen, own, free))
+}
+
+fn by_rule(rule: &'static Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+    let Some((now, rule)) = made(rule, chosen, own, free) else { return chosen };
     // (Not of what is held as it would be anyway.)
     if chosen.or(own).zip(now).is_some_and(|(would, is)| would != is) {
         static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -286,8 +343,12 @@ fn lens_flares_held_with(
     }
 }
 
+fn lens_flares_free() -> bool {
+    switch("LARP_LENS_FLARES_ABOVE_RETAIL", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(super) fn lens_flares_held(chosen: Option<f64>, own: f64, output: Option<(u32, u32)>) -> Option<f64> {
-    let allow = switch("LARP_LENS_FLARES_ABOVE_RETAIL", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1"));
+    let allow = lens_flares_free();
     let external = ours_makes_it_large();
     let res = lens_flares_held_with(chosen, own, output, external, allow);
     if res != chosen && let Some(size) = output {
@@ -396,6 +457,42 @@ mod tests {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == rule.key), "{}", rule.key);
         }
         assert!(BY_UPSCALER.iter().all(|key| larp_game::settings::SETTINGS.iter().any(|s| s.key == *key)));
+    }
+
+    #[test]
+    fn a_menu_is_told_what_the_engine_gets_instead() {
+        // (Whoever runs the tests may have the switches.)
+        let _one = crate::settings::alone();
+        let free = |key: &str| RULES.iter().any(|rule| rule.key == key && switch(rule.free, yes));
+        for (key, chosen, own, is) in [
+            ("global_illumination_quality", Some(3.0), Some(1.0), Some(2.0)),
+            ("global_illumination_quality", Some(3.0), None, Some(2.0)),
+            ("global_illumination_quality", Some(2.0), Some(1.0), None),
+            // (Their shadows are right at every level by now.)
+            ("rt_directional_shadows", None, Some(2.0), None),
+            ("rt_local_shadows", Some(3.0), Some(1.0), None),
+            ("rt_local_shadows", None, Some(1.0), None),
+            ("tree_tessellation_enabled", None, Some(0.0), None),
+            ("tree_tessellation_enabled", Some(1.0), Some(0.0), Some(0.0)),
+        ] {
+            let is = is.filter(|_| !free(key)).map(|v| (v, BREAKS));
+            assert_eq!(instead(key, chosen, own, None), is, "{key} {chosen:?} {own:?}");
+        }
+        assert_eq!(instead("water_quality", Some(3.0), Some(1.0), None), None);
+        for why in [BREAKS, UPSCALER, MAX_RT] {
+            assert!(larp_core::i18n::lookup(why).is_some_and(|text| text.contains("{0}")), "{why}");
+        }
+    }
+
+    #[test]
+    fn trees_go_above_the_engines_own_level_once_they_are_mended() {
+        for key in ["tree_quality", "imposter_quality"] {
+            let of = |chosen, mended| by_rules(key, chosen, Some(1.0), |_| trees_free(key, mended));
+            assert_eq!([Some(2.0), Some(3.0), Some(0.0), None].map(|chosen| of(chosen, false)), [Some(1.0), Some(1.0), Some(0.0), None], "{key}");
+            assert_eq!([Some(2.0), Some(3.0), Some(0.0), None].map(|chosen| of(chosen, true)), [Some(2.0), Some(3.0), Some(0.0), None], "{key}");
+        }
+        // Nothing else goes with them.
+        assert!(RULES.iter().filter(|r| trees_free(r.key, true)).count() == 2);
     }
 
     #[test]

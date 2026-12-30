@@ -1,6 +1,7 @@
 // The depth of rigid things in lists: the title's MS_VS_CascadeShadows_drawTexture. A group draws one piece of one thing,
 // or up to 128 small things with one piece each. An entry says
 //   SHIFTS         the word with the byte shifts of the raw views
+//   ZERO           the word right before it, which the host sets to 0 (rigid.hlsli)
 //   THINGS         the entry in table 1 of the things' numbers; the next one has a bit for each that is hidden
 //   TEXTURED       a texture coordinate is handed on, too
 //
@@ -40,10 +41,10 @@ uint share(uint i, float each) { return (uint)(((float)i + 0.5) * each); }
 [numthreads(LANES, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint command = c[3].x, pack = command >> 29, shift = (SHIFTS >> 28) & 12, first = (group.x & 33554431u) << pack;
-    const uint2 head = mesh.Load2(shift), named = tables.Load2(((c[2].y >> 5) << 2) + THINGS * 4);
+    const uint command = rootRow(3).x, pack = command >> 29, shift = (SHIFTS >> 28) & 12, first = (group.x & 33554431u) << pack;
+    const uint2 head = mesh.Load2(shift), named = tables.Load2(((rootRow(2).y >> 5) << 2) + THINGS * 4);
     const uint record = records.Load(((command << 2) & 536870908u) + ((SHIFTS >> 24) & 12));
-    const uint shared_ = tables.Load(((c[2].x >> 5) << 2) + 128);
+    const uint shared_ = tables.Load(((rootRow(2).x >> 5) << 2) + 128);
     const uint4 h = vertices_.Load4(0);
     const float4 lo = vertices_.Load<float4>(96), scale = vertices_.Load<float4>(112);
     const Buf ids = buf(named.x), hides = buf(named.y);

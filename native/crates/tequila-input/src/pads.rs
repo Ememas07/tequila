@@ -108,6 +108,18 @@ fn period_of(busy: Duration, any: bool, rests: bool) -> Duration {
     if any || !rests { busy } else { busy.max(IDLE) }
 }
 
+/// What the log says of a device's path (`\\?\hid#vid_054c&pid_0ce6#<this one>#{<class>}`): how it is connected and what it is. What tells one device
+/// from every other is left out, also a Bluetooth address at the end of the middle part: players post their logs.
+pub(crate) fn kind(path: &str) -> String {
+    let mut parts = path.split('#');
+    let (way, what) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let what = match what.rsplit_once('_') {
+        Some((what, address)) if address.len() == 12 && address.bytes().all(|b| b.is_ascii_hexdigit()) => what,
+        _ => what,
+    };
+    format!("{way}#{what}")
+}
+
 /// Whether there is a pad that is not Sony's (or one of Sony's that SDL reads).
 pub(crate) fn connected() -> bool {
     xinput::connected() || sdl::active() && sdl::pads().iter().any(Option::is_some) || OURSELVES.load(Relaxed) && !others().is_empty()
@@ -192,6 +204,18 @@ fn tell(motors: Motors, taken: impl Fn() -> bool, mut host: impl FnMut(Motors)) 
 mod tests {
     use super::*;
     use crate::pad::{A, B, X, Y};
+
+    #[test]
+    fn the_log_has_no_device_of_its_own() {
+        for (path, said) in [
+            (r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&2a1b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}", r"\\?\hid#vid_054c&pid_0ce6&mi_03"),
+            (r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#b&d3e9&8&0000#{4d1e}", r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6"),
+            (r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02045e_pid&0b13_rev&0509_c8a1b2c3d4e5#9&1&0&0000#{4d1e}", r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02045e_pid&0b13_rev&0509"),
+            ("", "#"),
+        ] {
+            assert_eq!(kind(path), said);
+        }
+    }
 
     #[test]
     fn other_pads_go_where_no_xbox_pad_is() {

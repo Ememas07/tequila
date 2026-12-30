@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { allowsNative, isUpscalerActive, parseResolution, recommendedPresetFor, upscalerModeChoices } from '../src/preset.js'
+import { allowsNative, isUpscalerActive, parseResolution, recommendedPresetFor, settingsForInstalledDlssFg, upscalerModeChoices } from '../src/preset.js'
 
 const GiB = 2 ** 30
 
@@ -49,6 +49,13 @@ test('a saved upscaler mode is always among the choices', () => {
   }
   assert.deepEqual(upscalerModeChoices(all, 'quality', true), all)
   assert.deepEqual(upscalerModeChoices(all, 'quality', false), all.slice(1))
+})
+
+test('installing DLSS Frame Generation keeps what the player chose', () => {
+  for (const none of ['default', 'off', undefined]) {
+    assert.deepEqual(settingsForInstalledDlssFg(none), { frame_generation: '2x', frame_generator: 'dlss' })
+  }
+  for (const own of ['2x', '3x', '4x']) assert.deepEqual(settingsForInstalledDlssFg(own), {})
 })
 
 test('isUpscalerActive normalizes case, whitespace, and native mode', () => {

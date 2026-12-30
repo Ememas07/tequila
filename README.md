@@ -189,5 +189,6 @@ Outputs `target\release\tequila.exe` (classic engine alone).
 
 ```powershell
 .\scripts\build-release.ps1 -Lto thin -SkipInstaller -AllowDirty   # fast local test build
-.\scripts\build-release.ps1 -Lto fat                               # full release build (clean tree)
+.\scripts\build-release.ps1 -Lto fat                               # full build (clean tree)
+.\scripts\build-release.ps1 -Lto fat -Official                     # a release of the project: its launcher installs later releases
 ```

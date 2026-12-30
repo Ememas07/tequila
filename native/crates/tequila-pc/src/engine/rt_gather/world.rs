@@ -77,6 +77,9 @@ pub struct World {
     /// the walk's own load of it was pointed at (a tree's distance in the
     /// ray-traced scene).
     pub body_least: f32,
+    /// What [`crate::engine::mirror_trees`] has the walk take instead of the
+    /// tangent of the scene's angle for whole batches of strands.
+    pub batch: Option<f32>,
     /// The address of the image's geometry of the scene's own instance.
     pub scene_geometry: u64,
     /// The image's second and third rows of an identity, as it stores them.
@@ -126,6 +129,7 @@ impl World {
             marked_rows: 0xC_2090,
             mark_scale: 2.0,
             body_least: 1.0,
+            batch: None,
             scene_geometry: 0xC_3000,
             row2: [0, 0x3F80_0000],
         }

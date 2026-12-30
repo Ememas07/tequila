@@ -52,6 +52,10 @@ const LOCAL_SETTINGS: &[&str] = &[
     "hdr_black_level",
     "hdr_brightness",
     "hdr_paper_white",
+    "hdr_ui_nits",
+    "hdr_game_nits",
+    "hdr_gamut_target",
+    "reno4_peak_nits",
     "gamma",
 ];
 
@@ -290,6 +294,14 @@ mod tests {
         for key in changes.keys() {
             assert!(settings::shareable_keys().any(|k| k == key), "{key}");
         }
+    }
+
+    #[test]
+    fn the_gamut_of_a_screen_stays_on_its_pc() {
+        assert!(settings::shareable_keys().any(|key| key == "hdr_gamut_target"));
+        let gamut = values(&[("hdr_gamut_target", "dci_p3")]);
+        assert!(build(&LaunchOptions::default(), &gamut).unwrap().settings.is_empty());
+        assert!(!settings_changes(&gamut).contains_key("hdr_gamut_target"));
     }
 
     #[test]

@@ -2318,7 +2318,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         bytes: 0x77A_E300,
         region: 0x77A_EB08,
         region_size: 0x77A_EB18,
-        seen: &[49_283_072],
+        // (The second: with the 46 MiB the renderer adds for the materials' constants, in front of the pool.)
+        seen: &[49_283_072, 49_283_072 + (46 << 20)],
         record: 48,
         most: 40_000,
         taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
@@ -2747,7 +2748,7 @@ mod tests {
         assert_eq!(room.most, 40_000);
         assert_eq!(room.taken.entry, &[0x89, 0x06, 0x48, 0x89, 0xF8]);
         assert!((5..=19).contains(&room.taken.entry.len()));
-        assert_eq!(room.seen, &[49_283_072]);
+        assert_eq!(room.seen, &[49_283_072, 97_517_568]);
         let region = 0x4EBD_0000usize..=0x4EBD_0000usize + 49_283_072;
         let pool = 0x50FD_0000usize;
         assert!(region.contains(&pool));

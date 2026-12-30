@@ -255,8 +255,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["resolution", "*console", "+aspect_ratio", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
-            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_scale"]),
-            ("look.section.world", &["crowd_density", "traffic_density"]),
+            ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_scale", "hair_shaders"]),
+            ("look.section.world", &["crowd_density", "traffic_density", "tree_quality", "imposter_quality"]),
             ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "full_reflections", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
@@ -318,7 +318,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
-            ("look.section.output", &["+display_mode", "+hdr", "+dolby_vision", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
+            ("look.section.output", &["+display_mode", "+hdr", "+renodx_version", "+dolby_vision", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side"]),
             ("look.section.achievements", &["+achievements"]),
@@ -1197,7 +1197,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
-                        "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"motion_blur"|"exposure"|"color_temperature"|
+                        "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"hair_shaders"|"motion_blur"|"exposure"|"color_temperature"|
                         "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"full_reflections"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
@@ -3158,7 +3158,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
-                        pending: false,
+                        pending: o.key == "fog_filter" && crate::render::smooth::pending(o.values[at].0),
                     }
                 }
                 Item::See => Line::Row {
@@ -3441,6 +3441,15 @@ fn view(s: &State) -> View {
             } else {
                 vec![t("look.console.next").to_owned()]
             };
+            if o.key == "fog_filter" && crate::render::smooth::unavailable(o.values[at].0) {
+                notes.push(t("look.start.fog_filter.unavailable").to_owned());
+            } else if o.key == "fog_filter" && crate::render::smooth::pending(o.values[at].0) {
+                let now = crate::render::smooth::choice();
+                if let Some((_, label)) = o.values.iter().find(|(v, _)| *v == now) {
+                    notes.push(crate::panels::f1::base::core::i18n::format("look.start.fog_filter.now", &[&t(label)]));
+                }
+                notes.push(t("look.console.next").to_owned());
+            }
             if super::extra::follows_controller(i) {
                 notes.push(t("look.start.follows_controller").to_owned());
             } else if super::extra::fixed(i) {

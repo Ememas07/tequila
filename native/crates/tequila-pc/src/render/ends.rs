@@ -14,6 +14,9 @@ const BEHIND: usize = 3;
 /// After so long, and so many frames of the engine's, they count all the same: there is a list that does not end, and memory runs out.
 const LONGEST: Duration = Duration::from_secs(10);
 const MANY: u64 = 100;
+/// Frames that counted all the same for so long, and so many of them in a row: that list is lost, and what it could still read goes back too. (The
+/// copies of constants have a pool of a fixed size, which would run dry for the rest of the session.)
+const LOST: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Books {
@@ -21,6 +24,8 @@ struct Books {
     began: VecDeque<Instant>,
     /// Since when no frame has counted, and how many ended meanwhile.
     waits: Option<(Instant, u64)>,
+    /// Since when each frame has counted all the same, and how many did.
+    forced: Option<(Instant, u64)>,
 }
 
 #[derive(Default)]
@@ -32,15 +37,25 @@ pub(crate) struct Ends {
     most: AtomicU64,
     longest: AtomicU64,
     given_up: AtomicU64,
+    /// Forced frames that gave everything back ([`LOST`]).
+    lost: AtomicU64,
 }
 
 impl Ends {
-    /// The engine ended a frame `now`. Whether it counts; `through`: whether the card is through with every list that was begun before a time.
-    pub(crate) fn frame(&self, now: Instant, through: impl Fn(Instant) -> bool) -> bool {
+    #[cfg(test)]
+    fn frame(&self, now: Instant, through: impl Fn(Instant) -> bool) -> bool {
+        self.advance(now, through).is_some()
+    }
+
+    /// None holds the frame. Some(false) counts it only to relieve pressure:
+    /// there is no completion guarantee for lists that may still read old constants.
+    /// After [`LOST`] of those in a row it is Some(true) without that guarantee, until the card is through again.
+    pub(crate) fn advance(&self, now: Instant, through: impl Fn(Instant) -> bool) -> Option<bool> {
         self.all.fetch_add(1, Relaxed);
         let mut b = self.books.lock().unwrap_or_else(|e| e.into_inner());
-        if b.began.len() < BEHIND || through(b.began[0]) {
-            b.waits = None;
+        let mut complete = b.began.len() < BEHIND || through(b.began[0]);
+        if complete {
+            (b.waits, b.forced) = (None, None);
         } else {
             let (since, frames) = b.waits.get_or_insert((now, 0));
             *frames += 1;
@@ -49,17 +64,25 @@ impl Ends {
                 self.held.fetch_add(1, Relaxed);
                 self.most.fetch_max(frames, Relaxed);
                 self.longest.fetch_max(took.as_micros() as u64, Relaxed);
-                return false;
+                return None;
             }
             if self.given_up.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!("PC renderer: a list that was begun does not end: what is given back goes by the number of frames alone meanwhile");
+            }
+            let (since, frames) = b.forced.get_or_insert((now, 0));
+            *frames += 1;
+            if *frames >= MANY && now - *since >= LOST {
+                complete = true;
+                if self.lost.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!("PC renderer: that list has not ended for {} s more and counts as lost: copies of constants are given back again", LOST.as_secs());
+                }
             }
         }
         b.began.push_back(now);
         if b.began.len() > BEHIND {
             b.began.pop_front();
         }
-        true
+        Some(complete)
     }
 
     /// The engine's frames so far.
@@ -111,6 +134,50 @@ mod tests {
         // It is through: they count again.
         assert!((0..5).all(|_| ends.frame(clock.next(), |_| true)));
         assert_eq!((ends.all(), ends.held.load(Relaxed), ends.most.load(Relaxed), ends.given_up.load(Relaxed)), (65, 37, 37, 0));
+    }
+
+    #[test]
+    fn a_timeout_does_not_prove_that_old_lists_finished() {
+        let ends = Ends::default();
+        let start = Instant::now();
+        let counts = |ms: u64| ends.advance(start + Duration::from_millis(ms), |_| false);
+        for i in 0..BEHIND as u64 {
+            assert_eq!(counts(i), Some(true));
+        }
+        for i in 0..MANY {
+            assert_eq!(counts(10 + i), None);
+        }
+        for i in 0..super::super::views::FRAMES {
+            assert_eq!(counts(11_000 + i), Some(false));
+        }
+        assert_eq!(ends.advance(start + Duration::from_secs(12), |_| true), Some(true));
+    }
+
+    /// The pool of copied constants would run dry for good otherwise.
+    #[test]
+    fn a_lost_list_does_not_keep_the_copies_for_good() {
+        let ends = Ends::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Held for ten seconds, a frame each 50 ms, then forced for just under a minute.
+        let run = |from: u64, to: u64| (from..to).step_by(50).map(|ms| ends.advance(at(ms), |_| false)).collect::<Vec<_>>();
+        assert_eq!(run(0, 150), [Some(true); BEHIND]);
+        assert!(run(150, 10_150).iter().all(Option::is_none));
+        assert!(run(10_150, 70_150).iter().all(|c| *c == Some(false)));
+        assert_eq!(ends.lost.load(Relaxed), 0);
+        // From then on everything goes back, as long as that list is there.
+        assert!(run(70_150, 80_150).iter().all(|c| *c == Some(true)));
+        assert_eq!(ends.lost.load(Relaxed), 200);
+        // The card is through again: the next late list has the whole time once more.
+        assert_eq!(ends.advance(at(80_150), |_| true), Some(true));
+        assert!(run(80_200, 90_200).iter().all(Option::is_none));
+        assert!(run(90_200, 150_200).iter().all(|c| *c == Some(false)));
+        assert_eq!(run(150_200, 150_250), [Some(true)]);
+        // A minute without frames is no reason: a few forced ones in front of it do not make a list lost.
+        let ends = Ends::default();
+        (0..150).step_by(50).for_each(|ms| assert_eq!(ends.advance(at(ms), |_| false), Some(true)));
+        (150..10_150).step_by(50).for_each(|ms| assert_eq!(ends.advance(at(ms), |_| false), None));
+        assert_eq!([10_150, 90_000, 90_050].map(|ms| ends.advance(at(ms), |_| false)), [Some(false); 3]);
     }
 
     /// Nothing would ever go back otherwise.

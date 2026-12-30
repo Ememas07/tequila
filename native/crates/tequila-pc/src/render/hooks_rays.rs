@@ -253,6 +253,8 @@ fn pool_is_sized(call: [u8; 5], card: u64, enabled: bool) -> bool {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        // (How full the room for corners gets is counted whoever has the call below.)
+        super::super::rays::room::watch(base);
         // (As `engine::enabled` reads it.)
         let large = std::env::var_os("LARP_BVH_LARGE_POOL").is_none() || larp_core::switch::on("LARP_BVH_LARGE_POOL");
         if pool_is_sized(get(base + place::POOL_SIZED), crate::render::card_memory(), large) {

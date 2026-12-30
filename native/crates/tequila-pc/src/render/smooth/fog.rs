@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PengVIn 0.3.3 (868b0c8, external/fog), adapted for Direct3D 12 by TrustNo1 in Darner (3392ea7e).
+// PengVIn 0.3.3 (868b0c8, external/fog), adapted for Direct3D 12 by TrustNo1 in Darner (3392ea7e); the second round by sher1y in Darner (24e20aed).
 //! Moving light reveals a four-pixel pattern where the engine combines new fog samples with earlier frames.
-//! Filter the current light and transmittance in two passes. The engine's history stays intact.
+//! Filter the current light and transmittance in two passes, twice: one round evens out the pattern but leaves blocks in the beams of local lights.
+//! The engine's history stays intact.
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -28,7 +29,7 @@ const FORMATS: [DXGI_FORMAT; 2] = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R10G10B10A2
 
 struct Between {
     size: [u32; 2],
-    /// Light and transmittance after the horizontal pass.
+    /// Light and transmittance after a round's horizontal pass.
     textures: [ID3D12Resource; 2],
 }
 
@@ -73,7 +74,13 @@ pub(super) fn fits(light: &Tex, clear: &Tex, depth: &Tex) -> Result<(), String> 
     Ok(())
 }
 
-/// Record both passes and return all textures to their original layout.
+/// Rounds of the two passes: the pattern of four needs one, the blocks that remain a second.
+const ROUNDS: usize = 2;
+/// How far before or behind a point its neighbour may be to count, as a part of the point's distance. With a tenth, a bright beam close behind
+/// a person bled onto their outline.
+const STRICT: f32 = 0.02;
+
+/// Record all rounds and return all textures to their original layout.
 pub(super) fn record(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList7,
@@ -95,7 +102,7 @@ pub(super) fn record(
         kept.between = Some(Between { size, textures: [a?, b?] });
     }
     if kept.pass.is_none() {
-        kept.pass = Some(Pass::new(device, PROGRAM, 2, 3, 2)?);
+        kept.pass = Some(Pass::new(device, PROGRAM, 3, 3, 2)?);
     }
     let (Some(pass), Some(Between { textures: between, .. })) = (&mut kept.pass, &kept.between) else { return Err("no program".into()) };
     let groups = size.map(|s| s.div_ceil(8));
@@ -105,15 +112,17 @@ pub(super) fn record(
     let ours = [&between[0], &between[1]];
 
     use Is::{Home, Read, Written};
-    turn_batch(list, &[(ours[0], Home, Written), (ours[1], Home, Written)]);
-    let [a, b] = with(theirs);
-    pass.run(device, list, &[1, 0], &[Some(a), Some(b), far], &with(ours), groups);
+    for _ in 0..ROUNDS {
+        turn_batch(list, &[(ours[0], Home, Written), (ours[1], Home, Written)]);
+        let [a, b] = with(theirs);
+        pass.run(device, list, &[1, 0, STRICT.to_bits()], &[Some(a), Some(b), far], &with(ours), groups);
 
-    turn_batch(list, &[(ours[0], Written, Read), (ours[1], Written, Read), (theirs[0], Home, Written), (theirs[1], Home, Written)]);
-    let [a, b] = with(ours);
-    pass.run(device, list, &[0, 1], &[Some(a), Some(b), far], &with(theirs), groups);
+        turn_batch(list, &[(ours[0], Written, Read), (ours[1], Written, Read), (theirs[0], Home, Written), (theirs[1], Home, Written)]);
+        let [a, b] = with(ours);
+        pass.run(device, list, &[0, 1, STRICT.to_bits()], &[Some(a), Some(b), far], &with(theirs), groups);
 
-    turn_batch(list, &[(ours[0], Read, Home), (ours[1], Read, Home), (theirs[0], Written, Home), (theirs[1], Written, Home)]);
+        turn_batch(list, &[(ours[0], Read, Home), (ours[1], Read, Home), (theirs[0], Written, Home), (theirs[1], Written, Home)]);
+    }
     Ok(())
 }
 
@@ -144,7 +153,7 @@ impl Recorder {
                 rays::barrier(list);
                 done = Some(record(&r.device, list, light, clear, depth, |when| r.lists.through(when)));
             })
-        };
+        }.then_some(()).ok_or("there is no list")?;
         done.unwrap_or_else(|| Err("there is no list".into()))
     }
 }

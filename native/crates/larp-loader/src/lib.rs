@@ -40,6 +40,7 @@ pub mod resolve;
 mod stacks;
 mod threads;
 mod thunks;
+mod title_faults;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
@@ -49,7 +50,7 @@ pub use crash::{
     before_a_crash_ends_it, step_over_checks, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes, tell_about_memory,
 };
-pub use parachute_guard::enable_parachute_guard;
+pub use parachute_guard::{enable_parachute_guard, enable_script_list_guard};
 pub use script_null::answer_gone_objects;
 pub use script_guard::enable_script_guard;
 pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};
@@ -63,6 +64,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{Thread, dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
+pub use title_faults::{TITLE_FAULTS, enable_title_faults, title_fault_code, title_faults_passed};
 pub use tls::{native_tls_slot_getter, taken_for_own_program, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

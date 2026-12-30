@@ -102,6 +102,31 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#ifdef SHADOW_BLEND
+// (tequila-pc's form 86.) The sun's shadow on a reflected hit comes from the shadow map or from a ray, and changed from one to the other at a line. In a
+// band before that line (the last tenth of the picture; where the map fades out by itself) chance now says of more and more hits that they are beyond
+// it, and the branches below do what they do there. Nothing else is traced.
+//
+// Two numbers in [0, 1), spread evenly, out of the bits of the reflected hit, which moves with its ray in every frame.
+float2 blendDice(precise float3 hit)
+{
+    uint3 v = asuint(hit) * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    return float2(v.xy >> 8u) * (1.0f / 16777216.0f);
+}
+// Whether a hit at `at` of a band (0: its beginning, 1: its end) counts as beyond it. No number: it does not.
+bool blendBeyond(float at, float die)
+{
+    float f = saturate(at);
+    return die < f * (2.0f - f);
+}
+#endif
+
 void comp_main()
 {
     // A group is one 32-lane wave. The population of the lower lane mask
@@ -284,6 +309,12 @@ void comp_main()
                 float _913 = _758.y + mad(_737.y, _880, mad(_716.y, _879, ((_697 == 0.0f) || _886) ? 0.0f : _901));
                 float _914 = _758.z + mad(_737.z, _880, mad(_716.z, _879, ((_698 == 0.0f) || _886) ? 0.0f : _905));
                 _922 = (_453 && (_454 && ((abs(_913) < _898) && (0.0f <= _914)))) ? 4294967295u : 0u;
+#ifdef SHADOW_BLEND
+                if (blendBeyond((max(abs(_897), abs(_913)) / _898 - 0.9f) * 10.0f, blendDice(float3(_876, _879, _880)).x))
+                {
+                    _922 = 0u;
+                }
+#endif
             }
             else
             {
@@ -343,6 +374,12 @@ void comp_main()
                 float _1106 = ((_1102 & 2147483647u) == 0u) ? asfloat(_1102) : min(_1075, _1099);
                 uint _1109 = asuint(_1106) | asuint(_1087);
                 _1121 = (_453 && (_454 && (1.0f > mad(((_1109 & 2147483647u) == 0u) ? asfloat(_1109) : min(_1106, _1087), 16.666667938232421875f, -7.0f)))) ? 4294967295u : 0u;
+#ifdef SHADOW_BLEND
+                if (blendBeyond(mad(((_1109 & 2147483647u) == 0u) ? asfloat(_1109) : min(_1106, _1087), 16.666667938232421875f, -7.0f), blendDice(float3(_876, _879, _880)).y))
+                {
+                    _1121 = 0u;
+                }
+#endif
             }
             bool _1122 = 4294967295u == _922;
             bool _1123 = _117.y == 0u;

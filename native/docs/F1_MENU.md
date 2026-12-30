@@ -72,6 +72,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Anisotropic filtering | menu `aniso` | nat-menu (the native program reads `LARP_ANISO` at its start; the row has to hand it over) |
 | Temporal anti-aliasing | `taa` | works |
 | Draw distance | `draw_scale` | works |
+| Hair shaders (experimental) | `hair_shaders` | works, with DLSS only |
 
 ### World
 
@@ -79,6 +80,8 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Crowd density | `crowd_density` | works |
 | Traffic density | `traffic_density` | works |
+| Tree quality | `tree_quality` | works |
+| Imposter quality | `imposter_quality` | works |
 
 ### Ray tracing
 
@@ -118,9 +121,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Sharpening strength (adv.) | `sharpen_intensity` | works |
 | Screen-space samples | `ssro_sample_count` | works |
 | Transfer queues | `transfer_queues_enabled` | works |
-| Tree quality | `tree_quality` | works |
-| Tree tessellation | `tree_tessellation_enabled` | works |
-| Imposter quality | `imposter_quality` | works |
+| Tree tessellation | `tree_tessellation_enabled` | held at off: trees flicker with it (`LARP_TREE_TESSELLATION_ALLOW=1` frees it) |
 | High-detail vehicles | `vehicle_hd_count` | works |
 | Map multisampling | `map_msaa` | works |
 | Variable-rate shading | `vrs_enabled` | works |
@@ -154,7 +155,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Lens flare | menu `lens_flare` | works |
 | Depth of field | menu `depth_of_field` | works |
 | Heat haze | menu `heat_haze` | works |
-| Fog and smoke filter | menu `fog_filter` | works immediately, off by default. F1 saves the choice in `menu_style.ini`. An explicit `LARP_FOG_FILTER` or, if unset, `DARNER_FOG_FILTER` overrides the saved choice. |
+| Fog and smoke filter | menu `fog_filter` | Off (`0`, default) and Current (`1`, previously On) switch live. Improved (`2`) needs a restart to enter or leave. If Improved fails, the renderer uses Current unless you have already selected Off. F1 saves the choice in `menu_style.ini`. An explicit `LARP_FOG_FILTER` or, if unset, `DARNER_FOG_FILTER` overrides the saved choice. |
 | Yellow filter | `yellow_filter` | works |
 | Weather | menu `weather` | works |
 

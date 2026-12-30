@@ -3,6 +3,7 @@
 //   STREAM         the register of the vertices
 //   COMMAND        the word that says where the draw's list of pieces is, if it has one
 //   SHIFTS         the word with the byte shifts of the raw views
+//   ZERO           the word right before it, which the host sets to 0 (rigid.hlsli)
 //   CAMERA         the camera's entry in table 1. Without it, camera and matrix are root views (b128, t128)
 //   WHOLE_WORLD    the thing's matrix has four columns
 //   LISTED         the draw's list names a thing with each piece; the entry of the things' numbers in table 1
@@ -36,10 +37,10 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const float4 lo = vertices_.Load<float4>(96), scale = vertices_.Load<float4>(112);
     Rows m, v;
 #ifdef CAMERA
-    const Buf cam = cbv(tables.Load(((c[2].y >> 5) << 2) + CAMERA * 4));
+    const Buf cam = cbv(tables.Load(((rootRow(2).y >> 5) << 2) + CAMERA * 4));
 #endif
 #ifdef LISTED
-    const Buf ids = buf(tables.Load(((c[2].y >> 5) << 2) + LISTED * 4));
+    const Buf ids = buf(tables.Load(((rootRow(2).y >> 5) << 2) + LISTED * 4));
 #elif defined(WHOLE_WORLD)
     m.x = world.Load<float4>(WORLD_AT);
     m.y = world.Load<float4>(WORLD_AT + 16);

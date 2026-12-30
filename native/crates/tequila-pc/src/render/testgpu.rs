@@ -33,6 +33,20 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
     r.expect("a buffer")
 }
 
+/// Windows' own renderer, for what must be the same on any card.
+pub(crate) fn warp() -> Gpu {
+    use windows::Win32::Graphics::Dxgi::*;
+    // SAFETY: plain creations.
+    unsafe {
+        let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
+        let device = device.unwrap();
+        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        Gpu { device, queue }
+    }
+}
+
 impl Gpu {
     /// `None` without a card (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {

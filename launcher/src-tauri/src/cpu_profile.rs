@@ -87,6 +87,9 @@ pub struct CpuInfo {
     /// More than one core efficiency class (Intel P+E). `None` when unknown.
     pub hybrid: Option<bool>,
     pub x3d: bool,
+    /// The processor and Windows have AVX-512, by the question the game itself asks (Native's `engine/avx512`). Never by the name: a
+    /// Ryzen 7 5800X3D has none, a Ryzen 7 9700X does.
+    pub avx512: bool,
     pub logical_cores: usize,
 }
 
@@ -236,10 +239,21 @@ fn hybrid() -> Option<bool> {
     None
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_avx512() -> bool {
+    is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn has_avx512() -> bool {
+    false
+}
+
 pub fn detect() -> CpuInfo {
     let name = cpu_name();
     CpuInfo {
         x3d: name.as_deref().is_some_and(is_x3d),
+        avx512: has_avx512(),
         name,
         hybrid: hybrid(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -251,7 +265,7 @@ mod tests {
     use super::*;
 
     fn cpu(name: &str, hybrid: Option<bool>, threads: usize) -> CpuInfo {
-        CpuInfo { name: Some(name.into()), hybrid, x3d: is_x3d(name), logical_cores: threads }
+        CpuInfo { name: Some(name.into()), hybrid, x3d: is_x3d(name), avx512: false, logical_cores: threads }
     }
 
     #[test]

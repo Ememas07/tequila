@@ -1,8 +1,14 @@
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
-use super::switches;
-use std::sync::atomic::{
-    AtomicBool, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+use super::{frontdoor::worth_a_line, switches};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    time::{Duration, Instant},
 };
 
 static SHADOWS: AtomicBool = AtomicBool::new(true);
@@ -29,12 +35,27 @@ impl Usage {
         }
     }
 
-    fn note(&self, [used, limit]: [u32; 2]) {
+    /// How many scenes had no room left by now, if this one has none.
+    fn note(&self, [used, limit]: [u32; 2]) -> Option<u64> {
         self.last.store(used.into(), Relaxed);
         self.peak.fetch_max(used.into(), Relaxed);
         self.limit.store(limit.into(), Relaxed);
-        self.scenes_at_limit
-            .fetch_add(u64::from(limit != 0 && used >= limit), Relaxed);
+        (limit != 0 && used >= limit).then(|| self.scenes_at_limit.fetch_add(1, Relaxed) + 1)
+    }
+}
+
+/// When the size of the scene is told: as the sun's plants come and go, and now and then while they are there.
+struct Told(Option<(bool, Instant)>);
+
+impl Told {
+    const PAUSE: Duration = Duration::from_secs(60);
+
+    fn due(&mut self, now: Instant, wind: bool) -> bool {
+        let due = self.0.is_none_or(|(was, at)| was != wind || (wind && now.duration_since(at) >= Self::PAUSE));
+        if due {
+            self.0 = Some((wind, now));
+        }
+        due
     }
 }
 
@@ -61,8 +82,22 @@ pub fn note_filled_scene(scene: FilledScene) {
     WIND_ACTIVE.store(scene.wind, Relaxed);
     SCENES.fetch_add(1, Relaxed);
     WIND_SCENES.fetch_add(u64::from(scene.wind), Relaxed);
-    DYNAMIC.note(scene.dynamic_structures);
-    INSTANCES.note(scene.instances);
+    for (what, usage, now) in [
+        ("moving structures", &DYNAMIC, scene.dynamic_structures),
+        ("objects", &INSTANCES, scene.instances),
+    ] {
+        if let Some(times) = usage.note(now)
+            && worth_a_line(times)
+        {
+            let [used, limit] = now;
+            tracing::warn!(what, used, limit, times, "RT plants: the scene for rays is full, so shadows and reflections may lack things");
+        }
+    }
+    static TOLD: Mutex<Told> = Mutex::new(Told(None));
+    if TOLD.lock().unwrap_or_else(|e| e.into_inner()).due(Instant::now(), scene.wind) {
+        let ([moving, moving_limit], [objects, objects_limit]) = (scene.dynamic_structures, scene.instances);
+        tracing::info!(every_plant = scene.wind, moving, moving_limit, objects, objects_limit, "RT plants: size of the scene for rays");
+    }
 }
 
 pub fn clear_wind_override() {
@@ -70,6 +105,9 @@ pub fn clear_wind_override() {
 }
 
 pub(super) fn report() {
+    if SCENES.load(Relaxed) == 0 {
+        return;
+    }
     let [dynamic, instances] = [&DYNAMIC, &INSTANCES]
         .map(|usage| [&usage.peak, &usage.limit, &usage.scenes_at_limit].map(|value| value.load(Relaxed)));
     tracing::info!(
@@ -85,4 +123,27 @@ pub(super) fn report() {
         scenes_at_instance_cap = instances[2],
         "RT plants for path traced sun shadows"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_scene_is_counted_and_one_without_a_limit_is_not() {
+        let usage = Usage::new();
+        let noted = [[3, 4], [4, 4], [2, 4], [9, 4], [9, 0]].map(|now| usage.note(now));
+        assert_eq!(noted, [None, Some(1), None, Some(2), None]);
+        assert_eq!(usage.peak.load(Relaxed), 9);
+    }
+
+    #[test]
+    fn the_size_is_told_on_a_change_and_each_minute_with_the_plants() {
+        let start = Instant::now();
+        let mut told = Told(None);
+        let mut due = |seconds, wind| told.due(start + Duration::from_secs(seconds), wind);
+        assert!(due(0, false) && !due(100, false));
+        assert!(due(101, true) && !due(160, true) && due(161, true));
+        assert!(due(162, false) && !due(300, false));
+    }
 }

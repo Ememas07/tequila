@@ -17,6 +17,8 @@ pub(super) const MASK_PASS: usize = 0x35d9a60;
 pub(super) const FIRST_GATHER: usize = 0x356ec40;
 pub(super) const SECOND_GATHER: usize = 0x356f2b0;
 pub(super) const TEMPORAL: usize = 0x356fd10;
+/// Sorts the screen into tiles of 128 by 128 pixels with and without sun, from the sun mask that is bound: `()`.
+pub(super) const SUN_TILES: usize = 0x35daf90;
 pub(super) const LIGHTING: usize = 0x35db660;
 pub(super) const CREATE_GUIDES: usize = 0x5706610;
 pub(super) const DESTROY_GUIDES: usize = 0x355cbe0;
@@ -114,6 +116,8 @@ pub(super) const GUARDS: &[Guard] = &[
     (SECOND_GATHER, b"\x41\x57\x41\x56\x56\x57\x55\x53\x48\x83\xec\x28"),
     (TEMPORAL, b"\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53"),
     (LIGHTING, b"\x41\x56\x56\x57\x53\x48\x83\xec\x48\x8b\x05\xbd\xd4\x82\x03"),
+    (SUN_TILES, b"\x56\x57\x55\x53\x48\x83\xec\x38\x8b\x05\x8e\xdb\x82\x03"),
+    reference(0x15b64c1, b"\xe8\xca\x4a\x02\x02", SUN_TILES, 0),
     (CREATE_GUIDES, b"\x41\x57\x41\x56\x41\x54\x56\x57\x55\x53\x48\x81\xec\xc0\x00\x00\x00"),
     (DESTROY_GUIDES, b"\x48\x83\xec\x28\x48\x8b\x0d\x75\xd1\x20\x05\xe8\x70\xbc\x61\xfe"),
     (TRANSITION, b"\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53"),

@@ -63,14 +63,16 @@ fn structures(s: &HostShader) -> Vec<Structure> {
 
 /// The binding data of `s`, made from `native`. An error where the renderer has nothing for what the program reads.
 pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String> {
-    written_for(s, native, None)
+    written_as(s, native, false)
 }
 
-/// Only the selected RenoDX compute and pixel translations may bind our live calibration buffer.
-/// It is a host descriptor in a separate space, never a game root CBV.
-pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u64>) -> Result<Vec<u8>, String> {
-    let is_hdr = matches!(s.stage, HwStage::Cs | HwStage::Ps)
-        && hash.is_some_and(larp_shader::emit::hdr_join::needs_layer_constants);
+/// The same for a translation with RenoDX joined to it ([`crate::RENO4`]). It alone may bind our live calibration buffer, and it is no such
+/// translation if it does not. That is a host descriptor in a separate space, never a game root CBV.
+pub(crate) fn written_joined(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String> {
+    written_as(s, native, true)
+}
+
+fn written_as(s: &HostShader, native: &NativeProgram, joined: bool) -> Result<Vec<u8>, String> {
     let stage = match s.stage {
         HwStage::Vs => 4,
         HwStage::Ps => 5,
@@ -82,7 +84,10 @@ pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u
         return Err("it reads the game's memory by address, which the renderer has no list for".to_owned());
     }
     let declarations = declared(&s.dxil)?;
-    let calibration = is_hdr && declarations.iter().any(is_reno4_cbv);
+    let calibration = joined && matches!(s.stage, HwStage::Cs | HwStage::Ps) && declarations.iter().any(is_reno4_cbv);
+    if joined && !calibration {
+        return Err("nothing of it is joined".to_owned());
+    }
     if let Some(what) = missing_register(s, &declarations, calibration) {
         return Err(format!("its code binds {what}, which nothing here fills"));
     }
@@ -159,7 +164,7 @@ pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u
     out.rows(sorted(&s.promoted_samplers));
     out.rows(sorted(&s.promoted_table_uavs));
     // VSH5 bit 2 requests b13, space50 in tequila-pc's graphics or compute root signature.
-    // A translation without that descriptor keeps the original root signature.
+    // Only the form RENO4 has it; every other keeps the original root signature.
     out.word(u32::from(s.packed_shifts) | (u32::from(calibration) << 2));
     out.word(u32::from(s.raw_uav_shift_base));
     // (The classic version's digest is keyed by its cache; nobody checks one here.)

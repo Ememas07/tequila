@@ -274,7 +274,19 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
 /// 2026-12-22 wrote it for the row's default while the automatic pick ran, so it is that
 /// default and must not hold a player on Darner's own path. (That path is `darner` now.)
 fn start_token<'a>(key: &str, value: &'a str) -> &'a str {
+    if key == "fog_filter" {
+        return crate::rows::fog_value(value).unwrap_or(value);
+    }
     if key == "fg_backend" && value.eq_ignore_ascii_case("ngx") { "auto" } else { value }
+}
+
+#[test]
+fn fog_filter_import_keeps_old_names_and_rejects_unknown_values() {
+    let i = extra::start("fog_filter").unwrap();
+    for (value, to) in [("off", Some(0)), ("on", Some(1)), ("2", Some(2)), ("improved", Some(2)), ("3", None)] {
+        let line = Line { number: 1, section: MENU_SECTION.into(), key: "fog_filter".into(), value: value.into() };
+        assert_eq!(plan(&[line]).starts, to.map(|v| (i, v)).into_iter().collect::<Vec<_>>());
+    }
 }
 
 /// Checks every line of an import file against what the menu has.
@@ -488,7 +500,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         if extra::current(s, i) != v {
             extra::set(s, i, v);
-            restart |= start_needs_restart(key);
+            restart |= if key == "fog_filter" { crate::render::smooth::pending(STARTS[i].values[v].0) } else { start_needs_restart(key) };
         }
         applied += 1;
     }

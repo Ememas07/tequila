@@ -1,7 +1,36 @@
 //! Optional shader overlays. A rejected pack cannot partially replace a material.
-use super::{ENTRY, Entry, HEAD, Pack, Stage, USUAL};
+use super::{ENTRY, Entry, HEAD, Pack, Stage, USUAL, enhanced};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+/// The files of the active profiles' overlays beside the pack `base`, each with its profile's name.
+fn profile_files(base: &Path) -> Vec<(String, PathBuf)> {
+    let map = std::env::var("TEQUILA_MOD_OVERLAYS").unwrap_or_default();
+    let ready: BTreeMap<_, _> = map.split(';').filter_map(|s| s.split_once('=')).collect();
+    let mut files = Vec::new();
+    for p in crate::mods::profiles::active() {
+        let file = if p.sources.is_empty() {
+            if !p.pack().is_file() {
+                continue;
+            }
+            p.pack()
+        } else {
+            let Some(key) = ready
+                .get(p.id.as_str())
+                .filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+            else {
+                tracing::warn!("Mod overlay {} not prepared", p.id);
+                continue;
+            };
+            base.with_file_name("mod-cache")
+                .join(&p.id)
+                .join(format!("{key}.pack"))
+        };
+        files.push((p.id.clone(), file));
+    }
+    files
+}
 
 impl Pack {
     pub(super) fn overlay(&self, hash: u64, stage: Stage) -> Option<(&Pack, &Entry)> {
@@ -76,29 +105,45 @@ impl Pack {
         if self.others.is_some() {
             return self;
         }
-        let map = std::env::var("TEQUILA_MOD_OVERLAYS").unwrap_or_default();
-        let ready: BTreeMap<_, _> = map.split(';').filter_map(|s| s.split_once('=')).collect();
-        for p in crate::mods::profiles::active() {
-            let file = if p.sources.is_empty() {
-                if !p.pack().is_file() {
-                    continue;
-                }
-                p.pack()
-            } else {
-                let Some(key) = ready
-                    .get(p.id.as_str())
-                    .filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
-                else {
-                    tracing::warn!("Mod overlay {} not prepared", p.id);
-                    continue;
-                };
-                base.with_file_name("mod-cache")
-                    .join(&p.id)
-                    .join(format!("{key}.pack"))
-            };
+        for (id, file) in profile_files(base) {
             match self.attach(&file) {
-                Ok(n) => tracing::info!("Mod overlay {} active: {n} shaders", p.id),
-                Err(why) => tracing::warn!("Mod overlay {} rejected: {why}", p.id),
+                Ok(n) => tracing::info!("Mod overlay {id} active: {n} shaders"),
+                Err(why) => tracing::warn!("Mod overlay {id} rejected: {why}"),
+            }
+        }
+        self
+    }
+
+    /// The files whose programs run over those of the pack `base` in this game, for the process that compiles before play: it has none of the
+    /// mods. Enhanced Gore's first (an empty name without it), then the profiles'. `None`: there are none.
+    pub(in crate::render) fn overlay_files(base: &Path) -> Option<OsString> {
+        // (With a folder of other programs none of them runs.)
+        if std::env::var_os("LARP_PC_RENDER_SWAP").is_some() {
+            return None;
+        }
+        let (gore, profiles) = (enhanced::file(base), profile_files(base));
+        if gore.is_none() && profiles.is_empty() {
+            return None;
+        }
+        let all = std::iter::once(gore.unwrap_or_default()).chain(profiles.into_iter().map(|(_, file)| file));
+        std::env::join_paths(all)
+            .inspect_err(|why| tracing::warn!("PC renderer: the programs of mods are not compiled before play: {why}"))
+            .ok()
+    }
+
+    /// The pack with the programs of [`Self::overlay_files`], under the same conditions as in the game.
+    pub(in crate::render) fn with_overlays(mut self, files: &OsStr) -> Self {
+        let mut files = std::env::split_paths(files);
+        if let Some(gore) = files.next().filter(|file| !file.as_os_str().is_empty()) {
+            match enhanced::checked(&self, &gore) {
+                Ok(extra) => self.enhanced = Some(extra),
+                Err(why) => tracing::warn!("Enhanced Gore: base pack selected: {why}"),
+            }
+        }
+        for file in files {
+            match self.attach(&file) {
+                Ok(n) => tracing::info!("Mod overlay {}: {n} shaders", file.display()),
+                Err(why) => tracing::warn!("Mod overlay {} rejected: {why}", file.display()),
             }
         }
         self

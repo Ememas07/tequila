@@ -1888,7 +1888,7 @@ mod tests {
         assert_eq!(alerts.step(t0 + TICK * 20, conditions(&full), Mode::Always), Some(AlertKind::Vram));
         let banner = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
         assert_eq!(banner.rows.len(), 3);
-        assert!(banner.rows[0].spans[0].text.starts_with("VRAM NEARLY FULL (16.0 / 15.0 GB)"));
+        assert!(banner.rows[0].spans[0].text.starts_with("VRAM NEARLY FULL (16.0 / 15.0 GB"));
     }
 
     #[test]
@@ -1974,7 +1974,7 @@ mod tests {
         let usage = Usage { used: 146 * GB / 10, budget: 148 * GB / 10 };
         let vram = Cause::Vram { usage, fix: VramFix::TextureDetail };
         assert_eq!(
-            alert_lines(vram),
+            alert_lines_for_card(vram, 0),
             [
                 "VRAM NEARLY FULL (14.6 / 14.8 GB) - FPS drops, stutters & slow/blurry textures".to_owned(),
                 "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution".to_owned(),

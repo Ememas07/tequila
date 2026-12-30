@@ -6,4 +6,6 @@
 #else
 // BINDS: c1e56bbd91b376de
 #endif
+// Its patterns are read through the samplers 256 further on, as in the pack (larp-pack, patterns.rs).
+#define SAMPLERS 256u
 #include "vehicle_paint.hlsli"

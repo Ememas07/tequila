@@ -22,8 +22,8 @@ cbuffer PtFrame : register(b0, space0) {
     uint   sun_slot_meta_count; uint sun_bias_bound;
     uint   sun_surface_depth_slot; uint sun_height_slot; uint sun_flags_slot; uint sun_instance_bytes;
     uint   sun_projection_bytes; uint sun_cloud_tex_slot;
-    uint   sun_pad0; uint sun_pad1;
-    float3 sun_eye; float sun_pad2;
+    float  sun_near_gap; float sun_reach;
+    float3 sun_eye; float sun_far_rule;
 #endif
 #ifdef STANDALONE_OCCLUSION
     float  horizon_width;   uint contact_mask;
@@ -43,8 +43,16 @@ static const uint SUN_SCALE_BOUND  = 512u;
 static const uint SUN_CLOUDS_BOUND = 1024u;
 // Bits 12 to 15 count the half-size occlusion's history.
 static const uint STEADY_SAMPLES = 65536u;
+static const uint SUN_CLOUDS_COVER = 131072u;
+static const uint SUN_AIR_CLEAR = 262144u;
+static const uint CONTACT_ONCE = 524288u;
+static const uint BOUNCE_LAMPS = 1048576u;
+static const uint BOUNCE_HAIR_SHELLS = 2097152u;
 static const uint OVERRIDE_ZERO  = 1u;
 static const uint OVERRIDE_ONE   = 2u;
+
+// The kind of the shells around the heads of the people close by. The title's own sun rays go through a scene without them.
+static const uint HAIR_SHELLS    = 1u;
 
 static const float SKY_HIT       = 65504.0;
 static const float NEAR_RAY      = 10000.0;
@@ -302,7 +310,10 @@ bool PtFinite3(float3 v) { return all((asuint(v) & 0x7F800000u) != 0x7F800000u);
 float PtSunThroughCloudsRaw(float share, float visibility, out bool valid) {
     valid = PtFinite1(share) && PtFinite1(visibility);
     if (!valid) return 0.0;
-    return saturate(1.0 - share * (1.0 - visibility));
+    float kept = saturate(1.0 - share * (1.0 - visibility));
+    // The title lights what a ray hits with the sun's power times this and the clouds' value as well
+    // (982f3cccd5c04294). For what a pixel sees that value is in the shadow mask, which no bounce reads.
+    return Has(SUN_CLOUDS_COVER) ? saturate(visibility) * kept : kept;
 }
 
 float PtSunThroughCloudsBuf(ByteAddressBuffer clouds_buf, uint shift, out bool valid) {

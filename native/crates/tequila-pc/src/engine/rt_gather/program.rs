@@ -122,11 +122,40 @@ fn global(rva: usize) -> u64 {
     BASE.load(Relaxed) + rva as u64
 }
 
-/// The program with the stand-ins in it, and the walk's places in it: as the engine has them, and with a tree's distance four times as far
-/// ([`LEAST_LOAD`] pointed at another constant of the engine's).
+/// The program with the stand-ins in it, and the walk's places in it: as the engine has them, with a tree's distance four times as far
+/// ([`LEAST_LOAD`] pointed at another constant of the engine's), and with the changes of [`mirror_trees`], as it puts them in.
 struct Laid {
     base: usize,
-    places: [&'static Places; 2],
+    places: [&'static Places; 3],
+    /// The two instructions of `mirror_trees`, and where their numbers are.
+    trees: ([u8; 9], [u8; 8]),
+    numbers: usize,
+}
+
+/// Which code the walk has, for which scene: every fifth the engine's own, every fifth one with [`FOUR`], the others with `mirror_trees` and these
+/// numbers of times, which are written between two walks while the code and the places stay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trees {
+    Stock,
+    Four,
+    Ours([f32; 2]),
+}
+
+impl Trees {
+    fn of(seed: u64) -> Self {
+        match seed % 5 {
+            0 => Self::Stock,
+            1 => Self::Four,
+            n => Self::Ours(mirror_trees::numbers([1.5, 4.0, 16.0][n as usize - 2])),
+        }
+    }
+    fn which(self) -> usize {
+        match self {
+            Self::Stock => 0,
+            Self::Four => 1,
+            Self::Ours(_) => 2,
+        }
+    }
 }
 
 /// The engine's 4.0.
@@ -140,30 +169,56 @@ fn put_least(base: usize, which: usize) {
 /// The one all tests share that do not change it.
 fn laid() -> &'static Laid {
     static LAID: OnceLock<Laid> = OnceLock::new();
-    let laid = LAID.get_or_init(Laid::new);
+    let laid = LAID.get_or_init(|| {
+        let (laid, info) = Laid::new();
+        // The hint in the engine's loop as well, which goes in after the walk here has compared everything.
+        crate::engine::hotspots::install(laid.base, &info);
+        assert_eq!(get::<u8>((laid.base + 0x326_2703) as u64), 0xE8, "the engine's walk without the hint");
+        laid
+    });
     BASE.store(laid.base as u64, Relaxed);
     laid
 }
 
 impl Laid {
-    fn new() -> Self {
-        let base = crate::engine::program_tests::lay_out().base;
+    fn new() -> (Self, larp_pe::ImageInfo) {
+        let crate::engine::program_tests::Laid { base, info } = crate::engine::program_tests::lay_out();
         for function in REPLACED.into_iter().chain(FADE_GETTERS) {
             assert!(known(base, function), "the function at +{:#x}, which is written again here", function.0);
         }
-        let places = [0, 1].map(|which| {
-            put_least(base, which);
+        let places = [0, 1, 2].map(|which| {
+            put_least(base, which & 1);
+            if which == 2 {
+                // SAFETY: the test's own image, of which nothing runs yet.
+                unsafe { mirror_trees::put(base, 4.0) }.unwrap();
+            }
             let places: &'static Places = Box::leak(Box::new(compared(base).unwrap()));
-            assert_eq!((get::<f32>(places.body_least as u64), places.fades_known), ([1.0, 4.0][which], true));
+            assert_eq!((get::<f32>(places.body_least as u64), places.fades_known), ([1.0, 4.0, 4.0][which], true));
+            assert_eq!(places.batch.map(|at| get::<f32>(at as u64)), (which == 2).then_some(mirror_trees::numbers(4.0)[0]));
             places
         });
+        let trees = (get((base + mirror_trees::STOCK.0) as u64), get((base + LEAST_LOAD) as u64));
+        let numbers = mirror_trees::followed(base).unwrap()[0];
         for (at, to) in stands::all(places[0]) {
             let mut jump = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             jump[6..].copy_from_slice(&to.to_le_bytes());
             put(at as u64, jump);
         }
-        put_least(base, 0);
-        Self { base, places }
+        let laid = Self { base, places, trees, numbers };
+        laid.put_trees(Trees::Stock);
+        (laid, info)
+    }
+
+    fn put_trees(&self, trees: Trees) {
+        let (batch, stock) = mirror_trees::STOCK;
+        if let Trees::Ours(numbers) = trees {
+            put((self.base + batch) as u64, self.trees.0);
+            put((self.base + LEAST_LOAD) as u64, self.trees.1);
+            put(self.numbers as u64, numbers);
+        } else {
+            put((self.base + batch) as u64, stock);
+            put_least(self.base, trees.which());
+        }
     }
 }
 
@@ -284,12 +339,12 @@ enum Who {
     Helped,
 }
 
-fn walks(laid: &'static Laid, who: Who, scene: u64, least: usize) {
+fn walks(laid: &'static Laid, who: Who, scene: u64, trees: Trees) {
     helpers::take(who == Who::Helped);
     match who {
         // SAFETY: the engine's walk with its argument, on a thread that looks like one of its own.
         Who::Engine => unsafe { std::mem::transmute::<usize, extern "system" fn(u64)>(laid.base + WALK)(scene) },
-        Who::Alone | Who::Helped => ours::run(laid.places[least], scene as usize, RECORDS),
+        Who::Alone | Who::Helped => ours::run(laid.places[trees.which()], scene as usize, RECORDS),
     }
 }
 
@@ -313,12 +368,11 @@ impl Left {
         *SAID.lock().unwrap() = Said { calls: vec![], numbers: Numbers(mixed(seed + 77) | 1), instances: 100, memory: room.all() };
     }
 
-    /// What a walk of `who` makes of it. Every other scene is one with trees that go farther.
-    fn after(&self, laid: &'static Laid, room: &Room, seed: u64, who: Who, scene: u64) -> Self {
+    /// What a walk of `who` makes of it.
+    fn after(&self, laid: &'static Laid, room: &Room, seed: u64, who: Who, scene: u64, trees: Trees) -> Self {
         self.put_back(laid, room, seed);
-        let least = seed as usize & 1;
-        put_least(laid.base, least);
-        walks(laid, who, scene, least);
+        laid.put_trees(trees);
+        walks(laid, who, scene, trees);
         Self { calls: std::mem::take(&mut SAID.lock().unwrap().calls), ..Self::before(laid, room) }
     }
 }
@@ -345,7 +399,7 @@ fn difference(engine: &Left, ours: &Left, room: &Room) -> String {
     text
 }
 
-/// Scenes with every kind of entity: the calls and the memory are the engine's, alone and with the helper.
+/// Scenes with every kind of entity: the calls and the memory are the engine's, alone and with the helper, whatever `mirror_trees` has it do.
 #[test]
 #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
 fn the_walk_is_the_engines_call_by_call_and_byte_by_byte() {
@@ -354,34 +408,46 @@ fn the_walk_is_the_engines_call_by_call_and_byte_by_byte() {
     let from: u64 = std::env::var("TEQUILA_TEST_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     let mut room = Room::new(64 << 20);
     let mut seen = std::collections::BTreeMap::<&'static str, usize>::new();
+    // Scenes that are others without the number for a batch, and without that for a tree.
+    let mut by_number = [0; 2];
     as_the_engines(laid.base, RECORDS, || {
         for seed in from..scenes {
             let mut maker = Maker::new(&mut room, laid.base as u64, seed, 12);
             let records = maker.n.of(&[0u64, 1, 3, 20, 64, 65, 130, 300]);
             let scene = maker.scene(records);
             let before = Left::before(laid, &room);
-            let engine = before.after(laid, &room, seed, Who::Engine, scene);
+            let trees = Trees::of(seed);
+            let engine = before.after(laid, &room, seed, Who::Engine, scene, trees);
+            if let Trees::Ours([batch, tree]) = trees {
+                let own = mirror_trees::numbers(1.0);
+                for (count, without) in by_number.iter_mut().zip([[own[0], tree], [batch, own[1]]]) {
+                    *count += usize::from(before.after(laid, &room, seed, Who::Engine, scene, Trees::Ours(without)) != engine);
+                }
+            }
             engine.calls.iter().for_each(|call| *seen.entry(call.is()).or_default() += 1);
             for who in [Who::Alone, Who::Helped] {
-                let ours = before.after(laid, &room, seed, who, scene);
-                assert!(ours == engine, "scene {seed}, {records} records, {who:?}: {}", difference(&engine, &ours, &room));
+                let ours = before.after(laid, &room, seed, who, scene, trees);
+                assert!(ours == engine, "scene {seed}, {records} records, {who:?}, {trees:?}: {}", difference(&engine, &ours, &room));
             }
         }
     });
     let helped = helpers::LOOKED.load(Relaxed);
+    println!("scenes that are others without the number for a batch, for a tree: {by_number:?}");
     println!("{scenes} scenes, {helped} blocks looked at by the helper; the same calls: {seen:?}");
     if from == 0 && scenes >= 1000 {
         let few: Vec<_> = stands::CALLS.iter().filter(|what| seen.get(*what).is_none_or(|&n| n < 20)).collect();
         assert!(few.is_empty() && helped > 100, "the scenes do not ask for enough of {few:?}");
+        assert!(by_number.iter().all(|&n| n >= 20), "too few scenes show the numbers of the trees: {by_number:?}");
     }
 }
 
-/// Put in as in the game: at the walk's entry a thread that records is in the walk here, and any other in the engine's, which is as it was.
+/// Put in as in the game, behind `mirror_trees`: at the walk's entry a thread that records is in the walk here, and any other in the engine's, which is as it was.
 #[test]
 #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
 fn at_its_entry_only_a_thread_that_records_is_in_the_walk_here() {
     larp_loader::taken_for_own_program();
-    let laid = Laid::new();
+    let (laid, _) = Laid::new();
+    laid.put_trees(Trees::Ours(mirror_trees::numbers(4.0)));
     BASE.store(laid.base as u64, Relaxed);
     let mut room = Room::new(64 << 20);
     let scene = Maker::new(&mut room, laid.base as u64, 5, 12).scene(300);
@@ -413,7 +479,8 @@ fn at_its_entry_only_a_thread_that_records_is_in_the_walk_here() {
     assert!(fewer < asked && as_many == others_asked, "{fewer} of {asked}, {as_many} of {others_asked}: the wrong walk");
 }
 
-/// Another change in any of the code that is written again keeps the engine's walk; one of the load that is followed does not.
+/// Another change in any of the code that is written again keeps the engine's walk; one of the load that is followed does not, nor do both of
+/// `mirror_trees` together, as long as every byte of them is its own.
 #[test]
 #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
 fn it_stands_back_from_other_code() {
@@ -441,6 +508,39 @@ fn it_stands_back_from_other_code() {
     }
     put_least(base, 1);
     assert_eq!(get::<f32>(compared(base).unwrap().body_least as u64), 4.0);
+    put_least(base, 0);
+
+    for times in [1.0625, 2.5, 16.0] {
+        let (at, stock) = mirror_trees::STOCK;
+        // SAFETY: the test's own image, of which nothing runs.
+        unsafe { mirror_trees::put(base, times) }.unwrap();
+        let places = compared(base).unwrap();
+        let numbers = [places.batch.unwrap(), places.body_least];
+        assert_eq!(numbers.map(|at| get::<f32>(at as u64)), mirror_trees::numbers(times));
+        for at in (at..at + stock.len()).chain(LEAST_LOAD..LEAST_LOAD + 8) {
+            with(at, &|| assert!(compared(base).is_err(), "+{at:#x}"));
+        }
+        // Next to them as well.
+        for at in [at - 1, at + stock.len(), LEAST_LOAD - 1, LEAST_LOAD + 8] {
+            with(at, &|| assert!(compared(base).is_err(), "+{at:#x}"));
+        }
+        // Numbers that are not of one factor.
+        for (number, other) in numbers.into_iter().zip([0.176_327, 0.5]) {
+            let was = get::<f32>(number as u64);
+            put(number as u64, other);
+            assert!(compared(base).is_err());
+            put(number as u64, was);
+        }
+        // Only one of the two.
+        let batch = get::<[u8; 9]>((base + at) as u64);
+        put((base + at) as u64, stock);
+        assert!(compared(base).is_err());
+        put((base + at) as u64, batch);
+        put_least(base, 0);
+        assert!(compared(base).is_err());
+        put((base + at) as u64, stock);
+        assert!(compared(base).unwrap().batch.is_none());
+    }
 }
 
 /// How long the walk takes over a large scene that is in no cache: the engine's code, ours, and ours with the helper, by turns. The stand-ins do
@@ -468,6 +568,9 @@ fn how_long_the_walk_takes() {
             put(b, x);
         }
     }
+    // With the trees of `mirror_trees`, as it is unless somebody asks for something else.
+    let times: f32 = std::env::var("TEQUILA_TEST_TREES").ok().and_then(|n| n.parse().ok()).unwrap_or(4.0);
+    let trees = if times == 1.0 { Trees::Stock } else { Trees::Ours(mirror_trees::numbers(times)) };
     QUIET.store(true, Relaxed);
     let before = Left::before(laid, &room);
     let mut took = [const { Vec::new() }; 3];
@@ -476,19 +579,92 @@ fn how_long_the_walk_takes() {
             for turn in 0..3 {
                 let who = (round + turn) % 3;
                 before.put_back(laid, &room, 5);
-                put_least(laid.base, 0);
+                laid.put_trees(trees);
                 room.out_of_the_caches();
                 let from = std::time::Instant::now();
-                walks(laid, [Who::Engine, Who::Alone, Who::Helped][who], scene, 0);
+                walks(laid, [Who::Engine, Who::Alone, Who::Helped][who], scene, trees);
                 took[who].push(from.elapsed().as_secs_f64() * 1000.0);
             }
         }
     });
     QUIET.store(false, Relaxed);
-    println!("{records} records, {} MiB, {}", room.used >> 20, lanes::form().0);
+    println!("{records} records, {} MiB, trees {times} times as far, {}", room.used >> 20, lanes::form().0);
     for (who, mut took) in ["the engine's", "ours", "ours, helped"].into_iter().zip(took) {
         took.sort_by(f64::total_cmp);
         println!("{who:>14}: {:.2} ms (least {:.2}, 9 of 10 {:.2})", took[took.len() / 2], took[0], took[took.len() * 9 / 10]);
     }
     println!("blocks looked at by the helper: {} of {}", helpers::LOOKED.load(Relaxed), records.div_ceil(ours::BLOCK.into()) * 60);
+}
+/// After every change of the engine's (`base`; `own` is a program without any): what is changed in all code this walk stands in for or calls. Nothing
+/// of it may be lost. Returned are the functions with a change that are called at their entry, where whatever is put into them stays in effect.
+pub(crate) fn nothing_is_passed_over(base: usize, own: usize, info: &larp_pe::ImageInfo) -> Vec<usize> {
+    let other = |at: usize, len: usize| -> Vec<usize> {
+        // SAFETY: both images are the test's own.
+        let [a, b] = [base, own].map(|of| unsafe { std::slice::from_raw_parts((of + at) as *const u8, len) });
+        (0..len).filter(|&i| a[i] != b[i]).map(|i| at + i).collect()
+    };
+    let (batch, stock) = mirror_trees::STOCK;
+    // The way in, the two numbers that are followed, and the hint for the engine's loop, which changes nothing it works out.
+    let known = [WALK..WALK + WALK_HEAD.len(), batch..batch + stock.len(), LEAST_LOAD..LEAST_LOAD + 8, 0x326_2703..0x326_270E];
+    let walk = other(WALK, REPLACED[0].1);
+    let of_known: Vec<_> = known.iter().map(|k| walk.iter().filter(|&at| k.contains(at)).count()).collect();
+    println!("in the walk: {} bytes, of them at its entry, for a batch, for a tree, the hint: {of_known:?}", walk.len());
+    assert_eq!(walk.len(), of_known.iter().sum::<usize>(), "a change nobody follows: {walk:x?}");
+    for (at, len, _) in REPLACED.into_iter().skip(1).chain(FADE_GETTERS) {
+        assert_eq!(other(at, len), [0; 0], "in the function at +{at:#x}, which is written again here");
+    }
+    // The functions with all of their parts, by the program's own table.
+    let table = info.sections.iter().find(|s| s.name == ".pdata").unwrap();
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    for at in (0..table.virtual_size as usize / 12).map(|i| own + table.rva as usize + 12 * i) {
+        let [from, to, mut unwind]: [u32; 3] = get(at as u64);
+        if to <= from {
+            break;
+        }
+        let mut first = from;
+        while get::<u8>((own + unwind as usize) as u64) >> 3 & 4 != 0 {
+            let codes = usize::from(get::<u8>((own + unwind as usize + 2) as u64)).next_multiple_of(2);
+            [first, _, unwind] = get::<[u32; 3]>((own + unwind as usize + 4 + 2 * codes) as u64);
+        }
+        parts.push((first as usize, from as usize, to as usize));
+    }
+    let places = Places::at(0, 0, true);
+    macro_rules! called {
+        ($($name:ident)*) => { [$((stringify!($name), places.$name)),*] };
+    }
+    let called = called! {
+        tan handle_flag level_for model_test_a model_test_b kind9_pool kind9_second body_picture body_frame strand_room part_near part_far geometry instance
+        near tail tagged build_record entity_record tag_row touch touch_second height_place kind_record pool_room body_geometry_own body_geometry_of curve
+        mark grow_marked_rows kind_0 composite kind_25 kind_8 simple_model kind_2 kind_23
+    };
+    let mut entered = Vec::new();
+    for (name, f) in called {
+        let mut changed: Vec<_> = parts.iter().filter(|part| part.0 == f).flat_map(|&(_, from, to)| other(from, to - from)).collect();
+        if !parts.iter().any(|part| part.0 == f) {
+            // One without a frame: to where the next begins, or a line.
+            changed = other(f, parts.iter().map(|p| p.1).filter(|&p| p > f).min().map_or(0x40, |p| (p - f).min(0x40)));
+        }
+        if !changed.is_empty() {
+            println!("{name} (+{f:#x}) is another, in effect as it is called: {changed:x?}");
+            entered.push(f);
+        }
+    }
+    // The constants the walk here has as numbers of its own, and those it reads once.
+    let constants = [
+        places.fade_step, places.fade_pick, places.cell, places.one, places.cell_weights, places.cell_back, places.row1, places.row2, places.height_step,
+        places.mark_scale,
+    ];
+    for at in constants {
+        println!("constant +{at:#x}: {} bytes are others", other(at, 16).len());
+    }
+    if let Some(file) = std::env::var_os("TEQUILA_TEST_CHANGES") {
+        let mut text = String::new();
+        for section in &info.sections {
+            for at in other(section.rva as usize, section.virtual_size as usize) {
+                let _ = writeln!(text, "{at:x}");
+            }
+        }
+        std::fs::write(file, text).unwrap();
+    }
+    entered
 }

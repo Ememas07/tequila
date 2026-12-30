@@ -47,7 +47,7 @@ use super::finished::{self, Finished, Mark, repairs};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, Scan, pair_key};
 use super::start::{Places, broken as known_broken, folder, kept, known};
-use super::{card, created, driver, raw, raw_shadows, theirs, trial};
+use super::{card, created, driver, hdr, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::ending::Bound;
 use crate::system::{gone, roomy};
@@ -167,6 +167,17 @@ fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
     code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / WHOLE_CACHE_PART
 }
 
+/// The same before anything is compiled, for the process that does it: with so little code kept that nobody can tell, Windows' file may turn out too
+/// small, and the game would then find nothing in the driver's either.
+fn windows_cache_proven(place_bytes: u64, code_bytes: u64) -> bool {
+    code_bytes >= MIN_CODE_FOR_CACHE_RATIO && windows_cache_healthy(place_bytes, code_bytes)
+}
+
+/// How long the file with the finished code in `folder` is.
+fn code_bytes(folder: &Path) -> u64 {
+    std::fs::metadata(folder.join(compiled::CODE)).map_or(0, |m| m.len())
+}
+
 impl Ready {
     /// (2 did not know which pipelines fade in a first start: [`super::ahead::in_order`]. 3 may have been said while Windows kept nothing:
     /// [`driver::without_its_own`].)
@@ -188,9 +199,12 @@ impl Ready {
     ///
     /// Such a marker may be older than the files beside it, which another card or driver may have begun anew meanwhile. So the list has to be of `card`
     /// too. (Without `LARP_PC_WARM_OPT` there is one marker, and the last start's is the only one.)
-    fn choices(self, seconds: &str, card: [u8; compiled::HEAD]) -> Ready {
+    fn choices(self, seconds: &str, card: [u8; compiled::HEAD], improved_fog: bool) -> Ready {
         let stem = self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let choices = compiled::name(NAMELESS, seconds.as_bytes()) as u64;
+        // Off and Current use the old key. Keep Improved's ready marker
+        // separately so returning to the old program can skip the whole scan.
+        let base = compiled::name(NAMELESS, seconds.as_bytes());
+        let choices = if improved_fog { compiled::name(base, b"improved fog") } else { base } as u64;
         Ready { file: self.folder.join(format!("{stem}-{choices:016x}.bin")), card: Some(card), ..self }
     }
 
@@ -208,7 +222,7 @@ impl Ready {
     }
 
     fn code_bytes(&self) -> u64 {
-        std::fs::metadata(self.folder.join(compiled::CODE)).map_or(0, |m| m.len())
+        code_bytes(&self.folder)
     }
 
     /// How long the list was then, and where Windows kept its half (without a name: nowhere).
@@ -510,9 +524,14 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let seconds = seconds();
     // (Before what it goes by is put together: programs that crashed in an earlier run have others in their place, which may not be compiled yet.)
     theirs::crashed_on(&broken::Broken::open(&folder, &head));
-    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds, super::list_bias::on(device)), &depends(places));
+    // (Without mods that bring programs nothing is added to either: that preparation is whole already.)
+    let overlays = Pack::overlay_files(&places.programs);
+    let mut files = depends(places);
+    files.extend(overlays.iter().flat_map(|files| std::env::split_paths(files)).filter(|file| !file.as_os_str().is_empty()));
+    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds, super::list_bias::on(device)), &files);
     if super::dlss_inputs::says(WARM) {
-        ready = ready.choices(&seconds, head);
+        let choices = overlays.as_ref().map_or_else(|| seconds.clone(), |files| format!("{seconds};{}", files.to_string_lossy()));
+        ready = ready.choices(&choices, head, super::smooth::improved());
     }
     let state = ready.check();
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
@@ -582,15 +601,19 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let id = card::luid(unsafe { device.GetAdapterLuid() });
     other.env(COMPILES, threads).env(card::ADAPTER_LUID, format!("{id:016x}"));
     other.env(SECONDS, seconds);
-    let (light, chosen) = super::renewed::told();
-    other.env(light, chosen);
+    match &overlays {
+        Some(files) => other.env(OVERLAYS, files),
+        None => other.env_remove(OVERLAYS),
+    };
+    other.env(hdr::PROGRAMS, if hdr::wants_programs() { "1" } else { "0" });
+    other.envs(super::renewed::told());
     // (Each empties the file it writes to. With one for both, this process would write on in the middle of the other one's lines, and nobody who reads
     // along would see what became of the start.)
     if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| own_log(Path::new(&log))) {
         tracing::info!("PC renderer: whether pipelines are missing is looked at by another process (its log: {})", log.display());
         other.env("LARP_LOG_FILE", log);
     }
-    let came = by_another(other, &mut look);
+    let came = by_another(other, &|| ready.code_bytes(), &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     let is = Came::of(&came, waiting::wish(), &last);
     let windows_cache = match &came {
@@ -675,7 +698,7 @@ pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, p
     // (What this start still compiles is what it needs first.)
     lets_go(pipelines);
     pipelines.finishes(finished(device, Some(&folder), false));
-    drawn.extend(named_in(&seconds()));
+    drawn.extend(named_in(&seconds()).filter(|(of, _)| of.form != super::light::SHADOW_BLEND || of.compute.is_some_and(|hash| pack.second(hash, Stage::Compute, of.form).is_some())));
     let began = Instant::now();
     let goes_on = AtomicBool::new(true);
     let looked = AtomicU32::new(0);
@@ -733,10 +756,12 @@ impl When {
 
 /// Which compute programs the player's choices want in other forms than the engine's own, for the process that compiles: `hash:form,..`.
 const SECONDS: &str = "LARP_PC_RENDER_SECONDS";
+/// The files of the mods' programs that run in this game, for the process that compiles ([`Pack::overlay_files`]).
+const OVERLAYS: &str = "TEQUILA_SHADER_OVERLAYS";
 
 fn seconds() -> String {
     let all = if raw::wanted() { raw::forms() } else { Vec::new() };
-    let all: Vec<String> = all.into_iter().chain(raw_shadows::wanted()).map(|(hash, form)| format!("{hash:016x}:{form}")).collect();
+    let all: Vec<String> = all.into_iter().chain(raw_shadows::wanted()).chain(super::light::forms()).map(|(hash, form)| format!("{hash:016x}:{form}")).collect();
     all.join(",")
 }
 
@@ -862,8 +887,9 @@ impl Other {
 }
 
 /// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
-/// whether to go on. Then whether everything is finished that can be, and where Windows keeps its part, even if the player went on early.
-fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Option<Place>), String> {
+/// whether to go on. Then whether everything is finished that can be, and where Windows keeps its part, even if the player went on early. `code`: how
+/// many bytes of finished code are kept, once it has ended.
+fn by_another(mut other: Command, code: &dyn Fn() -> u64, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Option<Place>), String> {
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
@@ -935,7 +961,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     let names = sheet.names();
     // Use the same observation for cleanup, the ready marker and the game's cache policy.
     let place = Place::among(&names);
-    if driver::should_forget(driver::cache_policy(), place.is_some()) {
+    if driver::should_forget(driver::cache_policy(), place.as_ref().is_some_and(|place| windows_cache_healthy(place.bytes, code()))) {
         let freed = driver::forget(&names);
         if freed > 0 {
             tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
@@ -1030,7 +1056,9 @@ fn compiler_caches(
 ) -> Result<(compiled::Compiled, Option<Finished>, Vec<Wanted>), String> {
     // kept configures cache control before creating the sampler PSO. Only the
     // independent probe may compile before that point, even on rollback.
-    let windows_cache = driver::probe_cache(device);
+    // What the game would not rely on is no reason to compile without the driver's own cache.
+    let kept_code = code_bytes(folder);
+    let windows_cache = driver::probe_cache(device, |bytes| windows_cache_proven(bytes, kept_code));
     let (compiled, _, drawn, _) = kept(device, graphics, Some(folder), windows_cache);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     // Track the file actually used by this device, including on older drivers
@@ -1044,7 +1072,15 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let folder = folder(places).ok_or("PC renderer: pipelines cannot be kept")?;
     let (compiled, finished, mut drawn) = compiler_caches(device, graphics, &folder)?;
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    let reno4 = std::env::var(hdr::PROGRAMS).is_ok_and(|v| v == "1");
+    // This process reads neither the menu file nor the player's settings.
+    let fog = std::env::var("LARP_FOG_FILTER").ok();
+    super::smooth::begin(fog.as_deref().and_then(crate::rows::fog_value).unwrap_or("0"));
+    let mut pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    if let Some(files) = std::env::var_os(OVERLAYS) {
+        pack = pack.with_overlays(&files);
+    }
+    let pack = pack.with_reno4(reno4);
     pack.read_ahead();
     let pack = Arc::new(pack);
     let broken = known_broken(device, Some(folder.as_path()));
@@ -1053,8 +1089,8 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
         return over;
     }
     // (As if they were drawn with already: the first world the player sees wants them.)
-    drawn.extend(named_in(&std::env::var(SECONDS).unwrap_or_default()));
-    work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed())
+    drawn.extend(named_in(&std::env::var(SECONDS).unwrap_or_default()).filter(|(of, _)| of.form != super::light::SHADOW_BLEND || of.compute.is_some_and(|hash| pack.second(hash, Stage::Compute, of.form).is_some())));
+    work(pipelines, &pack, &known(places), drawn, threads, &folder, ByGame::handed())
 }
 
 /// What Windows has finished of what is kept in `folder`, for this program. `anew`: nothing counts if the game found that Windows lost some of it
@@ -1076,7 +1112,26 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>, anew: bool) -> Option<
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
-fn work(mut pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
+/// Where it is counted how many preparations one after another ran out of memory ([`looks_again`]).
+const SHORT: &str = "short-of-memory.bin";
+
+/// Whether the next start is to look again because the driver had no memory for `short` pipelines of an otherwise whole preparation. Only so often one
+/// after another: one it never has enough for would else be tried before every start.
+fn looks_again(folder: &Path, short: u64) -> bool {
+    const STARTS: u8 = 3;
+    let file = folder.join(SHORT);
+    let before = std::fs::read(&file).ok().and_then(|n| n.first().copied()).unwrap_or(0);
+    if short == 0 || before >= STARTS {
+        let _ = std::fs::remove_file(&file);
+        return false;
+    }
+    // (What cannot be counted would have no end.)
+    std::fs::write(&file, [before + 1]).is_ok()
+}
+
+fn work(
+    mut pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, folder: &Path, game: Option<ByGame>,
+) -> Result<(), String> {
     let guarded = guard_enabled(std::env::var("LARP_PC_PREPARE_MEM_GUARD").ok().as_deref());
     tracing::info!("preparation: {threads} workers requested, LARP_PC_PREPARE_MEM_GUARD={guarded}, {FAST}={}", fast());
     let hand = game.as_ref().map(|g| &g.sheet.hand);
@@ -1091,6 +1146,12 @@ fn work(mut pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wan
     // suppress the next scan. Keep driver::quiet and the device lifetime intact.
     let whole = if fast() && !pipelines.finish_writes() {
         tracing::warn!("PC renderer: incomplete pipeline writes, the next start will check again");
+        false
+    } else {
+        whole
+    };
+    let whole = if whole && looks_again(folder, pipelines.short()) {
+        tracing::warn!("PC renderer: the driver had no memory for {} pipelines, the next start will try them again", pipelines.short());
         false
     } else {
         whole
@@ -1376,6 +1437,7 @@ fn all(
             None => pipelines.keep_told(of, *quad, &mut begins),
         };
         if let Err(why) = result {
+            pipelines.note_shortage();
             lock(&failed).push(why);
         }
         took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
@@ -1408,7 +1470,12 @@ fn all(
     if pipelines.not_kept() >= LOST {
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
-    Ok((said(at), whole && has_list))
+    // (Then every one after that was refused, and that says nothing of them.)
+    let lost = pipelines.lost();
+    if lost {
+        tracing::warn!("PC renderer: {called}: the card or its driver went away meanwhile; what is missing is looked for again");
+    }
+    Ok((said(at), whole && has_list && !lost))
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The

@@ -183,10 +183,11 @@ mod focus {
     pub(super) const MADE_FOR: usize = 0xA4;
 }
 
-/// The way was set to nought for the player, and not set back since.
+/// The way was set to nought here, for the player, and not set back since.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// Without the player's word the way is left as it is: a mod may have set it for its own camera. (Found by TheBen, Darner issue 1315.)
+/// Without the player's word the way is left as it is: a mod may have set it for its own camera. (Found by TheBen, by way of Darner `6c8a855a`,
+/// GPL-3.0-or-later.)
 ///
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
@@ -198,15 +199,13 @@ unsafe fn focus(kept: usize, cutscene_plays: impl FnOnce() -> bool) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let out = focus_left_out(cutscene_plays);
-        let wanted = match out {
-            true => 0,
-            false if TAKEN.load(Relaxed) => ((object + focus::MADE_FOR) as *const u32).read(),
-            false => return,
-        };
-        TAKEN.store(out, Relaxed);
-        if way.read() != wanted {
-            way.write(wanted);
+        if focus_left_out(cutscene_plays) {
+            if way.read() != 0 {
+                way.write(0);
+                TAKEN.store(true, Relaxed);
+            }
+        } else if TAKEN.swap(false, Relaxed) {
+            way.write(((object + focus::MADE_FOR) as *const u32).read());
         }
     }
 }
@@ -339,11 +338,20 @@ mod tests {
         turn();
         assert_eq!(now(), 4);
         // Somebody else's choice, as a mod's for its own camera, stays: only what was taken away here comes back.
-        // SAFETY: this test's own.
-        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        // SAFETY: as above.
+        let set = |to: u32| unsafe { ((kept + focus::WAY) as *mut u32).write(to) };
+        set(0);
         turn();
         assert_eq!(now(), 0);
         without(ScreenEffect::DepthOfField, turn);
+        turn();
+        assert_eq!(now(), 0, "it was off before the player's word");
+        set(4);
+        without(ScreenEffect::DepthOfField, || {
+            turn();
+            turn();
+        });
+        assert_eq!(now(), 0);
         turn();
         assert_eq!(now(), 4);
         // There is none yet.

@@ -4,16 +4,14 @@
 //! The title is changed for it before it runs ([`super::raw_title`]), so the choice counts at the next start. Then, while Ray Reconstruction makes the
 //! pictures:
 //!
-//! * the four programs that say which rays are traced and which random numbers they use ([`PROGRAMS`]) run in another form ([`REFLECTIONS`]);
-//!   the material mask program (`f0c91b4d2578f5bf`) stays in its usual form so worn, rough and skin surfaces keep their stochastic IGN probe blend
-//!   instead of breaking into hard-edged flakes and raw-ray speckles (Darner PR #1300 / #1161, GPL-3.0-or-later);
+//! * the five programs that say which rays are traced, and for what surfaces ([`PROGRAMS`]), run in another form ([`REFLECTIONS`]);
 //! * behind the engine's pass that lays the reflections of solid things over those before, a program of ours writes this frame's rays in the place of
 //!   its result, weighed as its own passes would have on average (`shaders/raw_energy.hlsl`); behind those of water and glass, plainly
 //!   (`shaders/raw_layers.hlsl`);
 //! * how far each ray went is copied where it is traced, and is what Ray Reconstruction is told of that (`shaders/raw_distance.hlsl`).
 //!
-//! In between (a menu, Ray Reconstruction switched off) the engine's programs run as they are. If something is missing the title stays as it is,
-//! and the log says what.
+//! In between (a menu, Ray Reconstruction switched off) the engine's programs run as they are, but for the one that writes which surfaces are smooth
+//! enough: that one is in the form that goes beside ours ([`TITLES`]). If something is missing the title stays as it is, and the log says what.
 //!
 //! From Tequila's `crates/larp-gpu/src/rrraw.rs` and `rrraw/` and `crates/larp-hle/src/rrtitle.rs`, after larp-more-better v0.8.1 (Beer) and
 //! Foxhound's beer (GPL-3.0-or-later). (That the engine frees two of its lists twice when nothing is made larger, see `engine/ultra.rs`, and that water
@@ -28,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::desc::Stage;
 use super::dlss::{GONE, held};
 use super::engine::Pipe;
-use super::pack::{Pack, REFLECTIONS};
+use super::pack::{Pack, REFLECTIONS, TITLES};
 use super::passes::{Batch, Is, Pass, Seen, texture, turn_batch, turn_pair};
 use super::programs::Programs;
 use super::raw_title::{self, Refused};
@@ -137,17 +135,53 @@ fn rough() -> f32 {
     })
 }
 
-/// The programs that say which rays are traced and which random numbers they use.
-/// `f0c9_1b4d_2578_f5bf` (material masks) intentionally stays in its usual form (0): its `REFLECTIONS` form replaced the eight IGN dither
-/// comparisons (`max(t2, t1) > ign`) with `>= 1.0`, forcing rough, worn and skin pixels that should blend with probes to trace single raw RT rays
-/// and sparkle. Its matching probe-history guard lives in `shaders/programs/34fb51b8a0312e82.compute.hlsl` (Darner PR #1300 / #1161, GPL-3.0-or-later).
+/// Half as wide as the soft edges about [`rough`] and [`alike`] are with `LARP_RR_RAW_BLEND=1`: about 0.35 from 0.30 to 0.40, about 20 pixels from 12
+/// to 28.
+const SOFT: (f32, u32) = (0.05, 8);
+
+/// [`SOFT`], but no wider than there is room for on both sides of the edges.
+fn soft(blend: bool, rough: f32, alike: u32) -> (f32, f32) {
+    if !blend {
+        return (0.0, 0.0);
+    }
+    (SOFT.0.min(rough).min(1.0 - rough).max(0.0), SOFT.1.min(alike).min(81u32.saturating_sub(alike)) as f32)
+}
+
+fn said_on(said: Option<&str>) -> Option<bool> {
+    said.map(str::trim).filter(|v| !v.is_empty()).map(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
+}
+
+/// `LARP_RR_RAW_BLEND=1`: about [`rough`] and [`alike`] a surface has some of its raw rays and some of the engine's own. Without it one whose
+/// roughness or size on the screen changes a little with distance or angle can switch between the two. It does something only beside
+/// `LARP_RR_RAW_ROUGH` or `LARP_RR_RAW_ALIKE`: by default there is no edge.
+fn blends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| said_on(std::env::var("LARP_RR_RAW_BLEND").ok().as_deref()).unwrap_or(false))
+}
+
+/// `LARP_RR_RAW_MASK` (on; 0 turns it off): [`MATERIAL`] keeps its usual form beside the raw rays. The engine sets the chance of a ray against a pattern that moves with
+/// the frames; the raw form (off: as it is) gives one wherever the probes are not certain, and brushed or worn surfaces break into flakes with a hard
+/// edge that moves with distance and angle. After luoshengjin (Darner #1161) and Zenka (Darner `cb1f2af6`).
+fn mask_as_usual() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| said_on(std::env::var("LARP_RR_RAW_MASK").ok().as_deref()).unwrap_or(true))
+}
+
+/// `LARP_RR_RAW_PROBES`: whether what rays found stays out of the frames before that the probes' reflections are made of ([`super::renewed`]). Without
+/// it, as [`mask_as_usual`]: with the usual masks many more pixels go to and fro between a ray and the probes.
+pub(super) fn probes_apart() -> bool {
+    said_on(std::env::var("LARP_RR_RAW_PROBES").ok().as_deref()).unwrap_or_else(mask_as_usual)
+}
+
+/// The programs that say which rays are traced, and for what surfaces. The last writes how smooth surfaces are.
 const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
 const CULL: u64 = 0x03e3_e267_83a5_799b;
-const PROGRAMS: [u64; 4] = [OPAQUE, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, CULL];
+const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
+const PROGRAMS: [u64; 5] = [OPAQUE, 0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a, CULL, MATERIAL];
 
 /// The pipelines it takes, by hash and form.
 pub(super) fn forms() -> Vec<(u64, u8)> {
-    PROGRAMS.into_iter().map(|hash| (hash, REFLECTIONS)).collect()
+    PROGRAMS.into_iter().map(|hash| (hash, REFLECTIONS)).chain([(MATERIAL, TITLES)]).collect()
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -177,6 +211,9 @@ fn in_pack(pack: &Pack) -> Result<(), String> {
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet. Behind [`upscaler::install`].
 pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) -> Result<(), String> {
+    // (A switch of its own, with Max Ray Tracing or without.)
+    // SAFETY: the caller's.
+    unsafe { raw_title::without_screen(base) }?;
     let of = |name| std::env::var(name).ok();
     let (on, why) = decided();
     if let Some(why) = why {
@@ -217,6 +254,10 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
             }
             ARMED.store(true, Relaxed);
             tracing::info!("Max Ray Tracing: the engine is changed for it: Ray Reconstruction gets every ray of what is mirrored as it came");
+            tracing::info!(mask = mask_as_usual(), probes = probes_apart(), blend = blends(), "Max Ray Tracing: LARP_RR_RAW_MASK, LARP_RR_RAW_PROBES, LARP_RR_RAW_BLEND");
+            if blends() && soft(true, rough(), alike()) == (0.0, 0.0) {
+                tracing::warn!("Max Ray Tracing: LARP_RR_RAW_BLEND does nothing without LARP_RR_RAW_ROUGH or LARP_RR_RAW_ALIKE");
+            }
             super::dlss::log_state("raw_install");
             Ok(())
         }
@@ -338,7 +379,16 @@ pub(super) fn form(hash: u64, programs: &Programs) -> u8 {
             }
         }
     }
-    if goes() { REFLECTIONS } else { 0 }
+    form_for(goes(), mask_as_usual(), hash)
+}
+
+fn form_for(goes: bool, usual_mask: bool, hash: u64) -> u8 {
+    match (goes, hash) {
+        (true, MATERIAL) if usual_mask => TITLES,
+        (true, _) => REFLECTIONS,
+        (false, MATERIAL) => TITLES,
+        _ => 0,
+    }
 }
 
 /// Of the last picture Ray Reconstruction made: 1 its rays were smoothed, 2 raw; nought: it made none.
@@ -516,11 +566,14 @@ struct Passes {
 
 static PASSES: Mutex<Option<Passes>> = Mutex::new(None);
 
+static ENERGY: &[u8] = include_bytes!("../../shaders/raw_energy.dxil");
+const ENERGY_WORDS: u32 = 10;
+
 fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     let mut passes = held(&PASSES);
     if passes.is_none() {
         *passes = Some(Passes {
-            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 8, 4, 2, 3)?,
+            energy: Pass::with_buffers(device, ENERGY, ENERGY_WORDS, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
@@ -554,6 +607,8 @@ struct Energy<'a> {
     rough: f32,
     /// What has fewer pixels alike around it keeps the engine's own (0: none).
     alike: u32,
+    /// Half as wide as the soft edges about both ([`soft`]).
+    soft: (f32, f32),
 }
 
 /// `LARP_RR_RAW_FINITE=0`: a pixel in a place without traced rays keeps an endless sample, as before. It is packed as the brightest there is: a white dot.
@@ -564,7 +619,11 @@ fn finite_only() -> bool {
 
 fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) -> Result<(), String> {
     let mut passes = held(&PASSES);
-    let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
+    energy_by(&mut passes.as_mut().ok_or("no programs of ours")?.energy, device, list, e);
+    Ok(())
+}
+
+fn energy_by(pass: &mut Pass, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) {
     let [first, second] = e.writes;
     let words = [
         e.size[0],
@@ -575,12 +634,13 @@ fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) 
         e.finite.into(),
         e.rough.to_bits(),
         e.alike,
+        e.soft.0.to_bits(),
+        e.soft.1.to_bits(),
     ];
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
     let [samples, rays, surfaces] = e.reads;
     let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
     written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), &words, &reads, &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
-    Ok(())
 }
 
 /// The samples of what water or glass mirrors, and whose they are, go into the two targets of the engine's. `counted`: as [`Energy::counted`];
@@ -725,6 +785,12 @@ const BEHIND_DRAWN: (u64, [u64; 2]) = (0x66d4_8483_2187_660b, [0xb0b1_3939_3368_
 const TRACE: [Place; 2] = [(1, 2), (1, 4)];
 const TRACE_DRAWN: [Place; 2] = [(1, 1), (1, 4)];
 
+/// Whether [`CULL`] sorts out the rays of glass (1) or water (2), by the first of its root constants, and not those of solid things (0). What is not
+/// known counts as solid, as all did: else an unforeseen number would end the copies altogether. (After LarpSandwich Native.)
+fn sorts_a_layer(number: Option<u32>) -> bool {
+    matches!(number, Some(1 | 2))
+}
+
 /// What a view of the engine's shows.
 pub(super) struct Shown {
     pub(super) tex: Arc<Tex>,
@@ -785,7 +851,7 @@ impl Recorder {
         let (object, words, unordered) = match says {
             Some(Says::Shader { resource, desc }) => (Some(resource.object), desc, false),
             Some(Says::Unordered { resource, desc }) => (Some(resource.object), desc, true),
-            Some(Says::Placed { resource, desc, unordered }) if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+            Some(Says::Placed { resource, desc, unordered, .. }) if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
                 let address = self.shared().space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
                 (textures.target_at(address).or_else(|| textures.copied_at(address)), desc[..10].try_into().ok(), unordered)
             }
@@ -832,7 +898,7 @@ impl Recorder {
             None if record == 0 => return Ok(Some(Exposure::Null)),
             Some(Says::Shader { resource, .. }) if resource.object == 0 => return Ok(Some(Exposure::Null)),
             Some(Says::Shader { desc, .. }) => desc.as_ref(),
-            Some(Says::Placed { unordered: false, resource, desc }) if resource[0] == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 => {
+            Some(Says::Placed { unordered: false, resource, desc, .. }) if resource[0] == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 => {
                 if desc[10] == 0 && desc[11] == 0 {
                     return Ok(Some(Exposure::Null));
                 }
@@ -902,7 +968,7 @@ impl Recorder {
         let done = unsafe {
             match (compute, vertex, pixel) {
                 (Some(OPAQUE), ..) => self.remember_rays(pipe),
-                (Some(CULL), ..) => self.keep_words(),
+                (Some(CULL), ..) => self.keep_words(pipe),
                 (Some(RESOLVE), ..) => self.raw_solid(pipe, counted),
                 (Some(c), ..) if LAYERS.contains(&c) => self.raw_layer(pipe, counted),
                 (Some(BEHIND), ..) => self.keep_trace(pipe, TRACE),
@@ -924,10 +990,30 @@ impl Recorder {
         Ok(())
     }
 
-    /// (Of three such dispatches in a frame the first is that of solid things.)
-    unsafe fn keep_words(&mut self) -> Result<(), String> {
+    /// (Of up to three such dispatches in a frame one is that of solid things. Several threads record them, so it need not be the first.)
+    unsafe fn keep_words(&mut self, pipe: Pipe) -> Result<(), String> {
         let r = self.shared();
         let now = r.space.frames();
+        // SAFETY: the context is the engine's, on its thread, right behind the dispatch.
+        let number = unsafe {
+            let there = pipe.roots(self.ctx()).is_some_and(|roots| roots.constants.1 > 0);
+            there.then(|| crate::title::get::<u32>(self.ctx() + pipe.values().1))
+        };
+        if sorts_a_layer(number) {
+            // (Behind that of solid things nothing is pending, and there is nothing to tell.)
+            if held(&FRAMES).pending.as_ref().is_some_and(|(_, frame)| now.saturating_sub(*frame) <= 1) {
+                static EARLY: AtomicU32 = AtomicU32::new(0);
+                let n = EARLY.fetch_add(1, Relaxed) + 1;
+                if n <= 3 || n.is_multiple_of(1000) {
+                    tracing::info!(n, "Max Ray Tracing: the rays of glass or water are sorted out before those of solid things, whose words stay for theirs");
+                }
+            }
+            return Ok(());
+        }
+        static UNKNOWN: AtomicBool = AtomicBool::new(false);
+        if number != Some(0) && !UNKNOWN.swap(true, Relaxed) {
+            tracing::warn!("Max Ray Tracing: rays are sorted out for something unknown ({number:?}): it counts as solid");
+        }
         let Some((rays, _)) = held(&FRAMES).pending.take().filter(|(_, frame)| now.saturating_sub(*frame) <= 1) else { return Ok(()) };
         let size = [rays.title.width as u32, rays.title.height];
         let ours = held(&FRAMES).place_words(&r.device, size, now)?;
@@ -1013,10 +1099,13 @@ impl Recorder {
                 finite: finite_only(),
                 rough: rough(),
                 alike: alike(),
+                soft: soft(blends(), rough(), alike()),
             };
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];
-            self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| done = energy(&r.device, list, &what));
+            if !self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| done = energy(&r.device, list, &what)) {
+                return Err("the list was not sent".into());
+            }
             done.inspect(|()| {
                 if BACKOFF.reset(rr::recover().then_some(now)) {
                     tracing::info!("Max Ray Tracing: active again");
@@ -1052,7 +1141,9 @@ impl Recorder {
             let (read, written) = ([samples.tex.clone(), owners.tex.clone()], outputs.map(|t| t.tex.clone()));
             let mut done = Err("no list to be had".to_owned());
             let buffers = counted.map(|va| (va, 12));
-            self.aside_reading(&read, &written, buffers.as_slice(), |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing));
+            if !self.aside_reading(&read, &written, buffers.as_slice(), |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing)) {
+                return Err("the list was not sent".into());
+            }
             done
         }
     }

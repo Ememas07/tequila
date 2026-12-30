@@ -78,10 +78,10 @@ fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
 }
 
 #[test]
-fn every_program_has_its_form_and_material_stays_usual() {
+fn every_program_has_its_form_and_one_two() {
     let all = forms();
-    assert_eq!(all.len(), 4);
-    assert!(all.iter().all(|&(hash, form)| hash != 0xf0c9_1b4d_2578_f5bf && form == REFLECTIONS));
+    assert_eq!(all.len(), 6);
+    assert_eq!(all.iter().filter(|(hash, _)| *hash == MATERIAL).map(|(_, form)| *form).collect::<Vec<_>>(), [REFLECTIONS, TITLES]);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn the_card_takes_every_form() {
     while !there() && began.elapsed().as_secs() < 120 {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(there() && programs.second(OPAQUE, 82).is_none());
+    assert!(there() && programs.second(OPAQUE, TITLES).is_none());
 }
 
 #[test]
@@ -249,6 +249,7 @@ fn even_light_stays_as_bright_as_the_scales_say() {
                 finite: true,
                 rough: ROUGH,
                 alike: ALIKE,
+                soft: (0.0, 0.0),
             };
             gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
             let got = outputs.each_ref().map(|t| words(&gpu, t, size));
@@ -314,6 +315,7 @@ fn an_endless_sample_is_no_white_dot_on_any_way_out() {
             finite,
             rough: 1.0,
             alike: 0,
+            soft: (0.0, 0.0),
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         words(&gpu, &output, size)
@@ -402,6 +404,7 @@ fn rough_surfaces_keep_the_engines_own() {
             finite: true,
             rough,
             alike: 0,
+            soft: (0.0, 0.0),
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         for got in outputs.each_ref().map(|t| words(&gpu, t, size)) {
@@ -447,6 +450,7 @@ fn small_things_keep_the_engines_own() {
             finite: true,
             rough: ROUGH,
             alike,
+            soft: (0.0, 0.0),
         };
         gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
         let got = words(&gpu, &outputs[0], size);
@@ -457,6 +461,150 @@ fn small_things_keep_the_engines_own() {
         }
     }
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn the_masks_alone_keep_their_usual_form_where_that_is_asked_for() {
+    for hash in PROGRAMS {
+        assert_eq!(form_for(true, false, hash), REFLECTIONS);
+        assert_eq!(form_for(true, true, hash), if hash == MATERIAL { TITLES } else { REFLECTIONS });
+        assert_eq!(form_for(false, true, hash), form_for(false, false, hash));
+    }
+    assert_eq!([None, Some(" "), Some("0"), Some("off"), Some(" ON "), Some("1")].map(said_on), [None, None, Some(false), Some(false), Some(true), Some(true)]);
+}
+
+#[test]
+fn soft_edges_have_room_on_both_sides() {
+    assert_eq!(soft(false, 0.35, 20), (0.0, 0.0));
+    assert_eq!(soft(true, 0.35, 20), (0.05, 8.0));
+    // (Without an edge there is nothing to soften.)
+    assert_eq!(soft(true, 1.0, 0), (0.0, 0.0));
+    assert_eq!(soft(true, 0.02, 3), (0.02, 3.0));
+    assert_eq!(soft(true, 0.5, 81).1, 0.0);
+}
+
+/// On WARP: over a wall whose roughness rises from column to column, and on bars from narrow to wide, how much there is of the raw rays. The engine's
+/// own is dark here and the rays are 1, so what comes out is the share.
+#[test]
+fn between_raw_rays_and_the_engines_own_is_no_step() {
+    let gpu = super::super::testgpu::warp();
+    let mut pass = Pass::with_buffers(&gpu.device, ENERGY, ENERGY_WORDS, 4, 2, 3).unwrap();
+    let size = [64, 32];
+    let samples = all_of(&gpu, size, HDR, &LIT.to_le_bytes());
+    let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let scales = buffer(&gpu, &[1f32, 1.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    let mut run = |surface: &dyn Fn(u32) -> [u8; 4], rough: f32, alike: u32, blend: bool| {
+        let surfaces: Vec<[u8; 4]> = (0..size[0] * size[1]).map(|i| surface(i % size[0])).collect();
+        let surfaces = tex(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &surfaces.iter().map(|t| &t[..]).collect::<Vec<_>>());
+        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &0x8000_0000u32.to_le_bytes()));
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: Some((&exposure, DXGI_FORMAT_R32_FLOAT)),
+            writes: [(&outputs[0], WORDS), (&outputs[1], WORDS)],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            finite: true,
+            rough,
+            alike,
+            soft: soft(blend, rough, alike),
+        };
+        gpu.run(|list| energy_by(&mut pass, &gpu.device, list, &what));
+        let [a, b] = outputs.each_ref().map(|t| words(&gpu, t, size));
+        assert_eq!(a, b);
+        // (A row in the middle, with all its neighbours.)
+        a[16 * size[0] as usize..][..size[0] as usize].iter().map(|w| (w & 511) as f32 * f32::from_bits(((w >> 27) + 103) << 23)).collect::<Vec<_>>()
+    };
+    let steps = |all: &[f32]| all.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
+    // From 0.22 to 0.47: one of 255 a column.
+    let slope = |x: u32| [0xff, 0x08, 0x80, 56 + x as u8];
+    const EDGE: f32 = 0.35;
+    let hard = run(&slope, EDGE, 0, false);
+    let soft = run(&slope, EDGE, 0, true);
+    println!("{hard:.2?}\n{soft:.2?}");
+    for (x, (&hard, &soft)) in hard.iter().zip(&soft).enumerate() {
+        let rough = (56 + x) as f32 / 255.0;
+        assert!((hard - if rough > EDGE { 0.0 } else { 1.0 }).abs() < 0.01, "{x}: {hard}");
+        if (rough - EDGE).abs() > SOFT.0 {
+            assert!((hard - soft).abs() < 0.01, "{x}: {hard} {soft}");
+        }
+    }
+    assert!(steps(&hard) > 0.98 && steps(&soft) < 0.1);
+    assert!(soft.windows(2).all(|w| w[1] <= w[0] + 0.01));
+    // Bars of one to five columns that face elsewhere than what is around them: 9, 18, 27, 36 and 45 alike.
+    let bar = |x: u32| (1..=5).find(|n| (12 * n - 6..13 * n - 6).contains(&x));
+    let bars = |x: u32| if bar(x).is_some() { [0x80, 0xff, 0x80, 0x40] } else { [0xff, 0x08, 0x80, 0x40] };
+    let share = |all: &[f32], n: u32| all[(12 * n - 6) as usize];
+    let [hard, soft] = [false, true].map(|blend| run(&bars, 1.0, 20, blend));
+    println!("{hard:.2?}\n{soft:.2?}");
+    assert_eq!([1, 2, 3, 4, 5].map(|n| share(&hard, n).round()), [0.0, 0.0, 1.0, 1.0, 1.0]);
+    let soft = [1, 2, 3, 4, 5].map(|n| share(&soft, n));
+    assert!(soft[0] < 0.01 && (0.2..0.45).contains(&soft[1]) && (0.9..1.01).contains(&soft[2]) && soft[3] > 0.99 && soft[4] > 0.99, "{soft:?}");
+}
+
+/// On WARP: one lamp of 64 in a street of 1. In a smooth mirror both keep their light but for the scales (4 times); on something rough the lamp is
+/// weighed against what is around it.
+#[test]
+fn a_lamp_in_a_smooth_mirror_keeps_its_light() {
+    let gpu = super::super::testgpu::warp();
+    let mut pass = Pass::with_buffers(&gpu.device, ENERGY, ENERGY_WORDS, 4, 2, 3).unwrap();
+    let size = [32, 32];
+    /// 64.0 in all colours of `R11G11B10_FLOAT`.
+    const LAMP: u32 = 0x540 | 0x540 << 11 | 0x2a0 << 22;
+    let lamp = (16 * size[0] + 16) as usize;
+    let texels: Vec<[u8; 4]> = (0..(size[0] * size[1]) as usize).map(|i| if i == lamp { LAMP } else { LIT }.to_le_bytes()).collect();
+    let samples = tex(&gpu, size, HDR, &texels.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
+    let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let scales = buffer(&gpu, &[2f32, 2.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let mut run = |roughness: u8| {
+        let surfaces = all_of(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &[0xff, 0x08, 0x80, roughness]);
+        let output = all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes());
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: Some((&exposure, DXGI_FORMAT_R32_FLOAT)),
+            writes: [(&output, WORDS); 2],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            finite: true,
+            rough: 1.0,
+            alike: 0,
+            soft: (0.0, 0.0),
+        };
+        gpu.run(|list| energy_by(&mut pass, &gpu.device, list, &what));
+        words(&gpu, &output, size).iter().map(|w| (w & 511) as f32 * f32::from_bits(((w >> 27) + 103) << 23)).collect::<Vec<_>>()
+    };
+    // (0.047: below where the weights begin.)
+    for smooth in [0, 12] {
+        for (i, &light) in run(smooth).iter().enumerate() {
+            let wanted = if i == lamp { 256.0 } else { 4.0 };
+            assert!((light - wanted).abs() < 0.01 * wanted, "{smooth} {i}: {light}, not {wanted}");
+        }
+    }
+    let rough = run(0xc0)[lamp];
+    assert!(rough > 0.0 && rough < 128.0, "{rough}");
+}
+
+/// The engine sorts out the rays of solid things, of glass and of water with one program, in any order.
+#[test]
+fn only_what_is_solid_or_unknown_takes_the_words() {
+    assert_eq!([Some(0), Some(1), Some(2), Some(3), Some(u32::MAX), None].map(sorts_a_layer), [false, true, true, false, false, false]);
 }
 
 #[test]

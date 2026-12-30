@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use larp_game::settings::MIP_STABLE;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::mip_bias::added;
+use super::mip_bias::{added, chosen};
 use super::records::Numbers;
 
 const TAG: u32 = u32::from_le_bytes(*b"smPC");
@@ -27,31 +27,46 @@ pub(super) struct Samplers {
     numbers: Numbers<Said>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
+    /// Whether the paint of cars gets them with the title's own anisotropy ([`Samplers::read`]).
+    liveries: bool,
     /// What is added to the level they read.
     bias: fn(f32, f32) -> f32,
+    /// The same for a texture the engine wants without what its upscaler adds.
+    bare: fn() -> f32,
 }
 
 impl Samplers {
     pub(super) fn new() -> Samplers {
-        Samplers { numbers: Numbers::new(ROOM), finer: finer(), bias }
+        Samplers { numbers: Numbers::new(ROOM), finer: finer(), liveries: super::dlss_inputs::says("LARP_PC_LIVERY_ANISO"), bias, bare: || chosen(wanted()) }
     }
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = sharpened(plain(described), self.finer);
-        // SAFETY: 52 bytes of numbers.
-        let words = unsafe { (&raw const d).cast::<Desc>().read() };
-        let mut said = [described[12]; 14];
-        said[..13].copy_from_slice(&words);
-        Some([TAG, self.numbers.number(&said)?.into(), 0, 0])
+        let number = |d: D3D12_SAMPLER_DESC| -> Option<u32> {
+            // SAFETY: 52 bytes of numbers.
+            let words = unsafe { (&raw const d).cast::<Desc>().read() };
+            let mut said = [described[12]; 14];
+            said[..13].copy_from_slice(&words);
+            Some(self.numbers.number(&said)?.into())
+        };
+        let own = plain(described);
+        let usual = number(sharpened(own, self.finer))?;
+        Some([TAG, usual, if self.liveries { number(own)? } else { usual }, 0])
     }
 
-    /// What a record says, with what is to be added now.
-    pub(super) fn read(&self, r: &Record) -> Option<D3D12_SAMPLER_DESC> {
-        let said = (r[0] == TAG).then(|| self.numbers.at(r[1] as usize)).flatten()?;
-        // SAFETY: the 52 bytes of a description, as they were put there.
-        let d = unsafe { (&raw const *said).cast::<D3D12_SAMPLER_DESC>().read() };
-        Some(moved(d, (self.bias)(d.MipLODBias, f32::from_bits(said[13]))))
+    /// What a record says, with what is to be added now: as all programs get it, as those of the cars' paint do, and as all get it for a texture the
+    /// engine wants without what its upscaler adds, with nothing added but levels the player chose by number (`super::views`, `BARE`; [`chosen`]).
+    /// Those of the paint: They stretch the steps of a texture
+    /// themselves and count on the title's few taps: with 16 the thin lines of a livery fall to pieces at a slant. Darner 3310e0f6, issue 1316
+    /// (GPL-3.0-or-later). Rollback `LARP_PC_LIVERY_ANISO=0`: they get the same.
+    pub(super) fn read(&self, r: &Record) -> Option<[D3D12_SAMPLER_DESC; 3]> {
+        let one = |n: u32, bare: bool| {
+            let said = (r[0] == TAG).then(|| self.numbers.at(n as usize)).flatten()?;
+            // SAFETY: the 52 bytes of a description, as they were put there.
+            let d = unsafe { (&raw const *said).cast::<D3D12_SAMPLER_DESC>().read() };
+            Some(moved(d, if bare { (self.bare)() } else { (self.bias)(d.MipLODBias, f32::from_bits(said[13])) }))
+        };
+        Some([one(r[1], false)?, one(r[2], false)?, one(r[1], true)?])
     }
 }
 
@@ -88,7 +103,15 @@ static BIAS: AtomicU32 = AtomicU32::new((MIP_STABLE as f32).to_bits());
 
 /// Counts from the next frame on ([`goes_by`]).
 pub(crate) fn set_bias(bias: Option<f64>) {
-    BIAS.store((bias.unwrap_or(MIP_STABLE) as f32).to_bits(), Relaxed);
+    BIAS.store(or_stable(bias).to_bits(), Relaxed);
+}
+
+fn or_stable(bias: Option<f64>) -> f32 {
+    bias.unwrap_or(MIP_STABLE) as f32
+}
+
+fn wanted() -> f32 {
+    f32::from_bits(BIAS.load(Relaxed))
 }
 
 /// What it goes by now: where this changes, what the card was told is out of date.
@@ -98,7 +121,7 @@ pub(super) fn goes_by() -> (u32, u32) {
 
 /// For a sampler with these two numbers of the engine's.
 fn bias(own: f32, second: f32) -> f32 {
-    let (wanted, part) = (f32::from_bits(BIAS.load(Relaxed)), super::upscaler::drawn_part());
+    let (wanted, part) = (wanted(), super::upscaler::drawn_part());
     static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
     static OPT: OnceLock<bool> = OnceLock::new();
     let most = added(wanted, part, 0.0, 0.0);
@@ -230,18 +253,77 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: |_, _| 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), liveries: true, bias: |_, _| 0.0, bare: || 0.0 };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);
         assert_eq!(all.record(&a), Some(first));
-        let d = all.read(&second).unwrap();
+        let [d, same, bare] = all.read(&second).unwrap();
+        assert_eq!([as_words(&d); 2], [as_words(&same), as_words(&bare)]);
         assert_eq!((d.Filter, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_POINT, 8.0));
         assert!(all.record(&described([3, 3, 2], 0, 0)).is_none(), "there is no room");
         // The same record says something else when more is to be added.
         let finer = Samplers { bias: |own, second| own + second - 1.0, ..all };
-        assert_eq!(finer.read(&first).unwrap().MipLODBias, -2.0);
-        let all = finer;
-        assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none());
+        assert_eq!(finer.read(&first).unwrap().map(|d| d.MipLODBias), [-2.0, -2.0, -0.5], "the last has the engine's own alone");
+        let all = Samplers { bare: || 0.25, ..finer };
+        assert_eq!(all.read(&first).unwrap().map(|d| d.MipLODBias), [-2.0, -2.0, -0.25], "and the player's number on top");
+        assert_eq!(all.read(&second).unwrap()[2].MipLODBias, -0.5, "one that mixes no texels stays");
+        assert!(all.read(&[0; 4]).is_none() && all.read(&[TAG, 7, 0, 0]).is_none() && all.read(&[TAG, 0, 7, 0]).is_none());
+    }
+
+    /// All a player can want with all the engine can ask for, at half the size: for most textures, and for one the engine wants without what its upscaler
+    /// adds. The console's card leaves such a one nothing of the second number, whatever its sign. What the player chose by number is no part of that.
+    #[test]
+    fn a_texture_without_the_upscalers_sharpness_keeps_the_players_own_number() {
+        use larp_game::settings::{MIP_AUTO, MIP_AUTO_SOFT, MIP_ZERO};
+        thread_local!(static WANTED: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) });
+        let part = Some(0.5);
+        let all = Samplers {
+            numbers: Numbers::new(8),
+            finer: (16, true),
+            liveries: true,
+            bias: |own, second| added(WANTED.get(), Some(0.5), own, second),
+            bare: || chosen(WANTED.get()),
+        };
+        // (The engine's mark, made softer: `mip_bias` has a test of the number, which a variable can change.)
+        let mark = added(MIP_AUTO as f32, part, 0.0, -2.0);
+        assert!(mark < 0.0);
+        for (said, [none, marked, above], bare) in [
+            (None, [-1.0, mark, -0.5], 0.0),
+            (Some(MIP_STABLE), [-1.0, mark, -0.5], 0.0),
+            (Some(MIP_ZERO), [0.0, mark, 0.5], 0.0),
+            (Some(0.0), [0.0; 3], 0.0),
+            (Some(MIP_AUTO), [-2.0, mark, -1.5], 0.0),
+            (Some(MIP_AUTO_SOFT), [-1.0, mark, -0.5], 0.0),
+            (Some(0.5), [0.5, mark + 0.5, 1.0], 0.5),
+            (Some(-0.5), [-0.5, mark - 0.5, 0.0], -0.5),
+        ] {
+            WANTED.set(or_stable(said));
+            for (second, usual) in [(0f32, none), (-2.0, marked), (0.5, above)] {
+                let mut w = described([1, 1, 2], 0, 0);
+                (w[11], w[12]) = (0, second.to_bits());
+                let is = all.read(&all.record(&w).unwrap()).unwrap().map(|d| d.MipLODBias);
+                assert_eq!(is, [usual, usual, bare], "{said:?} {second}");
+            }
+        }
+    }
+
+    fn as_words(d: &D3D12_SAMPLER_DESC) -> Desc {
+        // SAFETY: 52 bytes of numbers.
+        unsafe { (&raw const *d).cast::<Desc>().read() }
+    }
+
+    #[test]
+    fn the_paint_of_cars_keeps_the_titles_own_anisotropy() {
+        let said = |liveries, filters| {
+            let all = Samplers { numbers: Numbers::new(4), finer: (16, true), liveries, bias: |_, _| -1.0, bare: || 0.0 };
+            let r = all.record(&described(filters, 0, 0)).unwrap();
+            all.read(&r).unwrap().map(|d| (d.Filter, d.MaxAnisotropy, d.MipLODBias))
+        };
+        let usual = (D3D12_FILTER_ANISOTROPIC, 16, -1.5);
+        let bare = (D3D12_FILTER_ANISOTROPIC, 16, -0.5);
+        assert_eq!(said(true, [3, 3, 2]), [usual, (D3D12_FILTER_ANISOTROPIC, 1, -1.5), bare]);
+        assert_eq!(said(true, [1, 1, 2]), [usual, (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, -1.5), bare]);
+        assert_eq!(said(false, [3, 3, 2]), [usual, usual, bare]);
     }
 }

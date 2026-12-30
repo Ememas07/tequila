@@ -96,6 +96,7 @@ pub(crate) mod guarded_facts;
 pub(crate) mod half_lanes;
 mod lanes;
 pub(crate) mod mesh_fold_v2;
+mod near_halves;
 pub(crate) mod pressure;
 mod promoted_rows;
 pub(crate) mod trial;

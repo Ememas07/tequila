@@ -19,6 +19,9 @@
 #define TURNS 4
 
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
+// The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names. So every
+// other row is read through this. (ZERO: the word right before that of SHIFTS, which an entry names.)
+uint4 rootRow(uint row) { return c[row + ZERO]; }
 ByteAddressBuffer tables : register(t252, space1);
 ByteAddressBuffer vertices_ : register(STREAM, space1);
 

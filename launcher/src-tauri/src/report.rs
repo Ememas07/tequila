@@ -206,7 +206,7 @@ fn clean(value: Value, anonymizer: &Anonymizer) -> Value {
 }
 
 /// `anonymizer` with the folders the player chose: where the game, its data and the launcher are.
-fn hiding_folders(anonymizer: &Anonymizer, base: &Path, config: Option<&Config>) -> Anonymizer {
+pub(crate) fn hiding_folders(anonymizer: &Anonymizer, base: &Path, config: Option<&Config>) -> Anonymizer {
     let mut all = anonymizer.clone();
     all.short_paths = true;
     let mut add = |folder: Option<&Path>, with| {

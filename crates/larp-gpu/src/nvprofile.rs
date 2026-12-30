@@ -42,6 +42,9 @@
 //!   of Windows'), before the game is ever started. At each start the game
 //!   takes the same steps ([`apply`]): with the settings there they read and
 //!   write nothing.
+//! - The same steps say whether NVIDIA Smooth Motion is on, and with
+//!   `LARP_PC_SMOOTH_MOTION=off` turn it off in this program's profile alone
+//!   (`smooth_motion.rs`), saved by itself.
 //!
 //! Not known: whether a write takes effect in the process that made it
 //! (the driver may have read the profile already), so the line of a write
@@ -51,6 +54,8 @@
 use std::ffi::{OsString, c_void};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
+
+use crate::smooth_motion::{self, Found};
 
 /// NVAPI's driver settings functions, by their numbers for
 /// `nvapi_QueryInterface` (`nvapi_interface.h`).
@@ -84,7 +89,7 @@ const DRIVE_RAMDISK: u32 = 6;
 const NVDRS_DWORD_TYPE: u32 = 0;
 const NVDRS_WSTRING_TYPE: u32 = 3;
 
-/// The profile a program with none is put into.
+/// The profile a program with none is put into: by the same name in the native program (`render/driver_profile.rs`).
 const PROFILE: &str = "larp";
 
 /// `NvAPI_Status` values with a meaning here.
@@ -182,6 +187,8 @@ pub struct Done {
     pub dxcache_max_now: Option<u32>,
     /// Whether any application entry or setting changed and was saved.
     pub changed: bool,
+    /// What became of NVIDIA Smooth Motion, which is saved by itself.
+    pub smooth: Found,
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
@@ -553,7 +560,7 @@ fn set_wstring(api: &Api, session: Handle, profile: Handle, id: u32, value: &str
 
 /// Ensures the shader heap (2048 MiB) and isolated 16 GiB DXCache settings are
 /// in this program's profile (the module's comment), through `api`.
-fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> {
+fn write(api: &Api, dxcache_override: Option<PathBuf>, leave_smooth: bool) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -652,15 +659,21 @@ fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> 
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
-    Ok(Done { added, before, now, dxcache_path, dxcache_path_written, dxcache_max_before, dxcache_max_now, changed })
+    // (Last, with everything else saved: a refusal here takes none of it back.)
+    let smooth = match crate::reflex::interface() {
+        // SAFETY: NVAPI's one export; the session's settings are loaded, and the profile is one of them.
+        Ok(query) => unsafe { smooth_motion::settle(|id| query(id).cast_const(), session.handle, profile, file, leave_smooth) },
+        Err(why) => Found::nothing(&why),
+    };
+    Ok(Done { added, before, now, dxcache_path, dxcache_path_written, dxcache_max_before, dxcache_max_now, changed, smooth })
 }
 
 /// What [`ensure`] found or did.
 pub enum Outcome {
     /// No NVAPI driver settings here (Wine, another card's driver): why.
     NotHere(String),
-    /// The bit was in the profile already: the setting's value.
-    Set(u32),
+    /// The bit was in the profile already.
+    Set(Done),
     /// The bit was written.
     Written(Done),
     /// A step failed: why, and whether it was refused for want of
@@ -671,10 +684,10 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
-    ensure_with_dxcache(None)
+    ensure_with(None, false)
 }
 
-fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
+fn ensure_with(dxcache_override: Option<PathBuf>, smooth_off: bool) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -687,8 +700,9 @@ fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api, dxcache_override) {
-        Ok(done) if !done.changed => Outcome::Set(done.now),
+    let leave_smooth = !smooth_off && smooth_motion::left_alone(std::env::var("LARP_PC_SMOOTH_MOTION").ok().as_deref());
+    match write(&api, dxcache_override, leave_smooth) {
+        Ok(done) if !done.changed => Outcome::Set(done),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -700,9 +714,17 @@ fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
 /// steps to the user.
 pub(crate) fn apply() {
     let setting = format_args!("{SHADER_HEAP_SETTING:#010x}");
-    match ensure() {
+    let outcome = ensure();
+    if let Outcome::Set(Done { smooth, .. }) | Outcome::Written(Done { smooth, .. }) = &outcome {
+        if smooth.stays_on() {
+            tracing::warn!("NVIDIA Smooth Motion: {smooth}");
+        } else {
+            tracing::info!("NVIDIA Smooth Motion: {smooth}");
+        }
+    }
+    match outcome {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
-        Outcome::Set(now) => {
+        Outcome::Set(Done { now, .. }) => {
             tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap and DXCache settings are set");
         }
         Outcome::Written(Done {
@@ -714,6 +736,7 @@ pub(crate) fn apply() {
             dxcache_max_before,
             dxcache_max_now,
             changed: _,
+            smooth: _,
         }) => tracing::info!(
             %setting,
             before = format_args!("{before:#010x}"),
@@ -751,18 +774,38 @@ pub(crate) fn apply() {
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
-    command_with_dxcache(None)
+    command_with(None, false)
 }
 
-/// Apply the profile for the calling user's DXCache even when UAC changes accounts.
-pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
+/// What the exit code is once the settings are there: 2 as well where Smooth Motion is known to be on and only an administrator may turn it off. An
+/// answer nobody understands is no reason to ask the player for rights at every start.
+fn exit_code(smooth: &Found) -> i32 {
+    if smooth.needs_administrator() { 2 } else { 0 }
+}
+
+/// Apply the profile for the calling user's DXCache even when UAC changes accounts. `smooth_off`: as `LARP_PC_SMOOTH_MOTION=off`, which an
+/// elevated program does not get from the one that started it.
+pub fn command_with(dxcache_override: Option<PathBuf>, smooth_off: bool) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure_with_dxcache(dxcache_override) {
+    let outcome = ensure_with(dxcache_override, smooth_off);
+    let smooth = match &outcome {
+        Outcome::Set(Done { smooth, .. }) | Outcome::Written(Done { smooth, .. }) => Some(smooth.clone()),
+        _ => None,
+    };
+    let code = say(outcome, &path);
+    let Some(smooth) = smooth else { return code };
+    println!("NVIDIA Smooth Motion: {smooth}");
+    exit_code(&smooth)
+}
+
+/// The line of the command, and its exit code without Smooth Motion.
+fn say(outcome: Outcome, path: &str) -> i32 {
+    match outcome {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
-        Outcome::Set(now) => {
+        Outcome::Set(Done { now, .. }) => {
             println!(
                 "NVIDIA driver profile: shader heap ({SHADER_HEAP_SETTING:#010x} = {now:#010x}) \
                  and DXCache settings are set for {path}"
@@ -778,6 +821,7 @@ pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
             dxcache_max_before,
             dxcache_max_now,
             changed: _,
+            smooth: _,
         }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             let dxcache_note = match dxcache_path {
@@ -824,6 +868,17 @@ mod tests {
     #[test]
     fn gpu_tests_leave_the_driver_profile_alone() {
         assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+    }
+
+    #[test]
+    fn only_smooth_motion_that_is_known_to_be_on_asks_for_an_administrator() {
+        use crate::smooth_motion::fake::{begin, settled};
+        for (everywhere, says, code) in [(Some(1), Some(-137), 2), (Some(1), Some(-1), 0), (Some(0), Some(-137), 0), (None, Some(-137), 0), (Some(1), None, 0)] {
+            begin(everywhere, |d| d.set_says = says);
+            assert_eq!(exit_code(&settled(false)), code, "{everywhere:?} {says:?}");
+        }
+        begin(Some(1), |d| d.set_says = Some(-137));
+        assert_eq!(exit_code(&settled(true)), 0, "left alone");
     }
 
     #[test]

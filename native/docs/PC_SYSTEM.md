@@ -217,11 +217,16 @@ A fully held trigger reserves the two button combinations for gameplay. After Sq
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `joinwake`, `update_spin` | the update thread wakes workers before it waits for their jobs, and looks a moment longer before it sleeps (below) |
 | `textures` | streaming of textures names files and levels instead of memory |
+| `model_waits` | a model that names another one waited for one file even when the other had come with another file, and asked only once; a room that was filled meanwhile stayed without it |
 | `tick_96f50` | When a visibility worker updates an object, it asks the CPU to fetch the flags three records ahead in the same batch. Visibility tests, object writes and atomic updates keep their original order. Set `LARP_TICK_96F50=0` before launch to use the original loop. |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); the dark edges when aiming |
 | `tick_world` | Finish short runs of 32-byte records with the sort key held in registers. While combining child bounds, request the cache line for a box four places ahead. Set `LARP_TICK_WORLD=0` to leave both functions unchanged. |
 | `budget` | room for the back buffers of this output |
 | `rain_range` | the ground's fog jumped in the rain |
+| `shared_shader` | an end of the game: a shader freed while a frame draws with it |
+| `water_step` | shallow water took a thirtieth of a second a frame at any frame rate |
+| `cutscene_question` | the title asks itself whether a cutscene plays, for mods too, and read through nought while the world loads |
+| `countdown_carry` | countdowns were slow at high frame rates: the engine's clocks dropped the fraction of a millisecond from the frame time it tells others |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `tick_2628` | Prefetch object data during visibility updates and use streaming records' state and reference counts to skip calls with known results. Set `LARP_TICK_2628=0` to keep both original loops. |
 | `weather`, `rain` | only when asked for |
@@ -235,7 +240,7 @@ Set these Native environment variables before launch. They control when a visibl
 |---|---|---|
 | `LARP_MODEL_DETAIL` | Output height divided by 1080, from 1× to 2×. Unknown or smaller outputs keep 1×. | `1` to `2`, including fractional values. `1`, `0` or `off` keeps the game's distances. |
 | `LARP_NEAR_BUILDINGS` | 1×. Real buildings give way to their simpler stand-ins at the usual distance. | `1` to `3`. Larger values can increase memory use and rendering cost. `0` or `off` restores 1×. |
-| `LARP_PEOPLE_DETAIL` | Follows the requested model factor. | `1` to `2` for bodies, faces and clothes. `game`, `off` or `0` keeps the game's distances. Crowd limits and simulation distances stay unchanged. |
+| `LARP_PEOPLE_DETAIL` | Output height divided by 1080, from 1× to 2×, whatever `LARP_MODEL_DETAIL` says. | `1` to `2` for bodies, faces and clothes. `game`, `off` or `0` keeps the game's distances. Crowd limits and simulation distances stay unchanged. |
 
 At 2560×1440 the default model factor is about 1.33×, at 3840×1620 it is 1.5×, and at 3840×2160 it is 2×. Finer meshes can cost more triangles. The existing `draw_scale` and `lod_scale` still control overall draw distance.
 
@@ -285,26 +290,58 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 | `LARP_SHARED_PAGES` | When a resolution or DLSS change rebuilds render targets, index their 64 KiB pages to find overlaps. The engine still builds the same ordered barrier lists. Small lists and page IDs outside the index use exact comparisons. |
 | `LARP_AUDIO_RING_8` | Give the frame audio client eight command slots. An allocation failure keeps the original two. |
 | `LARP_DRAW_TEXTURE_DISTANCE` | Set to `0` or `off` to restore the previous Draw Distance and texture INI rules. |
-| `LARP_TEXTURE_DISTANCE` | `auto` follows the upscaler. A number from `1` to `4` sets the multiplier. `game` means 1×. `0` or `off` restores the previous Sharper Textures scaling. |
+| `LARP_TEXTURE_DISTANCE` | `auto` follows the upscaler. A number from `1` to `4` sets the multiplier. `game` means 1×. `0` or `off` restores the previous Sharper Textures scaling. When the card runs short of memory, the boost falls to 1×, on cards of 16 GB and more to 2× first and to 1× only if the shortage lasts five seconds. It then stays half a mip level below where memory ran short and tries half a level more every five minutes. |
 | `LARP_TEXTURES_AT_SPEED` | `soft` or `1`, `fine` or `2`, or `game` for the original driving limit. `0` or `off` restores the previous Sharper Textures behavior. |
 | `LARP_SOUND_FLAGS` | Read two flags of a sound's settings with an instruction every processor has. The original `insertq` (SSE4a) is only on AMD's processors; elsewhere these two places raised an exception for each entry of a sound, every time, as the loader cannot replace them while the game runs. |
 | `LARP_PHONE_EXPOSURE` | Keep exposure adaptation running when the phone opens or closes. Other modifiers retain their reset. |
+| `LARP_MODEL_WAITS` | Let a waiting model go as soon as the model it names is there. What has not come in ten seconds is given back and asked for again, with more time each time. `tell` only writes to the log which model waits for which. |
+| `LARP_AVX512_OCCLUSION`, `LARP_AVX512_CULL`, `LARP_AVX512_LOOKUP` | Run occlusion culling, culling by distance, and the lookups of shader parameters and hashes as AVX-512 code. Each only counts while AVX-512 is on, which is off by default: the switch in Launcher Settings, or `LARP_AVX512=1` without the launcher. |
+| `LARP_AVX512_STATS=1` | Write to the log every ten seconds what the occlusion culling did. |
 | `LARP_UPDATE_SPIN_US` | `30`. How many microseconds the update thread looks at a graph of jobs before it sleeps until it is done, up to 200. `0`: it sleeps at once, as the title has it, and so it does by itself where the frame's threads have fewer than eight processors. |
 | `LARP_BUFFER_DEADLINE` | Count the save buffer allowance in unpaused milliseconds. The original 100 frames at 30 FPS allow about 3.33 seconds at any frame rate. |
 | `LARP_TREE_CHANGE` | Keep the distant picture behind a tree that loads in view during its 12-frame transition. Standalone trees, walls, houses and props in model batches use their individual CPU fades. Trees with a radius over 8 m keep their mesh up to 40 m farther to close the gap before the picture appears. Set `0` or `off` to disable all three changes. The existing `LARP_TREE_FADE` and `LARP_TREE_FAR_FADE` controls remain independent. |
 | `LARP_PC_CRIT_PATH` | With six to eight recording threads there are only five, four or three second contexts, for work the card does beside the drawing, and a job that needs one waits until one is free. Three of the four parts of the lighting's job took one each without using it, which kept the last part and job 14 waiting. Now a part takes one only where the whole job would. The order the card gets the lists in, who may go ahead of whom and the pages a job may take stay as they were. What it does shows in the log's `recording:` line, with and without: when `lighting` and `job 14` begin (`from`) and end the frame (`last done`). It has to go on saying `0 dispatches kept on graphics`; more would be work that moved off a compute queue. |
 | `LARP_SLOW_FRAMES` | Go on when the engine has waited three frames or more for the same thing. Its own check stops at a breakpoint then (`+0x2279DAA`), which ends the game without a debugger, most often on a card short of memory. |
-| `LARP_DRAW_SEARCH` | End the engine's search of the frame's instance map (`+0x50EB750`) at the first group with a place never used, as its other searches of that map do. An object that left the map is left out for the frame and does not keep a worker searching for ever. This takes the place of the full search `LARP_VIEW_FINISH_GUARD` made before each of the engine's own; `0`, or `LARP_VIEW_FINISH_GUARD=report`, brings that one back. |
+| `LARP_DRAW_SEARCH` | End the engine's search of the frame's instance map (`+0x50EB750`) at the first group with a place never used, as its other searches of that map do. An object that left the map is left out for the frame and does not keep a worker searching for ever. This takes the place of the full search `LARP_VIEW_FINISH_GUARD` made before each of the engine's own; `0`, or `LARP_VIEW_FINISH_GUARD=report`, brings that one back. While a world loads the frame can have no map yet, and then the object is left out too, instead of reading through null at `+0x50EB81A`. |
 | `LARP_TEMPORAL_MASK` | Focus mode marks the right places under the engine's own upscaler where that shows more pixels than are drawn: with `LARP_CONSOLE=series-s` and `LARP_UPSCALER=off`, with `LARP_PC_SCALE` below two thirds, and for outputs wider than 6144. The engine writes its mask into a pair of textures too small for it there and never fills the pair it reads; the function it has for that under FidelityFX (`+0x28F0D50`) is called in this place as well. Series X at its own two thirds, DLSS, FSR and XeSS are as before. |
 | `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
-| `LARP_RT_FAR_OBJECTS` | Opt-in (`1`; off by default from 0.8.1). Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 2 degrees at Low and 1.5 from Medium to Ultra. |
-| `LARP_RT_TREE_DISTANCE` | On (`4`; `2`, `3`; `0`: the title's own). In the scene the rays are traced in, a tree keeps its mesh at least that many times the distance of its kind before its flat stand-in takes over, so reflected trees are trees and not blocks. The picture itself and all other objects stay as they are. |
+| `LARP_RT_FAR_OBJECTS` | Opt-in (`1`; off by default from 0.8.1). Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 1.5 degrees for cars and people from Low to Ultra. |
+| `LARP_MIRROR_TREES` | On (`4`). Up to how many times as far as in the original trees are real ones in the scene for rays: a number from 1 to 16; `0` and `1` are the original (`LARP_RT_TREE_DISTANCE` is its older name). Farther away the engine has simplified stand-ins, and it changes from one to the other in a single frame, by the camera's distance alone. This moves the change farther away and does not remove it. Where trees stand within 5 m of each other, a small one that had a stand-in can be missing for rays, and so can one whose structure is not loaded. |
+| `LARP_PT_SHORT_INDICES` | Path tracing reads plain index buffers of 16-bit numbers too. With `0`, a cutout that has one keeps the original sun shadow. |
 | `LARP_TREE_FADE` | On (10 m). The dither crossfade between a tree's flat stand-in and its mesh runs over this many metres, not the title's 5. `0`, `5` or `off`: the title's own. `15`: 15 m. A number above 15 asks for a longer band, at most 100 m; only 10 and 15 m use the title's own constants, and longer bands have not been tried in the game. Other values count as unset. The distance at which the stand-in takes over stays as it is. |
 | `LARP_RT_STEADY_OBJECTS` | Objects at the edge of the ray-traced reflections stay in them. The engine drops an object from the ray-traced scene in one frame when its angular size falls below a fixed number, so the sway of a standing player's camera could take a parked car off a wet road, or a post out of the reflection in a window, and bring it back every second or so. With this, a car or a person that is in stays until it is 15 percent below that number, and anything else until it is 8 percent below. Nothing comes in earlier than before. |
+| `LARP_RT_STEADY_STATIC` | `0`: only cars and people are held at that edge, not what stands still (`steady_static` in `reflections.ini`, read while the game runs). Every 1024 frames the log has how many of each kind were kept and how many went. While the scene for rays is nearly full only cars and people are held. Needs `LARP_RT_STEADY_OBJECTS`. |
 | `LARP_RT_ROOM` | More room for ray-tracing structures. At Low (what Series S has), a frame has room for as many corners of moving objects as at Medium: 3,145,728 instead of 1,048,576, for 40 MiB of the card's memory. Without it, cars can leave the ray-traced reflections while others are near the camera. The structures of a frame may take 500 MiB there instead of 250, the engine's own number for the larger console: what goes past it is thrown out and built anew in the next frame, in a crowd up to 256 a frame. That is a limit, not memory in use. Cards with less than 7 GiB keep 250. At Medium and High, cards with at least 9 GiB get the pool Ultra has. |
-| `LARP_TITLE_CAP_EH` | Two parts from EngineHook. The pool of 48-byte records for draws' resources is laid out with 40,000 of them instead of 20,000, in a region one MiB longer; `LARP_RECORD_POOL` still says how many (20,000 to 40,000, `0`: the title's). The renderer makes that region longer for the materials' constants, and `engine/record_room.rs` leaves a region of that length alone, so until now the pool kept the title's 20,000. Draws past the last record go without their textures. And the list of a map object's instances goes to the card again when the title has moved, hidden or brought back one of them and a fire burns on it; it was copied once, as it was loaded. The start log says "record pool: laid out with 40000 records", then "record pool: keeping the title's capacity records=40000". |
+| `LARP_EMPTIED_REQUESTS` | Skip a streaming request that was emptied while the engine worked on it, instead of reading through null. |
+| `LARP_KEEP_DRAWN_SHADER` | Keep a shader that a settings change replaces, as frames under way still draw with it. A few kilobytes stay per change. |
+| `LARP_WATER_STEP` | Advance shallow water by the time since the last frame, at most 1/30 second. `game` or `0` takes the original 1/30 second every frame; `whole` takes 1/30 second steps, 30 times a second. |
+| `LARP_TREES_ABOVE_RETAIL` | Let `tree_quality` and `imposter_quality` go above the game's own level, now that the tree fix is in. `0` also keeps the original reach of 3D trees, unless `LARP_TREE_REACH` is set. |
+| `LARP_CUTSCENE_QUESTION` | Answer no when a mod asks whether a cutscene plays while the world loads, instead of reading through null. |
+| `LARP_LISTS_OF_RETURNS` | Give the engine's two lists of what a frame gives back room for 262,144 numbers a frame instead of 40,000; it never looks whether they are full. With `0` the pool of 32-byte records (`LARP_RECORD_POOL`) keeps the engine's own size too, as it shares one of the lists. |
+| `LARP_MANY_DOORS` | Count the doors and windows in sight in a whole register, not in a byte: with more than 255 the loop could have no end. |
+| `LARP_SPARE_JOBS` | Lend one of 16,384 jobs of Tequila's own when the engine's pool of jobs is empty, instead of waiting until the game stops itself. The log says how many were lent. |
+| `LARP_LATE_MARK` | Mark an ambient entry as taken once it is made, so that a clear of the world (a teleport, another save) does not meet one that is half made. |
+| `LARP_WORLD_CLEAR` | Let the step that clears the world wait for the step that places people in it, in the engine's own graph of a frame's steps. |
+| `LARP_SCRIPT_END` | Collect what scripts leave behind at the end of a session until nothing is left, 64 times at most, instead of once. |
+| `LARP_COUNTDOWN_CARRY` | Tell a frame's whole milliseconds with the fraction carried over from the frames before, as the clock itself counts them. This is the engine's integer frame time for every clock that goes by +0x2226040, not only for countdowns. The original drops the fraction: 4% at 60 FPS, 14% at 144 FPS. |
+| `LARP_RESET_PASS` | On (`0`: off). When a settings change resets the renderer, a pass whose render target or effect is not there keeps the states it had, instead of reading through null at +0x577D480 (`engine/reset_pass.rs`). |
+| `LARP_MISSING_PART` | On (`0`: off). A deadly hit on an object without the part that remembers it is left out, instead of ending the game at +0x2B83478. The part is asked for first, as the game does. That one hit does no harm (`engine/missing_part.rs`). |
+| `LARP_BROKEN_HALVES` | On (`0`: off). When an object breaks, what was fixed to it goes to its other half only by bones that are there; a door or wheel whose bone is gone is not made, instead of ending the game at +0x4DA10D5 (`engine/broken_halves.rs`). |
+| `LARP_MISSING_BONES` | On (`0`: off). A precaution at 68 more calls that ask for a bone by a number nobody compared: they get the skeleton's first bone, or the game's own "no bone" where the caller knows it (`engine/broken_halves.rs`). |
+| `LARP_FAULT_GUARD` | On (`0`: off). At 17 places where the engine reads through nothing or stops itself, the crash handler goes on with the answer the engine itself has for "there is none". Nothing happens before a fault. The start log names each group, and a warning counts each time one acts (`crates/larp-loader/src/title_faults.rs`). |
+| `LARP_FAULT_GUARD_SKIP` | Groups `LARP_FAULT_GUARD` leaves alone, with commas between them: `ground`, `legs`, `pair`, `job`, `paths`, `scripts`, `slot`, `names`. |
+| `LARP_ONE_HAND` | On (`0`: off). One worker thread at a time updates an animated object; a second one waits up to 100 ms. The periodic log says how often two met, if ever (`engine/bones.rs`). |
+| `LARP_STEADY_NEAR_DETAIL` | On (`0`: off). The far corners of the area drawn in full detail are worked out in double precision, so that small things near the player do not vanish for single frames. After 30,000 corners the log says how far off the game's were (`engine/near_detail.rs`). |
+| `LARP_GLASS_UNDER_WATER` | On (`0`: off). Glass that is drawn again after the water keeps the scene behind it, instead of a black picture (`engine/water_glass.rs`). |
+| `LARP_LIGHT_CACHE_CLEAR` | On (`0`: off). The request to clear the light cache after a change of the graphics settings goes where the next frame looks for it (`engine/light_cache.rs`). |
+| `LARP_PHOTO_FLASH` | On (`0`: off). The phone's photo is taken once its shutter flash has faded, after 45 frames at the latest (`engine/photo_flash.rs`). |
+| `LARP_SCRIPT_RATE` | On (`0`: off). Scripts that ask for the frame rate are told 60 at most. The rate itself and the engine's own question for it stay (`engine/script_rate.rs`). |
+| `LARP_LOADS_SOONER` | On (`0`: off). The loading screen's update answers `too early` at once instead of waiting for its next picture. The screen has up to 60 pictures a second, also where `LARP_LOADING_FPS` allows more. Same period as `LARP_LOAD_POLL_US` and `LARP_LOAD_HAND_OVER`, other waits (`engine/loads.rs`). |
+| `LARP_SOUND_EFFECTS` | Off (`1`: on). Follows the effects on the game's sound buses: one that stays on its bus is never freed, one that was freed is not put back. The log counts both (`engine/sound_effects.rs`). |
+| `LARP_STREAM_KEEP_QUEUED` | Keep file reads that are queued but not handed in when the engine asks whether the stream is done. |
 | `LARP_MASKED_STORES` | Only on AMD processors from Zen to Zen 4 (families 17h and 19h), which need 12 cycles for each store of eight 32-bit values through a mask. Two loops that run in every frame store plainly there: the lists of batches the card culls (`+0x25d88cd`) and the first and last lamp of each slice of the depth (`+0x16c8961`). The values and their places are the same. Intel, Zen 5 and all others keep the game's code. Not timed on an AMD processor yet. `cargo test -p tequila-pc --lib what_the_loops_cost -- --ignored --nocapture` times both versions. |
-| `LARP_TICK_4DCD` | Two loops of the engine's jobs, with the same results in fewer cycles. Triangles that hide things (`+0x4DE9760`): whether one shows its front is asked before the game's function for it is called, 13 to 23 percent less a triangle on made-up boxes. A filter of the sound mixer's (`+0x4DCD7D0`): 27 percent less a block. The mixer has a worker of its own that the update tick never waits for, so the filter saves processor time and does not shorten a frame. |
+| `LARP_TICK_4DCD` | Two loops of the engine's jobs, with the same results in fewer cycles. Triangles that hide things (`+0x4DE9760`): whether one shows its front is asked before the game's function for it is called, 13 to 23 percent less a triangle on made-up boxes. A filter of the sound mixer's (`+0x4DCD7D0`): 27 percent less a block. The mixer has a worker of its own that the update tick never waits for, so the filter saves processor time and does not shorten a frame. While `LARP_AVX512_OCCLUSION` counts, the triangles are left to the AVX-512 code, and only the filter goes in. |
+| `LARP_TITLE_CAP_EH` | Two parts from EngineHook. The pool of 48-byte records for draws' resources is laid out with 40,000 of them instead of 20,000, in a region one MiB longer; `LARP_RECORD_POOL` still says how many (20,000 to 40,000, `0`: the title's). The renderer makes that region longer for the materials' constants, and `engine/record_room.rs` leaves a region of that length alone, so until now the pool kept the title's 20,000. Draws past the last record go without their textures. And the list of a map object's instances goes to the card again when the title has moved, hidden or brought back one of them and a fire burns on it; it was copied once, as it was loaded. The start log says "record pool: laid out with 40000 records", then "record pool: keeping the title's capacity records=40000". |
 | `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 | `LARP_WIDE_CLEAR` | A frame without projected decals does no work for them (`engine/wide_clear.rs`). Their 128-bit target is not cleared again while it still holds only zero, and it is not searched for tiles to blend: one dispatch over the whole picture, four of no groups, and six G-buffer targets that change their layout and back. The picture is the same to the bit. The log says how many frames had none. |
 
@@ -315,6 +352,9 @@ to 8 ms of one processor in a city. `engine/rt_gather/` is that walk in two step
 then committed in the list's order on the job's own thread, through the engine's own functions. One thread of ours looks at blocks ahead. What it has not
 finished when the job gets there the job looks at itself, so it never waits for a block. The instances, their order and their bits are the engine's.
 
+It compares all of the engine's walk first and stands back from other code. The numbers of `engine/mirror_trees.rs` (real trees farther out in mirrors, on
+unless `LARP_MIRROR_TREES=1`) lie in that walk and are followed: this walk reads the same two numbers as each walk begins, whatever they are set to.
+
 | `LARP_RT_GATHER` | |
 |---|---|
 | unset | With the second thread, where the game's threads have twelve processors or more. With fewer the engine's walk stays: on one thread this one is no faster. |
@@ -322,8 +362,8 @@ finished when the job gets there the job looks at itself, so it never waits for 
 | `0` | The engine's own walk. |
 
 All of the engine's code that is written again is compared before the walk goes in (`REPLACED`). A change of somebody else's inside it would be lost, so the
-engine's walk stays then, and the log names the place. One such change is known and followed: the load at `+0x32649b9`, by which trees keep their meshes
-farther into reflections. The walk goes in at its entry, behind `pt_plants`, which has the only call of it.
+engine's walk stays then, and the log names the place. Known and followed are the load at `+0x32649b9`, by which trees keep their meshes farther into
+reflections, and the two changes of `LARP_MIRROR_TREES` together (that load, and the factor for whole batches at `+0x3265cda`), if every byte is theirs. The walk goes in at its entry, behind `pt_plants`, which has the only call of it.
 `LARP_RT_COLLECTOR_PREFETCH` is a hint in the engine's loop and does nothing while this walk stands in for it. In the log's `recording:` line the job is
 `job 78`.
 
@@ -372,7 +412,8 @@ of the outcome stand. **The game frees the block in the callback, or as soon as 
 
 - what is needed of the block later is copied when the work begins;
 - the answer is written last, and whoever waits is woken by the address alone (`WaitOnAddress`);
-- work that is called off before it began never looks at the block again.
+- work that is called off before it began never looks at the block again;
+- work that nothing may call off is at work from the moment the block is known (`begin_taken`), so only one side ever answers.
 
 A callback handed in is always run, also by a queue that has ended: a block is only freed by its own.
 
@@ -392,7 +433,9 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 
 - A change is written into `v<n+1>.new`, flushed, and renamed: a version is there whole or not at all. What the change leaves alone is linked.
 - Reading takes the newest version that is whole and removes nothing. If there are versions and none is whole, that is an error, not an empty slot. The
-  next save into it puts them out of the way (`v<n>.broken`; nobody deletes them, and no version of the game looks at them) and begins anew.
+  next save into it puts them out of the way (`v<n>.broken`, with `.1`, `.2` behind it if that name is taken; nobody deletes them, no version of the game looks at them, and their numbers are not given again) and begins anew. It does so only when nothing else is in the way of the new version: a save that is refused for its size or for lack of room leaves the slot as it was.
+- A slot that is removed goes for good, unless no version of it is whole: then it is kept as `<slot>.damaged` (`.damaged.1`, ...). The classic engine also keeps saves in the old layout as `<slot>.legacy`. No list of slots has them, and nobody deletes them. A slot that cannot be looked at is not removed.
+- The classic engine (`crates/larp-hle/src/modules/xgamesave.rs`) keeps the same versions of the same folders, and reading removes nothing there either. A test in each engine has the same sequence of version numbers: change both or none.
 - Once the new version is in its place and has been looked at, the ones before it go, but for two: the last one, and the one there was when the game
   started. If a whole evening's saves turn out to be of no use, those of the evening before are still there.
 - **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`): a virus scanner or a
@@ -482,7 +525,7 @@ Vertex, index and meshlet records keep their CPU addresses. Native reads those b
 geometry readers need a separate readback path because its GPU chunks can have tokens in place of those addresses.
 
 **Our own allocator** is mimalloc, as in the classic version. Where the account may lock memory ("Lock pages in memory" in Windows' security policy, which
-nobody has by himself) it begins with 128 MiB in pages of 2 MiB; the log says so then. `LARP_LARGE_PAGES=0` leaves it at the usual pages.
+nobody has by himself; PC Setup in the launcher gives it, and Windows withholds it from an administrator's programs that do not run as administrator) it begins with 128 MiB in pages of 2 MiB; the log says so then. `LARP_LARGE_PAGES=0` leaves it at the usual pages.
 
 How much the engine aims for (its *budget*) is the console's. A card with less than 10 GiB (about 4000 MiB with 8 GiB; `small_card`, Tequila's rule), NVIDIA's
 cards under Wine (3000 MiB), or a figure of the player's lower it by the same ratio for every category.
@@ -562,8 +605,8 @@ is in front.
 `src/player/`, for the menu's rows. **Profiles**: `profiles.txt` in the player's folder lists them; the first has its saves where they always were, each
 other one in `profiles/<id>`. `LARP_PROFILE` names the one that plays. Settings are everybody's. **Saves to share**: a zip in `Saves` beside the game's
 program, or one put there; it waits in `import-pending` and is put in place at the next start, before the game asks for saves. What it replaces is zipped
-first, nothing that is there is written over, and if a step fails everything is as it was. The game's own settings are in no such zip. **Logs**: the
-logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Darner's `logs`, without the player's name in paths.
+first, nothing that is there is written over, and if a step fails everything is as it was. The zip is read again from its file, and the replaced folders stay in `import-replaced-...` in the data folder until a later start finds all their files in that zip. If it does not, they stay and the log says where. A `storage` replaced where there was no save has no such zip: the next start makes one in `save-backups` in the data folder. The game's own settings are in no such zip. **Logs**: the
+logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Darner's `logs`, without the player's name, the PC's name, mail and network addresses, numbers of single devices, and secrets (`system/private.rs`: the launcher's rules).
 
 What would replace or delete something says so and does nothing until it is called again with a yes.
 
@@ -577,13 +620,15 @@ The player can have it begin again as it is, or with another profile (`system::a
 If the card stops answering, what is known of it is written down and the game ends (`render/crash.rs`). The game's own reporter of crashes would send
 them away; it is kept and never called.
 
-A crash is written down first; then the same is done as far as it goes, by a thread of its own that is waited for four seconds: whoever crashed may hold
+A crash is written down first; then the same is done as far as it goes, by a thread of its own that is waited for twelve seconds at the most (the saves' eight, the gamepads' three and one more): whoever crashed may hold
 what the others need. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
 nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where every thread is (`larp_loader::dump_stacks`).
 
 `engine/title_code.rs` and the nine files that use it put guards into the title's code where it was seen to end: a pool of events two threads read at once,
 a vehicle's distances with no model behind them, an interior without bounds, entities and lists that went meanwhile, and the like; each file says which.
 Each compares the code it was written for first and is left out where it differs; the log says so of every one. `LARP_PC_GAME_GUARDS=0`: none of them.
+
+`first_speed.rs`: what has just appeared has no place of the frame before, and the title stores its whole place on the map as its speed; the traced sun shadows then give up their smoothing. 0 is stored instead, also for 64 m or more in one frame. `LARP_FIRST_SPEED=0` leaves the title alone.
 
 ## Threads
 

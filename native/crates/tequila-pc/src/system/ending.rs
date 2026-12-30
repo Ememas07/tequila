@@ -21,10 +21,14 @@ const SAVES: Duration = Duration::from_secs(8);
 /// How long anything else that is told of the end may take. What it needs may be held by a thread or a driver that never comes back, and the game would
 /// stay behind without a window: the next start then finds it running.
 const REST: Duration = Duration::from_secs(3);
+/// How long a crash waits for the same: as long as [`last_things`] may take, and a little for what [`saves::settle`] does behind the saves. A save that
+/// a virus scanner holds up is tried again for longer than the four seconds this was before.
+const AT_A_CRASH: Duration = Duration::from_secs(SAVES.as_secs() + REST.as_secs() + 1);
 /// How long a crash may take to be written down and reported to Windows before the process is ended all the same, and the code it has then
 /// (`STATUS_UNSUCCESSFUL`: what crashed is in the log).
 const CRASHES: Duration = Duration::from_secs(60);
 const CRASHED: u32 = 0xc000_0001;
+const _: () = assert!(AT_A_CRASH.as_secs() < CRASHES.as_secs());
 
 pub(super) fn imports() -> Vec<Ours> {
     const NOTICES: [&str; 2] = ["api-ms-win-core-psm-appnotify-l1-1-0.dll", "api-ms-win-core-psm-appnotify-l1-1-1.dll"];
@@ -70,7 +74,7 @@ fn crashed(at: usize) {
         larp_loader::dump_stacks();
     }
     crate::render::crashed(&larp_loader::locate(at));
-    within(Duration::from_secs(4), last_things);
+    within(AT_A_CRASH, last_things);
 }
 
 /// Has a thread of its own do it, and waits so long for that at the most: whoever crashed may hold what it needs. Whether it was done.
@@ -148,10 +152,16 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         }
         in_good_order();
         last_things();
+        crate::render::pt::report_exit();
+        crate::engine::pt::report_exit();
         then();
         gone(0);
     };
     if std::thread::Builder::new().name("pc-end".into()).spawn(end).is_err() {
+        // (With no memory left for a thread the saves still go to disk, from here. After VODKA Continued, 147ba0ee, by way of Shiraz, 95413d6;
+        // GPL-3.0-or-later.)
+        tracing::warn!("no thread for the end: the saves go to disk on the one that asked");
+        last_things();
         gone(1);
     }
 }

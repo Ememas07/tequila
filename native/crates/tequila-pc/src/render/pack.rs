@@ -12,10 +12,16 @@
 //! `LARP_PC_NATIVE_SHADERS=0` disables only the embedded programs. Explicit requests for the title's own programs still apply.
 //! `LARP_PC_DISTANT_SHADOWS=0` returns the four distant shadow traces to the pack.
 //! `LARP_PC_ROAD_NORMALS=0` returns just the concrete road pixel and quad programs to the pack.
+//! `LARP_STEADY_WINDOWS=0`, `LARP_STILL_WATER=0` and `LARP_SKIN_TILES=0` return the programs those switches are of, which the pack has without the change
+//! then, and `LARP_F16_NEAREST=1` two that the pack rounds and ours do not ([`put_back`]).
 //! `LARP_PC_HAIR_SEARCH=0` or `off` restores the pack's linear hair index search.
 //! `LARP_PC_LAYERED_GBUFFER=0` returns just the facade and the two layered surfaces of [`LAYERED`] to the pack.
 //! `LARP_PC_MESH_TWINS=0`: an embedded mesh program runs for its own hash alone, not for the others with the same code ([`Pack::twin`]).
-//! `LARP_PC_MESH_2EE0=1` opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default).
+//! `LARP_PC_MESH_2EE0=1` opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default), `LARP_PC_MESH_321D=1` into that of
+//! `321d411b20a35ef9` (off by default too: [`MESH_321D`]).
+//!
+//! Pixel programs with one of ours are left out of the samplers taken as each texture asks (`larp-shader`, `OVERRIDDEN_PIXELS`): ours would find
+//! other bindings there.
 //!
 //! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
@@ -39,7 +45,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use super::bindings::Bindings;
 use super::desc::Stage;
 use super::meshtrim::untraced_rays_opt;
-use super::theirs;
+use super::{hdr_hooks, theirs};
 
 const TAG: &[u8; 8] = b"HUSTLER2";
 const HEAD: usize = 16;
@@ -65,9 +71,9 @@ pub const TITLES: u8 = 82;
 /// Ours in the terms of the title's own, which has the usual form ([`theirs::instead`]), and the same for the packed form.
 pub const NATIVE: u8 = 83;
 const NATIVE_PACKED: u8 = 84;
-pub(super) const FINE_HAIR: u8 = 85;
-pub(super) const STRANDS: u64 = 0x1df9_1ec8_1a67_8fd0;
-pub(super) const HAIR_BLUR: u64 = 0x3c0e_9845_3749_9224;
+/// Graded inside by the new RenoDX, for the programs of [`hdr_hooks`]: they read its constants (b13, space 50) beside their own. (`larp-pack` has
+/// the same number. 85 was finer hair, and nobody asks for it.)
+pub const RENO4: u8 = 87;
 /// Pipeline keys used only by the live prover, outside the on-disk forms.
 /// Read form 0 literally for one stage and leave its partner as played.
 pub(super) const PROVE_FIRST: u8 = 254;
@@ -304,6 +310,9 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0xe5a6_ec76_5799_0b89, stage: Stage::Quad, expected_binds: "7e298cd268871ac2", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e5a6ec7657990b89.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Pixel, expected_binds: "5ffd2b5aba98ac49", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Quad, expected_binds: "c5e2251f43c92423", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x1df9_1ec8_1a67_8fd0, stage: Stage::Vertex, expected_binds: "3a21e1a23c312a4a", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/1df91ec81a678fd0.vertex.dxil") },
+    BuiltinNative { hash: 0x3c0e_9845_3749_9224, stage: Stage::Pixel, expected_binds: "2ba646501f60645c", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/3c0e984537499224.pixel.dxil") },
+    BuiltinNative { hash: 0x3c0e_9845_3749_9224, stage: Stage::Quad, expected_binds: "30bc91973ca17c53", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/3c0e984537499224.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0x3d00_2bca_5106_9e01, stage: Stage::Compute, expected_binds: "036f5dd5ba8fcfed", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3d002bca51069e01.compute.dxil") },
     BuiltinNative { hash: 0xf753_697c_1c03_772b, stage: Stage::Compute, expected_binds: "036f5dd5ba8fcfed", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f753697c1c03772b.compute.dxil") },
     BuiltinNative { hash: 0x3811_b073_4e38_9cd6, stage: Stage::Compute, expected_binds: "f192136b6dfca147", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3811b0734e389cd6.compute.dxil") },
@@ -423,6 +432,26 @@ struct BuiltinNative {
 
 const ROAD: u64 = 0xd4f7_cbbb_f181_e452;
 const MESH_2EE0: u64 = 0x2ee0_26ab_4e20_bbd5;
+/// The other of the two shorter mesh programs that draw into the shadows a lamp keeps. Each wave says a count of vertices and triangles of its own there, and
+/// a card that goes by the first thread of the group leaves some unwritten. Mandy (OreoFR, 86fd595 and 6c28a12, GPL-3.0-or-later) counted a lamp's light
+/// gone in 21 of 33 pictures of one place on an RTX 3090, and in 0 of 34 without the two; that the counts are why is likely and not proven, and two RTX 50
+/// cards never had it. So the pack's runs, as with [`MESH_2EE0`], unless `LARP_PC_MESH_321D=1` asks for ours.
+const MESH_321D: u64 = 0x321d_411b_20a3_5ef9;
+
+/// Whether the change in ours is switched off (`LARP_STEADY_WINDOWS`, `LARP_STILL_WATER`, `LARP_SKIN_TILES`), or a change the pack has and ours has not is on
+/// (`LARP_F16_NEAREST`): the pack's runs then, which is made by the same switches.
+fn put_back(hash: u64) -> bool {
+    // (As the maker of packs reads them.)
+    let off = |name: &str| std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+    match hash {
+        0x7bde_fdfd_e461_f6e3 | 0xee41_ebc3_eb3f_bbdc => off("LARP_STEADY_WINDOWS"),
+        0xf0c9_1b4d_2578_f5bf => off("LARP_STILL_WATER"),
+        0xe070_816c_3b88_9df0 => off("LARP_SKIN_TILES"),
+        0x17e7_3620_4a05_a105 | 0x889d_32cc_4e66_8148 => std::env::var("LARP_F16_NEAREST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
+        _ => false,
+    }
+}
+
 const HAIR_SEARCH: u64 = 0x4842_6bae_580a_080c;
 /// What the frames before leave of the light from other surfaces.
 const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
@@ -454,6 +483,7 @@ struct Builtins {
     nvidia: bool,
     road_normals: bool,
     mesh_2ee0: bool,
+    mesh_321d: bool,
     hair_search: bool,
     layered: bool,
     mesh_twins: bool,
@@ -477,18 +507,19 @@ impl Builtins {
         let off = opt_out(setting);
         let road_normals = !std::env::var("LARP_PC_ROAD_NORMALS").is_ok_and(|v| v.trim() == "0");
         let mesh_2ee0 = opt_in(std::env::var("LARP_PC_MESH_2EE0").ok().as_deref());
+        let mesh_321d = opt_in(std::env::var("LARP_PC_MESH_321D").ok().as_deref());
         let hair_search = !opt_out(std::env::var("LARP_PC_HAIR_SEARCH").ok().as_deref());
         let layered = super::dlss_inputs::says("LARP_PC_LAYERED_GBUFFER");
         let mesh_twins = !std::env::var("LARP_PC_MESH_TWINS").is_ok_and(|v| v.trim() == "0");
         Self {
-            enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, road_normals, mesh_2ee0, hair_search, layered, mesh_twins,
-            meshes: OnceLock::new(), usual: super::prepare::fast().then(OnceLock::new),
+            enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, road_normals, mesh_2ee0, mesh_321d, hair_search,
+            layered, mesh_twins, meshes: OnceLock::new(), usual: super::prepare::fast().then(OnceLock::new),
         }
     }
 
     fn includes(&self, hash: u64) -> bool {
-        (hash != ROAD || self.road_normals) && (hash != MESH_2EE0 || self.mesh_2ee0) && (hash != HAIR_SEARCH || self.hair_search)
-            && (self.layered || !LAYERED.contains(&hash)) && allow_distant_shadow(hash)
+        (hash != ROAD || self.road_normals) && (hash != MESH_2EE0 || self.mesh_2ee0) && (hash != MESH_321D || self.mesh_321d)
+            && (hash != HAIR_SEARCH || self.hair_search) && !put_back(hash) && (self.layered || !LAYERED.contains(&hash)) && allow_distant_shadow(hash)
     }
 
     fn builtin_native(&self, hash: u64, stage: Stage, bindings_bytes: &[u8]) -> Option<Code> {
@@ -557,6 +588,8 @@ pub struct Pack {
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
     builtins: Builtins,
+    /// See [`Self::with_reno4`].
+    reno4: bool,
 }
 
 impl Pack {
@@ -578,7 +611,7 @@ impl Pack {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         let builtins = Builtins::new(BUILTIN_NATIVE, std::env::var("LARP_PC_NATIVE_SHADERS").ok().as_deref(), super::is_nvidia());
-        Ok(Self { map: Arc::new(map), programs, others: None, builtins, enhanced: None, layers: Vec::new(), overlays: Default::default() })
+        Ok(Self { map: Arc::new(map), programs, others: None, builtins, enhanced: None, layers: Vec::new(), overlays: Default::default(), reno4: false })
     }
 
     fn cells(len: usize) -> Box<[OnceLock<Code>]> {
@@ -593,6 +626,49 @@ impl Pack {
     /// stands in for.
     pub(crate) fn with_others(self, folder: Option<PathBuf>) -> Self {
         Self { others: folder, ..self }
+    }
+
+    /// Grading is selected for the whole picture. Besides the two bakers, every final pass
+    /// present in this pack must have a readable graded alternative. Mods still take precedence.
+    pub(super) fn with_reno4(mut self, wanted: bool) -> Self {
+        self.reno4 = wanted
+            && hdr_hooks::LUT_BAKERS.iter().all(|&hash| self.graded_form(hash, Stage::Compute).is_some())
+            && hdr_hooks::PROGRAMS.iter().chain(hdr_hooks::BLITS).all(|&hash| {
+                [Stage::Pixel, Stage::Quad].into_iter().all(|stage| {
+                    if !self.has(hash, stage) || self.graded_form(hash, stage).is_some() {
+                        return true;
+                    }
+                    tracing::warn!("PC renderer: missing or invalid RenoDX form of the {} program {hash:016x}, keeping the previous curve", name(stage));
+                    false
+                })
+            });
+        if self.reno4 {
+            for &(hash, stage) in self.overlays.keys().filter(|(hash, _)| hdr_hooks::is_graded(*hash)) {
+                tracing::warn!("PC renderer: a mod has its own {} program {hash:016x}, which the new RenoDX does not grade: the picture may look wrong (renodx_version = old)", name(stage));
+            }
+            // (Its own form of that program has no such compensation.)
+            if self.builtins.enabled && night::enabled() && self.graded_form(night::PASS, Stage::Pixel).is_some() {
+                tracing::warn!("PC renderer: the new RenoDX runs its own program {:016x}, without the night shadow compensation for RDNA2: shadows at night may be too dark (renodx_version = old)", night::PASS);
+            }
+        }
+        self
+    }
+
+    /// Whether the new RenoDX grades in the programs.
+    pub(super) fn has_reno4(&self) -> bool {
+        self.reno4
+    }
+
+    /// What of the new RenoDX runs in the place of the usual program.
+    fn graded(&self, hash: u64, stage: Stage) -> Option<&Entry> {
+        if self.reno4 { self.graded_form(hash, stage) } else { None }
+    }
+
+    fn graded_form(&self, hash: u64, stage: Stage) -> Option<&Entry> {
+        if !hdr_hooks::accepts(hash, stage) {
+            return None;
+        }
+        self.entry((hash, stage, RENO4)).filter(|e| self.read(e).as_ref().inspect_err(|why| tracing::warn!("PC renderer: RenoDX in {hash:016x}: {why}")).is_ok())
     }
 
     fn other(&self, hash: u64, stage: Stage, form: &str) -> Option<Code> {
@@ -611,23 +687,8 @@ impl Pack {
         self.position(key).map(|i| &self.programs[i])
     }
 
-    /// Both stages must be present and use the normal layout. Never override a shader mod.
-    pub(super) fn hair_pair(&self) -> bool {
-        self.stable() && [(STRANDS, Stage::Vertex), (HAIR_BLUR, Stage::Pixel)].into_iter().all(|(hash, stage)| {
-            if theirs::wanted(hash) || self.overlay(hash, stage).is_some() { return false; }
-            let Some(base) = self.entry((hash, stage, USUAL)) else { return false };
-            let Some(fine) = self.entry((hash, stage, FINE_HAIR)) else { return false };
-            fine.code > 0 && self.binding_bytes(base) == self.binding_bytes(fine) && self.read(fine).is_ok()
-        })
-    }
-
     fn position(&self, key: (u64, Stage, u8)) -> Option<usize> {
         self.programs.binary_search_by(|e| e.key().cmp(&key)).ok()
-    }
-
-    fn marked(&self, hash: u64, stage: Stage) -> bool {
-        super::hdr_hooks::accepts(hash, stage) && self.entry((hash, stage, USUAL))
-            .is_some_and(|e| self.read(e).as_ref().is_ok_and(|b| b.reno4))
     }
 
     /// Program `hash` of `stage`; none where the pack does not have it or its binding data does not read ([`Self::program`] says which).
@@ -637,14 +698,16 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
-        let marked = self.marked(hash, stage);
-        if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Ok(Program { code: p.code(e), bindings: p.bindings(e)? });
         }
-        if !marked && let Some((p,e))=self.overlay(hash,stage) {
+        if let Some((p,e))=self.overlay(hash,stage) {
             return Ok(Program{code:p.code(e),bindings:p.bindings(e)?});
         }
-        if !marked && theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
+        if let Some(e) = self.graded(hash, stage) {
+            return Ok(Program { code: self.code(e), bindings: self.bindings(e)? });
+        }
+        if theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
             return own;
         }
         let i = self.position((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
@@ -657,12 +720,14 @@ impl Pack {
     /// Exactly the code program() would select, including title overrides and
     /// binding validation, without taking another reference to the map or bindings.
     pub(super) fn code_len(&self, hash: u64, stage: Stage) -> Option<usize> {
-        let marked = self.marked(hash, stage);
-        if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Some(e.code);
         }
-        if !marked && let Some((_,e))=self.overlay(hash,stage) {return Some(e.code)}
-        if !marked && theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
+        if let Some((_,e))=self.overlay(hash,stage) {return Some(e.code)}
+        if let Some(e) = self.graded(hash, stage) {
+            return Some(e.code);
+        }
+        if theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
             self.read(entry).as_ref().ok()?;
             return Some(entry.code);
         }
@@ -681,11 +746,6 @@ impl Pack {
     }
 
     fn usual_code(&self, entry: &Entry) -> Code {
-        // The marked code and its extra cbuffer must stay together. An old native
-        // override would accept the layout but silently skip the LUT grade.
-        if self.read(entry).as_ref().is_ok_and(|b| b.reno4) {
-            return self.code(entry);
-        }
         let (hash, stage) = (entry.hash, entry.stage);
         self.other(hash, stage, "")
             .or_else(|| {
@@ -702,6 +762,15 @@ impl Pack {
                 {
                     tracing::info!("PC renderer: RDNA2 night shadow compensation {hash:016x}");
                     return Code(Source::Renewed(night::DXIL));
+                }
+                // A swap folder can change while playing. A startup-only choice
+                // must never switch back to the pack under a live override.
+                if hash == super::renewed::FOG && stage == Stage::Compute && super::smooth::improved()
+                    && self.builtins.enabled && self.builtins.nvidia && self.stable() && !theirs::wanted(hash)
+                    && let Ok(bindings) = self.read(entry)
+                    && let Some(new) = super::renewed::fog(&usual, &bindings.static_samplers)
+                {
+                    return Code(Source::Renewed(new));
                 }
                 if self.builtins.enabled && stage == Stage::Compute && !theirs::wanted(hash)
                     && let Some(new) = super::renewed::of(hash, stage, &usual)
@@ -743,9 +812,6 @@ impl Pack {
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
     /// form does. None where the pack has no such form, `Err` where its binding data does not read.
     pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
-        if form == TITLES && self.marked(hash, stage) {
-            return Some(self.program(hash, stage));
-        }
         let form = match form {
             _ if SECOND.contains(&form) => form,
             PROVE_FIRST | PROVE_PIXEL => {
@@ -773,14 +839,17 @@ impl Pack {
         let stage = entry.stage;
         entry.read.get_or_init(|| {
             let mut read = Bindings::read(self.binding_bytes(entry))?;
-            if read.reno4 && !super::hdr_hooks::accepts(entry.hash, stage) {
-                return Err("RenoDX constants on an unknown shader".into());
+            if read.reno4 != (entry.form == RENO4) || read.reno4 && !hdr_hooks::accepts(entry.hash, stage) {
+                return Err(format!("form {} with{} the constants of RenoDX", entry.form, if read.reno4 { "" } else { "out" }));
             }
             if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
                 tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
             }
             if (stage, entry.form) == (Stage::Compute, USUAL) {
                 super::recorder::lamp_history::add_words(entry.hash, &mut read);
+            }
+            if entry.form == USUAL {
+                super::hair::give(entry.hash, stage, &mut read);
             }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
@@ -790,14 +859,14 @@ impl Pack {
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
-        if self.overlay(key,stage).is_some(){return None}
+        if self.overlay(key,stage).is_some() || self.graded(key, stage).is_some() {return None}
         self.entry((key, stage, JOINED)).map(|e| self.code(e))
     }
 
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        if stage == Stage::Compute || self.marked(hash, stage) || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
+        if stage == Stage::Compute || self.overlay(hash,stage).is_some() || self.graded(hash, stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
@@ -1165,6 +1234,11 @@ pub(crate) mod tests {
         assert!(!mend_fog_targets(&mut other) && other.uavs[1].1.entry == 21);
     }
 
+    /// Fake the adapter and native-shader switch on a synthetic test pack.
+    pub(in crate::render) fn native(pack: &mut Pack, nvidia: bool, enabled: bool) {
+        pack.builtins = Builtins::new(BUILTIN_NATIVE, (!enabled).then_some("0"), nvidia);
+    }
+
     #[test]
     fn renewed_programs_respect_the_shader_switch_and_can_return_to_the_pack() {
         use super::super::bindings::tests::COMPUTE;
@@ -1209,19 +1283,20 @@ pub(crate) mod tests {
     /// A preparation counts for the programs it was made with ([`super::super::prepare`]).
     #[test]
     fn other_programs_of_ours_have_another_name() {
-        let named_by = |shaders, road_normals, mesh_2ee0| Builtins {
-            shaders, road_normals, mesh_2ee0, hair_search: true, ..Builtins::new(&[], None, false)
+        let named_by = |shaders, road_normals, mesh_2ee0, mesh_321d| Builtins {
+            shaders, road_normals, mesh_2ee0, mesh_321d, hair_search: true, ..Builtins::new(&[], None, false)
         }.name();
-        let all = named_by(BUILTIN_NATIVE, true, true);
+        let all = named_by(BUILTIN_NATIVE, true, true, true);
         let default = Builtins::new(BUILTIN_NATIVE, None, false);
         assert_eq!(ours(), untraced_rays_opt::named(default.name()));
-        assert_ne!(all, named_by(BUILTIN_NATIVE, false, true));
-        assert_ne!(all, named_by(BUILTIN_NATIVE, true, false));
-        assert_ne!(all, named_by(&BUILTIN_NATIVE[1..], true, true));
-        assert_ne!(all, named_by(&[], true, true));
+        assert_ne!(all, named_by(BUILTIN_NATIVE, false, true, true));
+        assert_ne!(all, named_by(BUILTIN_NATIVE, true, false, true));
+        assert_ne!(all, named_by(BUILTIN_NATIVE, true, true, false));
+        assert_ne!(all, named_by(&BUILTIN_NATIVE[1..], true, true, true));
+        assert_ne!(all, named_by(&[], true, true, true));
         const ONE: BuiltinNative = BuiltinNative { hash: 1, stage: Stage::Compute, expected_binds: "0", nvidia_only: false, dxil: b"a" };
-        assert_ne!(named_by(&[ONE], true, false), named_by(&[BuiltinNative { dxil: b"b", ..ONE }], true, false));
-        assert_ne!(named_by(&[ONE], true, false), named_by(&[BuiltinNative { hash: 2, ..ONE }], true, false));
+        assert_ne!(named_by(&[ONE], true, false, false), named_by(&[BuiltinNative { dxil: b"b", ..ONE }], true, false, false));
+        assert_ne!(named_by(&[ONE], true, false, false), named_by(&[BuiltinNative { hash: 2, ..ONE }], true, false, false));
     }
 
     #[test]
@@ -1294,9 +1369,9 @@ pub(crate) mod tests {
     #[ignore = "needs a Native pack"]
     fn embedded_mesh_programs_match_the_pack_and_stand_in_for_their_twins() {
         let mut pack = Pack::open(&real()).unwrap();
-        let meshes = || BUILTIN_NATIVE.iter().filter(|s| s.stage == Stage::Mesh && s.hash != MESH_2EE0);
+        let meshes = || BUILTIN_NATIVE.iter().filter(|s| s.stage == Stage::Mesh && ![MESH_2EE0, MESH_321D].contains(&s.hash));
         for twins in [true, false] {
-            pack.builtins = Builtins { mesh_twins: twins, mesh_2ee0: false, ..Builtins::new(BUILTIN_NATIVE, None, true) };
+            pack.builtins = Builtins { mesh_twins: twins, mesh_2ee0: false, mesh_321d: false, ..Builtins::new(BUILTIN_NATIVE, None, true) };
             for s in meshes() {
                 assert!(*pack.program(s.hash, Stage::Mesh).unwrap().code == *s.dxil, "{:016x}: the pack binds otherwise", s.hash);
             }
@@ -1333,22 +1408,58 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fine_hair_requires_both_programs_and_matching_bindings() {
-        let vs = Data::of(VERTEX).written();
-        let ps = Data::of(PIXEL).with_words(3).written();
-        let mut entries = vec![
-            (STRANDS, 1, USUAL, vs.clone(), vec![1]),
-            (STRANDS, 1, FINE_HAIR, vs, vec![2]),
-            (HAIR_BLUR, 2, USUAL, ps.clone(), vec![3]),
+    fn mesh_321d_override_is_disabled_by_default_and_opt_in() {
+        let ours = BUILTIN_NATIVE.iter().filter(|s| s.hash == MESH_321D).count();
+        assert_eq!(ours, 1, "one row, or the switch is of nothing");
+        const SYNTH: [BuiltinNative; 1] = [BuiltinNative {
+            hash: MESH_321D,
+            stage: Stage::Mesh,
+            expected_binds: "af1349b9f5f9a1a6", // blake3::hash(b"")
+            nvidia_only: false,
+            dxil: include_bytes!("../../shaders/native_overrides/321d411b20a35ef9.mesh.dxil"),
+        }];
+        let mut builtins = Builtins::new(&SYNTH, None, false);
+        assert!(!builtins.mesh_321d);
+        assert!(builtins.builtin_native(MESH_321D, Stage::Mesh, b"").is_none());
+        // (The other one's switch is none for this.)
+        builtins.mesh_2ee0 = true;
+        assert!(builtins.builtin_native(MESH_321D, Stage::Mesh, b"").is_none());
+        builtins.mesh_321d = true;
+        let code = builtins.builtin_native(MESH_321D, Stage::Mesh, b"").expect("321d override should load when opted in");
+        assert_eq!(&*code, SYNTH[0].dxil);
+        builtins.mesh_2ee0 = false;
+        let enabled = builtins.name();
+        builtins.mesh_321d = false;
+        assert_ne!(enabled, builtins.name());
+    }
+
+    /// The rigid mesh programs add the host's zero to every other row of their own words (`USER_ZERO` of `larp-shader`).
+    #[test]
+    fn rigid_mesh_sources_read_only_the_zero_at_a_named_row() {
+        // Those with a header in common read a row through `rootRow` there, and nowhere else.
+        let through = |source: &str| source.lines().map(|l| l.split("//").next().unwrap()).filter(|l| l.contains(" c[") || l.contains("(c[")).map(|l| l.trim().to_owned()).collect::<Vec<_>>();
+        let row = "uint4 rootRow(uint row) { return c[row + ZERO]; }";
+        assert_eq!(through(include_str!("../../../../../shaders/native/rigid.hlsli")), ["cbuffer Roots : register(b0, space0) { uint4 c[5]; }", row]);
+        assert_eq!(through(include_str!("../../../../../shaders/native/rigid_fours.hlsli")), ["cbuffer Roots : register(b0, space0) { uint4 c[5]; }", "#define ZERO c[4].y", row]);
+        for source in [
+            include_str!("../../../../../shaders/native/rigid_depth_one.hlsli"), include_str!("../../../../../shaders/native/rigid_depth_many.hlsli"),
+            include_str!("../../../../../shaders/native/rigid_layers.hlsli"), include_str!("../../../../../shaders/native/rigid_things.hlsli"),
+            include_str!("../../../../../shaders/native/ba8d52f4ea1a1bac.mesh.hlsl"), include_str!("../../../../../shaders/native/cf43bdbfc75c9296.mesh.hlsl"),
+        ] {
+            assert!(through(source).is_empty());
+        }
+        let sources = [
+            (include_str!("../../../../../shaders/native/b7a81f5b96f4ca93.mesh.hlsl"), "c[4].y"),
+            (include_str!("../../../../../shaders/native/da22b2adfd4f76d3.mesh.hlsl"), "c[4].y"),
+            (include_str!("../../../../../shaders/native/ea2eadde55090b27.mesh.hlsl"), "c[4].y"),
+            (include_str!("../../../../../shaders/native/adb3ace598f95ee2.mesh.hlsl"), "c[4].x"),
         ];
-        assert!(!pack("hair-one", &entries).hair_pair());
-        entries.push((HAIR_BLUR, 2, FINE_HAIR, ps, vec![4]));
-        let complete = pack("hair-both", &entries);
-        assert!(complete.hair_pair());
-        assert_eq!(&complete.program(STRANDS, Stage::Vertex).unwrap().code[..], &[1]);
-        assert!(!complete.with_others(Some(PathBuf::from("swap"))).hair_pair());
-        entries[3].3 = Data::of(PIXEL).with_words(4).written();
-        assert!(!pack("hair-mismatch", &entries).hair_pair());
+        for (source, zero) in sources {
+            let lines = || source.lines().map(|l| l.split("//").next().unwrap().trim()).filter(|l| !l.starts_with("cbuffer"));
+            assert_eq!(lines().filter(|l| **l == format!("const uint zero = {zero};")).count(), 1, "{zero}");
+            let named = lines().flat_map(|l| l.match_indices("c[").map(move |(at, _)| &l[at + 2..])).filter(|l| !l.contains("+ zero]") || l.find(']') < l.find("+ zero]"));
+            assert_eq!(named.count(), 1, "a row is read without the zero");
+        }
     }
 
     #[test]
@@ -1382,6 +1493,163 @@ pub(crate) mod tests {
         assert_eq!((&found.code[..], found.bindings.word_count()), (&b"ours"[..], 4));
         assert_eq!((&pack.packed(7, Stage::Mesh).unwrap()[..], &pack.program(8, Stage::Mesh).unwrap().code[..]), (&b"ours, packed"[..], &b"title's"[..]));
         assert_eq!((pack.programs().count(), pack.seconds().count(), pack.of_form(NATIVE).count()), (2, 2, 1));
+    }
+
+    /// The new RenoDX's programs, all 160 (a pixel program may be there for rectangles too), beside the usual ones, joined and packed.
+    fn with_renodx(name: &str) -> Pack {
+        use super::super::bindings::tests::COMPUTE;
+        let hashes = hdr_hooks::all().chain([7]);
+        let stages = [(0, Stage::Quad, PIXEL), (2, Stage::Pixel, PIXEL), (3, Stage::Compute, COMPUTE)];
+        let mut programs = Vec::new();
+        for hash in hashes {
+            for (number, _, kind) in stages.iter().filter(|(_, stage, _)| hash == 7 || hdr_hooks::accepts(hash, *stage)) {
+                programs.push((hash, *number, USUAL, Data::of(*kind).with_words(3).written(), b"usual".to_vec()));
+                if *kind == PIXEL {
+                    programs.push((hash, *number, JOINED, vec![], b"joined".to_vec()));
+                    programs.push((hash, *number, PACKED, vec![], b"packed".to_vec()));
+                }
+                let mut data = Data::of(*kind).with_words(3);
+                data.flags = 4;
+                programs.push((hash, *number, RENO4, data.written(), b"renodx".to_vec()));
+            }
+        }
+        pack(name, &programs)
+    }
+
+    /// The previous RenoDX, and HDR without it, run what every program was; the new one runs its own of the 160 and nothing else's.
+    #[test]
+    fn the_new_renodx_runs_its_programs_and_the_previous_one_the_usual_ones() {
+        let old = with_renodx("renodx-old").with_reno4(false);
+        let new = with_renodx("renodx-new").with_reno4(true);
+        assert!(!old.has_reno4() && new.has_reno4());
+        let mut hashes = std::collections::BTreeSet::new();
+        for (hash, stage) in old.programs().filter(|&(hash, _)| hash != 7) {
+            hashes.insert(hash);
+            let (was, is) = (old.program(hash, stage).unwrap(), new.program(hash, stage).unwrap());
+            assert_eq!((&was.code[..], was.bindings.reno4, old.code_len(hash, stage)), (&b"usual"[..], false, Some(5)), "{hash:016x}");
+            assert_eq!((&is.code[..], is.bindings.reno4, new.code_len(hash, stage)), (&b"renodx"[..], true, Some(6)), "{hash:016x}");
+            // The other forms of the usual program are not graded: they do not run in its place.
+            assert!(new.joined(hash, stage).is_none() && new.packed(hash, stage).is_none(), "{hash:016x}");
+            if stage != Stage::Compute {
+                assert_eq!(&old.joined(hash, stage).unwrap()[..], b"joined");
+                assert_eq!(&old.packed(hash, stage).unwrap()[..], b"packed");
+            }
+        }
+        assert_eq!(hashes.len(), 160);
+        // No other program is replaced, whatever the pack says of it.
+        for stage in [Stage::Quad, Stage::Pixel, Stage::Compute] {
+            assert_eq!(&new.program(7, stage).unwrap().code[..], b"usual");
+            assert!(new.second(7, stage, RENO4).unwrap().err().unwrap().contains("constants of RenoDX"));
+        }
+        assert_eq!(&new.joined(7, Stage::Pixel).unwrap()[..], b"joined");
+    }
+
+    /// Without the programs that make the tables of colours, or with one that does not read, all of it stays with the previous RenoDX.
+    #[test]
+    fn a_pack_without_the_new_renodx_stays_with_the_usual_programs() {
+        use super::super::bindings::tests::COMPUTE;
+        let mut graded = Data::of(COMPUTE);
+        graded.flags = 4;
+        let of = |hash: u64, form: u8, data: &Data| (hash, 3, form, data.written(), if form == RENO4 { b"renodx".to_vec() } else { b"usual".to_vec() });
+        let &[first, second] = hdr_hooks::LUT_BAKERS else { panic!("the makers of the tables") };
+        let usual = [of(first, USUAL, &Data::of(COMPUTE)), of(second, USUAL, &Data::of(COMPUTE))];
+        for (name, more, new) in [
+            ("renodx-none", vec![], false),
+            ("renodx-one", vec![of(first, RENO4, &graded)], false),
+            // (It says of itself that it does not read the constants.)
+            ("renodx-plain", vec![of(first, RENO4, &graded), of(second, RENO4, &Data::of(COMPUTE))], false),
+            ("renodx-both", vec![of(first, RENO4, &graded), of(second, RENO4, &graded)], true),
+        ] {
+            let pack = pack(name, &usual.iter().cloned().chain(more).collect::<Vec<_>>()).with_reno4(true);
+            assert_eq!(pack.has_reno4(), new, "{name}");
+            for &hash in hdr_hooks::LUT_BAKERS {
+                assert_eq!(&pack.program(hash, Stage::Compute).unwrap().code[..], if new { &b"renodx"[..] } else { b"usual" }, "{name}");
+            }
+        }
+        // The usual form has none of RenoDX: a pack in which it does is not of ours.
+        let odd = pack("renodx-usual", &[of(first, USUAL, &graded)]);
+        assert!(odd.program(first, Stage::Compute).is_err());
+    }
+
+    #[test]
+    fn an_incomplete_grade_uses_the_previous_curve_for_the_whole_picture() {
+        use super::super::bindings::tests::COMPUTE;
+        let mut base = Vec::new();
+        for &hash in hdr_hooks::LUT_BAKERS {
+            let mut data = Data::of(COMPUTE);
+            base.push((hash, 3, USUAL, data.written(), b"plain".to_vec()));
+            data.flags = 4;
+            base.push((hash, 3, RENO4, data.written(), b"baker".to_vec()));
+        }
+        let hash = hdr_hooks::PROGRAMS[0];
+        let mut data = Data::of(PIXEL);
+        base.push((hash, 2, USUAL, data.written(), b"ordinary".to_vec()));
+        for (name, extra) in [
+            ("absent", None),
+            ("invalid", Some((RENO4, data.written()))),
+            ("retired", Some((85, data.written()))),
+        ] {
+            let mut entries = base.clone();
+            if let Some((form, bindings)) = extra {
+                entries.push((hash, 2, form, bindings, b"other".to_vec()));
+            }
+            let p = pack(&format!("renodx-{name}"), &entries).with_reno4(true);
+            assert_eq!(&*p.program(hash, Stage::Pixel).unwrap().code, b"ordinary");
+            assert!(!p.has_reno4(), "{name}");
+            assert_eq!(&*p.program(hdr_hooks::LUT_BAKERS[0], Stage::Compute).unwrap().code, b"plain");
+        }
+        data.flags = 4;
+        base.push((hash, 2, RENO4, data.written(), b"grade".to_vec()));
+        let blit = hdr_hooks::BLITS[0];
+        base.push((blit, 0, USUAL, Data::of(PIXEL).written(), b"ordinary".to_vec()));
+        assert!(!pack("renodx-quad-missing", &base).with_reno4(true).has_reno4());
+        base.push((blit, 0, RENO4, data.written(), b"quad".to_vec()));
+        let p = pack("renodx-whole", &base).with_reno4(true);
+        assert!(p.has_reno4());
+        assert_eq!(&*p.program(hash, Stage::Pixel).unwrap().code, b"grade");
+        assert_eq!(p.code_len(hash, Stage::Pixel), Some(5));
+        assert_eq!(&*p.program(blit, Stage::Quad).unwrap().code, b"quad");
+    }
+
+    /// A mod's program runs before the new RenoDX's.
+    #[test]
+    fn an_overlay_is_before_the_new_renodx() {
+        let (hash, other) = (hdr_hooks::PROGRAMS[0], hdr_hooks::PROGRAMS[1]);
+        let mut under = with_renodx("renodx-under");
+        under.layers.push(pack("renodx-over", &[(hash, 2, USUAL, Data::of(PIXEL).written(), b"a mod".to_vec())]));
+        under.overlays.insert((hash, Stage::Pixel), 0);
+        let pack = under.with_reno4(true);
+        assert!(pack.has_reno4());
+        assert_eq!((&pack.program(hash, Stage::Pixel).unwrap().code[..], pack.code_len(hash, Stage::Pixel)), (&b"a mod"[..], Some(5)));
+        assert_eq!(&pack.program(other, Stage::Pixel).unwrap().code[..], b"renodx");
+    }
+
+    /// The process that compiles before play has none of the mods: it gets the files of their programs, and takes those the game would.
+    #[test]
+    fn the_process_that_compiles_has_the_programs_of_mods() {
+        use super::super::bindings::tests::COMPUTE;
+        let bindings = Data::of(COMPUTE).written();
+        let mut code = vec![0u8; 40];
+        code[..4].copy_from_slice(b"DXBC");
+        code[24..28].copy_from_slice(&40u32.to_le_bytes());
+        let mut bytes = written(&[(9, 3, 0, bindings.clone(), code.clone())]);
+        let under = |name: &str| pack(name, &[(9, 3, 0, bindings.clone(), b"usual".to_vec()), (10, 3, 0, bindings.clone(), b"other".to_vec())]);
+        let file = std::env::temp_dir().join("tequila_pc_render_test").join(format!("overlay-{}.pack", std::process::id()));
+        // (No Enhanced Gore: an empty name in its place.)
+        let files = std::env::join_paths([PathBuf::new(), file.clone()]).unwrap();
+        for whole in [false, true] {
+            if whole {
+                let sum = blake3::hash(&[&bindings[..], &code[..]].concat());
+                bytes[HEAD + 24..HEAD + 48].copy_from_slice(&sum.as_bytes()[..24]);
+            }
+            let pack = under(if whole { "overlay-whole" } else { "overlay-damaged" });
+            std::fs::write(&file, &bytes).unwrap();
+            let pack = pack.with_overlays(&files);
+            assert_eq!(&pack.program(9, Stage::Compute).unwrap().code[..], if whole { &code[..] } else { &b"usual"[..] }, "whole: {whole}");
+            assert_eq!(&pack.program(10, Stage::Compute).unwrap().code[..], b"other");
+            drop(pack);
+        }
+        let _ = std::fs::remove_file(&file);
     }
 
     // Real bytecode as an opaque payload. These synthetic pack entries are never submitted to a device.
@@ -1546,6 +1814,26 @@ pub(crate) mod tests {
         let pack = pack("order", &programs);
         for h in [9u64, 2, 5, 7, 1] {
             assert_eq!(&pack.find(h, Stage::Vertex).unwrap().code[..], h.to_le_bytes());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Native pack"]
+    fn the_hair_programs_match_the_pack_and_get_their_word() {
+        use super::super::hair::{SMOOTHED, STRANDS};
+        use super::super::plan;
+        let mut pack = Pack::open(&real()).unwrap();
+        for enabled in [true, false] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, (!enabled).then_some("0"), false);
+            for (hash, stage) in [(STRANDS, Stage::Vertex), (SMOOTHED, Stage::Pixel), (SMOOTHED, Stage::Quad)] {
+                let found = pack.program(hash, stage).unwrap();
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), enabled, "{hash:016x} {}", name(stage));
+                let as_packed = Bindings::read(pack.binding_bytes(pack.entry((hash, stage, USUAL)).unwrap())).unwrap();
+                assert_eq!(found.bindings.word_count(), as_packed.word_count(), "no more constants than before");
+                assert_eq!(found.bindings.words[..as_packed.words.len()], as_packed.words[..]);
+                assert_eq!(found.bindings.words[as_packed.words.len()..], [(8, plan::Source::Strands)]);
+                assert!(super::super::rootsig::build(&[(stage, &found.bindings)], false).is_ok());
+            }
         }
     }
 

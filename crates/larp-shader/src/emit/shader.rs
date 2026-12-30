@@ -1277,6 +1277,16 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        // After every pass: what makes a stored half exact is not to be folded away.
+        if fast_fp
+            && self.threads.is_some()
+            && !self.pixel
+            && self.mesh.is_none()
+            && self.geometry.is_none()
+            && super::f16native::nearest()
+        {
+            self.m.round_stored_halves();
+        }
         // After the passes, which share, join and place constant reads by the rows the code names.
         if let Some(index) = self.row_zero
             && self.m.reads_promoted_rows()
@@ -2064,6 +2074,40 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// A half stored to a buffer, by a compute or a pixel program.
+    fn stored_half(pixel: bool, nearest: bool) -> Vec<u8> {
+        crate::emit::with_f16_nearest(nearest, || {
+            let mut s = Shader::new(pixel);
+            if !pixel {
+                s.threads = Some([64, 1, 1]);
+            }
+            let b = s.entry;
+            let (h_srv, h_uav) = (s.root_srv_handle(0), s.root_uav_handle(1));
+            let (zero, four, undef) = (s.m.i32(0), s.m.i32(4), s.m.undef(s.t.i32));
+            let one = s.m.i8(1);
+            let (i32t, res_ret, voidt) = (s.t.i32, s.t.res_ret, s.t.void);
+            let read = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, zero, undef, one, four]);
+            let x = s.m.extract(b, read, 0);
+            let half = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, zero, undef, half, undef, undef, undef, one, four]);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        })
+    }
+
+    #[test]
+    fn stored_halves_are_rounded_in_compute_programs_but_the_two_counted_twice() {
+        assert_ne!(crate::emit::shader_opt() & crate::emit::FAST_FP, 0);
+        assert_ne!(stored_half(false, true), stored_half(false, false));
+        assert_eq!(stored_half(true, true), stored_half(true, false));
+        for hash in [0xa557_1b3e_cf98_7bee, 0xec34_7263_f558_70e2] {
+            let _hash = crate::emit::by_hash::enter_hash(hash);
+            assert_eq!(stored_half(false, true), stored_half(false, false), "{hash:016x}");
+        }
+        let _hash = crate::emit::by_hash::enter_hash(0x6831_220e_1ed5_878f);
+        assert_ne!(stored_half(false, true), stored_half(false, false));
     }
 
     #[test]

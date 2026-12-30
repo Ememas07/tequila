@@ -161,7 +161,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     float v187 = v186 ? 0.0f : v183;
     uint v188 = countbits(v182);
     float v189 = round(v187);
-    bool v190 = 5u > v188;
+    // The title's code reads a group with glass in fewer than five of its sixteen 2x2 blocks at every
+    // second texel, on a grid that moves with the frame's number: a neighbour's ray passed for the
+    // pixel's own, and squares of narrow or distant panes went dark for a frame or more. Such a group is
+    // read and filtered whole here, as the title's code does one with five to eight blocks. (By
+    // YourDevil54 from vodka-continued, by way of Darner 6c096d55 and 44476212, GPL-3.0-or-later. Its two
+    // other changes, history kept without the colour clamp, left trails in car windows and are not here.)
+    bool v190 = false; // 5u > v188
     uint v191 = uint(v189);
     uint v192 = v190 ? 2u : 1u;
     uint v193 = WaveReadLaneFirst(v192);
@@ -628,7 +634,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint v623 = 4294967291u + v188;
     float v624 = mad(v478, 2.0f, -1.0f);
     float v625 = mad(v622, 2.0f, -1.0f);
-    bool v626 = 3u >= v623;
+    // Signed: with fewer than five blocks v623 is below nought, and the title's unsigned compare takes
+    // those for more than eight.
+    bool v626 = 3 >= int(v623); // 3u >= v623
     float v627 = mad(v405.w, v625, v617.x);
     float v628 = mad(v617.z, v625, v617.w);
     float v629 = mad(v625, v607.y, v607.z);

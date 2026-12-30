@@ -364,7 +364,7 @@ pub fn dispatch_title(command: usize, input: ProbeStep1Input) -> Result<(), Step
                 rec.aside(&all, |list| {
                     issued = super::gpu::probe(&r, list, &frame, &input, live, &targets)
                 })
-            };
+            }.then_some(()).ok_or(Step1Error::Dispatch)?;
             issued
         })()
     });

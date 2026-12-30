@@ -37,6 +37,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::layouts::{self, Bound, Range, Tracker, Writes};
+use super::light;
 use super::list_bias;
 use super::listing;
 use super::overlap::{self, By, Touch};
@@ -96,6 +97,28 @@ fn lamp_fence_enabled() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_LAMP_TILE_FENCE"))
 }
 
+/// The program that paints a tile of the ground, and those that pack a picture into blocks (BC1 fast and slow, BC3, BC5, BC7), put a skin together, and
+/// spread and copy what clothes leave on it.
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 8] = [
+    0x829c_b781_768e_05c0, 0x542c_f11d_9113_c8ad, 0x4e29_6b18_85c3_7b29, 0x9598_8cc1_e16f_1d89,
+    0xa2fb_d6dd_5d79_1513, 0xba2e_a928_faff_d2b0, 0x6c41_60ea_b4a5_73bb, 0xdc33_a831_d92a_ddd1,
+];
+
+/// Whether a draw or dispatch waits for all in front of it because it is a step of making blocks. Tile after tile and map after map go through the same
+/// few textures: painted, packed, copied to where they stay. Where the engine asks for no wait between two steps, blocks of one map can stand in another
+/// (coloured squares on the ground, blocks in tattoos). [`Recorder::texels`] waits for what was packed. From Darner (`f474a841`, `d7210b75`); cause and
+/// places found by thelunt, after FrameHarbor's for tattoos.
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch { compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash)) } else { pixel == Some(PAINTS_A_TILE) }
+}
+
+/// `LARP_PC_BLOCK_WAITS=0`: what paints or packs tiles of the ground and skins, and copies out of textures shaders write, wait for what the engine says alone.
+pub(super) fn block_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_BLOCK_WAITS"))
+}
+
 /// The helper dispatches read title buffers outside the ordinary argument walk.
 fn track_helper_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -128,6 +151,8 @@ pub(crate) struct Open {
     pub(crate) touch: Option<Box<Touch>>,
     /// What the card needs until it is through with the list, and nobody after that.
     pub(crate) holds: Vec<super::shelf::Room>,
+    /// The structures for rays that are not there if it never runs: their addresses, and the list each build goes by ([`super::rays::Rays::never_ran`]).
+    pub(crate) builds: Vec<(u64, u64)>,
 }
 
 /// Borrow the open list at the actual command, after any &mut Recorder work.
@@ -182,9 +207,10 @@ const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 /// Only these verified DXIL binaries have been checked for the unconditional bounds test ahead of *all* stores.
 /// Check the DXBC digest and the thread counts in PSVRuntimeInfo2 (as in parts::group).
 fn shipped_resolve(code: &[u8]) -> bool {
-    const DIGESTS: [[u8; 16]; 2] = [
+    const DIGESTS: [[u8; 16]; 3] = [
         0x989c4f82_dafe26d3_63f92ad7_49a404ab_u128.to_be_bytes(), // shipped render.pack form 83
         0x3a62975e_3f5b4444_ba3872b2_c6dab976_u128.to_be_bytes(), // verified Ada override (b66c1b87)
+        0x91e90efb_2d27b182_6f6f0169_0ed54bcb_u128.to_be_bytes(), // the first with the longer history of far trees and water (`shaders/replace`): the same up to section 8
     ];
     if code.get(..4) != Some(b"DXBC") || !DIGESTS.iter().any(|d| code.get(4..20) == Some(d.as_slice())) {
         return false;
@@ -331,8 +357,12 @@ pub(crate) trait Lists: Send + Sync {
     fn send_late(&self, open: Open, token: usize) {
         self.send(open, token);
     }
-    /// Nothing in it is worth running.
+    /// Nothing in it is worth running. (Its [`Open::builds`] are the caller's to look after.)
     fn waste(&self, open: Open);
+    /// Who hears of the builds in lists that were handed over here and never run. It is told on any thread, without a lock of the lists' held.
+    fn on_unbuilt(&self, tell: Box<dyn Fn(&[(u64, u64)]) + Send + Sync>) {
+        let _ = tell;
+    }
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -375,7 +405,7 @@ pub(crate) struct Renderer {
     pub(super) shelf: super::shelf::Shelf,
     pub(super) nothing: Mapped,
     pub(crate) kept: Kept,
-    pub(crate) rays: Rays,
+    pub(crate) rays: Arc<Rays>,
     estimate: Estimate,
     pub(crate) counts: Counts,
     pub(super) ready_written: super::hooks::Ready,
@@ -422,6 +452,8 @@ counts! {
     /// Dispatches that went to the card in parts ([`super::parts`]).
     in_parts,
     clears,
+    /// Those of a target behind an empty one, which no draw has bound.
+    clears_behind,
     /// Those of a depth or stencil through a view that only tests it: nothing is cleared.
     kept,
     copies,
@@ -503,11 +535,17 @@ impl Renderer {
                 }
             })
         }));
-        let rays = Rays::new(device, space.mapper())?;
+        let rays = Arc::new(Rays::new(device, space.mapper())?);
         let of = Arc::downgrade(&views);
         rays.on_change(Box::new(move |change| {
             if let Some(views) = of.upgrade() {
                 views.structure_changed(change);
+            }
+        }));
+        let of = Arc::downgrade(&rays);
+        lists.on_unbuilt(Box::new(move |builds| {
+            if let Some(rays) = of.upgrade() {
+                rays.never_ran(builds);
             }
         }));
         let fast_lookup = super::dlss_inputs::says("LARP_PC_REC_FAST_LOOKUP");
@@ -673,15 +711,13 @@ impl Renderer {
     pub(crate) fn frame(&self) {
         super::card::look();
         super::pressure::frame();
-        if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
-            return;
-        }
+        let Some(complete) = self.ends.advance(Instant::now(), |when| self.lists.through(when)) else { return };
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();
         self.space.frame();
         self.textures.frame();
-        self.views.frame();
+        self.views.frame_with_copies(complete);
         self.rays.frame();
     }
 
@@ -724,12 +760,13 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy); trimmed_34fb={}",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy); trimmed_34fb={}; {} clears of a target behind an empty one",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
             n(&c.handed),
-            n(&c.trimmed_34fb)
+            n(&c.trimmed_34fb),
+            n(&c.clears_behind)
         ) + &self.shelf.line()
     }
 }
@@ -1599,14 +1636,20 @@ impl Recorder {
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for. Every texture is at home behind it.
     pub(crate) fn end(&mut self) {
+        self.finish_list();
+    }
+
+    /// Whether there was no preceding work or it was handed to the queue.
+    fn finish_list(&mut self) -> bool {
         // (What a split left away from home goes there before anybody else comes.)
         // SAFETY: our context, on its thread, as for every end.
         if self.open.is_none() && self.tracker.carried() && !unsafe { self.begin() } {
             self.r.why("no list to take textures home in");
             self.tracker.leave();
             self.tracker.forget();
+            return false;
         }
-        self.close(false);
+        self.close(false)
     }
 
     /// The same where the engine only goes on with another list of the same segment: that one runs right behind this one.
@@ -1624,7 +1667,17 @@ impl Recorder {
         }
     }
 
-    fn close(&mut self, split: bool) {
+    fn close_work(open: &Open) -> windows::core::Result<()> {
+        // SAFETY: a list of ours, recorded on this thread.
+        unsafe { open.list.Close() }?;
+        #[cfg(test)]
+        if tests::FAIL_CLOSE.replace(false) {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, split: bool) -> bool {
         let r = self.shared();
         // (The list is asked for before this one is over: without one the builds go into this one.)
         let mut apart = None;
@@ -1635,7 +1688,7 @@ impl Recorder {
                 unsafe { self.traces() };
             }
         }
-        let Some(mut open) = self.open.take() else { return };
+        let Some(mut open) = self.open.take() else { return true };
         self.end_queries(&open.list);
         // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
@@ -1676,13 +1729,13 @@ impl Recorder {
             }
             work::ends(&open);
             trail::ends(&open);
-            // SAFETY: a list of ours, recorded on this thread.
-            if let Err(e) = unsafe { open.list.Close() } {
+            if let Err(e) = Self::close_work(&open) {
                 r.why(&format!("a list that does not close: {e}"));
-                r.lists.waste(open);
+                self.discard(open);
                 self.apart.clear();
                 apart.into_iter().chain(late).for_each(|open| r.lists.waste(open));
-                return;
+                self.never_ran();
+                return false;
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
@@ -1708,12 +1761,32 @@ impl Recorder {
             self.tally.wasted += 1;
             // SAFETY: as above.
             let _ = unsafe { open.list.Close() };
-            r.lists.waste(open);
+            self.discard(open);
         }
+        self.tell();
+        true
+    }
+
+    /// A list of ours goes back without having run, and the structures it was to build are not there.
+    fn discard(&self, open: Open) {
+        if !open.builds.is_empty() {
+            self.r.rays.never_ran(&open.builds);
+        }
+        self.r.lists.waste(open);
+    }
+
+    /// The list that just ended did not close, so nothing in it runs. Whatever it was to leave for the next one is not there: that one goes on from
+    /// no list and begins with every texture at home. (What the list before it left away from home goes there first: [`super::submit`] sees to it.)
+    #[cold]
+    fn never_ran(&mut self) {
+        self.led = 0;
+        self.tracker.leave();
+        self.tracker.forget();
+        self.tally.wasted += 1;
         self.tell();
     }
 
-    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: there is no list to be had.
+    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: the work was not sent, even if the callback ran.
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -1744,7 +1817,9 @@ impl Recorder {
 
     #[track_caller]
     unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
-        self.end();
+        if !self.finish_list() {
+            return false;
+        }
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return false;
@@ -1780,8 +1855,7 @@ impl Recorder {
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
-        self.end();
-        true
+        self.finish_list()
     }
 
     /// Whether the end of the frame may run beside the next one from here on ([`overlap`]).
@@ -1790,13 +1864,15 @@ impl Recorder {
     }
 
     /// Records something of our own that only computes, in a list by itself: [`Lists::send_alone`]. It reads the textures with these numbers and writes
-    /// those, all of them at home before and after; `copied` was copied just before, for the end of the frame. `false`: there is no list to be had, and nothing was recorded.
+    /// those, all of them at home before and after; `copied` was copied just before, for the end of the frame. `false`: the work was not sent, even if the callback ran.
     ///
     /// # Safety
     /// See [`Self::begin`].
     #[track_caller]
     pub(super) unsafe fn alone(&mut self, reads: &[u32], writes: &[u32], copied: Vec<Arc<overlap::Twin>>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
-        self.end();
+        if !self.finish_list() {
+            return false;
+        }
         let r = self.shared();
         let mut open = match r.lists.open(true) {
             Ok(open) => open,
@@ -1823,11 +1899,10 @@ impl Recorder {
         }
         work::ends(&open);
         trail::ends(&open);
-        // SAFETY: a list of ours, recorded on this thread.
-        if let Err(e) = unsafe { open.list.Close() } {
+        if let Err(e) = Self::close_work(&open) {
             r.why(&format!("a list that does not close: {e}"));
             r.lists.waste(open);
-            return true;
+            return false;
         }
         crash::sent(&mut open);
         r.lists.send_alone(open, self.token);
@@ -2199,6 +2274,9 @@ impl Recorder {
             if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
+            if waits_for_blocks(self.hashes(), false) && block_waits() {
+                self.wait(Wait::FULL);
+            }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
             let counted = if listing::on() {
@@ -2260,6 +2338,20 @@ impl Recorder {
     pub(super) unsafe fn says(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<Says> {
         // SAFETY: the caller's.
         unsafe { self.record_at(pipe, slot, entry).and_then(|record| self.r.views.read(record)) }
+    }
+
+    /// [`Self::says`] before the dispatch: its table is brought up to date first, which else is done with a pipeline's arguments.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], in the place of [`Self::arguments`].
+    pub(super) unsafe fn says_before(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<Says> {
+        // SAFETY: the caller's.
+        unsafe {
+            let roots = pipe.roots(self.ctx)?;
+            let i = roots.table_at(slot)?;
+            self.table(pipe, usize::from(pipe != Pipe::Graphics), i, &roots);
+            self.says(pipe, slot, entry)
+        }
     }
 
     /// The bytes such an entry shows, constants as well as a buffer of any kind: the title's address, and how many.
@@ -2384,12 +2476,28 @@ impl Recorder {
             let program: usize = ctx!(self, at::PROGRAM);
             // (A program whose pipeline the engine has not made yet has another number there.)
             let object = if program == 0 || get::<u64>(program + 0x50) & 0x300_0000_0000_0000 == 0x200_0000_0000_0000 { 0 } else { get::<usize>(program + 0x120) };
-            let made = self.program_of(object).and_then(|p| self.ready_on_list(p, false));
+            let program = self.program_of(object);
+            let made = program.and_then(|p| self.ready_on_list(p, false, true));
             let Some(mut made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
+                if let Some(program) = program {
+                    self.count_named(program);
+                }
+                if light::far_clears(program.and_then(|p| p.hashes()[0])) {
+                    self.light_the_far_shadows(pipe);
+                }
                 return;
             };
+            // (Ours before a step of the engine's ends our list: the step goes into the next one, as if it had just begun there.)
+            if self.smooth_before(pipe) {
+                if !self.begin() {
+                    return;
+                }
+                self.active = Some(pipe);
+                self.tracker.restore_uavs();
+            }
+            light::traced(self.hashes()[0]);
             self.first_word = None;
             self.lamps = Default::default();
             if (raw::armed() || raw_shadows::asked())
@@ -2409,6 +2517,14 @@ impl Recorder {
                     None => self.first_word = None,
                 }
             }
+            // (Not while programs are compared: that names the forms above alone.)
+            if let Some(hash) = self.hashes()[0]
+                && let form @ 1.. = light::form(hash)
+                && !prove::on()
+                && let Some(second) = r.programs.second(hash, form)
+            {
+                made = second;
+            }
             let held = if self.opt2 { None } else { self.list() };
             let list = held.as_ref();
             if trail::on()
@@ -2424,6 +2540,9 @@ impl Recorder {
                 // Both stages are legal on a compute queue. Queue this before either
                 // emit_said below, including when no cutting is needed.
                 self.tracker.wait(LAMP_TILES);
+            }
+            if waits_for_blocks(self.hashes(), true) && block_waits() {
+                self.wait(Wait::FULL);
             }
             let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
             let (mut cut, mut pairs) = (None, 0);
@@ -2540,6 +2659,90 @@ impl Recorder {
                 self.follow_raw(pipe, indirect);
             }
             self.smooth(pipe);
+        }
+    }
+
+    /// The dispatch that comes would trace the sun's far shadows, and the player leaves it out: the picture it writes is full of light in its place,
+    /// once, until they are traced again ([`light::far_clears`]). Else the shadows of the last frame with rays stay in it, or whatever the memory
+    /// held. Each texel has the root of the light in its low byte, then how many frames it has seen, and in bit 13 that it is held: so 255 is light
+    /// and nothing else. That is what the four programs write and `shaders/replace/tiled_sun_shadow.hlsli` reads (larpsandwich_native's
+    /// `sunrays.rs`, GPL-3.0-or-later, says the same of the texels). Our list ends here.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], in the place of [`Self::arguments`].
+    #[cold]
+    unsafe fn light_the_far_shadows(&mut self, pipe: Pipe) {
+        /// Where all four write: the root parameter of their table, and the entry.
+        const PICTURE: (u8, u32) = (1, 10);
+        const LIT: u32 = 0xff;
+        const WHY: &str = "far shadows: their picture is another than we know, and stays as it was";
+        let r = self.shared();
+        // SAFETY: the caller's. (Nothing brought the table up to date: that is done with a pipeline's arguments.)
+        let said = unsafe {
+            let Some(roots) = pipe.roots(self.ctx) else { return };
+            let Some(i) = roots.table_at(PICTURE.0) else { return r.why(WHY) };
+            self.table(pipe, usize::from(pipe != Pipe::Graphics), i, &roots);
+            self.says(pipe, PICTURE.0, PICTURE.1)
+        };
+        let (object, words) = match said {
+            Some(Says::Unordered { resource, desc }) => (Some(resource.object), desc),
+            Some(Says::Placed { unordered: true, resource, desc, .. }) if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                (r.textures.target_at(address).or_else(|| r.textures.copied_at(address)), desc[..10].try_into().ok())
+            }
+            _ => (None, None),
+        };
+        let Some(tex) = object.and_then(|object| r.textures.get(object)) else { return r.why(WHY) };
+        if light::far_is_lit(tex.id) {
+            return;
+        }
+        let shown = tex.view(words.as_ref(), true);
+        let whole = tex.title.mips == 1 && tex.title.slices() == 1 && tex.title.samples <= 1 && !tex.depth() && !tex.has_beside();
+        // (A two-dimensional view of whole numbers, 16 or 32 bits each.)
+        let format = match &shown {
+            Some((w, part)) if whole && w[1] == 4 && part.plane == 0 && [DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT].iter().any(|f| f.0 as u32 == w[0]) => DXGI_FORMAT(w[0] as i32),
+            _ => return r.why_of(WHY, || format!("{:?}, shown as {:?}", tex.title, shown.as_ref().map(|s| s.0))),
+        };
+        let slot = Views::ring_slot(r.views.blocks.take(), 0);
+        let texture = &tex.resource;
+        // (A clear waits and is waited for as itself, not as a program is: [`super::passes::turn`] has no word for that.)
+        let turn = |list: &ID3D12GraphicsCommandList7, back: bool| {
+            let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+            let written = (D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+            let (from, to) = if back { (written, home) } else { (home, written) };
+            let one = [D3D12_TEXTURE_BARRIER {
+                SyncBefore: from.0,
+                SyncAfter: to.0,
+                AccessBefore: from.1,
+                AccessAfter: to.1,
+                LayoutBefore: from.2,
+                LayoutAfter: to.2,
+                // SAFETY: the texture is there for the call; nobody counts it.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            }];
+            let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: one.as_ptr() } };
+            // SAFETY: an open list of ours; the barrier is there for the call.
+            unsafe { list.Barrier(&[group]) };
+        };
+        // SAFETY: the caller's. The slot is this list's alone, and both of its places show the same live texture.
+        let done = unsafe {
+            self.aside(&[tex.clone()], |list| {
+                // (First of all: the heap that is set says where the slot is.)
+                list.SetDescriptorHeaps(&r.views.heaps());
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+                for place in [r.views.place(slot), r.views.pt_plain(slot)] {
+                    r.device.CreateUnorderedAccessView(texture, None, Some(&view), place);
+                }
+                turn(list, false);
+                list.ClearUnorderedAccessViewUint(r.views.card(slot), r.views.pt_plain(slot), texture, &[LIT; 4], &[]);
+                turn(list, true);
+            })
+        };
+        if done {
+            light::far_lit(tex.id);
+            tracing::info!(texture = tex.id, "PC renderer: the sun's far shadows are left out: their picture is full of light now");
         }
     }
 
@@ -2952,8 +3155,8 @@ impl Recorder {
         }
     }
 
-    fn ready_on_list<'a>(&mut self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
-        let (made, checked) = self.r.programs.on_list(p, quad, self.wanted)?;
+    fn ready_on_list<'a>(&mut self, p: &'a Program, quad: bool, once: bool) -> Option<&'a Arc<Made>> {
+        let (made, checked) = self.r.programs.on_list(p, quad, self.wanted, once)?;
         self.wanted = Arc::as_ptr(made) as usize;
         self.checked = checked.map(|state| (self.wanted, state));
         Some(made)
@@ -2983,8 +3186,23 @@ impl Recorder {
             }
             let p = r.programs.for_targets(p, ctx!(self, at::DEPTH, usize) != 0);
             self.bias = p.bias;
-            let made = self.ready_on_list(p, quad.is_some())?;
+            // (The engine waits for its own pipelines where it draws something once and keeps it: such a draw is never left out.)
+            let once = ctx!(self, at::PIPELINE_WAIT, u8) != 0;
+            let Some(made) = self.ready_on_list(p, quad.is_some(), once) else {
+                self.count_named(p);
+                return None;
+            };
             Some((made, quad.unwrap_or(0xf)))
+        }
+    }
+
+    /// There is no pipeline for what the engine wants done with `p`. If that is because the player named one of its programs
+    /// ([`super::pipelines::LEAVE_OUT`]), each time is counted under that program's hash.
+    #[cold]
+    fn count_named(&self, p: &Program) {
+        let [compute, vertex, pixel] = p.hashes();
+        if let Some(why) = super::pipelines::named_among(super::pipelines::named(), [compute, p.mesh(), vertex, pixel]) {
+            self.r.why(&why);
         }
     }
 
@@ -3868,7 +4086,7 @@ impl Recorder {
     /// Where the words of table `i` lie in the tables' buffer, for a program that wants them so.
     ///
     /// Most programs take a word with a short address as well as a slot's number. `plan` names the entries it takes as a number only, and
-    /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
+    /// `stage` those it wants shown another way: a table with such an entry gets words of its own.
     unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage: &StagePlan) -> u64 {
         let run = self.tables[n][i].run;
         // Watched lists still need looks_up to account for byte reads, even with no named views.
@@ -4152,7 +4370,9 @@ impl Recorder {
                         if high { (at >> 32) as u32 } else { at as u32 }
                     }
                     Source::QuadMask => quad,
-                    Source::RawShifts => shifts,
+                    Source::RawShifts => shifts | self.far_light_off(),
+                    Source::Strands => super::hair::strands(),
+                    Source::NearMirrors => super::hit_levels::near(),
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0
@@ -4192,6 +4412,13 @@ impl Recorder {
                 }
             }
         }
+    }
+
+    /// Bit 31 of [`GI_RESOLVE`]'s shifts, which none of its views has: light on far trees and water keeps the title's own history
+    /// (`far_light = off` in `reflections.ini`). The title's own translation knows nothing of it.
+    fn far_light_off(&self) -> u32 {
+        let off = self.hashes()[0] == Some(GI_RESOLVE) && !super::theirs::wanted(GI_RESOLVE) && !super::rr::switches::now().far_light;
+        u32::from(off) << 31
     }
 
     /// An unwatched singleton still needs the upload wait and raw shift.

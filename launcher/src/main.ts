@@ -16,7 +16,8 @@ import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
 import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
-import { allowsNative, parseResolution, recommendedPresetFor, upscalerModeChoices } from './preset'
+import { allowsNative, parseResolution, recommendedPresetFor, settingsForInstalledDlssFg, upscalerModeChoices } from './preset'
+import { updateOffer } from './update-offer'
 import { settleMultiplier, xemfgActive } from './xemfg-multiplier'
 import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
@@ -559,6 +560,9 @@ function getFieldDimState(key: string): DimState {
   if (key === 'neural_rendering_scale' && !isNeuralRenderingOn(settingValue('neural_rendering'))) {
     return { disabled: true, offHint: 'Turn on Neural Rendering to change its resolution.' }
   }
+  if (key === 'renodx_version' && settingValue('hdr') !== 'renodx') {
+    return { disabled: true, offHint: 'Only with RenoDX HDR.' }
+  }
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
     return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
@@ -579,6 +583,10 @@ function getFieldDimState(key: string): DimState {
   }
   if (key === 'sharper_textures' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use Sharper Textures.' }
+  }
+  if (key === 'hair_shaders') {
+    if (config.launch.engine !== 'native') return { disabled: true, offHint: 'Select Native to use the hair shaders.' }
+    if (up === 'off' || up === 'fsr' || up === 'xess') return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
   }
   if (key === 'fogFilter' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this filter.' }
@@ -612,6 +620,9 @@ function getFieldDimState(key: string): DimState {
   }
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
+  }
+  if (key === 'avx512' && hardware && !hardware.cpu.avx512) {
+    return { disabled: true, offHint: 'This CPU or Windows has no AVX-512.' }
   }
   if (key === 'dlssInt8FgEngine') {
     const int8 = getFieldDimState('dlssInt8')
@@ -729,7 +740,7 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
 
 /** The game's folder is for the player to choose, and links (AMD notice, driver page) are no fixes: those have buttons of their own. */
 function isOwnFix(check: SetupCheck): boolean {
-  return !!check.fix && !['gpu', 'driver', 'gamefiles'].includes(check.id)
+  return !!check.fix && !['gpu', 'driver', 'gamefiles', 'largepages'].includes(check.id)
 }
 
 /** The folder the notice shown offers. */
@@ -917,10 +928,10 @@ function updateSyncPill(): void {
 }
 
 function saveConfig(flashLabel?: string): Promise<void> {
-  const snapshot = structuredClone(config)
   savingCount++
   updateSyncPill()
-  const write = configQueue.then(() => invoke<void>('save_config', { config: snapshot }))
+  // (The config as it is when its turn comes: an import before it in the queue has brought another.)
+  const write = configQueue.then(() => invoke<void>('save_config', { config }))
   configQueue = write
     .then(() => {
       if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
@@ -931,6 +942,21 @@ function saveConfig(flashLabel?: string): Promise<void> {
       updateSyncPill()
     })
   return write
+}
+
+/** An import that writes launcher-config.json itself: after the saves before it, and those after it save what it brought. */
+function queueConfigImport<T extends { config: Config }>(run: () => Promise<T>): Promise<T> {
+  const imported = configQueue.then(run).then(report => {
+    config = report.config
+    return report
+  })
+  configQueue = imported.then(() => undefined, () => undefined)
+  return imported
+}
+
+/** Launch options are not changed meanwhile: the import would bring its own over them. */
+function configImporting(): boolean {
+  return tequilaImporting || vkImporting
 }
 
 // Carry failures through the current batch so a preset never replaces unsaved edits.
@@ -1415,6 +1441,9 @@ function updateChrome(): void {
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
     btn.disabled = btn.dataset.action === 'export-settings' ? exportSettingsDisabled() : presetDisabled()
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-seg-key="console"]')) {
+    btn.disabled = consoleDisabled()
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
@@ -2199,7 +2228,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
-        ]) + renderPs5ProPills(),
+        ], consoleDisabled()) + renderPs5ProPills(),
       )}
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
@@ -2637,7 +2666,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       field.key,
       String(val),
       field.choices.map(([v, l]) => ({ value: v, label: l })),
-      dim.disabled,
+      dim.disabled || (field.key === 'console' && consoleDisabled()),
     )
     if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPills()}</div>`
   } else if (field.control === 'select' && field.choices) {
@@ -2743,8 +2772,13 @@ function renderFieldByKey(key: string): string {
   return ''
 }
 
+/** A console brings its preset, which is not written while the game runs. */
+function consoleDisabled(): boolean {
+  return isBusyProcess() || presetBusy || configImporting()
+}
+
 function presetDisabled(): boolean {
-  return !config.paths.dataDir || isBusyProcess() || presetBusy
+  return !config.paths.dataDir || consoleDisabled()
 }
 
 function exportSettingsDisabled(): boolean {
@@ -2757,7 +2791,7 @@ function presetActive(presetValues: Values | null): boolean {
   // A PS5 Pro file from before Beer RR has no line for it: that is off.
   return preset.length > 0 && preset.every(([key, value]) =>
     values[key] === value || (key === 'ray_reconstruction' && value === 'on' && isRayReconstructionOn(values[key])) ||
-    (['beer_rr', 'path_tracing', 'standalone_rtao', 'sharper_textures'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
+    (['beer_rr', 'path_tracing', 'standalone_rtao', 'hair_shaders'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
 function renderPs5ProPills(): string {
@@ -3058,7 +3092,7 @@ async function persistBindings(label = 'Saved'): Promise<void> {
     bindingsError = undefined
     if (!config.paths.bindings && payload.path) {
       config.paths.bindings = payload.path
-      await invoke<void>('save_config', { config })
+      await saveConfig()
     }
     flashSaved(label)
   } catch (error) {
@@ -3363,8 +3397,10 @@ function renderAppearanceSection(): string {
 /** The game's menu may have changed the combination. In the save queue, so no older save comes after it. */
 function syncPadMenu(): Promise<void> {
   configQueue = configQueue.then(async () => {
+    const { padMenu, padMenuChord } = config.launch
     const chosen = await invoke<[boolean, string] | null>('sync_pad_menu')
-    if (!chosen) return
+    // (What was changed here meanwhile is saved after this, and counts.)
+    if (!chosen || config.launch.padMenu !== padMenu || config.launch.padMenuChord !== padMenuChord) return
     ;[config.launch.padMenu, config.launch.padMenuChord] = chosen
     if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
   }).catch(error => setNotice(error, true))
@@ -3387,6 +3423,11 @@ let padCapturing = false
 let padCaptureFailed = false
 
 function setPadChord(chord: string, enable = false): void {
+  if (configImporting()) {
+    setNotice('Wait for the import to finish first.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
   if (enable) config.launch.padMenu = true
   config.launch.padMenuChord = chord
   void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
@@ -3754,7 +3795,9 @@ const CREDITS: [string, string][] = [
 function renderVersionRollbackSection(): string {
   const busy = isBusyProcess() || runtimeBusy || updateInstalling
   const selected = releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0]
-  const canSwitch = Boolean(selected && !selected.isCurrent && !busy && !releasesLoading)
+  // (A custom build is not replaced from here: the launcher's own side refuses it too.)
+  const custom = updateInfo?.customBuild === true
+  const canSwitch = Boolean(selected && !selected.isCurrent && !busy && !releasesLoading && !custom)
   const formatReleaseLabel = (r: ReleaseEntry): string => {
     const date = r.publishedAt ? r.publishedAt.slice(0, 10) : ''
     const bits = [
@@ -3812,6 +3855,7 @@ function renderVersionRollbackSection(): string {
                 <span class="setting-label">Install another TEQUILA release</span>
               </div>
               <p class="setting-desc">Switch to an earlier or newer verified release from GitHub. Downloads are verified with SHA-256 and keep your saves, settings, and mods intact.</p>
+              ${custom ? '<p class="pad-chord-warning" role="status">You run a custom build. The release does not have its changes, so it is not installed from here.</p>' : ''}
               ${releasesError ? `<p class="pad-chord-warning" role="alert">${esc(releasesError)}</p>` : ''}
             </div>
             <div class="setting-control-cell wide">
@@ -5018,6 +5062,11 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
   const previous = key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key]
   if (value === previous) return
   const input = el<HTMLInputElement>('path-' + key)
+  if (configImporting()) {
+    if (input) input.value = previous
+    setNotice('Wait for the import to finish first.', true)
+    return
+  }
   try {
     await invoke<void>('check_path', { key, path: value })
     if (key === 'dataDir') await flushSettingWrites()
@@ -5256,8 +5305,10 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   }
 }
 
-async function installRuntimeIds(ids: string[]): Promise<void> {
-  if (runtimeBusy || isBusyProcess() || !config.paths.larpExe || !ids.length) return
+/** Whether all of them are installed now. */
+async function installRuntimeIds(ids: string[]): Promise<boolean> {
+  if (runtimeBusy || isBusyProcess() || !config.paths.larpExe || !ids.length) return false
+  let installed = false
   runtimeBusy = true
   runtimeRequest++
   runtimeLoading = false
@@ -5273,6 +5324,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
     runtimesChecked = true
+    installed = true
     setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
   } catch (error) {
     setNotice(error, true)
@@ -5293,6 +5345,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       updateChrome()
     }
   }
+  return installed
 }
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
@@ -5377,16 +5430,26 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
-  const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
-  Object.assign(config.launch, { [key]: value })
-  if (key === 'optiscalerXefg' && value === true) {
-    config.launch.useMfgUnlocker = false
-    config.launch.xemfgStandalone = false
+  if (configImporting()) {
+    setNotice('Wait for the import to finish first.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
+  // Each console has its preset: graphics quality back to the game's own for that
+  // console, Series S lighter, Series X with the finest textures (↺ restores).
+  if (key === 'console' && typeof value === 'string' && value !== config.launch.console && config.paths.dataDir) {
+    void changeConsole(value)
+    return
   }
   if ((key === 'useMfgUnlocker' || key === 'xemfgStandalone') && value === true && config.launch.optiscalerXefg) {
     setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling MFG-Unlocker.', true)
     refreshSettingsViewPreservingFocus()
     return
+  }
+  Object.assign(config.launch, { [key]: value })
+  if (key === 'optiscalerXefg' && value === true) {
+    config.launch.useMfgUnlocker = false
+    config.launch.xemfgStandalone = false
   }
   if (key === 'xemfgStandalone' && value === true && !config.launch.useMfgUnlocker) {
     config.launch.useMfgUnlocker = true
@@ -5397,9 +5460,6 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     pendingSettingWrites.overlay_mode = 'default'
     void flushSettingWrites()
   }
-  // Each console has its preset: graphics quality back to the game's own for that
-  // console, Series S lighter, Series X with the finest textures (↺ restores).
-  if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
   const label =
     key === 'resolution'
@@ -5418,7 +5478,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
         ? value === 'default'
           ? 'Default'
           : `Monitor ${value}`
-        : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel
+        : (key === 'fogFilter' || key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel
           ? choiceLabel
           : typeof on === 'boolean'
             ? on
@@ -5489,20 +5549,45 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_rt_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+/** The console and its preset together, or neither. */
+async function changeConsole(target: string): Promise<void> {
+  if (presetDisabled()) {
+    setNotice(isBusyProcess() ? 'Stop TEQUILA before changing the console profile.' : 'Wait for the settings to be saved first.', true)
+    return
+  }
+  const focused = document.activeElement instanceof HTMLElement && document.activeElement.dataset.segKey === 'console'
+  if (await replaceSettings('apply_console_preset', target)) {
+    void saveConfig(`Console: ${formatChoiceLabel(target)}`).catch(() => undefined)
+    scheduleSetupRefresh()
+  }
+  if (focused && document.activeElement === document.body) {
+    document.querySelector<HTMLElement>(`button[data-seg-key="console"][data-seg-value="${CSS.escape(config.launch.console)}"]`)?.focus({ preventScroll: true })
+  }
+}
+
+/** Whether settings.ini was replaced. A preset sets the console it is for as well (`target`; PS5 Pro runs as Series X). */
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_rt_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string, launchToo = false): Promise<boolean> {
   if (presetDisabled()) return false
+  let replaced = false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
-  let done = false
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
-    values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
-    done = true
+    const next = await invoke<Values | null>(command, command === 'reset_settings' ? { dataDir, launchToo } : target ? { dataDir, console: target } : { dataDir })
+    if (!next) {
+      // Everything was at its default already: what the last reset saved is still there to go back to.
+      setNotice(launchBeforeReset ? 'All settings are at their defaults. Undo reset brings yours back.' : 'All settings reset')
+      return
+    }
+    values = next
     hasSettingsBackup = applying
+    // (A reset leaves the console to the launch options, which are reset after it.)
+    if (command === 'apply_ps5_pro_preset' || command === 'apply_console_preset') config.launch.console = target ?? 'series-x'
+    replaced = true
     // The backup is another one now, or used up.
     launchBeforeReset = null
     setNotice(command === 'reset_settings' ? 'All settings are at their defaults. Undo reset brings yours back.' : command === 'apply_console_preset'
@@ -5517,18 +5602,18 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_
   })
   // The launcher's own switch goes with the file: PS5 Pro RT turns it on, the other presets off.
   const steady = values.steady_indirect_light === 'on'
-  if (done && config.launch.steadyLight !== steady) {
+  if (replaced && config.launch.steadyLight !== steady) {
     config.launch.steadyLight = steady
     await saveConfig().catch(() => undefined)
   }
   presetBusy = false
-  if (done) settleXemfgMultiplier()
+  if (replaced) settleXemfgMultiplier()
   updateChrome()
   refreshSettingsViewPreservingFocus()
   if (focusId && document.activeElement === document.body) {
     el(focusId)?.focus({ preventScroll: true })
   }
-  return done
+  return replaced
 }
 
 function updateResetButtons(): void {
@@ -5545,13 +5630,7 @@ function updateResetButtons(): void {
 async function resetAllSettings(): Promise<void> {
   if (presetDisabled() || !(await askBeforeReset())) return
   const before = structuredClone(config.launch)
-  if (!(await replaceSettings('reset_settings'))) return
-  launchBeforeReset = before
-  customResOpen = false
-  customResDraftW = null
-  customResDraftH = null
-  customResError = ''
-  for (const key of [
+  const keys: string[] = [
     ...graphicsTabFields,
     'display',
     ...hdrColorFields,
@@ -5563,7 +5642,14 @@ async function resetAllSettings(): Promise<void> {
     ...rayTracingTabFields,
     ...soundTabFields,
     ...advancedResetFields(),
-  ]) resetLaunchOption(key)
+  ]
+  if (!(await replaceSettings('reset_settings', undefined, keys.some(launchOptionChanged)))) return
+  launchBeforeReset = before
+  customResOpen = false
+  customResDraftW = null
+  customResDraftH = null
+  customResError = ''
+  for (const key of keys) resetLaunchOption(key)
   drawSettingsTabContent()
   await saveConfig('All settings reset').catch(() => undefined)
 }
@@ -5641,6 +5727,10 @@ async function importSettings(): Promise<void> {
 }
 
 function applyBestPreset(): void {
+  if (configImporting()) {
+    setNotice('Wait for the import to finish first.', true)
+    return
+  }
   const nvidia = isNvidiaGpu()
   if (nvidia) {
     if (!config.launch.optiscalerXefg) {
@@ -5678,15 +5768,29 @@ const advancedResetFields = (): string[] => [
   ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
 ]
 
-/** Puts a launch option back to its default. Whether `key` is one: a setting of the file is not. */
-function resetLaunchOption(key: string): boolean {
+/** Whether `key` is a launch option: a setting of the file is not. */
+function isLaunchOption(key: string): key is keyof LaunchOptions {
   const def = definitions.get(key)
-  if ((def && !def.launchOnly) || !(key in boot.defaultLaunch)) return false
-  Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+  return !(def && !def.launchOnly) && key in boot.defaultLaunch
+}
+
+/** Whether `key` is a launch option that is not at its default. */
+function launchOptionChanged(key: string): boolean {
+  return isLaunchOption(key) && JSON.stringify(config.launch[key]) !== JSON.stringify(boot.defaultLaunch[key])
+}
+
+/** Puts a launch option back to its default. Whether `key` is one. */
+function resetLaunchOption(key: string): boolean {
+  if (!isLaunchOption(key)) return false
+  Object.assign(config.launch, { [key]: boot.defaultLaunch[key] })
   return true
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
+  if (configImporting()) {
+    setNotice('Wait for the import to finish first.', true)
+    return
+  }
   if (settingsTab === 'keybinds') {
     capturingBind = null
     savingCount++
@@ -5702,7 +5806,7 @@ async function resetActiveSettingsTab(): Promise<void> {
       bindingsError = undefined
       if (!config.paths.bindings && payload.path) {
         config.paths.bindings = payload.path
-        await invoke<void>('save_config', { config })
+        await saveConfig()
       }
       drawSettingsTabContent()
       flashSaved('Keybinds reset')
@@ -5927,6 +6031,10 @@ function updateSetupBadge(): void {
 }
 
 async function applySetupFix(id: string): Promise<boolean> {
+  if (id === 'preset' && configImporting()) {
+    setNotice('Wait for the import to finish first.', true)
+    return false
+  }
   setupBusy = id
   if (tab === 'Setup') renderPane()
   try {
@@ -6565,15 +6673,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (tab === 'Setup') renderPane()
       break
     case 'apply-ps5-pro-preset':
-    case 'apply-ps5-pro-rt-preset':
-      await replaceSettings(name === 'apply-ps5-pro-preset' ? 'apply_ps5_pro_preset' : 'apply_ps5_pro_rt_preset')
+    case 'apply-ps5-pro-rt-preset': {
       // Both run as Series X (its texture pool), as in VK and LMB.
-      if (config.launch.console !== 'series-x') {
-        config.launch.console = 'series-x'
+      const before = config.launch.console
+      if (await replaceSettings(name === 'apply-ps5-pro-preset' ? 'apply_ps5_pro_preset' : 'apply_ps5_pro_rt_preset') && before !== 'series-x') {
         void saveConfig('Console: Series X').catch(() => undefined)
-        refreshSettingsViewPreservingFocus()
       }
       break
+    }
     case 'restore-settings-backup':
       if (launchBeforeReset) await undoReset()
       else await replaceSettings('restore_settings_backup')
@@ -6599,9 +6706,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
-      await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
+      // Only what the install is for: the upscaler, its mode and frame generation that is on already stay the player's.
+      if (await installRuntimeIds(toInstall) && isNvidiaGpu()) {
+        if (!config.launch.useMfgUnlocker) {
+          config.launch.useMfgUnlocker = true
+          void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+        }
+        const changes = settingsForInstalledDlssFg(settingValue('frame_generation'))
+        if (Object.keys(changes).length) {
+          Object.assign(pendingSettingWrites, changes)
+          Object.assign(values, changes)
+          void flushSettingWrites('DLSS FG 2×')
+        }
+        refreshSettingsViewPreservingFocus()
       }
       break
     }
@@ -6827,18 +6944,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'tequila-import': {
-      if (!tequilaPreview?.found || tequilaImporting) break
+      if (!tequilaPreview?.found || configImporting()) break
+      const { sourceDir } = tequilaPreview
       tequilaImporting = true
       tequilaError = null
       tequilaReport = null
       renderPane()
+      updateChrome()
       try {
-        const report = await invoke<TequilaImportReport>('import_from_tequila', {
-          config,
-          sourceDir: tequilaPreview.sourceDir,
-          options: tequilaOptions,
-        })
-        config = report.config
+        const report = await queueConfigImport(() =>
+          invoke<TequilaImportReport>('import_from_tequila', { config, sourceDir, options: tequilaOptions }))
         tequilaReport = report
         modsPage.reset()
         marketPage.reset()
@@ -6853,6 +6968,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         setNotice(error, true)
       } finally {
         tequilaImporting = false
+        updateChrome()
         if (tab === 'Setup') renderPane()
       }
       break
@@ -6888,18 +7004,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'vk-import': {
-      if (!vkPreview?.found || vkImporting) break
+      if (!vkPreview?.found || configImporting()) break
+      const { sourceDir } = vkPreview
       vkImporting = true
       vkError = null
       vkReport = null
       renderPane()
+      updateChrome()
       try {
-        const report = await invoke<VkImportReport>('import_from_vk', {
-          config,
-          sourceDir: vkPreview.sourceDir,
-          options: vkOptions,
-        })
-        config = report.config
+        const report = await queueConfigImport(() =>
+          invoke<VkImportReport>('import_from_vk', { config, sourceDir, options: vkOptions }))
         vkReport = report
         await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
@@ -6911,6 +7025,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         setNotice(error, true)
       } finally {
         vkImporting = false
+        updateChrome()
         if (tab === 'Setup') renderPane()
       }
       break
@@ -6982,7 +7097,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'switch-release': {
-      if (updateInstalling) break
+      if (updateInstalling || updateInfo?.customBuild) break
       if (isBusyProcess()) {
         setNotice('Stop TEQUILA before switching versions.', true)
         break
@@ -7035,7 +7150,9 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">…</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `TEQUILA v${updateInfo.latestVersion} is available — click to install`
+      railBtn.title = updateOffer(updateInfo)?.install
+        ? `TEQUILA v${updateInfo.latestVersion} is available — click to install`
+        : `TEQUILA v${updateInfo.latestVersion} is available`
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span>`
       railBtn.title = `TEQUILA v${version} — click to check for updates`
@@ -7085,21 +7202,26 @@ function drawUpdateUi(): void {
     return
   }
 
-  if (updateInfo?.updateAvailable) {
+  const offer = updateOffer(updateInfo)
+  if (updateInfo && offer) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
     const busy = isBusyProcess() || runtimeBusy
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
           <strong>TEQUILA v${esc(updateInfo.latestVersion)} is available</strong>
-          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
+          <small>${offer.install
+            ? `Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}`
+            : 'You run a custom build. The release does not have its changes, so it is not installed from here.'}</small>
         </div>
         <div class="update-banner-actions">
           ${canShowNotes ? `<button type="button" class="btn sm ghost" data-action="show-release-notes"${updateChecking ? ' disabled' : ''}>Patch notes</button>` : ''}
           <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
-          <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
+          ${offer.install
+            ? `<button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>Update &amp; Restart</span>
-          </button>
+          </button>`
+            : `<button type="button" class="btn sm" data-action="open-link" data-link="${offer.link}"><span>Download page</span></button>`}
         </div>
       </div>`
   }
@@ -7147,7 +7269,7 @@ function recheckUpdates(): void {
 }
 
 async function installUpdate(): Promise<void> {
-  if (updateInstalling) return
+  if (updateInstalling || !updateOffer(updateInfo)?.install) return
   if (isBusyProcess()) {
     setNotice('Stop TEQUILA before installing an update.', true)
     return
@@ -7495,19 +7617,6 @@ function wireEvents(): void {
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings('Saved')
-    } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
-      const parsed = Number.parseFloat(target.value)
-      if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] =
-          key === 'aimSensitivity'
-            ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
-        drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
-      } else {
-        target.value = String(bindingsState[key])
-      }
     } else if (target.dataset.swatchHex) {
       const key = target.dataset.swatchHex
       if (isValidHex(target.value)) {

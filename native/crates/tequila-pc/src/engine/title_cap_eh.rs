@@ -4,7 +4,8 @@
 //!
 //! `record_room` makes the pool longer once its region is laid out, but only in a region of the length it was seen in, 47 MiB. Here that region is
 //! 46 MiB longer before it is laid out, for the materials' constants (`render/pool.rs`). So every start of the native version kept the title's 20,000
-//! ("record pool: keeping the title's capacity records=20000"), and past those a draw gets the "none" record: it goes without its textures.
+//! ("record pool: keeping the title's capacity records=20000"), and past those a draw gets the "none" record: it goes without its textures. (By now
+//! `record_room` knows that length too. That is for `LARP_TITLE_CAP_EH=0`: with this the region has another one, and it leaves the pool alone.)
 //!
 //! So the number is changed where the layout reads it, before anything is worked out from it. The pool is the last thing in the region, and the layout
 //! stops the game if the region is too short; the region gets a MiB more, which is more than the records need, so there is as much room behind the pool
@@ -152,8 +153,8 @@ mod tests {
         let room = larp_game::hooks::hooks(image::BUILD).and_then(|hooks| hooks.record_room).unwrap();
         assert_eq!((record32::wanted(None), record32::wanted(Some("99999"))), (Some(MOST), Some(MOST)));
         assert_eq!((room.most, room.record), (MOST as usize, RECORD as usize));
-        // Why this is here: the region is longer than the one `record_room` knows.
-        assert!(!room.seen.contains(&(93 << 20)) && room.seen.contains(&(47 << 20)));
+        // `record_room` knows the region without this change, and leaves the one this makes of it alone.
+        assert!(room.seen.contains(&(93 << 20)) && !room.seen.contains(&((93 << 20) + MORE as usize)));
     }
 
     #[test]

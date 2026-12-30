@@ -193,7 +193,7 @@ bool IncomingDiffuse(
             if (NoL_sun > 0.0 && dot(hit.Ng, to_sun) > 0.0) {
                 float vis = 0.0;
                 float3 sun_orig = hit.P + hit.Ng * max(0.015, 0.0018 * length(hit.P));
-                uint vst = TraceVisibility(sun_orig, to_sun, NEAR_RAY, SUN_MASK, vis);
+                uint vst = TraceVisibility(sun_orig, to_sun, NEAR_RAY, SunKinds(), vis);
                 if (vst == PT_STATUS_UNKNOWN) {
                     if (full_est) {
                         tally.more += ONE_VIS_UNKNOWN;

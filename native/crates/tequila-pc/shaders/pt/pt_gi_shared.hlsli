@@ -12,6 +12,9 @@ RWTexture2D<float4> gi_out   : register(u0);
 static const uint DIFFUSE_MASK = 0xDAu;
 static const uint SUN_MASK     = 0xE5u;
 
+// What the bounced sun's rays may hit: the hair shells only if they are asked for.
+uint SunKinds() { return Has(BOUNCE_HAIR_SHELLS) ? SUN_MASK : SUN_MASK & ~HAIR_SHELLS; }
+
 static const uint EXPOSURE_STOCK_FROM_SHADED = 4u;
 static const uint EXPOSURE_SHADED_FROM_CACHE = 8u;
 

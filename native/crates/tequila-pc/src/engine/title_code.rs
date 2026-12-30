@@ -132,3 +132,9 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn a_change_is_wanted_unless_a_word_says_no() {
+    assert!([None, Some(""), Some("1"), Some("on"), Some("yes")].map(wanted) == [true; 5]);
+    assert!(["0", " 0 ", "off", "OFF", "false", "no"].map(|v| wanted(Some(v))) == [false; 6]);
+}

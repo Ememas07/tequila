@@ -108,7 +108,7 @@ pub struct LaunchOptions {
     #[serde(default)]
     pub rr_force: bool,
     /// Native's Fog and smoke filter (`LARP_FOG_FILTER`), off by itself. `default`: never switched here, so
-    /// the game's F1 menu decides; `on` and `off` go before what that menu keeps.
+    /// the game's F1 menu decides. Explicit choices override F1. Saved `on` still means Current.
     pub fog_filter: String,
     // The profile importer constructs and reads this numeric override directly.
     // Both forms share one JSON key and only one value reaches the engine.
@@ -145,6 +145,9 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    /// Native's hand-written AVX-512 code (`LARP_AVX512`). Opt-in, whatever the CPU profile; the game asks the processor and Windows first.
+    #[serde(default)]
+    pub avx512: bool,
     /// Light from other surfaces keeps more of the frames before, in the native version (`LARP_STEADY_INDIRECT_LIGHT`). Off by default from 0.8.1.
     pub steady_light: bool,
     /// Set once Steady Indirect Light was checked against the 0.8.1 opt-in default.
@@ -338,6 +341,7 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            avx512: false,
             steady_light: false,
             steady_light_reviewed: true,
             rt_far_objects: false,
@@ -787,7 +791,7 @@ impl Config {
         ensure!(display_supported(&options.display), "Choose Default or a monitor from 1 to 16");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
         ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
-        ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
+        ensure!(fog_filter_supported(&options.fog_filter), "Choose the F1 setting, Off, Current or Improved for fog and smoke");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(fg_engine_supported(&options.dlss_int8_fg_engine), "Choose DLSS or XeSS for DLSS INT8 frame generation");
         ensure!(
@@ -924,7 +928,7 @@ fn rr_preset_supported(value: &str) -> bool {
 }
 
 fn fog_filter_supported(value: &str) -> bool {
-    matches!(value, DEFAULT | "off" | "on")
+    matches!(value, DEFAULT | "off" | "on" | "improved")
 }
 
 fn dlss_int8_supported(value: &str) -> bool {
@@ -1391,7 +1395,7 @@ mod tests {
         // A profile from before it existed.
         let mut config: Config = serde_json::from_str(r#"{"launch":{"vsync":true}}"#).unwrap();
         assert_eq!(config.launch.fog_filter, DEFAULT);
-        for value in [DEFAULT, "off", "on"] {
+        for value in [DEFAULT, "off", "on", "improved"] {
             config.launch.fog_filter = value.into();
             assert!(config.validate().is_ok() && !config.repair_values());
             let saved = serde_json::to_string(&config).unwrap();
@@ -1465,6 +1469,7 @@ mod tests {
         assert!(review_steady_light(&mut old.launch));
         assert_eq!((old.launch.steady_light, old.launch.steady_light_reviewed), (false, true));
         assert!(!old.launch.rt_far_objects);
+        assert!(!old.launch.avx512);
         // A later explicit choice to turn it back on survives save and reload.
         old.launch.steady_light = true;
         let saved = serde_json::to_string(&old).unwrap();

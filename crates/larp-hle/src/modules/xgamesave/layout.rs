@@ -173,6 +173,9 @@ fn read_record(path: &Path) -> std::io::Result<Vec<u8>> {
 
 /// The name, display name and blob names of a complete version. A torn
 /// manifest, a different container or a missing blob permits an older version.
+/// So does one with more in it than the whole store may hold: no update writes
+/// that, and the native engine (`whole` in its `system/saves.rs`) passes it
+/// over as well. Both must take the same version for the save.
 pub(super) fn complete_manifest(path: &Path) -> std::io::Result<Option<Manifest>> {
     if !record_metadata(path)?.is_dir() {
         return Ok(None);
@@ -203,11 +206,14 @@ pub(super) fn complete_manifest(path: &Path) -> std::io::Result<Option<Manifest>
         return Ok(None);
     }
     names.blob_sizes.reserve_exact(names.blobs.len());
+    let mut left = QUOTA;
     let complete = (0..names.blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
         match record_metadata(&path.join(b.to_string())) {
             Ok(m) => {
                 names.blob_sizes.push(m.len());
-                Ok(ok && m.is_file())
+                let fits = m.len() <= left;
+                left = left.saturating_sub(m.len());
+                Ok(ok && m.is_file() && fits)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),

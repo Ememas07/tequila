@@ -109,6 +109,14 @@ impl Small {
         // SAFETY: a plain query.
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() }.ptr + n as usize * self.step }
     }
+    /// The next free slot. Behind the last one lies memory of somebody else's, so a view too many is refused.
+    fn free(&self) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE, String> {
+        if self.next < self.count { Ok(self.at(self.next)) } else { Err("a target view for which its heap has no room".into()) }
+    }
+    /// Whether the views of one draw or clear find slots.
+    fn has_room(&self) -> bool {
+        self.next + Targets::AT_ONCE <= self.count
+    }
 }
 
 pub(crate) struct Targets {
@@ -120,6 +128,9 @@ pub(crate) struct Targets {
 }
 
 impl Targets {
+    /// So many views of a kind one draw or clear makes at the most.
+    const AT_ONCE: u32 = 8;
+
     pub(crate) fn new(device: &ID3D12Device) -> Result<Targets, String> {
         Ok(Targets {
             device: device.clone(),
@@ -132,7 +143,7 @@ impl Targets {
     /// Makes sure that the targets of one draw find slots without going round: what was bound before may be written over.
     pub(crate) fn room(&mut self) {
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
-            if heap.next + 8 > heap.count {
+            if !heap.has_room() {
                 heap.next = 0;
                 known.clear();
             }
@@ -152,8 +163,7 @@ impl Targets {
         let known = &mut self.known[usize::from(depth)];
         if known.get(&handle).is_none_or(|t| t.shows != shows || t.of != tex.id) {
             let heap = if depth { &mut self.depth } else { &mut self.colour };
-            debug_assert!(heap.next < heap.count, "room() was not asked for");
-            let at = heap.at(heap.next);
+            let at = heap.free()?;
             let (words, part) = tex
                 .target_view(shows.words.as_ref(), depth)
                 .ok_or_else(|| format!("a target view the texture does not have: {:?} of {:?}", shows.words, tex.title))?;
@@ -177,5 +187,28 @@ impl Targets {
             known.insert(handle, Target { shows, of: tex.id, at, bound });
         }
         Ok((tex, &known[&handle]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_view_too_many_is_refused_and_room_is_made_before() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut heap = Small::new(&gpu.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 12).unwrap();
+        assert!(heap.has_room());
+        for n in 0..12 {
+            assert_eq!(heap.free().map(|at| at.ptr), Ok(heap.at(n).ptr));
+            heap.next += 1;
+            assert_eq!(heap.has_room(), n + 1 + Targets::AT_ONCE <= 12, "{n}");
+        }
+        assert!(heap.free().is_err(), "behind the last slot lies memory of somebody else's");
+        let mut targets = Targets::new(&gpu.device).unwrap();
+        (targets.colour.next, targets.depth.next) = (COLOURS, 1);
+        targets.room();
+        assert_eq!((targets.colour.next, targets.depth.next), (0, 1));
     }
 }

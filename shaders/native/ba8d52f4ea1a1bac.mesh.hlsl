@@ -24,7 +24,7 @@ float3 stripAt(uint slot, float u, float v) {
 [numthreads(32, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2, shift = (c[4].z >> 28) & 12;
+    const uint a0 = (rootRow(2).x >> 5) << 2, a1 = (rootRow(2).y >> 5) << 2, a2 = (rootRow(2).z >> 5) << 2, shift = (rootRow(4).z >> 28) & 12;
     const uint wIds = tables.Load(a0 + 336), wProps = tables.Load(a0 + 356), wRow = tables.Load(a0 + 288);
     const uint wShift = tables.Load(a0 + 184), wStrip = tables.Load(a0 + 12);
     const uint wWho = tables.Load(a1 + 8), wWorld = tables.Load(a1 + 20), wCam = tables.Load(a1 + 28), wK = tables.Load(a2);
@@ -35,7 +35,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     SetMeshOutputCounts(p.nv, p.np);
 
     const Buf ids = buf(wIds), props = buf(wProps), world = buf(wWorld), cam = cbv(wCam);
-    const uint slot = paletteSlot(ids.L(min(c[3].z + 8, LIMIT - ids.base))), strips = paletteSlot(ids.L(min(c[3].z + 12, LIMIT - ids.base)));
+    const uint slot = paletteSlot(ids.L(min(rootRow(3).z + 8, LIMIT - ids.base))), strips = paletteSlot(ids.L(min(rootRow(3).z + 12, LIMIT - ids.base)));
     const uint who = buf(wWho).L(20);
     const float3 k = row3(cbv(wK), 0);
     const uint4 t4 = triangles4(p, shift, tid), v4 = vertices4(p, shift, tid);

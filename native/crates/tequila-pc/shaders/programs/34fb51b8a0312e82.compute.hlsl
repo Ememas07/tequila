@@ -29,8 +29,11 @@
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.dxil
 // Steadier leaves (LARP_STEADY_LEAVES=1; see STEADY_LEAVES below):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_leaves.dxil
-// Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold):
+// Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold; light on far trees and water keeps its full history):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_short.dxil
+// 34fb51b8a0312e82.rays.dxil and 34fb51b8a0312e82_leaves.rays.dxil, for Max Ray Tracing with LARP_RR_RAW_PROBES: the same with -D RAYS_APART=1 as the last define.
+// Four builds with -D FULL_ROUND=0 before the other defines (LARP_STEADY_FULL_ROUND=0; see FULL_ROUND below): 34fb51b8a0312e82_long.dxil, _long_leaves.dxil,
+// _long.rays.dxil and _long_leaves.rays.dxil.
 
 #ifndef SHORT_HISTORY
 #define SHORT_HISTORY 0
@@ -46,6 +49,17 @@
 // neighbours like all else, but is still not held. The floor's history is still held against this frame's light around the pixel.
 #ifndef STEADY_LEAVES
 #define STEADY_LEAVES 0
+#endif
+
+// RAYS_APART=1: the guard holds the glossy light only against pixels the probes light now and lit in the last frame.
+#ifndef RAYS_APART
+#define RAYS_APART 0
+#endif
+
+// FULL_ROUND=0 (`LARP_STEADY_FULL_ROUND=0`): as before the history kept one round of the probes' rays. A view at rest keeps 96 frames, every darker or
+// brighter frame counts, a hard surface looks only at the reprojection's four pixels, and light on far trees and water keeps its full history.
+#ifndef FULL_ROUND
+#define FULL_ROUND 1
 #endif
 
 cbuffer UserData : register(b0, space0)
@@ -452,7 +466,11 @@ bool steady_search(Texture2D<float4> zTex, Texture2D<float4> nTex, Texture2D<flo
 // every pixel is counted this way with HOLD_FRAMES, also where the view moves: there the title's rule and the floor
 // run as before, on a history that counts as whole from its seventh frame.
 // One round of the probes' rays: with less the light comes and goes with them, and more was not seen to be calmer.
+#if FULL_ROUND
 #define HOLD_FRAMES 32
+#else
+#define HOLD_FRAMES 96
+#endif
 #define HOLD_VIEW 1.5f
 #define HOLD_OWN 1.5f
 // The hold also where the view moves. At rest the light was calm and with the first step of the camera it boiled: 2.7 pixels a frame
@@ -467,7 +485,7 @@ bool steady_search(Texture2D<float4> zTex, Texture2D<float4> nTex, Texture2D<flo
 // - a whole history is blended over HOLD_MOVING_FRAMES, which is one round of the probes' rays, as at rest;
 // - the guard reads the last frame's light where the view's step puts these pixels (to the nearest pixel).
 // The glossy and the translucent light keep the title's test of the view's direction (viewAlign) as before.
-#define HOLD_MOVING_FRAMES HOLD_FRAMES
+#define HOLD_MOVING_FRAMES 32
 #define HOLD_ROUGH 0.8f
 // HOLD_GLOSS: the glossy light of every smoother surface too, rough4 from HOLD_GLOSS up to HOLD_ROUGH. A metal shows
 // nothing else, the title gathers it with one ray a pixel that lean the same way all over a small thing, and it keeps
@@ -510,6 +528,7 @@ bool steady_search(Texture2D<float4> zTex, Texture2D<float4> nTex, Texture2D<flo
 #define HOLD_RATIO_LIGHTS 3.0f
 #define HOLD_LONE 4.0f
 #define HOLD_GONE 6.0f
+#define HOLD_FADES 4.0f
 static const int HOLD_WHOLE = 7;
 static const int HOLD_COUNT = 15;
 
@@ -883,6 +902,35 @@ float2 hold_levels(Texture2D<float4> tex, Texture2D<float4> histTex, int2 at, in
     return sum / n;
 }
 
+#if RAYS_APART
+// The same for the glossy light, of the pixels alone that the probes light now and lit in the last frame: what a ray found there then, against the
+// nothing the probes say of it now, would look like a light that went out, and the history would be given up.
+float2 hold_levels_apart(Texture2D<float4> tex, Texture2D<float4> histTex, Texture2D<float4> histZTex, Texture2D<float4> flagsTex,
+                         int2 at, int2 last, uint mask, float scale, float histScale, int2 shift)
+{
+    float2 sum = 0.0f;
+    float  n = 0.0f;
+    [unroll]
+    for (uint i = 0u; i <= (uint)HOLD_NEAR; i++)
+    {
+        [branch]
+        if ((i == (uint)HOLD_NEAR) | (((mask >> i) & 1u) != 0u))
+        {
+            int3 p = int3(at, 0);
+            if (i < (uint)HOLD_NEAR) p.xy = clamp(at + HOLD_OFFS[i & 7u], int2(0, 0), last);
+            int3 q = int3(clamp(p.xy + shift, int2(0, 0), last), 0);
+            [branch]
+            if ((histZTex.Load(q).x < 0.0f) & ((asuint(flagsTex.Load(p).y) & 4u) != 0u))
+            {
+                sum += float2(hold_level(finite_or(tex.Load(p).xyz * scale, 0.0f)), hold_level(finite_or(histTex.Load(q).xyz * histScale, 0.0f)));
+                n += 1.0f;
+            }
+        }
+    }
+    return sum / max(n, 1.0f);
+}
+#endif
+
 // The brightest new level of one light at this pixel and all neighbours, like it or not.
 float hold_top(Texture2D<float4> tex, int2 at, int2 last, float scale)
 {
@@ -933,10 +981,22 @@ static const int2 WIDE_OFFS[12] = {
     int2(-48, 0), int2(48, 0), int2(0, -48), int2(0, 48)
 };
 
+#if RAYS_APART
+#define HOLD_WIDE_ALL giFlagsTex, false,
+#define HOLD_WIDE_PROBES giFlagsTex, true,
+#else
+#define HOLD_WIDE_ALL
+#define HOLD_WIDE_PROBES
+#endif
 // The new light and the last frame's over the like pixels further off, with the near ones' means as one more; how many were alike in both. `shift` is
 // from this frame's pixels to the last frame's. `fresh` is the new light's mean over all that are alike now, and `alike` how many those are.
 float hold_wide(Texture2D<float4> tex, Texture2D<float4> histTex, Texture2D<float4> zTex, Texture2D<float4> matTex,
-                Texture2D<float4> histZTex, int2 at, int2 last, float z, float2 zParams, uint cls, float scale,
+                Texture2D<float4> histZTex,
+#if RAYS_APART
+                // The glossy light alone: pixels the probes light now and lit in the last frame, as `hold_levels_apart`.
+                Texture2D<float4> flagsTex, bool apart,
+#endif
+                int2 at, int2 last, float z, float2 zParams, uint cls, float scale,
                 float histScale, int2 shift, inout float now, inout float hist, out float fresh, out float alike)
 {
     float n = 0.0f;
@@ -953,14 +1013,22 @@ float hold_wide(Texture2D<float4> tex, Texture2D<float4> histTex, Texture2D<floa
             float d = zTex.Load(p).x;
             float nz = zParams.x / ((zParams.y + 1.0f) - d);
             [branch]
-            if ((d != 0.0f) & (abs(nz - z) < 0.05f * z) & (steady_class(asuint(matTex.Load(p).y)) == cls))
+            if ((d != 0.0f) & (abs(nz - z) < 0.05f * z) & (steady_class(asuint(matTex.Load(p).y)) == cls)
+#if RAYS_APART
+                & (!apart | ((asuint(flagsTex.Load(p).y) & 4u) != 0u))
+#endif
+                )
             {
                 float c = hold_level(finite_or(tex.Load(p).xyz * scale, 0.0f));
                 fresh += c;
                 alike += 1.0f;
                 int3 o = int3(q + shift, 0);
                 [branch]
-                if (all(o.xy >= 0) & all(o.xy <= last) & (abs(abs(histZTex.Load(o).x) - z) < 0.05f * z))
+                if (all(o.xy >= 0) & all(o.xy <= last) & (abs(abs(histZTex.Load(o).x) - z) < 0.05f * z)
+#if RAYS_APART
+                    & (!apart | (histZTex.Load(o).x < 0.0f))
+#endif
+                    )
                 {
                     now += c;
                     hist += hold_level(finite_or(histTex.Load(o).xyz * histScale, 0.0f));
@@ -1336,7 +1404,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // A thin edge keeps its light, at rest or not: where none of the four pixels is this surface, the like ones right around them stand in.
         // The picture is shifted within a pixel every frame and the motion vectors do not say so, so on anything thin the four often are
         // another surface, though nothing moved. Only where something does move close by may what is behind it be newly seen, and dark from its shade.
-        bool wider = solid & held & !beside & !nearbyMotion;
+        bool wider = FULL_ROUND & solid & held & !beside & !nearbyMotion;
         if (receiver & solid & !wider & (covered > 1.0f - covered))
         {
             wSum = 0.0f;
@@ -1478,7 +1546,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float roughMod4 = select(isMat1Or2 & (cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
 
             specHistFactor = specHistScale * roughMod4;
+#if FULL_ROUND && !SHORT_HISTORY
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
+#else
+            // The low four bits of the material are the age of the probe the light comes from, not how rough the surface is: whenever
+            // that probe was renewed the history fell to one frame, which shows on far trees and water. From 5 cm to a
+            // pixel on the history goes over to its full length. After Ememas07/tequila pull 26, GPL-3.0-or-later.
+            float pixelMetres = linearZ * (2.0f * screenParams.z) * length(float3(cam8.z, cam24.y, cam40.x));
+            // Bit 31 of the shifts, which no view has: the native version's switch, set for the title's own length.
+            float farAway = select(isMat1Or2 | ((biases >> 31u) != 0u), 0.0f, saturate((pixelMetres - 0.05f) * 12.5f));
+            float histKeep = (16.0f * conf) * lerp(specHistFactor, specHistScale, farAway);
+            effHistCount = min((int)max(1.0f, histKeep), histCount);
+#endif
             float3 curUse = curDiff;
             float3 prevUse = prevDiff;
             bool holdLong = false;
@@ -1577,7 +1656,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 if ((n >= 2.0f) & !nearbyMotion & (hold_way(level, WIDE_RATIO) != 0))
                 {
                     float2 wide = level;
-                    float  likes = hold_wide(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, int2(pix), int2(maxCoord), linearZ,
+                    float  likes = hold_wide(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, HOLD_WIDE_ALL int2(pix), int2(maxCoord), linearZ,
                                              cam8.xy, surfaceClass, expCur.x, prevExp, holdShift, wide.x, wide.y, fresh, alike);
                     alone = likes < WIDE_MIN;
                     if (!alone)
@@ -1636,7 +1715,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     [branch]
                     if ((way == 0) & ((flags & 4u) != 0u) & (rough4 >= HOLD_GUARD))
                     {
+#if RAYS_APART
+                        level = hold_levels_apart(curSpecTex, prevSpecTex, prevDepthTex, giFlagsTex, int2(pix), int2(maxCoord), holdMask, expCur.x,
+                                                  prevExp, holdShift);
+#else
                         level = hold_levels(curSpecTex, prevSpecTex, int2(pix), int2(maxCoord), holdMask, expCur.x, prevExp, holdShift);
+#endif
                         level.x = lone ? hold_top(curSpecTex, int2(pix), int2(maxCoord), expCur.x) : level.x;
                         way = hold_way(level, lone ? HOLD_LONE : HOLD_RATIO_LIGHTS);
                         way = lone ? min(way, 0) : way;
@@ -1645,7 +1729,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         if ((way != 0) & !lone & !nearbyMotion & (rough4 >= GLOSS_ROUGH))
                         {
                             float2 wide = level;
-                            float  likes = hold_wide(curSpecTex, prevSpecTex, depthTex, gbufMatTex, prevDepthTex, int2(pix), int2(maxCoord), linearZ,
+                            float  likes = hold_wide(curSpecTex, prevSpecTex, depthTex, gbufMatTex, prevDepthTex, HOLD_WIDE_PROBES int2(pix), int2(maxCoord), linearZ,
                                                      cam8.xy, surfaceClass, expCur.x, prevExp, holdShift, wide.x, wide.y, fresh, alike);
                             level = select(likes >= WIDE_MIN, wide, level);
                             way = select(likes >= WIDE_MIN, hold_way(level, HOLD_RATIO_LIGHTS), way);
@@ -1666,10 +1750,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 // the mean, which says nothing. So a light is gone when it stays away for longer than a round: a step in every eighth frame,
                 // and one frame that is not dark begins anew. A rise needs its frames one after the other too, eight of them: with four, a
                 // few pixels in every round were made brighter by chance, up to eight times, and stood there as dots.
+#if FULL_ROUND
                 uint  round = cbMain_d[2].z;
                 int   up = select(contact, way, select((round & 1u) == 0u, 1, 0));
                 int   down = select((round & 7u) == 0u, 1, 0);
                 run = select(way > 0, max(run, 0) + up, select(way < 0, min(run, 0) - down, 0));
+#else
+                run = select(fails, run + way, run - sign(run));
+#endif
                 bool  whole = holdTop >= HOLD_WHOLE;
                 bool  opened = whole & fails & ((run >= HOLD_UP) | (run <= -HOLD_DOWN));
                 bool  brought = opened & agreed & !secondaryOnly & !contact;
@@ -1680,7 +1768,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 // The history's own length, whatever the title's rule made of it (at rest its cuts are the grain's).
                 int left = select(level.y > HOLD_GONE * level.x, 1, HOLD_OPEN);
                 // (The threshold is another one than that of the rounding below: half a turn on.)
+#if FULL_ROUND
                 int grown = hold_grow(holdTop, frac(hold_dice(uint2(pix), curDiff + 3.0f * prevDiff, linearZ) + 0.5f));
+#else
+                // One that still grows has no count of failing frames: where the old light is far above the new one, it shrinks by a step.
+                bool fades = (level.y > HOLD_FADES * level.x) & (holdTop > 2);
+                int grown = select(fades, holdTop - 1, hold_grow(holdTop, frac(hold_dice(uint2(pix), curDiff, linearZ) + 0.5f)));
+#endif
                 bool keepDiffuse = opened & secondaryOnly & !holdSpread & (holdMask != 0u);
                 [branch]
                 if (brought)
@@ -1692,7 +1786,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     [branch]
                     if ((flags & 4u) != 0u)
                     {
+#if RAYS_APART
+                        lightsToNew.x = hold_brought(hold_levels_apart(curSpecTex, prevSpecTex, prevDepthTex, giFlagsTex, int2(pix), int2(maxCoord),
+                                                                       holdMask, expCur.x, prevExp, holdShift));
+#else
                         lightsToNew.x = hold_brought(hold_levels(curSpecTex, prevSpecTex, int2(pix), int2(maxCoord), holdMask, expCur.x, prevExp, holdShift));
+#endif
                     }
                     [branch]
                     if ((flags & 8u) != 0u)
@@ -1731,7 +1830,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     float2 near = dot(mean, LUMA_WEIGHTS);
                     float  a = near.x;
-                    hold_wide(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, int2(pix), int2(maxCoord), linearZ, cam8.xy, surfaceClass,
+                    hold_wide(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, HOLD_WIDE_ALL int2(pix), int2(maxCoord), linearZ, cam8.xy, surfaceClass,
                               expCur.x, prevExp, holdShift, near.x, near.y, fresh, alike);
                     mean *= wide_limit(a, fresh, alike);
                 }
@@ -1748,7 +1847,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // blended over HOLD_FRAMES.
             holdBlend = blendFactor;
             blendFactor = select(holdLong, max(blendFactor, 1.0f - 1.0f / select(holdStored < HOLD_WHOLE, HOLD_SIX,
-                                                                                         (float)HOLD_FRAMES)),
+                                                                                         select(holdRests, (float)HOLD_FRAMES, (float)HOLD_MOVING_FRAMES))),
                                  blendFactor);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.

@@ -107,7 +107,8 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{added_programs, classifier_uint, code_key, rules_for, steady_windows, still_water, water_cells};
+pub use by_hash::overridden_pixels;
 pub use by_hash::{RR_RAW, RrRaw, rr_raw};
 pub use by_hash::{
     RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_TEMPORAL_RESOLVE, latch_rr_shader_gate,
@@ -122,7 +123,7 @@ mod f16native;
 #[allow(dead_code)]
 pub mod hdr_join;
 mod join;
-pub use hdr_join::set_ui_blit as set_reno4_ui;
+pub use hdr_join::{set_ui_blit as set_reno4_ui, with_layer_join};
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
@@ -153,6 +154,7 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{SAMPLERS_BARE_FROM, with_samplers_by_texture};
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (RDNA#164).
 pub use lower::{host_on_wine, set_host_wine};
 pub use bitcode::join_edges_enabled;
@@ -2556,6 +2558,13 @@ wave4_switch!(
     /// forms (FMA, min/max, min3/max3, rounding, `rcp`/`sqrt`/`rsq`) besides the basic add, sub
     /// and mul.
     e3_native_f16_ext_enabled, with_e3_native_f16_ext, E3_NATIVE_F16_EXT_OVR, "LARP_E3_NATIVE_F16_EXT", true
+);
+
+wave4_switch!(
+    /// `LARP_F16_NEAREST=1` (default off): with [`FAST_FP`], the halves compute programs keep in
+    /// memory are rounded to nearest even, as the title's MODE asks, and not as the card's
+    /// conversion does it (`bitcode/opt/near_halves.rs`).
+    f16_nearest, with_f16_nearest, F16_NEAREST_OVR, "LARP_F16_NEAREST", false
 );
 
 wave4_switch!(

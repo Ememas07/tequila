@@ -40,6 +40,7 @@ extern "system" fn record(info: *const BlobInfo, context: *mut c_void) -> bool {
 fn oversized_match_fails_before_callbacks_but_other_prefixes_work() {
     let version = || Version {
         dir: PathBuf::new(),
+        number: 1,
         highest: 1,
         name: "slot".into(),
         display: String::new(),

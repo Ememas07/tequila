@@ -58,7 +58,7 @@ export type LaunchOptions = Omit<BaseLaunchOptions, 'mipBias'> & {
   mipBias: string
   prepareMode: 'fast' | 'balanced' | 'full'
   /** `default` until switched here: the native F1 menu decides then. */
-  fogFilter: 'default' | 'off' | 'on'
+  fogFilter: 'default' | 'off' | 'on' | 'improved'
 }
 
 export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll'
@@ -99,6 +99,7 @@ export const nativeNotes: Record<string, string> = {
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
 export const nativeOnlyFields: string[] = [
+  'avx512',
   'steadyLight',
   'rtFarObjects',
   'rdna2ShadowFix',
@@ -106,6 +107,7 @@ export const nativeOnlyFields: string[] = [
   'waterSparkles',
   'fastStartup',
   'sharper_textures',
+  'hair_shaders',
   'padMenu',
   // Upscaling / DLSS / FSR / Neural Rendering (Native)
   'dlss_preset',
@@ -127,6 +129,7 @@ export const nativeOnlyFields: string[] = [
   // HDR, Color & Effects (Native)
   'hdr_brightness_multiplier',
   'hdr_peak_nits',
+  'renodx_version',
   'dolby_vision',
   'color_temperature',
   'darkening_strength',
@@ -255,9 +258,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'fogFilter',
     label: 'Fog and Smoke Filter',
-    description: 'Native only, off by default. Evens out the grain and dither pattern in fog and smoke. Until you switch it here, the game\'s F1 menu decides; after that this switch does. Reset it to give the choice back to F1.',
-    control: 'toggle',
-    words: ['off', 'on'],
+    description: 'Native only. F1 decides by default. Current smooths fog and smoke. Improved reduces dots in moving light and preserves clouds. Switching to or from Improved needs a restart. If unavailable, Current runs instead.',
+    control: 'select',
+    choices: [['default', 'Use F1 setting'], ['off', 'Off'], ['on', 'Current'], ['improved', 'Improved']],
   },
   {
     key: 'useMfgUnlocker',
@@ -533,6 +536,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'avx512',
+    label: 'AVX-512',
+    description: 'Runs hand-written AVX-512 code for culling and lookups in Native (Ryzen 7000/9000 and others). Works with every CPU Profile. Off by default; applies at the next launch.',
+    control: 'toggle',
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
@@ -798,6 +807,7 @@ export const graphicsTabFields: string[] = [
 /** HDR, Exposure & Color section under Graphics. */
 export const hdrColorFields: string[] = [
   'hdr',
+  'renodx_version',
   'hdr_peak_brightness',
   'hdr_black_level',
   'hdr_brightness',
@@ -916,8 +926,11 @@ export const worldFields: string[] = [
   'draw_scale',
   'crowd_density',
   'traffic_density',
+  'tree_quality',
+  'imposter_quality',
   'texture_detail',
   'sharper_textures',
+  'hair_shaders',
   'mip_bias',
 ]
 
@@ -1060,6 +1073,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 export const advancedEngineFields: string[] = [
   'cpuProfile',
   'asyncCompute',
+  'avx512',
   'lazyPipelines',
   'subrenderWorkers',
   'prepareMode',
@@ -1101,6 +1115,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_tracing: 'Ray-traced light, shadows and reflections. Off is faster and uses less video memory, with darker rooms and simpler reflections. The same switch as in the game\'s F10 menu. Requires Native (applies on next launch).',
   path_tracing: 'Experimental path tracing. Lite traces contact shadows and fills reflection guides; Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.',
   sharper_textures: 'Loads textures based on screen resolution rather than the smaller DLSS/FSR render resolution, and keeps loading texture detail above ~100 km/h. Great for blurry roads at lower upscaling modes or high-speed driving. Uses more VRAM — keep off when video memory is almost full. Requires Native (takes effect immediately).',
+  hair_shaders: 'Experimental. Draws finer strands of hair with DLSS, so that hair looks less blurry. Off is the game\'s own hair. Requires Native and DLSS (takes effect immediately).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
@@ -1157,6 +1172,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'HDR10', title: "The game's own HDR picture (BT.2020 PQ)." },
     { value: 'renodx', label: 'RenoDX HDR', title: "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is." },
+  ],
+  renodx_version: [
+    { value: 'default', label: 'New', matches: ['default', '4', 'new'] },
+    { value: 'old', label: 'Previous', matches: ['old', 'previous'] },
   ],
   dolby_vision: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -1226,6 +1245,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   sharper_textures: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'on', label: 'On' },
+  ],
+  hair_shaders: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],

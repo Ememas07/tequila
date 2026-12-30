@@ -3,15 +3,16 @@
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_UNKNOWN};
 
 use super::ahead::{Drawn, Wanted, may_fade};
 use super::created;
-use super::desc::Pipeline;
+use super::desc::{Pipeline, TOPOLOGY_RECTANGLES};
 use super::fast::Map;
 use super::light;
 use super::list_bias;
@@ -27,11 +28,12 @@ pub(crate) fn state_scan() -> bool {
     super::dlss_inputs::says("LARP_PC_STATE_SCAN")
 }
 
-/// Default shared per-frame wait budget (ms) for in-world graphics pipelines (`LARP_PIPELINE_WAIT_MS`).
+/// Default of `LARP_PIPELINE_WAIT_MS`: so many milliseconds of a frame may go into waiting for pipelines of draws that may come late
+/// ([`may_come_late`]). What is loaded from disk in play takes 1 to 8, so most of those are there in their first frame.
 pub(super) const DEFAULT_PIPELINE_WAIT_MS: u64 = 8;
 
 /// Parses `LARP_PIPELINE_WAIT_MS`: unset/empty defaults to [`DEFAULT_PIPELINE_WAIT_MS`],
-/// `0`/`off`/`false`/`no` disables the budget (blocking up to the full wait as before).
+/// `0`/`off`/`false`/`no` disables the budget: nothing is left out, every draw waits in full.
 pub(super) fn pipeline_wait_budget_of(raw: Option<&str>) -> Option<Duration> {
     let ms = match raw.map(|s| s.trim().to_ascii_lowercase()) {
         None => DEFAULT_PIPELINE_WAIT_MS,
@@ -42,41 +44,37 @@ pub(super) fn pipeline_wait_budget_of(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// `LARP_PIPELINE_WAIT_MS`: per-frame wait budget in milliseconds for in-world graphics pipelines (default `8`; `0` = block as before).
-/// When a mid-game graphics pipeline compile exceeds this budget, its draw is deferred until a later frame instead of stalling the frame,
-/// if it is one that comes again with each frame ([`super::no_drop_once`]).
+/// `LARP_PIPELINE_WAIT_MS`: per-frame wait budget in milliseconds (default `8`; `0` = nothing is ever left out). It counts only for what
+/// [`may_come_late`]: such a draw is left out until a later frame when its pipeline takes longer. All others wait in full.
 pub(super) fn pipeline_wait_budget() -> Option<Duration> {
     pipeline_wait_budget_of(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref())
 }
 
 struct FrameBudget {
     frame: u64,
+    /// The time in which at least one thread waited, up to when the last of them was done.
     spent: Duration,
+    /// Threads that wait now, and since when there is one (or since this frame's first wait).
+    waiting: u32,
+    since: Instant,
 }
 
 impl Default for FrameBudget {
     fn default() -> Self {
-        Self { frame: u64::MAX, spent: Duration::ZERO }
+        Self { frame: u64::MAX, spent: Duration::ZERO, waiting: 0, since: Instant::now() }
     }
 }
 
 /// Shared per-frame wait budget across all recording threads (modeled on Darner's `run_with_frame_budget`).
-/// Fast wakes refund unused time so other draws in the same frame share the remaining budget.
+/// Threads that wait side by side cost the frame that time once, so it counts once; what is left when a pipeline comes early is there for others.
 struct WaitBudget {
     limit: Option<Duration>,
     state: Mutex<FrameBudget>,
-    /// Draws the engine may make only once do not go by it ([`super::no_drop_once`]).
-    keeps_once: bool,
 }
 
 impl WaitBudget {
     fn new(limit: Option<Duration>) -> Self {
-        Self { limit, state: Mutex::new(FrameBudget::default()), keeps_once: limit.is_some() && super::no_drop_once::on() }
-    }
-
-    /// Whether a draw with this pipeline may be left out when the budget is spent.
-    fn is_for(&self, of: &Pipeline) -> bool {
-        !self.keeps_once || super::no_drop_once::comes_again(of)
+        Self { limit, state: Mutex::new(FrameBudget::default()) }
     }
 
     fn limit(&self) -> Option<Duration> {
@@ -87,35 +85,81 @@ impl WaitBudget {
         let limit = self.limit?;
         let left = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            // (A thread still at the frame before may shorten this one's budget or give it anew: by the limit at the most.)
             if state.frame != frame {
                 state.frame = frame;
                 state.spent = Duration::ZERO;
+                state.since = now;
             }
-            let left = limit.saturating_sub(state.spent);
-            state.spent = state.spent.saturating_add(left);
+            if state.waiting == 0 {
+                state.since = now;
+            }
+            let left = limit.saturating_sub(state.spent + now.saturating_duration_since(state.since));
+            if left.is_zero() {
+                return None;
+            }
+            state.waiting += 1;
             left
         };
-        if left.is_zero() {
-            return None;
-        }
-        let began = Instant::now();
-        let out = wait_fn(left);
-        let refund = left.saturating_sub(began.elapsed().min(left));
-        if !refund.is_zero() {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.frame == frame {
-                state.spent = state.spent.saturating_sub(refund);
+        // (Also when the wait panics, or its place would be taken for good.)
+        struct Done<'a>(&'a Mutex<FrameBudget>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.waiting -= 1;
+                if state.waiting == 0 {
+                    let waited = state.since.elapsed();
+                    state.spent += waited;
+                }
             }
         }
-        Some(out)
+        let _done = Done(&self.state);
+        Some(wait_fn(left))
     }
 }
 
-/// Only in-world graphics pipelines use the bounded wait budget. Compute pipelines and
-/// pre-world startup draws wait in full so one-time initialization is never dropped.
-/// (Nor do all graphics pipelines in the world: [`WaitBudget::is_for`].)
-fn should_budget_wait(is_compute: bool, world_drawn: bool, has_budget: bool) -> bool {
-    !is_compute && world_drawn && has_budget
+/// Only a draw that may come late has a bounded wait, and only once the world is drawn. `once`: the engine draws this one time and keeps it.
+fn should_budget_wait(late: bool, once: bool, world_drawn: bool, has_budget: bool) -> bool {
+    late && !once && world_drawn && has_budget
+}
+
+/// Whether a draw may come some frames late, when its pipeline is there, because it lies over what is drawn already in the world's own picture and
+/// hides nothing of it: it tests the depth, writes neither that nor the stencil, and mixes with the colour behind it (glass, many particles, decals).
+/// Until then what is behind it is seen as it is. The idea and most of the rule are LarpSandwich Native's (GPL-3.0-or-later).
+///
+/// Not what adds to the light there is: it may be a light. Not what is tested for the same depth: that stands there already, and would be a hole. And
+/// no shadows, no whole pictures, no compute and nothing without a depth: the engine keeps many of those, and what is left out of them is missing for good.
+/// Nor the few programs that look like it and draw portraits and the reflections' sky ([`super::no_drop_once`]).
+pub(super) fn may_come_late(of: &Pipeline) -> bool {
+    if super::no_drop_once::is_kept(of) {
+        return false;
+    }
+    let Some(g) = of.graphics.as_ref().filter(|_| of.compute.is_none() && of.pixel.is_some()) else { return false };
+    let (d, first) = (&g.depth, &g.blend.RenderTarget[0]);
+    let keeps = |f: &D3D12_DEPTH_STENCILOP_DESC| [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|&op| op == D3D12_STENCIL_OP_KEEP);
+    let stencil_stays = !d.StencilEnable.as_bool() || d.StencilWriteMask == 0 || (keeps(&d.FrontFace) && keeps(&d.BackFace));
+    let mixes = first.BlendEnable.as_bool() && first.BlendOp == D3D12_BLEND_OP_ADD && first.DestBlend != D3D12_BLEND_ONE && first.DestBlend != D3D12_BLEND_ZERO;
+    g.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        && g.targets.NumRenderTargets > 0
+        && g.topology != TOPOLOGY_RECTANGLES
+        && d.DepthEnable.as_bool()
+        && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+        && tests_nearer(d)
+        && stencil_stays
+        && mixes
+}
+
+/// Whether what fades may be drawn whole, without its pattern, for some frames: only what writes its own depth or lies over the world. (Not what is
+/// tested for the same depth: a pass before it had the pattern.)
+fn may_be_whole(of: &Pipeline) -> bool {
+    let writes_its_own = |g: &super::desc::Graphics| g.depth.DepthEnable.as_bool() && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && tests_nearer(&g.depth);
+    may_fade(of) && !super::no_drop_once::is_kept(of) && (may_come_late(of) || of.graphics.as_ref().is_some_and(writes_its_own))
+}
+
+/// (The nearer, the greater.)
+fn tests_nearer(d: &D3D12_DEPTH_STENCIL_DESC1) -> bool {
+    d.DepthFunc == D3D12_COMPARISON_FUNC_GREATER || d.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL
 }
 
 /// A PC of the kind on which the fewest states stay ([`super::pipelines::kept_with`]).
@@ -132,7 +176,6 @@ pub(crate) struct Program {
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
     whole: Arc<Made>,
     quad: OnceLock<Arc<Made>>,
-    hair: OnceLock<Option<Arc<Made>>>,
     no_depth: OnceLock<Box<Program>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
@@ -142,6 +185,13 @@ pub(crate) struct Program {
     pub(super) bias: Option<list_bias::Bias>,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
+    /// What it draws may come some frames late ([`may_come_late`]).
+    late: bool,
+    /// ... and without its pattern for some ([`may_be_whole`]).
+    solid: bool,
+    /// It was left out, and its pipeline was not there since: no later frame waits for that again, or each would be late by the whole budget for as
+    /// long as the driver takes.
+    left_out: AtomicBool,
 }
 
 /// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
@@ -250,8 +300,10 @@ pub(crate) struct Programs {
     seconds: Map<(u64, u8), (Pipeline, Arc<Made>)>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
-    /// Shared per-frame wait budget for in-world graphics pipelines (`LARP_PIPELINE_WAIT_MS`).
+    /// Shared per-frame wait budget for what may come late (`LARP_PIPELINE_WAIT_MS`).
     wait_budget: WaitBudget,
+    /// See [`Self::whole_at_first`].
+    solid: bool,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
@@ -265,20 +317,18 @@ pub(crate) struct Counts {
     unknown: AtomicU64,
     /// Draws and dispatches left out because their pipeline was not there yet, and because there never will be one.
     pub(crate) late: AtomicU64,
-    /// In-world graphics draws deferred because the frame's pipeline wait budget expired.
+    /// Those of them that may come late, left out because the frame's wait budget was spent.
     pub(crate) deferred: AtomicU64,
-    /// Draws that waited for longer than that budget because they may be made only once.
+    /// Draws without their pattern because only the pipeline with it was not there yet.
+    solid: AtomicU64,
+    /// Draws in the world that waited for longer than that budget because they may not come late.
     kept: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
+    /// Those that came among what is made next because the engine had just created them ([`super::soon`]).
+    soon: AtomicU64,
     /// Threads whose draw waits now.
     standing: AtomicU64,
-}
-
-fn fine_candidate(of: &Pipeline, quad: bool) -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    !quad && (of.vertex == Some(super::pack::STRANDS) || of.pixel == Some(super::pack::HAIR_BLUR))
-        && of.form == 0 && *ENABLED.get_or_init(|| std::env::var("LARP_PC_RENDER_HAIR").as_deref() == Ok("1"))
 }
 
 impl Program {
@@ -315,13 +365,19 @@ impl Programs {
 
     fn with_cache(pipelines: Pipelines, describe: Describe, wait: Duration, optimized: bool) -> Programs {
         let by_object = object_sets(if optimized { 1 << SET_BITS } else { 1 });
-        Programs { pipelines, describe, by_object, seconds: Map::default(), wait, wait_budget: WaitBudget::new(None), drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, describe, by_object, seconds: Map::default(), wait, wait_budget: WaitBudget::new(None), solid: false, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
-    /// Sets the shared per-frame wait budget for in-world graphics pipelines (`None` blocks up to `wait` as before).
+    /// Sets the shared per-frame wait budget for what may come late (`None`: that waits up to `wait`, too).
     pub(crate) fn with_wait_budget(mut self, limit: Option<Duration>) -> Programs {
         self.wait_budget = WaitBudget::new(limit);
         self
+    }
+
+    /// What fades in or out leaves pixels out by a pattern, which is a pipeline of its own. With `solid` it is drawn whole for the frames that one takes,
+    /// instead of waiting for it. (As in LarpSandwich Native, and in Classic.)
+    pub(crate) fn whole_at_first(self, solid: bool) -> Programs {
+        Programs { solid, ..self }
     }
 
     /// Writes down from now on what is drawn with.
@@ -444,13 +500,26 @@ impl Programs {
         self.pipelines.most() > KEPT && !small_pc()
     }
 
-    /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
-    pub(crate) fn soon(&self, of: &Pipeline) {
-        // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second.)
-        if self.fades_ahead() && may_fade(of) {
-            drop(self.pipelines.prepare_next(of, true));
+    /// The engine has just created what no list knows, or during play what one does (`listed`; [`super::met`]): made now, not when a draw stands still for it.
+    pub(crate) fn soon(&self, of: &Pipeline, listed: bool) {
+        let fades = self.fades_ahead() && may_fade(of);
+        // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second. What no list knows is not on
+        // disk either, so it goes before what one does. Of two that go to the front the last is the first.)
+        if super::soon::on() {
+            for quad in [!listed, listed] {
+                if (!quad || fades) && self.pipelines.prepare_soon(of, quad, !listed) {
+                    self.counts.soon.fetch_add(1, Relaxed);
+                }
+            }
+        } else {
+            if fades {
+                drop(self.pipelines.prepare_next(of, true));
+            }
+            drop(self.pipelines.prepare_next(of, false));
         }
-        drop(self.pipelines.prepare_next(of, false));
+        if listed {
+            return;
+        }
         let named = [("compute", of.compute), ("mesh", of.mesh), ("vertex", of.vertex), ("pixel", of.pixel)];
         let named: Vec<_> = named.iter().filter_map(|(stage, hash)| hash.map(|h| format!("{stage} {h:016x}"))).collect();
         tracing::info!("PC renderer: a pipeline no list has is made as soon as it was created: {}", named.join(" with "));
@@ -523,8 +592,11 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
+                let role = super::recorder::estimate::role_of(&of);
+                let late = light == 0 && role.is_none() && may_come_late(&of) && !self.pipelines.writes_beside(&of);
+                let solid = may_be_whole(&of);
                 let bias = of.graphics.as_ref().and_then(list_bias::of);
-                Some(Arc::new(Program { light, bias, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), hair: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { light, bias, role, late, solid, of, words: words.clone(), whole, quad: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask, left_out: AtomicBool::new(false) }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -546,8 +618,9 @@ impl Programs {
         p.no_depth.get_or_init(|| {
             let of = without_depth(&p.of).unwrap_or_else(|| p.of.clone());
             Box::new(Program {
-                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(), hair: OnceLock::new(),
+                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
                 no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, bias: p.bias, role: p.role,
+                late: false, solid: false, left_out: AtomicBool::new(false),
             })
         })
     }
@@ -555,9 +628,10 @@ impl Programs {
     /// The first use on a list always goes through want(), including after eviction.
     /// A PSO already used by this very list is protected by the same lifetime as
     /// that first use. Recheck the published state once, without changing its age.
-    pub(super) fn on_list<'a>(&self, p: &'a Program, quad: bool, previous: usize) -> Option<(&'a Arc<Made>, Option<usize>)> {
+    /// `once`: the engine draws this one time and keeps it, or it is a dispatch: never left out, never without its pattern.
+    pub(super) fn on_list<'a>(&self, p: &'a Program, quad: bool, previous: usize, once: bool) -> Option<(&'a Arc<Made>, Option<usize>)> {
         use windows::core::Interface;
-        if previous != 0 && !fine_candidate(&p.of, quad) && super::hooks::opt2()
+        if previous != 0 && super::hooks::opt2()
             && let Some(made) = if quad { p.quad.get() } else { Some(&p.whole) }
             && Arc::as_ptr(made) as usize == previous
             && !light::left_out(p.light)
@@ -565,31 +639,23 @@ impl Programs {
         {
             return Some((made, Some(state.as_raw() as usize)));
         }
-        self.ready(p, quad).map(|made| (made, None))
+        self.ready_for(p, quad, once).map(|made| (made, None))
     }
 
-    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
+    /// The pipeline to draw with, waited for in full.
+    #[cfg(test)]
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
-        self.ready_at(p, quad, super::frames::now(), super::frames::world_drawn())
+        self.ready_for(p, quad, true)
     }
 
-    fn ready_at<'a>(&self, p: &'a Program, quad: bool, frame: u64, world_drawn: bool) -> Option<&'a Arc<Made>> {
+    /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it. `once`: see [`Self::on_list`].
+    fn ready_for<'a>(&self, p: &'a Program, quad: bool, once: bool) -> Option<&'a Arc<Made>> {
+        self.ready_at(p, quad, once, super::frames::now(), super::frames::world_drawn())
+    }
+
+    fn ready_at<'a>(&self, p: &'a Program, quad: bool, once: bool, frame: u64, world_drawn: bool) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
             return None;
-        }
-        // Keep the stock pipeline ready for live upscaler changes, old packs, compilation or failure.
-        if fine_candidate(&p.of, quad) && super::upscaler::who() == super::upscaler::Who::Dlss {
-            let alternative = || Pipeline { form: super::pack::FINE_HAIR, ..p.of.clone() };
-            if let Some(fine) = p.hair.get_or_init(|| {
-                if !self.pipelines.has_hair_pair() {
-                    tracing::warn!("Native: fine hair needs both matching programs. Prepare shaders with LARP_PC_RENDER_HAIR=1");
-                    return None;
-                }
-                Some(self.pipelines.get(&alternative(), false))
-            }) {
-                if self.pipelines.want(fine) { return Some(fine); }
-                if fine.failed().is_none() { self.pipelines.request_again(fine, &alternative(), false); }
-            }
         }
         let with_mask = || {
             self.note(&p.of, true, &p.words);
@@ -597,6 +663,9 @@ impl Programs {
         };
         let made = if quad { p.quad.get_or_init(with_mask) } else { &p.whole };
         if self.pipelines.want(made) {
+            if p.late && p.left_out.load(Relaxed) {
+                p.left_out.store(false, Relaxed);
+            }
             return Some(made);
         }
         if let Some(why) = made.failed() {
@@ -606,11 +675,18 @@ impl Programs {
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         self.pipelines.request_again(made, &p.of, quad);
-        let in_world = should_budget_wait(made.is_compute(), world_drawn, self.wait_budget.limit().is_some());
-        let budgeted = in_world && self.wait_budget.is_for(&p.of);
+        if quad && self.solid && p.solid && !once && self.pipelines.want(&p.whole) {
+            self.counts.solid.fetch_add(1, Relaxed);
+            return Some(&p.whole);
+        }
+        let in_world = !made.is_compute() && world_drawn && self.wait_budget.limit().is_some();
+        let budgeted = should_budget_wait(p.late, once, world_drawn, self.wait_budget.limit().is_some());
+        if !budgeted && !self.wait.is_zero() {
+            self.pipelines.waited_for(made);
+        }
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = if self.wait.is_zero() {
+        let there = if self.wait.is_zero() || (budgeted && p.left_out.load(Relaxed)) {
             false
         } else if budgeted {
             self.wait_budget.take(frame, |left| made.comes(left.min(self.wait))).unwrap_or(false)
@@ -630,6 +706,7 @@ impl Programs {
                 // (Whoever asks only once would else never hear why.)
                 self.say(why);
             } else if budgeted {
+                p.left_out.store(true, Relaxed);
                 let n = self.counts.deferred.fetch_add(1, Relaxed);
                 if n < 16 {
                     tracing::info!(
@@ -646,7 +723,7 @@ impl Programs {
         there.then_some(made)
     }
 
-    /// A draw that may be made only once waited for so long, which one that comes again would not have.
+    /// A draw that may not come late waited for longer than one that may would have.
     #[cold]
     fn kept_waiting(&self, p: &Program, frame: u64, waited: Duration, there: bool) {
         if self.wait_budget.limit().is_none_or(|limit| waited <= limit) {
@@ -660,7 +737,7 @@ impl Programs {
                 waited_ms = waited.as_millis() as u64,
                 there,
                 programs = %p.names(),
-                "PC renderer: a draw that may be made only once waited for its pipeline"
+                "PC renderer: a draw that may not come late waited for its pipeline"
             );
         }
     }
@@ -701,10 +778,11 @@ impl Programs {
     pub(crate) fn line(&self) -> String {
         let (c, s) = (&self.counts, self.pipelines.stats());
         let n = |v: &AtomicU64| v.load(Relaxed);
+        let soon = if super::soon::on() { format!("{} asked for as soon as they were created; ", n(&c.soon)) } else { String::new() };
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there ({} deferred by wait budget), {} for good; waited {} ms; {} waited past the budget (may be drawn only once); {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}; {}",
+             {} draws left out until theirs is there ({} deferred by wait budget), {} drawn whole until their pattern was there, {} for good; waited {} ms; {} waited past the budget (may not come late); {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {soon}{}; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -718,6 +796,7 @@ impl Programs {
             s.failed,
             n(&c.late),
             n(&c.deferred),
+            n(&c.solid),
             n(&c.without),
             n(&c.waited_us) / 1000,
             n(&c.kept),
@@ -882,9 +961,9 @@ fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
     recent.get(&programs, 0).unwrap();
     assert_eq!(asked.load(Relaxed), before + 1);
     let replaced = &replaced;
-    let (made, checked) = programs.on_list(replaced, false, 0).unwrap();
+    let (made, checked) = programs.on_list(replaced, false, 0, true).unwrap();
     assert_eq!(checked, None);
-    let (_, rechecked) = programs.on_list(replaced, false, Arc::as_ptr(made) as usize).unwrap();
+    let (_, rechecked) = programs.on_list(replaced, false, Arc::as_ptr(made) as usize, true).unwrap();
     assert_eq!(rechecked.is_some(), super::hooks::opt2());
 
     // A long cycle used to miss every time. Each new generation must still
@@ -968,7 +1047,7 @@ fn recording_lookup_benchmark() {
                         if held.as_ref().is_none_or(|p| !Arc::ptr_eq(p, hit)) {
                             held = Some(hit.clone());
                         }
-                        let (made, checked) = programs.on_list(held.as_ref().unwrap(), false, previous).unwrap();
+                        let (made, checked) = programs.on_list(held.as_ref().unwrap(), false, previous, true).unwrap();
                         previous = Arc::as_ptr(made) as usize;
                         let state = checked.unwrap_or_else(|| made.state().unwrap().as_raw() as usize);
                         black_box((state, made.signature.as_ref().unwrap().as_raw()));
@@ -1015,11 +1094,85 @@ fn pipeline_wait_budget_parses_defaults_zero_and_numbers() {
 }
 
 #[test]
-fn should_budget_wait_protects_compute_and_pre_world_draws() {
-    assert!(should_budget_wait(false, true, true));
-    assert!(!should_budget_wait(true, true, true), "compute pipelines must never be deferred");
-    assert!(!should_budget_wait(false, false, true), "pre-world startup draws must wait in full");
-    assert!(!should_budget_wait(false, true, false), "LARP_PIPELINE_WAIT_MS=0 disables the budget");
+fn only_what_may_come_late_has_a_bounded_wait() {
+    assert!(should_budget_wait(true, false, true, true));
+    assert!(!should_budget_wait(false, false, true, true), "depth, shadows, surfaces, whole pictures and compute wait in full");
+    assert!(!should_budget_wait(true, true, true, true), "what the engine draws once would be missing for good");
+    assert!(!should_budget_wait(true, false, false, true), "pre-world startup draws must wait in full");
+    assert!(!should_budget_wait(true, false, true, false), "LARP_PIPELINE_WAIT_MS=0 disables the budget");
+}
+
+/// Glass over the world, changed.
+#[cfg(test)]
+fn over_the_world(change: &dyn Fn(&mut super::desc::Graphics)) -> Pipeline {
+    let mut g = created::plain();
+    (g.depth.DepthWriteMask, g.depth.DepthFunc, g.depth_format) = (D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_COMPARISON_FUNC_GREATER_EQUAL, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    (g.targets.NumRenderTargets, g.topology) = (1, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0);
+    let first = &mut g.blend.RenderTarget[0];
+    (first.BlendEnable, first.SrcBlend, first.DestBlend) = (true.into(), D3D12_BLEND_ONE, D3D12_BLEND_SRC1_COLOR);
+    change(&mut g);
+    Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(2), graphics: Some(g), form: 0 }
+}
+
+#[test]
+fn only_what_lies_over_the_world_may_come_late() {
+    use super::desc::Graphics;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D16_UNORM;
+    fn marks(g: &mut Graphics, mask: u8) {
+        (g.depth.StencilEnable, g.depth.StencilWriteMask, g.depth.FrontFace.StencilPassOp) = (true.into(), mask, D3D12_STENCIL_OP_REPLACE);
+    }
+    let yes: [(&str, &dyn Fn(&mut Graphics)); 4] = [
+        ("glass", &|_| {}),
+        ("particles", &|g| (g.blend.RenderTarget[0].SrcBlend, g.blend.RenderTarget[0].DestBlend) = (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA)),
+        ("what only tests the stencil", &|g| g.depth.StencilEnable = true.into()),
+        ("what may write no bit of the stencil", &|g| marks(g, 0)),
+    ];
+    for (what, change) in yes {
+        assert!(may_come_late(&over_the_world(change)), "{what}");
+    }
+    let not: [(&str, &dyn Fn(&mut Graphics)); 11] = [
+        ("what writes its depth", &|g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL),
+        ("what is painted without a depth", &|g| g.depth.DepthEnable = false.into()),
+        ("what is tested for the same depth", &|g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL),
+        ("light", &|g| g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE),
+        ("what covers what is behind it", &|g| g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO),
+        ("a surface", &|g| g.blend.RenderTarget[0].BlendEnable = false.into()),
+        ("the greater of two", &|g| g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX),
+        ("a whole picture", &|g| g.topology = TOPOLOGY_RECTANGLES),
+        ("shadows", &|g| g.targets.NumRenderTargets = 0),
+        ("a small picture that is kept", &|g| g.depth_format = DXGI_FORMAT_D16_UNORM),
+        ("what leaves a mark in the stencil", &|g| marks(g, 0xff)),
+    ];
+    for (what, change) in not {
+        assert!(!may_come_late(&over_the_world(change)), "{what}");
+    }
+    assert!(!may_come_late(&Pipeline { pixel: None, ..over_the_world(&|_| {}) }), "depth alone");
+    assert!(!may_come_late(&Pipeline::compute(1, 0)));
+    // Eyes of a portrait, and the reflections' sky: as glass by their state.
+    for pixel in [0x0429_7025_d4d1_c7d2, 0xeab0_2da2_8f1c_99d9] {
+        let of = Pipeline { pixel: Some(pixel), ..over_the_world(&|_| {}) };
+        assert_eq!(may_come_late(&of), !super::no_drop_once::on(), "{pixel:016x}");
+    }
+}
+
+#[test]
+fn only_what_has_its_own_depth_may_be_whole_without_its_pattern() {
+    use super::desc::Graphics;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let of = |change: &dyn Fn(&mut Graphics)| over_the_world(&|g| {
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[..3].copy_from_slice(&[29, 28, 34].map(DXGI_FORMAT));
+        change(g);
+    });
+    let surface = |g: &mut Graphics, how| {
+        (g.depth.DepthWriteMask, g.depth.DepthFunc) = (D3D12_DEPTH_WRITE_MASK_ALL, how);
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+    };
+    assert!(may_be_whole(&of(&|_| {})), "what lies over the world");
+    assert!(may_be_whole(&of(&|g| surface(g, D3D12_COMPARISON_FUNC_GREATER_EQUAL))) && may_be_whole(&of(&|g| surface(g, D3D12_COMPARISON_FUNC_GREATER))));
+    assert!(!may_be_whole(&of(&|g| surface(g, D3D12_COMPARISON_FUNC_EQUAL))), "a pass before it had the pattern");
+    assert!(!may_be_whole(&of(&|g| (g.depth.DepthFunc, g.blend.RenderTarget[0].BlendEnable) = (D3D12_COMPARISON_FUNC_EQUAL, false.into()))));
+    assert!(!may_be_whole(&over_the_world(&|_| {})), "that never fades");
 }
 
 #[test]
@@ -1049,9 +1202,54 @@ fn wait_budget_shares_per_frame_refunds_unused_and_resets_next_frame() {
 }
 
 #[test]
-fn ready_at_defers_in_world_graphics_when_budget_is_spent() {
+fn threads_that_wait_side_by_side_cost_the_frame_that_time_once() {
+    let budget = WaitBudget::new(Some(Duration::from_secs(10)));
+    let inside = AtomicU64::new(0);
+    let began = Instant::now();
+    let waits = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..2).map(|_| scope.spawn(|| budget.take(7, |_| {
+            inside.fetch_add(1, Relaxed);
+            let since = Instant::now();
+            while inside.load(Relaxed) < 2 && since.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    });
+    let all = began.elapsed();
+    assert_eq!((waits, inside.load(Relaxed)), (vec![Some(()); 2], 2), "neither goes without a wait because the other has one");
+    let state = budget.state.lock().unwrap();
+    assert_eq!(state.waiting, 0);
+    assert!(state.spent >= Duration::from_millis(40) && state.spent <= all, "{:?} of {all:?}", state.spent);
+}
+
+/// An object of the engine's that stands for `of`, with what is told of a description else.
+#[cfg(test)]
+fn by_hand(pipelines: &Pipelines, of: Pipeline, late: bool, solid: bool) -> Program {
+    let whole = pipelines.get(&of, false);
+    assert_eq!(whole.failed(), None);
+    Program {
+        of,
+        words: vec![0u8; 4].into(),
+        whole,
+        quad: OnceLock::new(),
+        no_depth: OnceLock::new(),
+        samples: 1,
+        sample_mask: 1,
+        light: 0,
+        bias: None,
+        role: None,
+        late,
+        solid,
+        left_out: AtomicBool::new(false),
+    }
+}
+
+#[test]
+fn ready_at_defers_only_what_may_come_late_when_the_budget_is_spent() {
     use super::bindings::tests::{Data, VERTEX};
-    use super::no_drop_once::tests::{MATERIAL, words as described};
+    use super::created::plain as state;
     use super::pack::tests::pack;
     use super::pipelines::tests::compiled;
 
@@ -1060,117 +1258,63 @@ fn ready_at_defers_in_world_graphics_when_budget_is_spent() {
     let pack = pack("wait-budget-defer", &[(99, 1, 0, Data::of(VERTEX).written(), code)]);
     // Zero worker threads: pipeline stays uncompiled until we finish it manually.
     let pipelines = Pipelines::new(&gpu.device, Arc::new(pack), 0).unwrap();
-    let of = Pipeline { pixel: None, ..created::pipeline(&described([99, 0], MATERIAL, 20, true, true)).unwrap() };
-    let words: Arc<[u8]> = vec![0u8; 4].into();
-    let whole = pipelines.get(&of, false);
-    assert_eq!(whole.failed(), None);
-    let program = Program {
-        of,
-        words,
-        whole: whole.clone(),
-        quad: OnceLock::new(), hair: OnceLock::new(),
-        no_depth: OnceLock::new(),
-        samples: 1,
-        sample_mask: 1,
-        bias: None, light: 0,
-        role: None,
-    };
-    let programs = Programs::new(pipelines, Box::new(|_| None), Duration::from_secs(10))
+    let of = Pipeline { compute: None, mesh: None, vertex: Some(99), pixel: None, graphics: Some(state()), form: 0 };
+    let [late, surface] = [true, false].map(|late| by_hand(&pipelines, of.clone(), late, false));
+    let mut programs = Programs::new(pipelines, Box::new(|_| None), Duration::from_secs(10))
         .with_wait_budget(Some(Duration::from_millis(5)));
     let began = Instant::now();
-    // In-world graphics draw defers cleanly after ~5 ms instead of blocking for 10 s.
-    assert!(programs.ready_at(&program, false, 10, true).is_none());
+    // A draw that may come late is left out after ~5 ms instead of blocking for 10 s.
+    assert!(programs.ready_at(&late, false, false, 10, true).is_none());
     assert!(began.elapsed() < Duration::from_secs(2));
-    // Same frame hits exhausted budget immediately (0 ms).
-    let instant = Instant::now();
-    assert!(programs.ready_at(&program, false, 10, true).is_none());
-    assert!(instant.elapsed() < Duration::from_millis(50));
+    // Once left out, no frame waits for it again until it is there: the next one's budget is not even asked for.
+    assert!(programs.ready_at(&late, false, false, 11, true).is_none());
+    assert_eq!(programs.wait_budget.state.lock().unwrap().frame, 10);
     assert_eq!(programs.counts.deferred.load(Relaxed), 2);
     assert_eq!(programs.counts.late.load(Relaxed), 2);
-    // Still fails to compile/finish cleanly? Drop ensures no hang.
-    let _ = whole;
+    // Any other waits in full though the budget is spent, and so does what the engine draws once, and all before the world is drawn.
+    programs.wait = Duration::from_millis(30);
+    for (program, once, world_drawn) in [(&surface, false, true), (&late, true, true), (&late, false, false)] {
+        let began = Instant::now();
+        assert!(programs.ready_at(program, false, once, 10, world_drawn).is_none());
+        assert!(began.elapsed() >= Duration::from_millis(30));
+    }
+    assert_eq!(programs.counts.deferred.load(Relaxed), 2);
+    assert_eq!(programs.counts.late.load(Relaxed), 5);
+    // (Before the world is drawn that is no matter of the budget's.)
+    assert_eq!(programs.counts.kept.load(Relaxed), 2);
+    assert!(programs.line().contains("2 waited past the budget"), "{}", programs.line());
 }
 
-/// A program with these targets and depth, and what draws with it while nobody makes its pipeline (`threads`: 0) or somebody does.
-/// `keeps_once`: as by default, or with `LARP_PC_NO_DROP_ONCE=0`.
-#[cfg(test)]
-fn drawing(name: &str, threads: usize, keeps_once: bool, budget: Duration, wait: Duration) -> Option<(Programs, super::testgpu::Gpu)> {
-    use super::bindings::tests::{Data, PIXEL, VERTEX};
-    use super::no_drop_once::tests::{MATERIAL, words};
+/// What fades is whole while its pattern's pipeline is made, and has the pattern from then on. Without that, or drawn once, it waits.
+/// (After LarpSandwich Native's test.)
+#[test]
+fn what_fades_is_whole_until_its_pattern_is_there() {
+    use super::bindings::tests::{Data, VERTEX};
     use super::pack::tests::pack;
     use super::pipelines::tests::compiled;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
 
-    let gpu = super::testgpu::Gpu::get()?;
-    let vertex = compiled("vs_6_0", "float4 main(uint i : SV_VertexID) : SV_Position { return float4(i, 0, 0, 1); }")?;
-    let one = compiled("ps_6_0", "float4 main() : SV_Target0 { return 0.5; }")?;
-    let six = compiled("ps_6_0", "void main(out float4 a : SV_Target0, out float4 b : SV_Target1, out float4 c : SV_Target2, out float4 d : SV_Target3, out float2 e : SV_Target4, out float4 f : SV_Target5) { a = b = c = d = f = 0.5; e = 0; }")?;
-    let programs = [(1, 1, 0, Data::of(VERTEX).written(), vertex), (2, 2, 0, Data::of(PIXEL).written(), one), (3, 2, 0, Data::of(PIXEL).written(), six)];
-    let pack = pack(name, &programs);
-    // The engine's objects: 1 is a material of the scene, 2 the table its lights are read from.
-    let objects: [Arc<[u8]>; 2] = [words([1, 3], MATERIAL, 20, true, true).into(), words([1, 2], &[10], 0, false, false).into()];
-    let pipelines = Pipelines::new(&gpu.device, Arc::new(pack), threads).unwrap();
-    let mut programs = Programs::new(pipelines, Box::new(move |i| objects.get(i.checked_sub(1)?).cloned()), wait).with_wait_budget(Some(budget));
-    programs.wait_budget.keeps_once = keeps_once;
-    Some((programs, gpu))
-}
-
-#[test]
-fn a_draw_that_is_made_once_outwaits_the_budget_and_one_that_comes_again_does_not() {
-    let ms = Duration::from_millis;
-    // (Nobody makes either pipeline: that is a driver that takes longer than all there is to wait.)
-    let Some((programs, _gpu)) = drawing("once-waits", 0, true, ms(5), ms(300)) else { return };
-    let [material, table] = [1, 2].map(|i| programs.of(i).unwrap());
-    let took = |p: &Program, frame, world| {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let Some(code) = compiled("vs_6_0", "float4 main() : SV_Position { return float4(0,0,0,1); }") else { return };
+    let pack = Arc::new(pack("whole-at-first", &[(98, 1, 0, Data::of(VERTEX).written(), code)]));
+    let mut state = created::plain();
+    (state.depth_format, state.topology) = (DXGI_FORMAT_D32_FLOAT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0);
+    let of = Pipeline { compute: None, mesh: None, vertex: Some(98), pixel: None, graphics: Some(state), form: 0 };
+    // Asked for with the switch, of a program that may, not once: only then.
+    for (on, may, once) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let pipelines = Pipelines::new(&gpu.device, pack.clone(), 2).unwrap();
+        let program = by_hand(&pipelines, of.clone(), false, may);
+        let programs = Programs::new(pipelines, Box::new(|_| None), Duration::from_secs(20)).whole_at_first(on);
+        let whole = programs.ready(&program, false).expect("waited for").clone();
+        let first = programs.ready_at(&program, true, once, 10, true).expect("never left out");
+        let solid = on && may && !once;
+        assert_eq!(Arc::ptr_eq(first, &whole), solid, "{on} {may} {once}");
+        assert_eq!(programs.counts.solid.load(Relaxed), u64::from(solid));
         let began = Instant::now();
-        assert!(programs.ready_at(p, false, frame, world).is_none());
-        began.elapsed()
-    };
-    assert!(took(&material, 10, true) < ms(250), "the frame's budget");
-    assert_eq!([&programs.counts.deferred, &programs.counts.kept].map(|n| n.load(Relaxed)), [1, 0]);
-    // The budget of this frame is spent already. The table waits all the same, for as long as before there was one.
-    assert!(took(&table, 10, true) >= ms(300));
-    assert_eq!([&programs.counts.deferred, &programs.counts.kept, &programs.counts.late].map(|n| n.load(Relaxed)), [1, 1, 2]);
-    // Before the world is there everything waits, and that is no matter of the budget's.
-    assert!(took(&material, 11, false) >= ms(300) && took(&table, 11, false) >= ms(300));
-    assert_eq!([&programs.counts.deferred, &programs.counts.kept].map(|n| n.load(Relaxed)), [1, 1]);
-    assert!(programs.line().contains("1 waited past the budget"), "{}", programs.line());
-}
-
-#[test]
-fn a_draw_that_is_made_once_is_there_whatever_the_budget() {
-    // The driver takes its time here, and the budget is gone at once: only what waits in full finds its pipeline at the first ask.
-    let Some((programs, gpu)) = drawing("once-is-there", 1, true, Duration::from_nanos(1), Duration::from_secs(60)) else { return };
-    let table = programs.of(2).unwrap();
-    assert!(programs.ready_at(&table, false, 1, true).is_some(), "the only draw of the table: {}", programs.line());
-    // The scene's comes with one of the next frames.
-    let material = programs.of(1).unwrap();
-    let began = Instant::now();
-    let frames = (2..).take_while(|&frame| {
-        std::thread::sleep(Duration::from_millis(1));
-        programs.ready_at(&material, false, frame, true).is_none() && began.elapsed() < Duration::from_secs(60)
-    });
-    let left_out = frames.count() as u64;
-    assert!(programs.ready_at(&material, false, u64::MAX - 1, true).is_some(), "{}", programs.line());
-    assert_eq!([&programs.counts.deferred, &programs.counts.late, &programs.counts.without].map(|n| n.load(Relaxed)), [left_out, left_out, 0]);
-    assert_eq!(gpu.complaints(), Vec::<String>::new());
-}
-
-#[test]
-fn turned_off_the_budget_is_for_every_draw_in_the_world_again() {
-    let ms = Duration::from_millis;
-    let Some((programs, _gpu)) = drawing("once-off", 0, false, ms(5), Duration::from_secs(20)) else { return };
-    let began = Instant::now();
-    for object in [1, 2] {
-        assert!(programs.ready_at(&programs.of(object).unwrap(), false, 10, true).is_none());
+        while Arc::ptr_eq(programs.ready_at(&program, true, once, 10, true).unwrap(), &whole) {
+            assert!(began.elapsed() < Duration::from_secs(20), "whole for ever");
+            std::thread::yield_now();
+        }
+        assert!(Arc::ptr_eq(programs.ready_at(&program, true, once, 10, true).unwrap(), program.quad.get().unwrap()));
     }
-    assert!(began.elapsed() < Duration::from_secs(10));
-    assert_eq!([&programs.counts.deferred, &programs.counts.late, &programs.counts.kept].map(|n| n.load(Relaxed)), [2, 2, 0]);
-}
-
-#[test]
-fn without_a_budget_nothing_is_told_apart() {
-    let budget = WaitBudget::new(None);
-    assert!(!budget.keeps_once && budget.is_for(&Pipeline::compute(1, 0)));
-    let default = WaitBudget::new(Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS)));
-    assert_eq!(default.keeps_once, super::no_drop_once::on());
 }

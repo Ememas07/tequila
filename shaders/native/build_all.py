@@ -42,17 +42,19 @@ PACK = "native/crates/tequila-pc/src/render/pack.rs"
 BUILD_MD = ROOT / SOURCES / "BUILD.md"
 BASE = "207a096c"
 DXC = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
-STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Mesh": "mesh"}
-PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
+STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Mesh": "mesh", "Vertex": "vertex"}
+PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6", "vertex": "vs_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_place", "fog_even", "guides", "neural", "plain",
-           "programs/0e90505eff274aa4", "programs/117143a278e9a631",
-           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy",
-           "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
-           "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
-           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
-           "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short"}
+CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_place", "fog_even", "glass_panes_even", "glass_panes_look", "guides",
+           "neural", "plain", "programs/0e90505eff274aa4", "programs/117143a278e9a631", "programs/34fb51b8a0312e82",
+           "programs/34fb51b8a0312e82.rays", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_leaves.rays",
+           "programs/34fb51b8a0312e82_long", "programs/34fb51b8a0312e82_long.rays", "programs/34fb51b8a0312e82_long_leaves",
+           "programs/34fb51b8a0312e82_long_leaves.rays", "programs/34fb51b8a0312e82_short", "programs/577248728544d74b",
+           "programs/7c649c422f6208e4.pixel", "programs/d9978c76c746d809", "programs/rays_corners4", "raw_distance", "raw_energy",
+           "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector", "rr_glass", "rr_layers",
+           "rr_objects_ask", "rr_objects_keep", "rr_objects_pair", "rr_objects_reset", "rr_objects_take", "screen_corner", "screen_pane",
+           "screen_texel", "screen_ui_alpha", "screen_ui_pane"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
 MAD = (restore_mad,)
@@ -68,6 +70,8 @@ POST = {
     "59b1ba494f18c894.quad-mask-pixel": (restore_mad, surface_barycentrics),
     "5b6eed17c131f881.compute": MAD,
     "6697dff15287e544.compute": MAD,
+    "87e1b24c2ba5f304.pixel": MAD,
+    "87e1b24c2ba5f304.quad-mask-pixel": MAD,
     "89a622617919c92a.mesh": MAD,
     "903776ba469c8bac.mesh": MAD,
     "910b4be059bfb28f.mesh": MAD,
@@ -82,9 +86,17 @@ POST = {
     "b37565055f2f7d3b.quad-mask-pixel": MAD,
     "b8ca32a6899b87fb.pixel": (restore_mad, surface_barycentrics),
     "b8ca32a6899b87fb.quad-mask-pixel": (restore_mad, surface_barycentrics),
+    "c5d4ff74b695d1f2.pixel": MAD,
+    "c5d4ff74b695d1f2.quad-mask-pixel": MAD,
     "cf43bdbfc75c9296.mesh": (place_texcoord9,),
     "d4f7cbbbf181e452.pixel": MAD,
     "d4f7cbbbf181e452.quad-mask-pixel": MAD,
+    "ea8689d4263d085e.pixel": MAD,
+    "ea8689d4263d085e.quad-mask-pixel": MAD,
+    "ee41ebc3eb3fbbdc.pixel": MAD,
+    "ee41ebc3eb3fbbdc.quad-mask-pixel": MAD,
+    "f95c2dcd205a0f5f.pixel": MAD,
+    "f95c2dcd205a0f5f.quad-mask-pixel": MAD,
     "ff2afa5e9a460ff0.mesh": MAD,
 }
 
@@ -161,10 +173,12 @@ def others():
         programs.append(Program(f"{SHADERS}/{name}.dxil", f"{SHADERS}/{source or name}.hlsl", flags.split()))
 
     for name in ("clean", "clean_pair", "fog_even", "guides", "mask", "plain", "raw_distance", "raw_energy",
-                 "raw_layers", "sampler_places", "warp_edges", "warp_field"):
+                 "raw_layers", "rr_glass", "rr_layers", "sampler_places", "warp_edges", "warp_field"):
         add(name, "-T cs_6_0 -E main")
     for entry in ("take", "ask", "pair", "reset", "keep"):
         add(f"rr_objects_{entry}", f"-T cs_6_0 -E {entry}", "rr_objects")
+    add("glass_panes_even", "-T cs_6_0 -E main", "glass_panes")
+    add("glass_panes_look", "-T cs_6_0 -E main -D LOOK=1", "glass_panes")
     add("awake", "-T cs_6_0 -E main -Qstrip_reflect")
     add("wake", "-T cs_6_0 -E main -Qstrip_reflect")  # Its source leaves -Qstrip_reflect out.
     add("neural", "-T cs_6_6 -E main")
@@ -200,11 +214,21 @@ def others():
         "programs/34fb51b8a0312e82.compute")
     add("programs/34fb51b8a0312e82_leaves", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1",
         "programs/34fb51b8a0312e82.compute")
+    for more, defines in ((".rays", "-D RAYS_APART=1"), ("_leaves.rays", "-D STEADY_LEAVES=1 -D RAYS_APART=1"),
+                          ("_long", "-D FULL_ROUND=0"), ("_long.rays", "-D FULL_ROUND=0 -D RAYS_APART=1"),
+                          ("_long_leaves", "-D FULL_ROUND=0 -D STEADY_LEAVES=1"),
+                          ("_long_leaves.rays", "-D FULL_ROUND=0 -D STEADY_LEAVES=1 -D RAYS_APART=1")):
+        add(f"programs/34fb51b8a0312e82{more}", f"-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis {defines}",
+            "programs/34fb51b8a0312e82.compute")
     # As programs/build_bent_cones.py makes it, from the source of the classic version.
     programs.append(Program(f"{SHADERS}/programs/117143a278e9a631.dxil", "shaders/replace/117143a278e9a631.compute.hlsl",
                             "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),
                             pre=(("float side = facing > 0 ? 1 : (facing < 0 ? -1 : 0);",
                                   "float side = float(facing > 0) - float(facing < 0);"),)))
+    programs.append(Program(f"{SHADERS}/programs/577248728544d74b.dxil", "shaders/replace/577248728544d74b.compute.hlsl",
+                            "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -D IMPROVED_FOG=1".split()))
+    programs.append(Program(f"{SHADERS}/programs/d9978c76c746d809.dxil", f"{SHADERS}/programs/d9978c76c746d809.compute.hlsl",
+                            "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -D NEAR_FROM_FAR=1".split()))
     # As programs/build_night_shadows.py makes it, from the source of the classic version.
     night_gain = (
         "\n// Exposure is a proxy for lighting conditions. Preserve black and leave\n"
@@ -296,6 +320,8 @@ Every command runs from the root of the repository. DXIL paths are relative to `
 `dxc` is the Windows SDK's 10.0.26100.0 (`dxcompiler.dll` 1.8.2502.11), with `dxil.dll` beside it so the result is signed.
 The programs in `pt/` are the exception: `pt/compile_shaders.sh` made them with the compiler in `pt/DXC_VERSION.txt`, so
 the SDK's compiler accepts the same commands but gives other bytes. `pt/SHA256SUMS` ties those programs to their sources.
+Nine of them came from `dxcompiler.dll` 1.9.2602.17: `pt_ao_trace`, `pt_gi_bounce`, `pt_gi_real_bounce`, `pt_hit_probe`, the three `pt_reuse_initial_*`,
+`pt_reuse_write_r` and `pt_sun_shadow`.
 With dxc and the step below, the commands give the tracked bytes of every other program but those under
 "Known gaps".
 
@@ -323,6 +349,22 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 works out the side a surface faces. `programs/build_bent_cones.py` makes it; the command in the table alone gives the
 program without that change. `--verify-compile` rewrites the line in a temporary copy first. The tracked program
 came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and other bytes.
+So did these of `native_overrides`, which their commands (and the step after dxc, where the table has one) make:
+
+- the mesh programs of rigid things, which add the host's zero word to their rows: `05393503`, `0f50af1b`, `14b229d6`, `15ac5676`, `30332cf8`,
+  `3a087a87`, `3c067b19`, `41746154`, `45775836`, `45ace412`, `83210228`, `8563c39d`, `89036e16`, `8ded0d53`, `8f690b0f`, `9bfc2a16`, `adb3ace5`,
+  `b7a81f5b`, `ba8d52f4`, `cf43bdbf`, `da22b2ad`, `db875f50`, `e2bfb468`, `e8468d7d`, `e8acddeb`, `ea2eadde`, `eea21ef2` and `f507ff49`;
+- pixel and quad-mask-pixel: `0d28ae16`, `166fb96b`, `3c0e9845`, `687c4d95`, `7bdefdfd`, `e070816c` and `ee41ebc3`;
+- compute: `e6d8226a` and `f0c91b4d`; vertex: `1df91ec8`.
+
+`fog_even.dxil` came from `dxcompiler.dll` 1.9.2602.17 too, so 1.8 gives other bytes.
+
+`raw_energy.dxil` and, of the steady light, `programs/34fb51b8a0312e82.rays.dxil`, `programs/34fb51b8a0312e82_leaves.rays.dxil` and the four
+`programs/34fb51b8a0312e82_long*.dxil` came from `dxcompiler.dll` 1.9.2602.17 as well.
+
+`programs/577248728544d74b.dxil` uses `dxcompiler.dll` 1.9.2602.17 and the `IMPROVED_FOG=1` branch in
+`shaders/replace/577248728544d74b.compute.hlsl`, including `fog_light.hlsli` beside it. The pack uses
+the same source without the define. Only the Improved build is embedded here.
 
 `programs/7c649c422f6208e4.pixel.dxil` is `shaders/replace/7c649c422f6208e4.pixel.hlsl` with `nightGain` inserted and
 applied to dark colors before the optional power curve. `programs/build_night_shadows.py` makes it; `--verify-compile`
@@ -341,6 +383,7 @@ that is not painted, the weather's maps where its record holds them at zero, and
 through. They share `gbuffer_layers.hlsli`. Where the title's order of a sum or product is the driver's to choose, the
 sources take the one NVIDIA's driver takes for the pack's programs, so the bits stay the same there. They run on NVIDIA
 alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders for the three.
+`ee41ebc3eb3fbbdc` also asks the panes' alpha at four places of a pixel, as the pack's does (`LARP_STEADY_WINDOWS`).
 
 ## Known gaps
 

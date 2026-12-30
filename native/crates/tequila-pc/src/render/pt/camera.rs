@@ -21,6 +21,16 @@ pub(super) const AO_SR_HISTORY: u32 = 2048;
 pub(super) const AO_HISTORY_SHIFT: u32 = 12;
 /// The indirect rays of successive frames are of one sequence (`SequenceStart` in pt_common.hlsli).
 pub(super) const STEADY_SAMPLES: u32 = 1 << 16;
+/// The bounced sun is dimmed by the clouds' value too, not only by their share (`PtSunThroughCloudsRaw`).
+pub(super) const SUN_CLOUDS_COVER: u32 = 1 << 17;
+/// The bounced sun comes through clear air, for want of the title's (`SunAt` in pt_gi_contact.hlsl).
+pub(super) const SUN_AIR_CLEAR: u32 = 1 << 18;
+/// A surface that a bounced ray hit shades only the light which that ray did not replace (`ContactBounce` in pt_gi_contact.hlsl).
+pub(super) const CONTACT_ONCE: u32 = 1 << 19;
+/// The list of the lamps that light what bounced rays hit is bound (`LampAt` in pt_gi_contact.hlsl, bounce_lamps.rs).
+pub(super) const BOUNCE_LAMPS: u32 = 1 << 20;
+/// The bounced sun's rays hit the hair shells too (`SunKinds` in pt_gi_shared.hlsli and pt_gi_contact.hlsl).
+pub(super) const BOUNCE_HAIR_SHELLS: u32 = 1 << 21;
 pub(super) const BLOCK_OFFSETS: [[u32; 2]; 4] = [[0, 0], [1, 1], [1, 0], [0, 1]];
 
 pub(super) type Matrices = [[[f32; 4]; 4]; 2];

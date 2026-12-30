@@ -84,7 +84,7 @@ pub(crate) fn most() -> Option<u32> {
 }
 
 /// Limits from Tequila's `crates/larp-gpu/src/pacing.rs` (GPL-3.0-or-later). Both are off unless somebody asks.
-mod caps {
+pub(super) mod caps {
     use super::*;
     use std::sync::OnceLock;
 
@@ -158,7 +158,8 @@ mod caps {
         (!in_front()).then_some(asked)
     }
 
-    fn in_front() -> bool {
+    /// Whether a window of this process is the one in front.
+    pub(in crate::render) fn in_front() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let mut of = 0;
         // SAFETY: plain questions.
@@ -387,6 +388,7 @@ pub(super) fn shown() {
         });
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
+        crate::engine::guards::say_stops();
         if world_drawn() {
             super::sides::shown(took, usual);
             super::pressure::presented(took.as_micros().min(u128::from(u32::MAX)) as u32);

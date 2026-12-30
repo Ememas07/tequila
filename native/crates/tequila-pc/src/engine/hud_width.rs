@@ -10,6 +10,8 @@
 //! its layers and this way are R0hl1k's (<https://github.com/outcome/VI-Ultrawide/pull/30>).
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
+use super::patch_pair::SavedPatch;
+
 /// Where the slider ends in the engine, and the least its frames take (`UISafeZoneBox::SetSafeZone`, +0x22C2B50).
 pub(crate) const SLIDER_LEAST: f32 = 0.93;
 const FRAME_LEAST: f32 = 0.70;
@@ -220,29 +222,76 @@ unsafe fn put(base: usize, least: f32) -> Result<(), String> {
     if let Some((at, _)) = places.into_iter().find(|(at, is)| unsafe { std::slice::from_raw_parts((base + at) as *const u8, is.len()) } != *is) {
         return Err(format!("the engine: its safe zone is another at +{at:#x}"));
     }
-    let said = |e: larp_loader::DetourError| format!("the engine: its safe zone: {e}");
-    // SAFETY: by contract; the bytes were compared. The stubs do what stood there, and leave alone what is needed after it.
+    // SAFETY: by contract; the bytes were compared.
+    unsafe { all_or_none(base, least) }
+}
+
+/// Changes all the places, or puts back those that were changed before one could not be.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn all_or_none(base: usize, least: f32) -> Result<(), String> {
+    let mut done = Vec::new();
+    // SAFETY: by contract.
     unsafe {
+        change_all(base, least, &mut done).inspect_err(|_| undo(&done))
+    }
+}
+
+/// Puts back what stood there, the last first.
+///
+/// # Safety
+/// `done` are places in the program, of which nothing runs yet, with what they had.
+unsafe fn undo(done: &[SavedPatch]) {
+    for place in done.iter().rev() {
+        // SAFETY: by contract.
+        if let Err(why) = unsafe { place.restore() } {
+            tracing::error!("the engine: its safe zone was changed in part and could not be put back: {why}");
+        }
+    }
+}
+
+/// Each place that is changed goes into `done`.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn change_all(base: usize, least: f32, done: &mut Vec<SavedPatch>) -> Result<(), String> {
+    let said = |e: larp_loader::DetourError| format!("the engine: its safe zone: {e}");
+    // (A change that fails leaves its own place as it was.)
+    let mut goes = |at: usize, was: &[u8], change: Result<(), larp_loader::DetourError>| {
+        change.map_err(said)?;
+        done.push(SavedPatch { addr: base + at, orig: was.to_vec() });
+        Ok::<(), String>(())
+    };
+    // SAFETY: by contract; the loader compares the bytes. The stubs do what stood there, and leave alone what is needed after it.
+    unsafe {
+        // What needs memory near the code comes before anything is changed.
+        let refuses = if least < FRAME_LEAST {
+            let at = base + REFUSES.0;
+            let ours = larp_loader::near_data(at, 4).map_err(said)?;
+            (ours as *mut f32).write(least);
+            let mut code = REFUSES.1;
+            let far = i32::try_from(ours as i64 - (at + code.len()) as i64).map_err(|e| format!("the engine: its safe zone: {e}"))?;
+            code[4..].copy_from_slice(&far.to_le_bytes());
+            Some(code)
+        } else {
+            None
+        };
         // (The lists come first: without them a narrow zone would cut them off.)
         ENGINE_MEASURE.store(base + MEASURE, Release);
         ENGINE_ARRANGE.store(base + ARRANGE, Release);
         for (at, call) in &MEASURES {
-            larp_loader::call_stub(base + at, call, &go(measure as *const () as usize)).map_err(said)?;
+            goes(*at, call, larp_loader::call_stub(base + at, call, &go(measure as *const () as usize)))?;
         }
-        larp_loader::patch(base + ARRANGES.0, &ARRANGES.1, &go(arrange as *const () as usize)).map_err(said)?;
-        larp_loader::call_stub(base + LAYS_OUT.0, &LAYS_OUT.1, &frame_stub()).map_err(said)?;
-        listen(base)?;
-        if least < FRAME_LEAST {
-            let refuses = base + REFUSES.0;
-            let ours = larp_loader::near_data(refuses, 4).map_err(said)?;
-            (ours as *mut f32).write(least);
-            let mut code = REFUSES.1;
-            let far = i32::try_from(ours as i64 - (refuses + code.len()) as i64).map_err(|e| format!("the engine: its safe zone: {e}"))?;
-            code[4..].copy_from_slice(&far.to_le_bytes());
-            larp_loader::patch(refuses, &REFUSES.1, &code).map_err(said)?;
+        goes(ARRANGES.0, &ARRANGES.1, larp_loader::patch(base + ARRANGES.0, &ARRANGES.1, &go(arrange as *const () as usize)))?;
+        goes(LAYS_OUT.0, &LAYS_OUT.1, larp_loader::call_stub(base + LAYS_OUT.0, &LAYS_OUT.1, &frame_stub()))?;
+        goes(MADE.0, &MADE.1, larp_loader::call_stub(base + MADE.0, &MADE.1, &zone_stub(&MADE.1, ZONE.as_ptr() as usize)))?;
+        goes(CHANGED.0, &CHANGED.1, larp_loader::call_stub(base + CHANGED.0, &CHANGED.1, &zone_stub(&CHANGED.1, ZONE.as_ptr() as usize)))?;
+        if let Some(code) = refuses {
+            goes(REFUSES.0, &REFUSES.1, larp_loader::patch(base + REFUSES.0, &REFUSES.1, &code))?;
         }
-        larp_loader::call_stub(base + ENDS.0, &ENDS.1, &ends_stub(least)).map_err(said)?;
-        larp_loader::patch(base + LEAST.0, &LEAST.1, &least.to_le_bytes()).map_err(said)?;
+        goes(ENDS.0, &ENDS.1, larp_loader::call_stub(base + ENDS.0, &ENDS.1, &ends_stub(least)))?;
+        goes(LEAST.0, &LEAST.1, larp_loader::patch(base + LEAST.0, &LEAST.1, &least.to_le_bytes()))?;
     }
     Ok(())
 }
@@ -295,7 +344,7 @@ mod tests {
         let mut slider = [9f32; 0x60 / 4 + 1];
         // SAFETY: the stub writes sixteen bytes behind rsi.
         unsafe {
-            std::arch::asm!("push rsi", "mov rsi, {to}", "call {at}", "pop rsi", to = in(reg) slider.as_mut_ptr(), at = in(reg) at, out("rax") _);
+            std::arch::asm!("call {at}", at = in(reg) at, in("rsi") slider.as_mut_ptr(), out("rax") _);
         }
         assert_eq!(slider[0x50 / 4..], [0.5, 0.93, 1.0, 1.0, 9.0]);
         assert_eq!(slider[0x4C / 4], 9.0);
@@ -334,7 +383,7 @@ mod tests {
             let (x, y, w, h): (f32, f32, f32, f32);
             // SAFETY: the stub reads the name behind rdi and writes registers alone.
             unsafe {
-                std::arch::asm!("push rdi", "mov rdi, {of}", "call {at}", "pop rdi", of = in(reg) frame.as_ptr(), at = in(reg) at,
+                std::arch::asm!("call {at}", at = in(reg) at, in("rdi") frame.as_ptr(),
                     inout("xmm0") 144f32 => _, inout("xmm1") 2560f32 => _, in("xmm8") 5120f32, in("xmm9") 1440f32, in("xmm11") 0.5f32,
                     out("xmm12") x, out("xmm13") y, out("xmm14") w, out("xmm15") h);
             }
@@ -407,6 +456,39 @@ mod tests {
         let alone = Laid::new(LAYERS, None, [0.0; 2]);
         for parent in [Some(&in_other), Some(&alone), Some(&frame), None] {
             assert_eq!(laid(Laid::new(PROMPTS, parent, [0.0; 2])), all);
+        }
+    }
+
+    #[test]
+    fn what_was_changed_is_put_back_the_last_first() {
+        let mut code = [1u8, 2, 3, 4];
+        let base = code.as_mut_ptr() as usize;
+        // (The second change was made over the first one, so it has to go before that.)
+        let done = [SavedPatch { addr: base, orig: vec![1, 2] }, SavedPatch { addr: base + 1, orig: vec![9, 3] }];
+        code = [8, 7, 7, 4];
+        // SAFETY: the test's own memory.
+        unsafe { undo(&done) };
+        // SAFETY: the same. (Read where it was written.)
+        assert_eq!(unsafe { (base as *const [u8; 4]).read_volatile() }, [1, 2, 3, 4], "{code:?}");
+    }
+
+    /// The last of the places is another when its turn comes: all the others are as they were.
+    #[test]
+    #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
+    fn half_a_change_is_taken_back() {
+        let [laid, own] = [0; 2].map(|_| super::super::program_tests::lay_out());
+        let places = [ENDS.0, REFUSES.0, LAYS_OUT.0, MADE.0, CHANGED.0, MEASURES[0].0, MEASURES[1].0, ARRANGES.0];
+        // SAFETY: memory laid out like the program, of which nothing ever runs.
+        unsafe {
+            let at = |base: usize| places.map(|rva| ((base + rva) as *const [u8; 16]).read_unaligned());
+            let last = (laid.base + LEAST.0) as *mut u8;
+            last.write(!LEAST.1[0]);
+            assert!(all_or_none(laid.base, 0.5).is_err());
+            // (None of their first sixteen bytes has an address that goes with where the program lies.)
+            assert_eq!(at(laid.base), at(own.base));
+            last.write(LEAST.1[0]);
+            all_or_none(laid.base, 0.5).unwrap();
+            assert_ne!(at(laid.base), at(own.base));
         }
     }
 

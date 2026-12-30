@@ -21,6 +21,13 @@
 //! function runs as before (the stall then follows; if it returns, the title
 //! found what the guard called absent: the must-be-zero counter).
 //!
+//! **No map yet.** While a world loads the fill can come before the map's groups
+//! are there: their address is 0 and the title dies at `+0x50EB81A`, reading
+//! behind it. With `1` the entry is left out then as well (nothing is in a map
+//! that is not there); with `report` the title's function runs. (The place is
+//! from Mandy's `title_faults.rs`, GPL-3.0-or-later, which goes on after the
+//! fault at `+0x50EB910`, the end of the same function.)
+//!
 //! **What leaving out does to the picture.** The fill only appends this one
 //! instance (one object of one entity) to the draw bins of that entity's item
 //! for this one view (main view, a shadow cascade, a reflection: whichever view
@@ -99,6 +106,8 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 static ABSENT: AtomicU64 = AtomicU64::new(0);
 static SECOND_LOOK: AtomicU64 = AtomicU64::new(0);
 static UNCHECKED: AtomicU64 = AtomicU64::new(0);
+/// Calls before the map had groups: left out with `1`.
+static NO_MAP: AtomicU64 = AtomicU64::new(0);
 static FOUND_AFTER_ABSENT: AtomicU64 = AtomicU64::new(0);
 
 /// The lookups and timed ticks of this thread not yet added to the totals
@@ -252,6 +261,16 @@ unsafe fn held(base: usize, key: u32) -> Option<bool> {
     }
 }
 
+/// Whether the map has no groups at all, which the title's probe reads without
+/// a look.
+///
+/// # Safety
+/// As [`held`].
+unsafe fn no_groups(base: usize) -> bool {
+    // SAFETY: by the contract.
+    unsafe { global::<usize>(base + MAP_GROUPS) == 0 }
+}
+
 /// For the line of an absent key: the generation (10 bits) of the first
 /// live slot holding the same pool and index, if any.
 ///
@@ -327,20 +346,35 @@ extern "system" fn fill(entity: u32, object: usize, item: usize, mask: u16, shad
     // the title is about to probe.
     let look = || unsafe { key_of(base, object).map(|k| (k, held(base, k.0))) };
     let first = counted(TIME_EACH.load(Ordering::Relaxed), look);
+    // An unavailable key does not imply the map exists. Check the pointer on both fallback paths.
+    let fallback = |counter: &AtomicU64| {
+        // SAFETY: as above.
+        if MODE.load(Ordering::Relaxed) == ACT && unsafe { no_groups(base) } {
+            let n = NO_MAP.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    "view finish guard: frame {}: the frame's instance map is not there yet; left out, where the title reads \
+                     through nothing at +0x50eb81a ({n} so far)",
+                    FRAMES.load(Ordering::Relaxed)
+                );
+            }
+        } else {
+            counter.fetch_add(1, Ordering::Relaxed);
+            original(entity, object, item, mask, shade, on, bins);
+        }
+    };
     let (key, pool, index, word) = match first {
         Some((k, Some(false))) => k,
         Some((_, Some(true))) => return original(entity, object, item, mask, shade, on, bins),
         Some((_, None)) | None => {
-            UNCHECKED.fetch_add(1, Ordering::Relaxed);
-            return original(entity, object, item, mask, shade, on, bins);
+            return fallback(&UNCHECKED);
         }
     };
     // A second look, the map read anew: a key inserted meanwhile is not
     // left out.
     // SAFETY: as above.
     if unsafe { held(base, key) } != Some(false) {
-        SECOND_LOOK.fetch_add(1, Ordering::Relaxed);
-        return original(entity, object, item, mask, shade, on, bins);
+        return fallback(&SECOND_LOOK);
     }
     let act = MODE.load(Ordering::Relaxed) == ACT;
     let n = ABSENT.fetch_add(1, Ordering::Relaxed);
@@ -414,7 +448,7 @@ pub(super) fn flipped() {
         tracing::info!(
             "view finish guard ({}): {n} frames: lookups a frame {:.0}, pre-check cost {:.1} us a frame (summed over the \
              job workers); absent {} in these 5 s, {absent} since the start ({}); absent once and held at a second look {}; \
-             unchecked {}; found by the title after called absent {} (must be zero)",
+             unchecked {}; before there was a map {}; found by the title after called absent {} (must be zero)",
             if MODE.load(Ordering::Relaxed) == ACT { "1" } else { "report" },
             (lookups - w.lookups) as f64 / n as f64,
             us / n as f64,
@@ -422,6 +456,7 @@ pub(super) fn flipped() {
             if MODE.load(Ordering::Relaxed) == ACT { "left out" } else { "would be left out" },
             SECOND_LOOK.load(Ordering::Relaxed),
             UNCHECKED.load(Ordering::Relaxed),
+            NO_MAP.load(Ordering::Relaxed),
             FOUND_AFTER_ABSENT.load(Ordering::Relaxed),
         );
     }
@@ -491,7 +526,6 @@ mod tests {
 
     /// The guard's own numbers are the process's: one test at a time has them.
     fn alone() -> MutexGuard<'static, ()> {
-        static ONE: Mutex<()> = Mutex::new(());
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -650,6 +684,9 @@ mod tests {
         }
     }
 
+    /// For [`alone`]: the tests that use the guard's own state.
+    static ONE: Mutex<()> = Mutex::new(());
+
     fn empty_groups(count: usize) -> Vec<u8> {
         let mut buf = vec![0u8; count * GROUP];
         for g in 0..count {
@@ -791,9 +828,57 @@ mod tests {
         assert_eq!(unsafe { key_of_from_pool_table(pools.as_ptr() as usize, obj_addr) }, None);
     }
 
+    /// The fill itself, in place of a title's function that would die: what it does before there is a map, and with one.
+    #[test]
+    fn without_a_map_the_entry_is_left_out() {
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn title_s(_: u32, _: usize, _: usize, _: u16, _: i16, _: u8, _: u8) {
+            CALLED.fetch_add(1, Ordering::Relaxed);
+        }
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = (BASE.load(Ordering::Relaxed), ORIGINAL.load(Ordering::Acquire), MODE.load(Ordering::Relaxed));
+        let image = crate::engine::title_code::image::Image::new(&[]);
+        image.write(MAP_COUNT, &1u32.to_le_bytes());
+        image.write(MAP_GROUPS, &0usize.to_le_bytes());
+        let mut groups = empty_groups(1);
+        write_slot(&mut groups, 0, 3, (hash(NO_OBJECT) & 0x7F) as u8, NO_OBJECT);
+        // SAFETY: the test's own image.
+        assert!(unsafe { no_groups(image.base) });
+        // (No object: its key needs no pool.)
+        let calls = |mode: usize| {
+            MODE.store(mode, Ordering::Relaxed);
+            let before = CALLED.load(Ordering::Relaxed);
+            fill(1, 0, 0, 1, 0, 0, 0);
+            CALLED.load(Ordering::Relaxed) - before
+        };
+        BASE.store(image.base, Ordering::Relaxed);
+        ORIGINAL.store(title_s as *const () as usize, Ordering::Release);
+        let left_out = NO_MAP.load(Ordering::Relaxed);
+        let without = [ACT, REPORT].map(calls);
+        assert_eq!((without, NO_MAP.load(Ordering::Relaxed) - left_out), ([0, 1], 1));
+        // This object has no pool descriptor yet. No key can make a null map usable.
+        image.write(POOLS, &0usize.to_le_bytes());
+        let object = [0u8; 0x40];
+        let missing = |mode: usize| {
+            MODE.store(mode, Ordering::Relaxed);
+            let before = CALLED.load(Ordering::Relaxed);
+            fill(1, object.as_ptr() as usize, 0, 1, 0, 0, 0);
+            CALLED.load(Ordering::Relaxed) - before
+        };
+        let without_key = [ACT, REPORT].map(missing);
+        image.write(MAP_GROUPS, &(groups.as_ptr() as usize).to_le_bytes());
+        let with_map = missing(ACT);
+        let with = calls(ACT);
+        BASE.store(saved.0, Ordering::Relaxed);
+        ORIGINAL.store(saved.1, Ordering::Release);
+        MODE.store(saved.2, Ordering::Relaxed);
+        assert_eq!(with, 1);
+        assert_eq!((without_key, with_map), ([0, 1], 1));
+    }
+
     #[test]
     fn install_with_unknown_hash_never_touches_image() {
-        let _alone = alone();
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let before = MODE.load(Ordering::Relaxed);
         // Base `1` would fault on any read.
         unsafe { install("0000", 1) };

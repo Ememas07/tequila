@@ -15,6 +15,11 @@ use crate::title::get as read;
 use sites::*;
 use std::sync::OnceLock;
 
+/// What there is to say of the lighting at the end of the game.
+pub(crate) fn report_exit() {
+    frontdoor::report_exit();
+}
+
 /// Title addresses only. The renderer must translate, refresh and retain the
 /// corresponding allocations before submitting GPU work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

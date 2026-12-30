@@ -500,6 +500,7 @@ mod tests {
     fn exact_wake_with_dekker_fence_never_loses_a_wake_under_contention() {
         const WORKERS: usize = 12;
         const BATCHES: usize = 4000;
+        const WAIT: Duration = Duration::from_millis(200);
         let awake = Arc::new((0..WORKERS).map(|_| AtomicU32::new(1)).collect::<Vec<_>>());
         let signaled = Arc::new((0..WORKERS).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
         let pushed = Arc::new(AtomicUsize::new(0));
@@ -542,20 +543,27 @@ mod tests {
                             awake[i].store(1, Ordering::SeqCst);
                             continue;
                         }
-                        let mut pushed_before = None;
+                        let mut pushed_before: Option<(usize, std::time::Instant)> = None;
                         let mut gave_up = false;
                         while awake[i].load(Ordering::SeqCst) == 0 && !done.load(Ordering::SeqCst) {
-                            std::thread::park_timeout(Duration::from_millis(200));
+                            std::thread::park_timeout(WAIT);
                             if awake[i].load(Ordering::SeqCst) != 0 {
                                 break;
                             }
-                            if pushed_before.is_some_and(|p| taken.load(Ordering::SeqCst) < p) {
+                            // A leftover unpark token or a spurious return is not a timeout.
+                            // Keep the same pending batch until it drains or a full wait elapses.
+                            if let Some((pending, since)) = pushed_before
+                                && taken.load(Ordering::SeqCst) < pending
+                            {
+                                if since.elapsed() < WAIT {
+                                    continue;
+                                }
                                 lost.fetch_add(1, Ordering::SeqCst);
                                 awake[i].store(1, Ordering::SeqCst);
                                 gave_up = true;
                                 break;
                             }
-                            pushed_before = Some(pushed.load(Ordering::SeqCst));
+                            pushed_before = Some((pushed.load(Ordering::SeqCst), std::time::Instant::now()));
                         }
                         if !gave_up && awake[i].load(Ordering::SeqCst) != 0 && !signaled_before_done(&signaled[i], &done) {
                             lost.fetch_add(1, Ordering::SeqCst);

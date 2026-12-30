@@ -3,6 +3,7 @@
 //! Native table entries are 32 bytes (eight of VK's dwords).
 use super::*;
 use super::super::passes::{Seen, turn_pair};
+use super::switches::Distance;
 
 const PREPASS: [u64; 2] = [0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a];
 const RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
@@ -19,20 +20,26 @@ const SCENE_RAYS: u32 = 1 << 16;
 const WATER_RAYS: u32 = 1 << 17;
 const MOTION: u32 = 1 << 18;
 const OBJECTS: u32 = 1 << 19;
+/// Where panes have guides of their own, and their depth (`rr_glass.rs`).
+const GLASS: u32 = 1 << 20;
+/// While rays are kept: a number below nought is a distance too (`MIRROR` says so as well).
+const UNSIGNED: u32 = 1 << 24;
+
+/// For so many frames a snapshot still counts, as the older copy does (`rr_hit.rs`): a picture may be recorded before what is kept for it. The card has
+/// the right one by then, or says by its stamp how old it is. `RAYS_AGE` of the program.
+const AGE: u64 = 4;
 
 fn water() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| dlss_inputs::says("LARP_RR_WATER"))
+    switches::now().water
 }
 
+/// The new distances of solid things. (Water has no older copy: its own are taken with either.)
 fn rays() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| dlss_inputs::says("LARP_RR_HIT_DISTANCE") && dlss_inputs::says("LARP_RR_GPU_DISTANCE"))
+    switches::now().hit_distance == Distance::New
 }
 
 pub(super) fn motion() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| rays() && dlss_inputs::says("LARP_RR_SPECULAR_MOTION"))
+    switches::now().motion()
 }
 
 type Pair = [ID3D12Resource; 2];
@@ -43,6 +50,14 @@ struct Picture {
     frame: u64,
     depth: u32,
     render: [u32; 2],
+}
+
+impl Picture {
+    /// How many frames lie between them, if this may still stand for `other`.
+    fn apart(&self, other: &Picture) -> Option<u64> {
+        let frames = self.frame.abs_diff(other.frame);
+        (self.depth == other.depth && self.render == other.render && frames <= AGE).then_some(frames)
+    }
 }
 
 struct Prepass {
@@ -56,13 +71,25 @@ struct Prepass {
 #[derive(Default)]
 struct Pending {
     view: Option<Picture>,
-    scene: Option<Picture>,
+    /// Of each view the last one kept.
+    scenes: Vec<Picture>,
     water: Option<Prepass>,
     ambiguous: Option<u64>,
     turn: u32,
 }
 
 impl Pending {
+    /// The last scene kept for a picture like this one.
+    fn scene(&self, picture: &Picture) -> Option<u64> {
+        self.scenes.iter().find(|s| s.depth == picture.depth)?.apart(picture)
+    }
+
+    /// What is kept of the view with this depth now, or that nothing is. The others keep theirs.
+    fn keep_scene(&mut self, depth: u32, frame: u64, kept: Option<Picture>) {
+        self.scenes.retain(|s| s.depth != depth && s.frame.abs_diff(frame) <= AGE);
+        self.scenes.extend(kept);
+    }
+
     fn begin(&mut self, picture: Picture, source: Option<Weak<Tex>>) -> Option<u32> {
         if self.water.as_ref().is_some_and(|w| w.picture.frame == picture.frame) {
             self.water = None;
@@ -79,21 +106,23 @@ impl Pending {
 
 static PENDING: LazyLock<Mutex<Pending>> = LazyLock::new(Default::default);
 static SURFACES_KEPT: Mutex<Pool> = Mutex::new(Cache::new());
-static SCENE: Mutex<Pool> = Mutex::new(Cache::new());
+static SCENE: Mutex<Views<[u32; 2], Pair>> = Mutex::new(Views::new());
 static WET: Mutex<Pool> = Mutex::new(Cache::new());
 static MOVEMENT: Mutex<Cache<[u32; 2], ID3D12Resource>> = Mutex::new(Cache::new());
 
 pub(super) fn poll(retire: bool, pressure: bool, through: impl Fn(Instant) -> bool) {
-    for pool in [&SURFACES_KEPT, &SCENE, &WET] {
+    for pool in [&SURFACES_KEPT, &WET] {
         let done = held(pool).poll(retire, pressure, &through);
         drop(done);
     }
+    let done = held(&SCENE).poll(retire, pressure, &through);
+    drop(done);
     let done = held(&MOVEMENT).poll(retire, pressure, through);
     drop(done);
 }
 
 // Each lease spans recording, including the overlapping NGX list. GPU stamps
-// reject a reordered writer even when the CPU matched the same frame.
+// reject a writer more than AGE frames old, or a later one, whatever the CPU matched.
 #[derive(Default)]
 pub(super) struct Snapshots {
     surface: Option<Arc<Pair>>,
@@ -101,6 +130,8 @@ pub(super) struct Snapshots {
     wet: Option<Arc<Pair>>,
     turn: u32,
     stamp: u32,
+    /// The scene's was recorded for another frame than this.
+    late: bool,
 }
 
 fn stamp(frame: u64) -> u32 {
@@ -112,8 +143,10 @@ pub(super) fn take(w: &Wanted, frame: u64) -> Snapshots {
     let mut pending = held(&PENDING);
     pending.view = Some(picture);
     let mut result = Snapshots { stamp: stamp(frame), ..Default::default() };
-    if pending.scene.take() == Some(picture) {
-        result.scene = held(&SCENE).acquire(|s| *s == w.render);
+    // (It stays: the next picture may come before its own.)
+    if rays() && let Some(frames) = pending.scene(&picture) {
+        result.scene = held(&SCENE).of(picture.depth).and_then(|c| c.acquire(|s| *s == w.render));
+        result.late = frames != 0;
     }
     if let Some(pre) = pending.water.take().filter(|p| p.picture == picture && p.ready) {
         result.turn = pre.turn;
@@ -126,7 +159,10 @@ pub(super) fn take(w: &Wanted, frame: u64) -> Snapshots {
 }
 
 fn pair(device: &ID3D12Device, pool: &'static Mutex<Pool>, render: [u32; 2], surface: bool) -> Option<Arc<Pair>> {
-    let mut cache = held(pool);
+    pair_in(device, &mut held(pool), render, surface)
+}
+
+fn pair_in(device: &ID3D12Device, cache: &mut Pool, render: [u32; 2], surface: bool) -> Option<Arc<Pair>> {
     if let Some(lease) = cache.acquire(|s| *s == render) {
         return Some(lease);
     }
@@ -200,7 +236,7 @@ impl Recorder {
             self.aside_at(&[surface.clone(), depth.clone()], &[], |list| {
                 recorded = auxiliary(&r.device, &Batch::new(list), &constants, &inputs,
                     (&kept[0], SURFACE), Some((&kept[1], DXGI_FORMAT_R32_FLOAT)), [r.nothing.va; 2]);
-            });
+            }).then_some(())?;
         }
         recorded?;
         let mut pending = held(&PENDING);
@@ -211,36 +247,51 @@ impl Recorder {
     unsafe fn capture_rays(&mut self, pipe: Pipe, hash: u64) -> Option<()> {
         let r = self.shared();
         let frame = r.space.frames();
-        let scene = hash == super::super::rr_hit::RESOLVE;
+        let solid = super::super::rr_hit::resolve_of(hash);
+        let scene = solid.is_some();
+        let mirror = solid.is_some_and(|s| s.1 == super::super::rr_hit::Kind::MirrorDepth);
         // SAFETY: the resolve has just used these entries. On water only
         // accept the prepass UAV itself, wherever the resolve reads it.
-        let (picture, from, format) = if scene {
+        let (picture, from, format) = if let Some((entry, _)) = solid {
             let (depth, _) = unsafe { self.reflection_view(pipe, DEPTH.0, DEPTH.1, false) }?;
-            let (from, format) = unsafe { self.reflection_view(pipe, 1, 2, false) }?;
+            let (from, format) = unsafe { self.reflection_view(pipe, 1, entry, false) }?;
             (Picture { frame, render: size(&depth), depth: depth.id }, from, format)
         } else {
             let (picture, source) = {
                 let pending = held(&PENDING);
                 let pre = pending.water.as_ref().filter(|p| p.picture.frame == frame && p.ready && p.resolved != Some(true))?;
-                (pre.picture, pre.source.as_ref()?.upgrade()?)
+                (pre.picture, Tex::in_books(pre.source.as_ref()?)?)
             };
             let (from, format) = (0..16).filter_map(|i| unsafe { self.reflection_view(pipe, 1, i, false) })
                 .find(|(tex, f)| Arc::ptr_eq(tex, &source) && *f == VECTORS)?;
             (picture, from, format)
         };
-        if !matches!(format.0, 10 | 34 | 41 | 54) {
+        if !matches!(format.0, 10 | 34 | 41 | 54) && !(scene && super::super::rr_hit::formats(hash).contains(&(format.0 as u32))) {
             return None;
         }
-        let (address, len) = unsafe { self.bytes_at(pipe, 0, 129) }?;
-        if len < 8 || address & 3 != 0 || !r.space.backed(address, 8) {
-            return None;
-        }
-        let va = r.space.va(address);
+        let va = if mirror {
+            // One for each pixel: its size is not asked for.
+            if size(&from).iter().zip(picture.render).any(|(s, r)| *s < r) {
+                return None;
+            }
+            r.nothing.va
+        } else {
+            let (address, len) = unsafe { self.bytes_at(pipe, 0, 129) }?;
+            if len < 8 || address & 3 != 0 || !r.space.backed(address, 8) {
+                return None;
+            }
+            r.space.va(address)
+        };
         if va == 0 {
             return None;
         }
-        let kept = pair(&r.device, if scene { &SCENE } else { &WET }, picture.render, false)?;
-        let mut constants = words(picture.render, None, KEEP_RAYS, size(&from), [0.0; 2]);
+        let kept = if scene {
+            pair_in(&r.device, held(&SCENE).place(picture.depth, frame, switches::now().view_captures), picture.render, false)?
+        } else {
+            pair(&r.device, &WET, picture.render, false)?
+        };
+        let kind = if mirror { MIRROR } else if scene && hash != super::super::rr_hit::RESOLVE { UNSIGNED } else { 0 };
+        let mut constants = words(picture.render, None, KEEP_RAYS | kind, size(&from), [0.0; 2]);
         constants[20] = stamp(frame);
         let mut inputs = [None; READS as usize];
         inputs[4] = Some((&from.resource, format));
@@ -250,22 +301,22 @@ impl Recorder {
             self.aside_at(std::slice::from_ref(&from), &[], |list| {
                 recorded = auxiliary(&r.device, &Batch::new(list), &constants, &inputs,
                     (&kept[0], GRID), Some((&kept[1], METRES)), [va; 2]);
-            });
+            }).then_some(())?;
         }
         recorded?;
-        let mut pending = held(&PENDING);
         if scene {
-            pending.scene = Some(picture);
+            let there = super::super::rr_hit::keep(picture.depth, hash, frame, || held(&PENDING).keep_scene(picture.depth, frame, Some(picture)));
+            return there.then_some(());
         } else {
-            pending.water.as_mut().filter(|p| p.picture == picture)?.resolved = Some(hash == RESOLVE);
+            held(&PENDING).water.as_mut().filter(|p| p.picture == picture)?.resolved = Some(hash == RESOLVE);
         }
         Some(())
     }
 
     pub(super) unsafe fn capture_reflections(&mut self, pipe: Pipe, hash: u64) -> bool {
-        let scene = hash == super::super::rr_hit::RESOLVE;
-        if pipe != Pipe::Compute || !super::super::dlss::has_dlss() || !super::super::rr::on() || super::super::raw::goes()
-            || (!scene && !water()) || (!PREPASS.contains(&hash) && !rays()) {
+        let scene = super::super::rr_hit::resolve_of(hash).is_some();
+        let wanted = || if scene { rays() } else { water() && (PREPASS.contains(&hash) || switches::now().hit_distance != Distance::Off) };
+        if pipe != Pipe::Compute || !super::super::dlss::has_dlss() || !super::super::rr::on() || super::super::raw::goes() || !wanted() {
             return false;
         }
         let r = self.shared();
@@ -282,6 +333,11 @@ impl Recorder {
             }
         }
     }
+}
+
+/// The view with this depth has no scene now. Those of others stay.
+pub(super) fn forget(depth: u32, frame: u64) {
+    held(&PENDING).keep_scene(depth, frame, None);
 }
 
 pub(super) fn water_pass(hash: u64) -> bool {
@@ -312,6 +368,58 @@ impl Snapshots {
     }
 }
 
+/// What pictures went without, since the log last said so.
+#[derive(Default)]
+struct Counts {
+    pictures: u64,
+    said: bool,
+    /// No distances at all; those of another frame; no camera of this very frame; none of the frame before; no motion for whatever reason.
+    without: [u64; 5],
+}
+
+impl Counts {
+    const OFTEN: u64 = 3600;
+
+    /// Another picture. The first round is always told, a later one only if something was missing.
+    /// With it, whether not one of them had distances: then something is wrong and not merely late.
+    fn add(&mut self, missing: [bool; 5]) -> Option<(bool, String)> {
+        self.pictures += 1;
+        self.without.iter_mut().zip(missing).for_each(|(n, missing)| *n += u64::from(missing));
+        if self.pictures < Self::OFTEN {
+            return None;
+        }
+        let Counts { pictures, said, without } = std::mem::replace(self, Counts { said: true, ..Counts::default() });
+        let [none, late, camera, before, motion] = without;
+        (!said || without != [0; 5]).then(|| (none == pictures, format!(
+            "of {pictures} pictures {none} had no distances of mirrored light, {late} those recorded for another frame; of those that were to have its \
+             motion {motion} had none ({camera} without a camera of their frame, {before} without one of the frame before)"
+        )))
+    }
+}
+
+/// The guides of a picture without raw rays are recorded.
+pub(super) fn count(found: &Found) {
+    static COUNTS: Mutex<Counts> = Mutex::new(Counts { pictures: 0, said: false, without: [0; 5] });
+    let now = switches::now();
+    if now.hit_distance == Distance::Off {
+        return;
+    }
+    let (scene, moves) = (&found.snapshots.scene, now.motion());
+    let missing = [
+        scene.is_none() && found.mirrored.is_none(),
+        scene.is_some() && found.snapshots.late,
+        moves && found.current.is_none(),
+        moves && found.previous.is_none(),
+        moves && found.motion.get().is_none(),
+    ];
+    let line = held(&COUNTS).add(missing);
+    match line {
+        Some((true, line)) => tracing::warn!("Ray Reconstruction: {line}; it takes all that mirrors for as far away as can be"),
+        Some((false, line)) => tracing::info!("Ray Reconstruction: {line}"),
+        None => {}
+    }
+}
+
 // Subtract the eyes before projection. The world coordinates can be kilometres apart from the origin.
 fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| {
@@ -320,14 +428,19 @@ fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
     }).sum()))
 }
 
+/// `panes`: the depth of glass where the guides are those of glass, or 0.
 pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a Found, mut constants: [u32; WORDS],
-    mut reads: [Option<Seen<'a>>; READS as usize], guides: &'a Made5) -> Option<Arc<ID3D12Resource>> {
+    mut reads: [Option<Seen<'a>>; READS as usize], guides: &'a Made5, panes: Option<&'a ID3D12Resource>) -> Option<Arc<ID3D12Resource>> {
+    if let Some(panes) = panes {
+        constants[15] |= GLASS;
+        reads[7] = Some((panes, DXGI_FORMAT_R32_FLOAT));
+    }
     let render = [constants[0], constants[1]];
     let inputs = (|| {
         let (old, scale) = found.previous?;
         let current = found.current.as_ref()?;
         let format = DXGI_FORMAT(found.vectors.view_format(0, false, 0)? as i32);
-        if constants[15] & (SCENE_RAYS | WATER_RAYS) == 0 || constants[15] & DEPTH_INVERTED == 0
+        if constants[15] & (SCENE_RAYS | WATER_RAYS | GLASS) == 0 || constants[15] & DEPTH_INVERTED == 0
             || reads[6].is_none() || !matches!(format.0, 16 | 34) || found.vectors.title.samples > 1
             || found.vectors.title.depth != 1 || current.projection[3][2] <= 0.0 {
             return None;
@@ -379,6 +492,42 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_stands_for_a_few_frames_of_the_same_picture_alone() {
+        let kept = Picture { frame: 100, depth: 7, render: [1280, 720] };
+        let of = |frame| kept.apart(&Picture { frame, ..kept });
+        assert_eq!([99, 100, 101, 104, 105].map(of), [Some(1), Some(0), Some(1), Some(4), None]);
+        assert_eq!(kept.apart(&Picture { depth: 8, ..kept }), None);
+        assert_eq!(kept.apart(&Picture { render: [1920, 1080], ..kept }), None);
+    }
+
+    #[test]
+    fn the_log_hears_what_pictures_went_without() {
+        let mut counts = Counts::default();
+        let mut round = |missing| (0..Counts::OFTEN).filter_map(|i| counts.add([i == 5 && missing; 5])).inspect(|told| assert!(!told.0)).map(|told| told.1).collect::<Vec<_>>();
+        assert!(round(false)[0].contains("3600 pictures 0 had"), "the first round is told");
+        assert!(round(false).is_empty());
+        let told = round(true);
+        assert!(told.len() == 1 && told[0].contains("3600 pictures 1 had") && told[0].contains("motion 1 had none (1 without"), "{told:?}");
+        assert!(round(false).is_empty(), "each round counts for itself");
+        let told: Vec<_> = (0..Counts::OFTEN).filter_map(|_| counts.add([true, false, false, false, false])).collect();
+        assert!(told.len() == 1 && told[0].0 && told[0].1.contains("3600 pictures 3600 had"), "not one had any: {told:?}");
+    }
+
+    #[test]
+    fn the_scene_of_another_view_takes_nothing_from_the_picture() {
+        let of = |frame, depth, render| Picture { frame, depth, render };
+        let (main, mirror) = (of(100, 7, [1280, 720]), of(100, 8, [512, 256]));
+        let mut pending = Pending::default();
+        pending.keep_scene(7, 100, Some(main));
+        pending.keep_scene(8, 100, Some(mirror));
+        assert_eq!((pending.scene(&main), pending.scene(&mirror)), (Some(0), Some(0)));
+        pending.keep_scene(8, 101, None);
+        assert_eq!((pending.scene(&main), pending.scene(&mirror)), (Some(0), None), "its failure is its own");
+        pending.keep_scene(8, 101 + AGE, Some(mirror));
+        assert_eq!(pending.scenes.len(), 1, "what is too old goes");
+    }
+
+    #[test]
     fn water_visibility_signed_half_grid_and_virtual_motion_on_the_card() {
         let Some(gpu) = Gpu::get() else { return };
         let device = &gpu.device;
@@ -413,7 +562,7 @@ mod tests {
         let va = unsafe { grid.GetGPUVirtualAddress() };
         let surface_copy = Arc::new([make(SURFACE), make(DXGI_FORMAT_R32_FLOAT)]);
         let [dry, wet] = [(); 2].map(|_| Arc::new([texture(device, [1, 1], GRID).unwrap(), make(METRES)]));
-        let mut snapshots = Snapshots { surface: Some(surface_copy.clone()), scene: Some(dry.clone()), wet: Some(wet.clone()), turn: 2, stamp: 23 };
+        let mut snapshots = Snapshots { surface: Some(surface_copy.clone()), scene: Some(dry.clone()), wet: Some(wet.clone()), turn: 2, stamp: 23, late: false };
         let guides = FORMATS.map(make);
         let movement = make(VECTORS);
         gpu.run(|list| {
@@ -506,9 +655,96 @@ mod tests {
         snapshots.turn = 3;
         run(&snapshots, None);
         assert_eq!(hits()[0], 0x4200);
-        snapshots.stamp += 1;
+        // Recorded before its own snapshot was: the one of a few frames ago
+        // still counts. An older or a later one is none, and what has no ray
+        // is as far away as it always was, on water too.
+        let few = [0x4200, 0x4200, 0x4200, 0x4200, 0x7bff, 0x7bff, 0x4400, 0x4400];
+        snapshots.stamp = 23 + AGE as u32;
         run(&snapshots, None);
-        assert_eq!(hits(), [0; 8]);
+        assert_eq!(hits(), few);
+        snapshots.turn = 2;
+        for stamp in [23 + AGE as u32 + 1, 22] {
+            snapshots.stamp = stamp;
+            run(&snapshots, None);
+            assert_eq!(hits(), [0x5400; 8]);
+        }
+        // Pixels without a ray take a neighbour's only from their own surface:
+        // here both of the neighbours lie nearer than the two in the middle.
+        (snapshots.stamp, snapshots.turn) = (23, 3);
+        let mut row = [0.9f32, 0.9, 0.5, 0.5, 0.9, 0.9, 0.5, 0.5].map(f32::to_le_bytes).concat();
+        row.resize(256, 0);
+        gpu.write_buffer(&buffer, 0, &row.repeat(2));
+        gpu.copy_rows(&scene, &buffer, DXGI_FORMAT_R32_FLOAT, size, 256, true);
+        run(&snapshots, None);
+        assert_eq!(hits(), [0x4200, 0x4200, 0x5400, 0x5400, 0x7bff, 0x7bff, 0x4400, 0x4400]);
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "{complaints:?}");
+    }
+
+    /// The rays of full reflections: how deep the mirrored point lies, or a distance whose sign says nothing.
+    #[test]
+    fn a_mirrored_point_s_depth_is_kept_and_becomes_a_distance_on_the_card() {
+        let Some(gpu) = Gpu::get() else { return };
+        let device = &gpu.device;
+        ahead(device).unwrap();
+        let size = [8, 2];
+        let make = |f| texture(device, size, f).unwrap();
+        let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_FLAG_NONE);
+        let input = |format, data: &[u8]| {
+            let t = make(format);
+            let mut row = data.to_vec();
+            row.resize(256, 0);
+            gpu.write_buffer(&buffer, 0, &row.repeat(2));
+            gpu.copy_rows(&t, &buffer, format, size, 256, true);
+            t
+        };
+        let floats = |data: [f32; 8]| input(DXGI_FORMAT_R32_FLOAT, &data.map(f32::to_le_bytes).concat());
+        // Five metres away; the points seven behind it, but for one that is nearer than the surface.
+        let scene = floats([0.02; 8]);
+        let deep = floats([12., -12., 0., 12., 0., 0., 0., 3.]);
+        let normal = input(SURFACE, &[[255, 0, 8, 128]; 8].concat());
+        let specular = input(SURFACE, &[[128, 64, 255, 0]; 8].concat());
+        // (What the engine says of the size: only a program that has distances is asked for it.)
+        let grid = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&grid, 0, &[8f32, 2.].map(f32::to_le_bytes).concat());
+        let nothing = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&nothing, 0, &[0; 256]);
+        // SAFETY: both live past every run.
+        let [said, nothing] = unsafe { [grid.GetGPUVirtualAddress(), nothing.GetGPUVirtualAddress()] };
+        let guides = FORMATS.map(make);
+        let show = |kind: u32, va: u64| {
+            let kept = Arc::new([texture(device, [1, 1], GRID).unwrap(), make(METRES)]);
+            let snapshots = Snapshots { scene: Some(kept.clone()), stamp: 23, ..Default::default() };
+            gpu.run(|list| {
+                let batch = Batch::new(list);
+                let mut reads = [None; READS as usize];
+                reads[4] = Some((&deep, DXGI_FORMAT_R32_FLOAT));
+                let mut capture = words(size, None, KEEP_RAYS | kind, size, [0.; 2]);
+                capture[20] = 23;
+                auxiliary(device, &batch, &capture, &reads, (&kept[0], GRID), Some((&kept[1], METRES)), [va; 2]).unwrap();
+                let mut reads = [None; READS as usize];
+                reads[1] = Some((&normal, SURFACE));
+                reads[3] = Some((&specular, SURFACE));
+                reads[6] = Some((&scene, DXGI_FORMAT_R32_FLOAT));
+                let mut w = words(size, None, HAS_DEPTH | DEPTH_INVERTED | ROUGH_IN_NORMAL, size, [0.1, 1000.]);
+                w[26..28].copy_from_slice(&[0f32, 0.1].map(f32::to_bits));
+                snapshots.bind(&mut reads, &mut w);
+                let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
+                turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+                held(&PASS).as_mut().unwrap().run_with(device, &batch, &w, &reads, &writes, &[va; 2], [1, 1]);
+                turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
+            });
+            gpu.copy_rows(&guides[3], &buffer, METRES, size, 256, false);
+            let row = gpu.read_buffer(&buffer, 0, 16);
+            row.chunks_exact(2).map(|b| crate::render::rr::tests::half(u16::from_le_bytes([b[0], b[1]]))).collect::<Vec<_>>()
+        };
+        let near = |a: &[f32], b: [f32; 8]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        let shown = show(MIRROR, nothing);
+        assert!(near(&shown, [7., 7., 7., 7., 7., 64., 64., 64.]), "{shown:?}");
+        let shown = show(UNSIGNED, said);
+        assert!(near(&shown, [12., 12., 12., 12., 12., 64., 3., 3.]), "{shown:?}");
+        let shown = show(0, said);
+        assert!(near(&shown[..2], [12., 65504., 0., 0., 0., 0., 0., 0.]), "{shown:?}");
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "{complaints:?}");
     }

@@ -7,7 +7,7 @@
 //!
 //! The block's function itself belongs to the renderer (`render::hooks`, `frames_laid_out`), which makes the part before this one larger; so what
 //! is taken over here is the one call of it. `LARP_RECORD_POOL`: `0`, `off`, `false` or `no` leaves the pools as they are, a number between 20,000
-//! and 40,000 is how many are wanted.
+//! and 40,000 is how many are wanted. Without the longer lists of [`super::lists_of_returns`] the pool stays as it is too.
 //!
 //! From Tequila (`apps/larp/src/poolfix.rs`), after larp-more-better v0.6.3 (GPL-3.0-or-later).
 use std::sync::OnceLock;
@@ -27,7 +27,9 @@ const RECORD: u64 = 32;
 const MORE_BYTES: u64 = 4 << 20;
 /// Of those, what is left for the pools' alignment.
 const SPARE: u64 = 1 << 20;
-/// The engine's list of the records it gave back in a frame has so many places, and looks for no end.
+/// More were never tried: with these the block's 4 MiB more still have room to spare. (The engine's list of what a frame gives back is another limit:
+/// all of its 24 small pools share one, which had 40,000 places and looks for no end. This pool alone would fill it, so it only grows where
+/// `lists_of_returns` has made the list longer.)
 const MOST: u32 = 40_000;
 const LEAST: u32 = 20_000;
 
@@ -119,6 +121,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         tracing::info!("the engine: its pools of records stay as they are (LARP_RECORD_POOL)");
         return Ok(());
     };
+    if !super::lists_of_returns::in_place() {
+        tracing::warn!("the engine: the card's small records stay as many as the game has: the list of what a frame gives back is not longer (LARP_LISTS_OF_RETURNS)");
+        return Ok(());
+    }
     let _ = (BASE.set(base), WANTED.set(wanted));
     // SAFETY: by contract; the bytes are compared.
     unsafe {

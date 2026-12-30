@@ -8,7 +8,7 @@
 //! The engine writes a view's record before or after the structure is built, and gives the structure's memory back while the record still stands. A
 //! view of memory without a finished structure can stop the card for good. So a slot is shown only from the build on, and no longer than the memory is
 //! sure to be there. ([`super::field::FRAMES`]. Lists that were recorded before still read it for some frames.)
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Release};
 use std::sync::{Mutex, MutexGuard};
 
@@ -27,22 +27,27 @@ pub(super) fn on() -> bool {
 /// What becomes of a structure of instances at an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
-    Built(u64),
-    /// Its memory was given back.
-    Left(u64),
+    /// Where, and the list that builds it ([`super::rays::Rays::built_by`]).
+    Built(u64, u64),
+    /// That list never runs. (By the time this is heard another may be built there: that one stays.)
+    Lost(u64, u64),
+    /// Its memory was given back. Keep its address and size until the last safe frame.
+    Left(u64, u64),
+    /// A piece of the engine's own stretch has been assigned again.
+    Reused(u64, u64),
     /// Something else is built there.
     Replaced(u64),
 }
 
 #[derive(Default)]
 struct Books {
-    /// Where structures are built now.
-    built: HashSet<u64>,
+    /// Where structures are built now, and by which list.
+    built: HashMap<u64, u64>,
     /// Which address each slot's record names, and the other way round.
     named: HashMap<u32, u64>,
     slots: HashMap<u64, Vec<u32>>,
-    /// Those given back, and in which frame.
-    left: VecDeque<(u64, u64)>,
+    /// Release frame, start and size of scenes that can still be seen by older lists.
+    left: VecDeque<(u64, u64, u64)>,
 }
 
 /// See the module. Whoever writes a slot's view holds `Places::making` of it, before the lock in here.
@@ -72,7 +77,7 @@ impl Scenes {
             self.any[slot as usize / 64].fetch_or(1 << (slot % 64), Release);
             b.slots.entry(at).or_default().push(slot);
         }
-        b.built.contains(&at)
+        b.built.contains_key(&at)
     }
 
     /// A slot that named one has another record now.
@@ -89,14 +94,30 @@ impl Scenes {
     pub(super) fn after(&self, change: Change, frame: u64) -> Vec<u32> {
         let mut b = self.books();
         match change {
-            Change::Built(at) if b.built.insert(at) => b.slots.get(&at).cloned().unwrap_or_default(),
-            Change::Replaced(at) if b.built.remove(&at) => b.slots.get(&at).cloned().unwrap_or_default(),
-            Change::Built(_) | Change::Replaced(_) => Vec::new(),
-            Change::Left(at) => {
-                if b.built.remove(&at) {
-                    b.left.push_back((frame, at));
+            Change::Built(at, list) if b.built.insert(at, list).is_none() => {
+                b.left.retain(|&(_, start, _)| start != at);
+                b.slots.get(&at).cloned().unwrap_or_default()
+            }
+            Change::Lost(at, list) if b.built.get(&at) != Some(&list) => Vec::new(),
+            Change::Replaced(at) | Change::Lost(at, _) if b.built.remove(&at).is_some() => b.slots.get(&at).cloned().unwrap_or_default(),
+            Change::Built(..) | Change::Replaced(_) | Change::Lost(..) => Vec::new(),
+            Change::Left(at, bytes) => {
+                if b.built.remove(&at).is_some() {
+                    b.left.push_back((frame, at, bytes));
                 }
                 Vec::new()
+            }
+            Change::Reused(start, bytes) => {
+                let Books { left, slots, .. } = &mut *b;
+                let mut invalidate = Vec::new();
+                left.retain(|&(_, old, len)| {
+                    let overlaps = old < start.saturating_add(bytes) && start < old.saturating_add(len);
+                    if overlaps && let Some(named) = slots.get(&old) {
+                        invalidate.extend_from_slice(named);
+                    }
+                    !overlaps
+                });
+                invalidate
             }
         }
     }
@@ -105,11 +126,10 @@ impl Scenes {
     pub(super) fn over(&self, frame: u64) -> Vec<u32> {
         let mut b = self.books();
         let mut all = Vec::new();
-        while b.left.front().is_some_and(|(since, _)| since + SHOWN <= frame) {
+        while b.left.front().is_some_and(|(since, ..)| since + SHOWN <= frame) {
             // (The engine deals the same places out again: another may be built there by now, or have come and gone since.)
-            if let Some((_, at)) = b.left.pop_front()
-                && !b.built.contains(&at)
-                && !b.left.iter().any(|(_, later)| *later == at)
+            if let Some((_, at, _)) = b.left.pop_front()
+                && !b.built.contains_key(&at)
                 && let Some(slots) = b.slots.get(&at)
             {
                 all.extend_from_slice(slots);
@@ -122,7 +142,7 @@ impl Scenes {
     pub(super) fn of(&self, slot: u32) -> Option<(u64, bool)> {
         let b = self.books();
         let at = *b.named.get(&slot)?;
-        Some((at, b.built.contains(&at)))
+        Some((at, b.built.contains_key(&at)))
     }
 
     /// How many slots name one, and how many structures there are.
@@ -152,8 +172,8 @@ mod tests {
     fn a_slot_shows_a_structure_whichever_comes_first() {
         let s = Scenes::new(64);
         assert!(!s.names(7, 0x1000), "nothing is built there yet");
-        assert_eq!(s.after(Change::Built(0x1000), 1), [7]);
-        assert!(s.after(Change::Built(0x1000), 2).is_empty(), "built anew in place: the slot shows it already");
+        assert_eq!(s.after(Change::Built(0x1000, 1), 1), [7]);
+        assert!(s.after(Change::Built(0x1000, 1), 2).is_empty(), "built anew in place: the slot shows it already");
         assert!(s.names(8, 0x1000), "built before the record");
         assert_eq!((s.of(7), s.of(9)), (Some((0x1000, true)), None));
     }
@@ -162,28 +182,28 @@ mod tests {
     fn a_slot_shows_it_until_shortly_before_its_memory_goes() {
         let s = Scenes::new(64);
         s.names(7, 0x1000);
-        s.after(Change::Built(0x1000), 1);
-        s.after(Change::Left(0x1000), 10);
+        s.after(Change::Built(0x1000, 1), 1);
+        s.after(Change::Left(0x1000, 4096), 10);
         assert_eq!(s.of(7), Some((0x1000, false)));
         assert!((10..10 + SHOWN).all(|frame| s.over(frame).is_empty()));
         assert_eq!(s.over(10 + SHOWN), [7]);
         assert!(SHOWN < super::super::field::FRAMES);
         // The engine builds there again: the same record shows it again.
-        assert_eq!(s.after(Change::Built(0x1000), 30), [7]);
+        assert_eq!(s.after(Change::Built(0x1000, 1), 30), [7]);
     }
 
     #[test]
     fn one_built_at_the_same_place_again_stays_shown() {
         let s = Scenes::new(64);
         s.names(7, 0x1000);
-        s.after(Change::Built(0x1000), 1);
-        s.after(Change::Left(0x1000), 2);
-        s.after(Change::Built(0x1000), 3);
+        s.after(Change::Built(0x1000, 1), 1);
+        s.after(Change::Left(0x1000, 4096), 2);
+        s.after(Change::Built(0x1000, 1), 3);
         assert!(s.over(2 + SHOWN).is_empty());
         // Gone, back and gone again: the last time counts.
-        s.after(Change::Left(0x1000), 10);
-        s.after(Change::Built(0x1000), 11);
-        s.after(Change::Left(0x1000), 12);
+        s.after(Change::Left(0x1000, 4096), 10);
+        s.after(Change::Built(0x1000, 1), 11);
+        s.after(Change::Left(0x1000, 4096), 12);
         assert!(s.over(10 + SHOWN).is_empty());
         assert_eq!(s.over(12 + SHOWN), [7]);
     }
@@ -192,10 +212,24 @@ mod tests {
     fn what_is_no_structure_of_instances_any_more_is_not_shown_at_all() {
         let s = Scenes::new(64);
         s.names(7, 0x1000);
-        s.after(Change::Built(0x1000), 1);
+        s.after(Change::Built(0x1000, 1), 1);
         assert_eq!(s.after(Change::Replaced(0x1000), 2), [7]);
         assert_eq!(s.of(7), Some((0x1000, false)));
         assert!(s.after(Change::Replaced(0x1000), 3).is_empty());
+    }
+
+    #[test]
+    fn a_list_that_never_ran_takes_only_its_own_scene_along() {
+        let s = Scenes::new(64);
+        s.names(7, 0x1000);
+        assert_eq!(s.after(Change::Built(0x1000, 5), 1), [7]);
+        // Built anew by another list, which may be heard of before the first one's end is.
+        assert!(s.after(Change::Built(0x1000, 6), 1).is_empty());
+        assert!(s.after(Change::Lost(0x1000, 5), 1).is_empty());
+        assert_eq!(s.of(7), Some((0x1000, true)));
+        assert_eq!(s.after(Change::Lost(0x1000, 6), 1), [7]);
+        assert_eq!(s.of(7), Some((0x1000, false)));
+        assert!(s.after(Change::Lost(0x1000, 6), 1).is_empty());
     }
 
     #[test]
@@ -203,10 +237,10 @@ mod tests {
         let s = Scenes::new(64);
         s.names(7, 0x1000);
         s.names(7, 0x2000);
-        assert!(s.after(Change::Built(0x1000), 1).is_empty());
-        assert_eq!(s.after(Change::Built(0x2000), 1), [7]);
+        assert!(s.after(Change::Built(0x1000, 1), 1).is_empty());
+        assert_eq!(s.after(Change::Built(0x2000, 1), 1), [7]);
         s.forget(7);
-        s.after(Change::Left(0x2000), 2);
+        s.after(Change::Left(0x2000, 4096), 2);
         assert!(s.over(2 + SHOWN).is_empty());
         assert_eq!(s.counts(), [0, 1]);
     }

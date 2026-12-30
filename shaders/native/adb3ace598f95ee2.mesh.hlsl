@@ -16,11 +16,14 @@ struct Out {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
-    const uint a1 = (c[2].y >> 5) << 2, shift = (c[4].y >> 28) & 12;
+    // The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names.
+    // Here it is word 16. c[4].y has the shifts, unlike the other three.
+    const uint zero = c[4].x;
+    const uint a1 = (c[2 + zero].y >> 5) << 2, shift = (c[4 + zero].y >> 28) & 12;
     const uint4 streams = tables.Load4(a1 + 8);
     const uint wPlane = tables.Load(a1 + 24);
     const Buf mesh = buf(streams.x), cam = cbv(streams.w);
-    const Piece p = tablePiece(mesh, group.x, tid);
+    const Piece p = tablePiece(c[3 + zero].y, mesh, group.x, tid);
 
     SetMeshOutputCounts(p.nv, p.np);
     if (tid < p.np) tris[tid] = p.indicesOf(mesh.L(min(p.triAt, LIMIT - mesh.base)));

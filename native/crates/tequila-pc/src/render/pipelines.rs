@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, E_OUTOFMEMORY};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_QUERY_INFORMATION,
     THREAD_SET_INFORMATION,
@@ -107,6 +107,36 @@ impl Rectangles {
     }
 }
 
+/// The pipeline state of a program of ours that lists recorded side by side share. As in [`Made::set`], the first list to set it goes alone.
+pub(super) struct Own {
+    state: ID3D12PipelineState,
+    used: OnceLock<()>,
+}
+
+impl Own {
+    pub(super) fn new(state: ID3D12PipelineState) -> Own {
+        Own { state, used: OnceLock::new() }
+    }
+
+    /// Sets it in `list`.
+    pub(super) fn set(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: a live list. (Whoever has this keeps it for as long as the renderer's lists run.)
+        first_alone(&self.used, || unsafe { list.SetPipelineState(&self.state) });
+    }
+}
+
+/// Runs `set`. While it runs for the first time, whoever else comes waits.
+fn first_alone(used: &OnceLock<()>, set: impl Fn()) {
+    let mut first = false;
+    used.get_or_init(|| {
+        first = true;
+        set();
+    });
+    if !first {
+        set();
+    }
+}
+
 /// A pipeline: what to set for it, and its state as soon as that is made.
 pub struct Made {
     /// What to set. Equal ones of one root signature are one object.
@@ -131,6 +161,7 @@ pub struct Made {
     /// What its state is made of. None: there will be none.
     recipe: Option<Recipe>,
     /// By what its description says ([`super::ahead::name_of`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     name: Name,
     /// The same for whoever writes down what was drawn with. Another one only where several of the engine's share this: then that of the first.
     said: Name,
@@ -138,6 +169,18 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// How often there was no memory for it, and until when, by [`clock`], nobody asks for it again ([`Self::put_back`]).
+    tries: AtomicU32,
+    rests: AtomicU64,
+}
+
+/// One the driver had no memory for is asked for again after so long, and each time more after four times as long. After so many tries there is none.
+const RESTS: Duration = Duration::from_secs(1);
+const TRIES: u32 = 4;
+
+thread_local! {
+    /// The last pipeline of this thread that did not come was one there was no memory for: that passes, as a refusal does not.
+    static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
@@ -163,6 +206,14 @@ struct State {
 /// So many threads make things ahead while somebody plays.
 // Ememas07/tequila (GPL-3.0-or-later). LARP_IN_PLAY_WORKERS still overrides this cap.
 const AHEAD_BESIDE: usize = 2;
+/// So many threads may be at what the engine created during play, those at anything else made ahead counted too: a draw wants it in a moment.
+const SOON_BESIDE: usize = 4;
+
+/// The same where `most` threads at the most make things ahead: a third of them, up to twice as many, on a processor with many. (Several effects often
+/// come at once. They stay below the game's own threads, and one is still left for what a draw waits for.)
+fn soon_beside(most: usize) -> usize {
+    if most == usize::MAX { SOON_BESIDE } else { (most / 3).clamp(SOON_BESIDE, 2 * SOON_BESIDE).min(most) }
+}
 
 fn worker_priority(ahead: bool) -> windows::Win32::System::Threading::THREAD_PRIORITY {
     if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL }
@@ -447,15 +498,20 @@ impl Made {
     /// [`Self::state`], after waiting for it up to `most`. None when it failed or takes longer.
     pub fn wait(&self, most: Duration) -> Option<&ID3D12PipelineState> {
         let done = lock(&self.done);
-        drop(self.told.wait_timeout_while(done, most, |done| !*done));
+        drop(self.told.wait_timeout_while(done, most, |done| !*done && self.is_asked()));
         self.state()
     }
 
-    /// Whether it is there after a wait of up to `most`, which ends early where the driver is [`Self::stuck`] at it.
+    /// Whether anybody makes it or will. (Whoever changes that holds `done`.)
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire) != NOT_ASKED
+    }
+
+    /// Whether it is there after a wait of up to `most`, which ends early where the driver is [`Self::stuck`] at it or had no memory for it.
     pub(super) fn comes(&self, most: Duration) -> bool {
         let began = Instant::now();
         let mut done = lock(&self.done);
-        while !*done && !self.is_stuck() {
+        while !*done && self.is_asked() && !self.is_stuck() {
             let left = most.saturating_sub(began.elapsed());
             if left.is_zero() {
                 break;
@@ -479,11 +535,32 @@ impl Made {
                     released: None,
                 };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
+                self.tries.store(0, Ordering::Release);
             }
             Err(why) => drop(self.failed.set(why)),
         }
         *done = true;
         self.told.notify_all();
+    }
+
+    /// There was no memory for it once more: how long it rests before it is asked for again. None: that was the last try.
+    fn tries_again(&self) -> Option<Duration> {
+        let before = self.tries.fetch_add(1, Ordering::AcqRel);
+        (before + 1 < TRIES).then(|| RESTS * 4u32.pow(before))
+    }
+
+    /// For whoever began to make it: nobody has it now, whoever waits for it goes on without, and a draw may ask for it again after `rests`.
+    fn put_back(&self, rests: Duration) {
+        let _done = lock(&self.done);
+        self.since.store(0, Ordering::Release);
+        self.rests.store(clock() + rests.as_millis() as u64, Ordering::Release);
+        self.asked.store(NOT_ASKED, Ordering::Release);
+        self.told.notify_all();
+    }
+
+    fn is_resting(&self) -> bool {
+        let until = self.rests.load(Ordering::Acquire);
+        until != 0 && clock() < until
     }
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
@@ -560,6 +637,8 @@ impl Made {
             said: name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            tries: AtomicU32::new(0),
+            rests: AtomicU64::new(0),
         }
     }
 }
@@ -696,6 +775,8 @@ struct Shared {
     longest_micros: AtomicU64,
     from_disk: AtomicU64,
     from_disk_micros: AtomicU64,
+    /// So many that were to be kept there was no memory for ([`Pipelines::note_shortage`]).
+    short: AtomicU64,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
     /// Those a draw waited [`LONG`] for.
@@ -714,7 +795,53 @@ struct Shared {
     device: ID3D12Device2,
 }
 
+/// `LARP_PC_RENDER_LEAVE_OUT=<hash>,<hash>`, a tool to find which program is behind a fault: no pipeline of the engine's with one of these programs is
+/// made while the game runs, so what it draws or dispatches is left out, and the log counts how often. (Between them may be `+` or a space, too.
+/// The launcher's preparation makes them all the same: what is kept on disk does not go by this.) Not covered: libraries for rays, and passes of
+/// our own such as path tracing. What a program that is left out writes stays as it was. The idea is OreoFR's (Mandy, GPL-3.0-or-later).
+pub(super) const LEAVE_OUT: &str = "LARP_PC_RENDER_LEAVE_OUT";
+
+fn hashes_in(list: &str) -> Vec<u64> {
+    let mut all: Vec<u64> = list
+        .split(|c: char| matches!(c, ',' | '+' | ';') || c.is_whitespace())
+        .filter(|h| !h.is_empty())
+        .filter_map(|h| {
+            let hash = u64::from_str_radix(h.trim_start_matches("0x").trim_start_matches("0X"), 16).ok().filter(|&h| h > 1);
+            if hash.is_none() && !matches!(h, "0" | "1") {
+                tracing::warn!("PC renderer: {LEAVE_OUT}: {h:?} is no program's hash");
+            }
+            hash
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The programs [`LEAVE_OUT`] names.
+pub(super) fn named() -> &'static [u64] {
+    static NAMED: OnceLock<Vec<u64>> = OnceLock::new();
+    NAMED.get_or_init(|| {
+        let all = hashes_in(&std::env::var(LEAVE_OUT).unwrap_or_default());
+        if !all.is_empty() {
+            tracing::warn!("PC renderer: {} programs are left out ({LEAVE_OUT}): {}", all.len(), all.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(" "));
+        }
+        all
+    })
+}
+
+/// Why nothing is drawn with these programs, if one of them is among the `named`.
+pub(super) fn named_among(named: &[u64], programs: [Option<u64>; 4]) -> Option<String> {
+    if named.is_empty() {
+        return None;
+    }
+    let hash = programs.into_iter().flatten().find(|hash| named.contains(hash))?;
+    Some(format!("program {hash:016x} is left out ({LEAVE_OUT})"))
+}
+
 struct Options {
+    /// See [`LEAVE_OUT`].
+    leave_out: Vec<u64>,
     layouts: bool,
     signatures: bool,
     keys: bool,
@@ -751,6 +878,7 @@ impl Options {
     fn new(threads: usize, asked: Option<usize>) -> Self {
         let on = super::dlss_inputs::says;
         Self {
+            leave_out: named().to_vec(),
             layouts: on("LARP_PC_PIPELINES_LAYOUTS"),
             signatures: on("LARP_PC_PIPELINES_SIGNATURES"),
             keys: on("LARP_PC_PIPELINES_KEYS"),
@@ -802,15 +930,50 @@ struct Maker {
     raised: bool,
 }
 
+/// Where among what is made ahead a pipeline goes.
+#[derive(Clone, Copy)]
+enum Place {
+    Last,
+    First,
+    /// Among what the engine created just now, at its end or before all of it.
+    Soon,
+    SoonFirst,
+}
+
 #[derive(Default)]
 struct Queues {
+    /// What a draw stands still for ([`Pipelines::waited_for`]): before `now`, where it is, too.
+    waited: VecDeque<Arc<Made>>,
     now: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
+    /// What the engine created just now ([`super::soon`]): behind `now`, before `ahead`.
+    soon: VecDeque<Arc<Made>>,
     /// Threads that make something ahead now.
     at_ahead: usize,
     load: LoadBudget,
     hurries: bool,
     over: bool,
+}
+
+impl Queues {
+    /// Whether draws want something of what is here.
+    fn urgent(&self) -> bool {
+        !(self.waited.is_empty() && self.now.is_empty())
+    }
+
+    /// Puts `made` among what the engine created just now. Whether it was not there yet.
+    fn put_soon(&mut self, made: &Arc<Made>, first: bool) -> bool {
+        // (Some dozens at the most as a rule.)
+        if self.soon.iter().any(|m| Arc::ptr_eq(m, made)) {
+            return false;
+        }
+        if first {
+            self.soon.push_front(made.clone());
+        } else {
+            self.soon.push_back(made.clone());
+        }
+        true
+    }
 }
 
 /// A lock whose holder panicked is as good as before: nothing here is left half changed.
@@ -859,6 +1022,7 @@ impl Pipelines {
             longest_micros: AtomicU64::new(0),
             from_disk: AtomicU64::new(0),
             from_disk_micros: AtomicU64::new(0),
+            short: AtomicU64::new(0),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: AtomicU32::new(1),
@@ -952,14 +1116,10 @@ impl Pipelines {
         self.most
     }
 
-    pub(super) fn has_hair_pair(&self) -> bool {
-        self.shared.pack.hair_pair()
-    }
-
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, NOW, false)
+        self.shared.ask(of, quad, NOW, Place::Last)
     }
 
     /// The program already holds the canonical entry from this index. Eviction
@@ -967,10 +1127,26 @@ impl Pipelines {
     /// and promote any queued or in-progress preparation as in get().
     pub(super) fn request_again(&self, made: &Arc<Made>, of: &Pipeline, quad: bool) {
         if cache_opt() {
-            self.shared.request(made, NOW, false);
+            self.shared.request(made, NOW, Place::Last);
         } else {
             drop(self.get(of, quad));
         }
+    }
+
+    /// A draw stands still for `made`, which it has just asked for: that goes before what draws merely met, and what of theirs was left out.
+    pub(super) fn waited_for(&self, made: &Arc<Made>) {
+        let mut q = lock(&self.shared.queues);
+        // (Its entry in `now` stays: whoever comes to it second finds it begun. That one woke a thread, so nobody has to be woken here.)
+        if made.asked.load(Ordering::Acquire) == NOW && !q.waited.iter().any(|m| Arc::ptr_eq(m, made)) {
+            q.waited.push_back(made.clone());
+        }
+    }
+
+    /// Whether one of its graphics programs writes more than its targets, or is not there to tell.
+    pub(super) fn writes_beside(&self, of: &Pipeline) -> bool {
+        [(of.mesh, Stage::Mesh), (of.vertex, Stage::Vertex), (of.pixel, Stage::Pixel)].into_iter().any(|(hash, stage)| {
+            hash.is_some_and(|hash| self.shared.pack.program(hash, stage).map_or(true, |p| !p.bindings.uavs.is_empty() || !p.bindings.root_uavs.is_empty()))
+        })
     }
 
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
@@ -983,7 +1159,7 @@ impl Pipelines {
         if self.shared.options.pace && !self.threads.is_empty() {
             super::preload::pace_startup(|| self.pending());
         }
-        self.shared.ask(of, quad, AHEAD, false)
+        self.shared.ask(of, quad, AHEAD, Place::Last)
     }
 
     fn pending(&self) -> u64 {
@@ -993,7 +1169,14 @@ impl Pipelines {
 
     /// The same for one a draw wants in a moment: before all others that are made ahead.
     pub(super) fn prepare_next(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, AHEAD, true)
+        self.shared.ask(of, quad, AHEAD, Place::First)
+    }
+
+    /// The same for one the engine created just now, also if it waits among what is made ahead already: [`soon_beside`] threads may be at those,
+    /// whatever is made ahead otherwise. `first`: before the others of them. Returned: whether it came among them with this. (Not if it is there, is
+    /// being made, waits for a draw or cannot be made.)
+    pub(super) fn prepare_soon(&self, of: &Pipeline, quad: bool, first: bool) -> bool {
+        self.shared.ask_for(of, quad, AHEAD, if first { Place::SoonFirst } else { Place::Soon }).1
     }
 
     /// While the game stands still for missing compute pipelines, use the loading allowance even for small batches.
@@ -1100,6 +1283,22 @@ impl Pipelines {
         let Some(shared) = Arc::get_mut(&mut self.shared) else { return false };
         let kept = shared.compiled.as_mut().is_some_and(Compiled::close);
         shared.finished.get().is_none_or(Finished::flush) && kept
+    }
+
+    /// For whoever [`Self::keep_told`] just failed on this thread: counts it if that was for want of memory.
+    pub(super) fn note_shortage(&self) {
+        if NO_MEMORY.take() {
+            self.shared.short.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn short(&self) -> u64 {
+        self.shared.short.load(Ordering::Acquire)
+    }
+
+    /// Whether the card or its driver has gone away. It refuses every pipeline then.
+    pub(super) fn lost(&self) -> bool {
+        self.shared.lost()
     }
 
     /// How much of what was to be kept could not be written.
@@ -1246,8 +1445,8 @@ impl Drop for Pipelines {
         let left: Vec<Arc<Made>> = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
-            let Queues { now, ahead, .. } = &mut *q;
-            now.drain(..).chain(ahead.drain(..)).collect()
+            let Queues { waited, now, ahead, soon, .. } = &mut *q;
+            waited.drain(..).chain(now.drain(..)).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
         if let Some(drops) = self.drops.take() {
@@ -1305,11 +1504,15 @@ impl Shared {
         self.list_bias && of.graphics.as_ref().is_some_and(|g| list_bias::of(g).is_some())
     }
 
-    /// `next`: not behind what is made ahead already.
-    fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, next: bool) -> Arc<Made> {
+    fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, place: Place) -> Arc<Made> {
+        self.ask_for(of, quad, urgency, place).0
+    }
+
+    /// `place`: where among what is made ahead. Beside the pipeline: whether it came into a queue with this.
+    fn ask_for(&self, of: &Pipeline, quad: bool, urgency: u8, place: Place) -> (Arc<Made>, bool) {
         let made = self.entry(of, quad);
-        self.request(&made, urgency, next);
-        made
+        let queued = self.request(&made, urgency, place);
+        (made, queued)
     }
 
     fn entry(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
@@ -1319,10 +1522,14 @@ impl Shared {
         })
     }
 
-    fn request(&self, made: &Arc<Made>, urgency: u8, next: bool) {
+    /// Whether it came into a queue with this.
+    fn request(&self, made: &Arc<Made>, urgency: u8, place: Place) -> bool {
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
+            if made.is_resting() {
+                return false;
+            }
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
         if before < urgency {
@@ -1335,10 +1542,14 @@ impl Shared {
             if made.failed().is_none() {
                 // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
+                let mut queued = true;
                 match urgency {
                     NOW => q.now.push_back(made.clone()),
-                    _ if next => q.ahead.push_front(made.clone()),
-                    _ => q.ahead.push_back(made.clone()),
+                    _ => match place {
+                        Place::Last => q.ahead.push_back(made.clone()),
+                        Place::First => q.ahead.push_front(made.clone()),
+                        Place::Soon | Place::SoonFirst => queued = q.put_soon(made, matches!(place, Place::SoonFirst)),
+                    },
                 }
                 if self.options.timing && urgency == AHEAD {
                     self.restore.backlog.fetch_max(q.ahead.len() as u64, Ordering::Relaxed);
@@ -1349,10 +1560,22 @@ impl Shared {
                 if wake {
                     self.work.notify_one();
                 }
+                return queued;
             }
         } else if urgency == NOW && before == BEGUN && made.there().is_none() {
             self.raise(made);
+        } else if before == AHEAD && matches!(place, Place::Soon | Place::SoonFirst) && made.failed().is_none() {
+            // It was asked for ahead before, and one thread is at those during play. (Its entry there stays: whoever comes to it second finds it begun.)
+            let mut q = lock(&self.queues);
+            let queued = made.asked.load(Ordering::Acquire) == AHEAD && q.put_soon(made, matches!(place, Place::SoonFirst));
+            let wake = queued && self.can_help(&q);
+            drop(q);
+            if wake {
+                self.work.notify_one();
+            }
+            return queued;
         }
+        false
     }
 
     /// A draw waits for what a thread of low rank has begun already: that thread gets the rank of those that make what a draw waits for.
@@ -1385,6 +1608,9 @@ impl Shared {
 
     /// Everything but the pipeline state.
     fn describe(&self, of: &Pipeline, quad: bool, name: Name) -> Result<Made, String> {
+        if let Some(why) = named_among(&self.options.leave_out, [of.compute, of.mesh, of.vertex, of.pixel]) {
+            return Err(why);
+        }
         let (plan, recipe) = self.recipe_with(of, quad, self.options.keys.then_some(name))?;
         let paired = super::parts::may_pair(of.compute) && super::parts::told(&plan)
             && recipe.programs.code(&self.pack).is_ok_and(|(code, _)| super::parts::paired(of.compute, &code));
@@ -1528,7 +1754,7 @@ impl Shared {
             let mut q = lock(&self.queues);
             q.at_ahead -= 1;
             // This worker loops back immediately. Another can help if there is urgent work as well as an open ahead slot.
-            let wake = !self.options.schedule || (!q.ahead.is_empty() && !q.now.is_empty() && self.can_help(&q));
+            let wake = !self.options.schedule || (!(q.ahead.is_empty() && q.soon.is_empty()) && q.urgent() && self.can_help(&q));
             drop(q);
             if wake {
                 self.work.notify_one();
@@ -1539,15 +1765,26 @@ impl Shared {
     /// The requested concurrency and whether it needs a memory check. Keep the guard through the
     /// last few loading jobs, even when the taper has already brought the CPU limit back to two.
     fn ahead_limit(&self, q: &Queues, world: bool) -> (usize, bool) {
-        let screen = !self.options.pace && world && !q.ahead.is_empty() && tequila_input::on_loading_screen();
-        self.options.ahead_limit(self.most_ahead, q.ahead.len(), q.hurries, world, screen)
+        let pending = q.ahead.len() + q.soon.len();
+        let screen = !self.options.pace && world && pending != 0 && tequila_input::on_loading_screen();
+        self.options.ahead_limit(self.most_ahead, pending, q.hurries, world, screen)
+    }
+
+    /// Whether one more thread may make what the engine created just now, whatever is made ahead otherwise. (One is always left for what a draw waits for.)
+    /// Not while the game loads: more threads are at both then, as many as the memory allows, and these go first there too.
+    fn helps_soon(&self, q: &Queues, world: bool) -> bool {
+        !q.soon.is_empty() && q.at_ahead < soon_beside(self.most_ahead[1]) && !self.ahead_limit(q, world).1
     }
 
     fn can_help(&self, q: &Queues) -> bool {
-        if q.at_ahead == 0 && q.ahead.len() == 1 {
+        self.can_help_in(q, super::frames::world_drawn())
+    }
+
+    fn can_help_in(&self, q: &Queues, world: bool) -> bool {
+        if (q.at_ahead == 0 && q.ahead.len() == 1) || self.helps_soon(q, world) {
             return true;
         }
-        let (limit, loading) = self.ahead_limit(q, super::frames::world_drawn());
+        let (limit, loading) = self.ahead_limit(q, world);
         if loading {
             // One worker checks headroom. Do not wake the entire pool on every push to a memory-limited queue.
             return !q.load.checking && q.at_ahead < limit && (q.load.sampled.is_none() || q.at_ahead < q.load.slots);
@@ -1562,8 +1799,20 @@ impl Shared {
             if q.over {
                 return None;
             }
-            if let Some(made) = q.now.pop_front() {
+            if let Some(made) = q.waited.pop_front().or_else(|| q.now.pop_front()) {
                 return Some((made, false));
+            }
+            if self.helps_soon(&q, world()) && let Some(made) = q.soon.pop_front() {
+                // (A draw was quicker.)
+                if made.asked.load(Ordering::Acquire) == BEGUN {
+                    continue;
+                }
+                q.at_ahead += 1;
+                // (The wake that brought this thread may have been meant for what is made ahead.)
+                if !(q.soon.is_empty() && q.ahead.is_empty()) && self.can_help(&q) {
+                    self.work.notify_one();
+                }
+                return Some((made, true));
             }
             let (mut limit, loading) = self.ahead_limit(&q, world());
             if loading {
@@ -1585,7 +1834,7 @@ impl Shared {
                     }
                     q = lock(&self.queues);
                     q.load.update(Instant::now(), slots);
-                    if !q.now.is_empty() {
+                    if q.urgent() {
                         self.work.notify_one();
                     }
                     continue;
@@ -1597,7 +1846,8 @@ impl Shared {
                     continue;
                 }
             }
-            if q.at_ahead < limit && let Some(made) = q.ahead.pop_front() {
+            // (While the game loads more threads than [`soon_beside`] are at this: what the engine created just now goes first there too.)
+            if q.at_ahead < limit && let Some(made) = q.soon.pop_front().or_else(|| q.ahead.pop_front()) {
                 // A promoted request can still have an entry here. Don't change priority or register a maker for a completed claim.
                 if self.options.schedule && made.asked.load(Ordering::Acquire) == BEGUN {
                     continue;
@@ -1607,13 +1857,18 @@ impl Shared {
                     self.restore.boosted.fetch_max(q.at_ahead as u64, Ordering::Relaxed);
                 }
                 // The screen or memory budget can change with thousands already queued and no more pushes.
-                if loading && q.at_ahead < limit && !q.ahead.is_empty() {
+                if loading && q.at_ahead < limit && !(q.soon.is_empty() && q.ahead.is_empty()) {
                     self.work.notify_one();
                 }
                 return Some((made, true));
             }
             q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    fn lost(&self) -> bool {
+        // SAFETY: a plain question.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     fn make_one(&self, made: &Arc<Made>, ahead: bool) {
@@ -1624,6 +1879,7 @@ impl Shared {
         }
         let (began, at_work) = (Instant::now(), AtWork::now());
         let mut hit = Hit::default();
+        NO_MEMORY.set(false);
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
         let make = || recipe.make(self, &mut hit);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
@@ -1655,6 +1911,18 @@ impl Shared {
         });
         self.micros.fetch_add(micros, Ordering::AcqRel);
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
+        // (What it draws would else be missing until the game ends.)
+        if let Err(why) = &result
+            && NO_MEMORY.take()
+            && !self.lost()
+            && let Some(rests) = made.tries_again()
+        {
+            tracing::warn!("PC renderer: {why}; there was no memory for it, and a draw may ask for it again in {} s", rests.as_secs());
+            // (It counts as asked for once more then.)
+            self.asked.fetch_sub(1, Ordering::AcqRel);
+            self.making.fetch_sub(1, Ordering::AcqRel);
+            return made.put_back(rests);
+        }
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         self.making.fetch_sub(1, Ordering::AcqRel);
@@ -1975,11 +2243,6 @@ impl Programs {
         let shader = |stage, hash| {
             let program = match p.form {
                 0 => pack.program(hash, stage),
-                super::pack::FINE_HAIR if p.graphics.is_some() => match (hash, stage) {
-                    (super::pack::STRANDS, Stage::Vertex) | (super::pack::HAIR_BLUR, Stage::Pixel) =>
-                        pack.second(hash, stage, p.form).ok_or_else(|| "missing fine hair program".to_string())?,
-                    _ => pack.program(hash, stage),
-                },
                 // (Of a draw's programs only one is ours as a rule: the other is the title's in any case.)
                 super::pack::TITLES if p.graphics.is_some() => pack.second(hash, stage, super::pack::TITLES).unwrap_or_else(|| pack.program(hash, stage)),
                 form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
@@ -1996,6 +2259,10 @@ impl Programs {
 
     fn trims(&self, first: &[u8], pixel: Option<&[u8]>) -> bool {
         self.first.stage == Stage::Mesh && pixel.is_some_and(|pixel| meshtrim::may(first, pixel))
+    }
+
+    fn improved_fog(&self) -> bool {
+        self.first.hash == super::renewed::FOG && self.usual && super::renewed::is_fog(&self.first.code)
     }
 
     fn alternate(&self, pack: &Pack, first: &Code, pixel: Option<&[u8]>) -> Option<Code> {
@@ -2101,8 +2368,10 @@ impl Recipe {
         let pixel = pixel.as_deref();
         let (name, trims) = self.variant(&first, pixel);
         let other = programs.alternate(pack, &first, pixel).map(|code| (compiled::name(name, mark(&code)), code));
+        // Eviction can keep this recipe after a fallback, even without a
+        // disk cache. Never bring Improved back over Current's two rounds.
         if let Some((key, code)) = &other
-            && self.lasting && compiled.is_some_and(|kept| kept.has(*key))
+            && ((self.lasting && compiled.is_some_and(|kept| kept.has(*key))) || (programs.improved_fog() && !super::smooth::improved()))
         {
             return make(code, None, *key, false).map_err(|why| format!("{programs}: alternate: {why}"));
         }
@@ -2113,6 +2382,11 @@ impl Recipe {
         make: impl FnOnce(&Code, Name) -> Result<T, String>) -> Result<T, String> {
         let programs = &self.programs;
         made.or_else(|why| {
+            // A cached alternate would disable Improved on later starts.
+            // Leave the shortage for preparation or the draw's normal retry.
+            if programs.improved_fog() && NO_MEMORY.get() {
+                return Err(format!("{programs}: {why}"));
+            }
             // SAFETY: this only queries the device. A removed device refuses every program.
             let Some((key, code)) = other.filter(|_| unsafe { device.GetDeviceRemovedReason() }.is_ok()) else {
                 return Err(format!("{programs}: {why}"));
@@ -2127,9 +2401,19 @@ impl Recipe {
         let device = &shared.device;
         let broken = shared.broken.get();
         let mut left_out = None;
+        // This switch also controls a separate, earlier filter. Follow the
+        // actual shader, including a cached alternate and a retry on refusal.
+        let fog = self.programs.improved_fog();
+        let mut improved = false;
         let made = self.with_code(device, &shared.pack, shared.compiled.as_ref(), |first, pixel, name, trims| {
-            // (That is no refusal: its alternate was not tried before play either, and what crashes here ends the game.)
-            if self.lasting && broken.is_some_and(|b| b.has(name)) {
+            improved = fog && super::renewed::is_fog(first);
+            // For the pack fallback check its ordinary key as well as the
+            // alternate key. A different key does not make unsafe code safe.
+            if self.lasting && broken.is_some_and(|b| b.has(name) || (fog && !improved && b.has(self.name_with(first, pixel)))) {
+                if improved {
+                    // Do not submit a known bad variant. Retry only the original under its own key.
+                    return Err("Improved fog was refused on this driver".into());
+                }
                 left_out = Some(name);
                 return Ok(None);
             }
@@ -2159,6 +2443,9 @@ impl Recipe {
             }
             self.compile(device, first, pixel, compiled, name).map(|state| Some((state, false)))
         })?;
+        if fog && made.is_some() {
+            super::smooth::loaded(improved);
+        }
         made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
     }
 
@@ -2329,6 +2616,14 @@ impl Recipe {
             stream.0.clear();
             inputs.clear();
             SCRATCH.set((stream, inputs));
+        }
+        #[cfg(test)]
+        let made = tests::without_memory(made);
+        match &made {
+            Ok(_) => NO_MEMORY.set(false),
+            Err(why) if why.code() == E_OUTOFMEMORY => NO_MEMORY.set(true),
+            // (One that is refused where another form of it had no memory may come with that one.)
+            Err(_) => {}
         }
         made.map_err(|e| format!("the card refuses it: {e}"))
     }
@@ -2545,6 +2840,31 @@ pub(crate) mod tests {
     // Without a card.
     // -------------------------------------------------------------------
 
+    #[test]
+    fn the_first_to_set_a_program_of_ours_goes_alone() {
+        const ALL: u32 = 8;
+        for _ in 0..20 {
+            let (used, start) = (OnceLock::new(), std::sync::Barrier::new(ALL as usize));
+            let (begun, first_is_over) = (AtomicU32::new(0), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                for _ in 0..ALL {
+                    s.spawn(|| {
+                        start.wait();
+                        first_alone(&used, || {
+                            if begun.fetch_add(1, Ordering::SeqCst) == 0 {
+                                std::thread::sleep(Duration::from_millis(5));
+                                assert_eq!(begun.load(Ordering::SeqCst), 1, "another one began meanwhile");
+                                first_is_over.store(true, Ordering::SeqCst);
+                            }
+                            assert!(first_is_over.load(Ordering::SeqCst));
+                        });
+                    });
+                }
+            });
+            assert_eq!(begun.into_inner(), ALL, "each sets it once");
+        }
+    }
+
     /// Replay the startup lists without updating a user's history or driver cache.
     #[test]
     #[ignore = "TEQUILA_TEST_PACK, TEQUILA_TEST_LIST, TEQUILA_TEST_DRAWN and D3D12"]
@@ -2724,6 +3044,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_a_draw_stands_still_for_goes_before_what_draws_merely_met() {
+        let Some(device) = device() else { return };
+        let pack = pack("waited", &[7u64, 8, 9].map(|hash| (hash, 3, 0, Data::of(super::super::bindings::tests::COMPUTE).written(), b"a program".to_vec())));
+        let pipelines = Pipelines::new(&device, Arc::new(pack), 0).unwrap();
+        let [a, b, c] = [7, 8, 9].map(|hash| Pipeline::compute(hash, 0));
+        assert!(!lock(&pipelines.shared.queues).urgent());
+        let ahead = pipelines.prepare(&c, false);
+        pipelines.waited_for(&ahead);
+        assert!(!lock(&pipelines.shared.queues).urgent(), "no draw asked for it");
+        let [a, b] = [a, b].map(|of| pipelines.get(&of, false));
+        // (Two draws wait for the same one.)
+        (0..2).for_each(|_| pipelines.waited_for(&b));
+        assert_eq!(lock(&pipelines.shared.queues).waited.len(), 1);
+        let next = || pipelines.shared.next(|| true).unwrap();
+        let (first, was_ahead) = next();
+        assert!(Arc::ptr_eq(&first, &b) && !was_ahead && first.begin(false));
+        pipelines.waited_for(&b);
+        assert!(lock(&pipelines.shared.queues).waited.is_empty(), "a thread is at it");
+        let (second, was_ahead) = next();
+        assert!(Arc::ptr_eq(&second, &a) && !was_ahead && second.begin(false));
+        // Its other entry comes round, and nobody makes it twice.
+        assert!(lock(&pipelines.shared.queues).urgent());
+        let (again, _) = next();
+        assert!(Arc::ptr_eq(&again, &b) && !again.begin(false));
+        assert!(!lock(&pipelines.shared.queues).urgent());
+        assert!(next().1, "then what is made ahead");
+    }
+
+    #[test]
+    fn more_threads_are_at_what_was_just_created_where_there_are_many() {
+        assert_eq!([1, 3, 5, 14, 23, 31, usize::MAX].map(soon_beside), [1, 3, 4, 4, 7, 8, 4]);
+    }
+
+    #[test]
+    fn a_program_that_writes_beside_its_targets_is_told() {
+        let Some(device) = device() else { return };
+        let of = |hash, uavs, root: Vec<u8>| (hash, 2, 0, Data { uavs, roots: [Vec::new(), Vec::new(), root], ..Data::of(PIXEL) }.written(), b"a program".to_vec());
+        let vertex = (1u64, 1, 0, Data::of(VERTEX).written(), b"a program".to_vec());
+        let pack = pack("beside", &[vertex, of(2, Vec::new(), Vec::new()), of(3, vec![[0, 2, 8, 2]], Vec::new()), of(4, Vec::new(), vec![7])]);
+        let pipelines = Pipelines::new(&device, Arc::new(pack), 0).unwrap();
+        // (The last is in no pack.)
+        let beside = [None, Some(2), Some(3), Some(4), Some(5)].map(|pixel| pipelines.writes_beside(&described(1, pixel, state())));
+        assert_eq!(beside, [false, false, true, true, true]);
+    }
+
+    #[test]
     fn partition_selects_the_same_oldest_states_including_ties_and_short_lists() {
         for count in [0, 1, 17, 256, 10_327] {
             let idle: Vec<_> = (0..count).map(|i| (((i * 73) % 31) as u32, i)).collect();
@@ -2896,6 +3262,90 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_was_created_during_play_does_not_wait_for_the_one_thread_that_preloads() {
+        if !super::super::soon::on() {
+            return;
+        }
+        // (On the software device: nothing is made here.)
+        let (Some(gpu), Some(pack)) = (super::super::files_card::upload_test_gpu(), small_pack("soon")) else { return };
+        let mut pipelines = Pipelines::new(&gpu.device, pack, 0).unwrap().at_most(8);
+        Arc::get_mut(&mut pipelines.shared).unwrap().most_ahead = most_ahead(6, None, true);
+        let s = pipelines.shared.clone();
+        let programs = super::super::programs::Programs::new(pipelines, Box::new(|_| None), Duration::ZERO);
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        // (Of one that was asked for already this changes nothing.)
+        let made = |n| programs.pipelines.prepare(&with_mask(n), false);
+        let is = |next: Option<(Arc<Made>, bool)>, n| next.is_some_and(|(next, ahead)| Arc::ptr_eq(&next, &made(n)) && ahead);
+        (0..3).for_each(|n| drop(made(n)));
+        assert!(is(s.next(|| true), 0) && made(0).begin(true));
+        assert!(!s.can_help(&lock(&s.queues)) || !s.options.pace, "one thread preloads during play");
+        // The first is being made, the second was asked for ahead before; one comes twice, and the last is in no list.
+        for n in [0, 2, 10, 11, 12, 2, 11] {
+            programs.soon(&with_mask(n), true);
+        }
+        programs.soon(&with_mask(20), false);
+        let soon: Vec<_> = lock(&s.queues).soon.iter().map(|m| m.name).collect();
+        assert_eq!(soon, [20, 2, 10, 11, 12].map(|n| made(n).name));
+        assert!(programs.line().contains(" 5 asked for as soon as they were created;"), "{}", programs.line());
+        assert_eq!(programs.pipelines.stats().waiting, 7, "none counts twice");
+        // What a draw waits for goes first, and one of them it did not wait for in vain is not made twice.
+        programs.pipelines.get(&with_mask(100), false);
+        assert!(s.next(|| true).is_some_and(|(_, ahead)| !ahead));
+        assert!(made(10).begin(false));
+        // In their order, on as many threads as are left of four.
+        for n in [20, 2, 11] {
+            assert!(s.can_help(&lock(&s.queues)));
+            assert!(is(s.next(|| true), n) && made(n).begin(true));
+        }
+        let mut q = lock(&s.queues);
+        assert!(!s.helps_soon(&q, true));
+        assert_eq!((q.soon.len(), q.ahead.len(), q.at_ahead), (1, 2, 4));
+        // Where more threads than that make things ahead, they go first too.
+        q.hurries = true;
+        drop(q);
+        assert!(is(s.next(|| true), 12));
+        // The second entry of what was moved is passed over, and no thread counts for it.
+        let mut q = lock(&s.queues);
+        (q.hurries, q.at_ahead) = (false, 0);
+        drop(q);
+        assert!(is(s.next(|| true), 1));
+        lock(&s.queues).at_ahead = 0;
+        drop(made(30));
+        assert!(is(s.next(|| true), 30));
+        let q = lock(&s.queues);
+        assert_eq!((q.soon.len(), q.ahead.len(), q.at_ahead), (0, 0, 1));
+    }
+
+    #[test]
+    fn what_was_created_waits_too_while_the_game_loads_and_memory_is_nearly_gone() {
+        if !super::super::soon::on() {
+            return;
+        }
+        let (Some(gpu), Some(pack)) = (super::super::files_card::upload_test_gpu(), small_pack("soon-paused")) else { return };
+        let mut pipelines = Pipelines::new(&gpu.device, pack, 0).unwrap();
+        let shared = Arc::get_mut(&mut pipelines.shared).unwrap();
+        shared.most_ahead = most_ahead(6, None, true);
+        shared.options.load_processors = 8;
+        (shared.options.burst, shared.options.pace) = (false, true);
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        (0..3).for_each(|n| _ = pipelines.prepare_soon(&with_mask(n), false, false));
+        let s = &pipelines.shared;
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut q = lock(&s.queues);
+        assert_eq!((q.soon.len(), q.ahead.len()), (3, 0));
+        q.load.update(later, Some(0));
+        assert!(!s.helps_soon(&q, false) && !s.can_help_in(&q, false), "no memory, and the game loads");
+        assert!(s.helps_soon(&q, true), "in play that figure is an old one");
+        // With memory again they are made, though nothing else waits.
+        q.load = LoadBudget::default();
+        q.load.update(later, Some(1));
+        assert!(s.can_help_in(&q, false));
+        drop(q);
+        assert!(s.next(|| false).is_some_and(|(_, ahead)| ahead));
+        assert!(!s.can_help_in(&lock(&s.queues), false), "as many as the memory is for");
+    }
+
+    #[test]
     fn the_panel_counts_active_builds_once() {
         let s = Stats { made: 10, gone: 3, making: 2, waiting: 6, ..Stats::default() };
         assert_eq!(s.for_panel(), [7, 2, 6]);
@@ -3041,9 +3491,10 @@ pub(crate) mod tests {
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
     // -------------------------------------------------------------------
 
+    const DXC: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
+
     /// A program of the finished programs' registers, compiled here.
     pub(crate) fn compiled(profile: &str, source: &str) -> Option<Vec<u8>> {
-        const DXC: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
         if !Path::new(DXC).exists() {
             eprintln!("skipped: no dxc at {DXC}");
             return None;
@@ -3071,6 +3522,24 @@ pub(crate) mod tests {
             let _ = std::fs::remove_dir(folder);
         }
         Some(code)
+    }
+
+    /// What a program is, in DXC's words, but for the lines that say which DXC and which validator made it.
+    fn told_by_dxc(name: &str, code: &[u8]) -> Vec<String> {
+        let file = std::env::temp_dir().join("tequila_pc_render_test").join(format!("{}-{name}.dxil", std::process::id()));
+        std::fs::write(&file, code).unwrap();
+        let run = std::process::Command::new(DXC).arg("-dumpbin").arg(&file).output().unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(run.status.success(), "dxc: {}", String::from_utf8_lossy(&run.stderr));
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        // (`!llvm.ident = !{!0}`: then the line that begins with `!0 = ` has it.)
+        let line_of = |what: &str| {
+            let at = text.lines().find_map(|line| line.strip_prefix(what)?.strip_prefix(" = !{")?.strip_suffix('}'));
+            format!("{} = ", at.unwrap_or_else(|| panic!("no {what} in {text}")))
+        };
+        let makers = ["!llvm.ident", "!dx.valver"].map(line_of);
+        let others = |line: &&str| !line.starts_with("; shader hash: ") && !makers.iter().any(|maker| line.starts_with(maker.as_str()));
+        text.lines().filter(others).map(str::to_owned).collect()
     }
 
     /// Three corners of the whole picture (as a triangle: half of it), or one triangle over all of it, at a depth from word 1.
@@ -3171,6 +3640,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn programs_that_are_named_are_neither_made_nor_drawn_with() {
+        assert_eq!(hashes_in(""), [0; 0]);
+        assert_eq!(hashes_in(" 0x00000000000000AB, cd+0000000000000009;AB nothing 0"), [0x9, 0xab, 0xcd]);
+        assert!(named_among(&[], [Some(1); 4]).is_none() && named_among(&[7], [Some(8), None, None, Some(9)]).is_none());
+        for place in 0..4 {
+            let mut programs = [Some(8), None, None, Some(9)];
+            programs[place] = Some(7);
+            assert_eq!(named_among(&[7], programs).unwrap(), format!("program 0000000000000007 is left out ({LEAVE_OUT})"));
+        }
+        let (Some(device), Some(pack)) = (device(), small_pack("named")) else { return };
+        let mut pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        Arc::get_mut(&mut pipelines.shared).unwrap().options.leave_out = vec![V_CORNERS];
+        let [out, stays] = [V_CORNERS, V_TRIANGLE].map(|vertex| pipelines.get(&described(vertex, None, depth_alone()), false));
+        assert!(out.failed().is_some_and(|why| why.contains(LEAVE_OUT)) && out.state().is_none());
+        assert!(stays.failed().is_none());
+        assert_eq!(pipelines.stats().waiting, 1, "nobody makes the one that is left out");
+        // What prepares pipelines for the disk still makes it.
+        assert!(pipelines.shared.recipe(&described(V_CORNERS, None, depth_alone()), false).is_ok());
+    }
+
+    #[test]
     fn what_a_draw_wants_is_made_first() {
         let (Some(device), Some(pack)) = (device(), small_pack("order")) else { return };
         let pipelines = Pipelines::new(&device, pack, 0).unwrap();
@@ -3252,6 +3742,125 @@ pub(crate) mod tests {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.unwrap();
         assert!(std::mem::take(&mut *lock(&s.makers))[0].raised);
         [one, other].iter().for_each(|m| m.finish(Err("a test's".into())));
+    }
+
+    thread_local! {
+        /// For so many of the pipelines this thread has the driver make next there is no memory.
+        static SHORT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Does as a driver that runs out of memory.
+    pub(super) fn without_memory(made: windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
+        let left = SHORT.get();
+        if left == 0 {
+            return made;
+        }
+        SHORT.set(left - 1);
+        Err(E_OUTOFMEMORY.into())
+    }
+
+    /// Use real, valid bytecode. Inject a shortage in each preparation path
+    /// and then in a live creation, without actually exhausting the card.
+    pub(in crate::render) fn fog_shortage(mut p: Pipelines, of: &Pipeline) {
+        use super::super::smooth;
+        let cache = p.shared.compiled.as_ref().unwrap();
+        let primary = p.missing(of, false).unwrap();
+        assert_eq!(primary.0, Missing::Whole);
+        let job = Scan::default().check(&p, of, false).unwrap().unwrap();
+        for fast in [false, true] {
+            let before = p.short();
+            SHORT.set(1);
+            let kept = if fast { job.keep(&p, of, false) } else { p.keep(of, false) };
+            assert!(kept.is_err(), "unexpected alternate after a shortage, fast={fast}");
+            p.note_shortage();
+            assert_eq!(p.short(), before + 1);
+            assert_eq!(cache.len(), 0);
+            assert_eq!(p.missing(of, false).unwrap(), primary);
+        }
+
+        let made = p.get(of, false);
+        SHORT.set(1);
+        p.shared.make_one(&made, false);
+        assert!(made.failed().is_none() && made.state().is_none());
+        assert_eq!(smooth::choice(), "2");
+        assert_eq!(cache.len(), 0);
+        assert_eq!(p.missing(of, false).unwrap(), primary);
+        made.rests.store(0, Ordering::Release);
+        p.request_again(&made, of, false);
+        p.shared.make_one(&made, false);
+        assert!(made.state().is_some());
+        assert_eq!(smooth::choice(), "2");
+        assert_eq!(p.missing(of, false).unwrap(), (Missing::Nothing, primary.1));
+        // has() sees queued blobs too. Count the entries only once the writer is done.
+        assert!(p.finish_writes());
+        assert_eq!(p.shared.compiled.as_ref().unwrap().len(), 1);
+    }
+
+    /// Keep the very same recipe over a simulated fallback. No saved
+    /// alternate is needed for the second lookup to stay with the pack.
+    pub(in crate::render) fn fog_recreated(pipelines: &Pipelines, of: &Pipeline) {
+        use super::super::{renewed, smooth};
+        let s = &pipelines.shared;
+        let (_, recipe) = s.recipe(of, false).unwrap();
+        let improved = || recipe.with_code(&s.device, &s.pack, None, |first, _, _, _| Ok(renewed::is_fog(first))).unwrap();
+        assert!(improved());
+        smooth::ask_fog("0");
+        assert!(improved() && smooth::pending("0"));
+        assert_eq!(smooth::choice(), "2");
+        smooth::loaded(false);
+        assert!(!improved() && !smooth::pending("0"));
+        assert_eq!(smooth::choice(), "0");
+        smooth::ask_fog("1");
+        assert!(!improved());
+        assert_eq!(smooth::choice(), "1");
+    }
+
+    /// That passes: the pipeline is asked for again a little later, and nobody waits for it meanwhile. Where it never passes, there is none.
+    #[test]
+    fn a_pipeline_there_was_no_memory_for_comes_later() {
+        // (The card refuses one of these.)
+        if separate_refusals("a_pipeline_there_was_no_memory_for_comes_later") {
+            return;
+        }
+        let (Some(device), Some(pack)) = (device(), small_pack("no-memory")) else { return };
+        // (Without threads: this one makes them.)
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let counts = || {
+            let s = pipelines.stats();
+            [s.made, s.failed, s.waiting, s.making]
+        };
+        let made = pipelines.get(&with_mask(1), false);
+        SHORT.set(1);
+        pipelines.shared.make_one(&made, false);
+        assert_eq!((made.failed(), made.state().is_some(), counts()), (None, false, [0; 4]));
+        let (began, long) = (Instant::now(), Duration::from_secs(60));
+        assert!(!made.comes(long) && made.wait(long).is_none() && began.elapsed() < Duration::from_secs(20), "nobody is at it");
+        // Too soon, and then not any more.
+        made.rests.store(clock() + 60_000, Ordering::Release);
+        pipelines.request_again(&made, &with_mask(1), false);
+        assert_eq!(counts(), [0; 4]);
+        made.rests.store(clock() - 1, Ordering::Release);
+        pipelines.request_again(&made, &with_mask(1), false);
+        assert_eq!(counts(), [0, 0, 1, 0]);
+        pipelines.shared.make_one(&made, false);
+        assert_eq!((made.failed(), pipelines.want(&made), counts()), (None, true, [1, 0, 0, 0]));
+        // One there is never memory for.
+        let never = pipelines.get(&with_mask(2), false);
+        SHORT.set(TRIES);
+        for n in 1..=TRIES {
+            never.rests.store(0, Ordering::Release);
+            pipelines.request_again(&never, &with_mask(2), false);
+            assert_eq!(counts(), [1, 0, 1, 0], "{n}");
+            pipelines.shared.make_one(&never, false);
+            assert_eq!(never.failed().is_some(), n == TRIES, "{n}");
+        }
+        assert_eq!((SHORT.get(), counts()), (0, [1, 1, 0, 0]));
+        // What the card refuses is not tried again.
+        let refused = pipelines.get(&described(V_TRIANGLE, None, Graphics { samples: DXGI_SAMPLE_DESC { Count: 0, Quality: 0 }, ..depth_alone() }), false);
+        pipelines.shared.make_one(&refused, false);
+        assert!(refused.failed().is_some_and(|why| why.contains("refuses it")));
+        assert_eq!([0; 4].map(|_| made.tries_again().map(|rests| rests.as_secs())), [Some(1), Some(4), Some(16), None]);
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
@@ -3722,10 +4331,17 @@ pub(crate) mod tests {
     #[test]
     fn cold_keep_hands_off_only_temporary_states_after_copying_their_blobs() {
         use super::super::compiled::{card, tests::folder};
+        /// The folder goes whatever comes of the test, behind everything that has its files open.
+        struct Goes(std::path::PathBuf);
+        impl Drop for Goes {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let (Some(device), Some(pack)) = (device(), small_pack("cold-drops")) else { return };
-        let dir = folder("cold-drops");
+        let dir = Goes(folder("cold-drops"));
         let head = card(&device).unwrap();
-        let mut pipelines = Pipelines::with(&device, pack, 0, Some(Compiled::open(&dir, head).unwrap())).unwrap();
+        let mut pipelines = Pipelines::with(&device, pack.clone(), 0, Some(Compiled::open(&dir.0, head).unwrap())).unwrap();
         assert!(pipelines.drops.is_none());
         // Hold the states in a bounded channel so both paths can be checked
         // before release. A third compile must still finish with a full queue.
@@ -3738,9 +4354,10 @@ pub(crate) mod tests {
             }
             for item in receive {
                 let PsoDrop::Temporary(state) = item else { panic!("live batch") };
-                let bytes = blob(&state).unwrap();
+                // (Whether it is alive. Its bytes need not be those that were kept: the driver may put other ones together each time it is asked.)
+                let alive = blob(&state).is_some_and(|bytes| !bytes.is_empty());
                 drop(state);
-                released.send(bytes).unwrap();
+                released.send(alive).unwrap();
             }
         });
         pipelines.drops = Some(PsoDrops { send, worker });
@@ -3756,16 +4373,26 @@ pub(crate) mod tests {
         assert!(pipelines.keep(&of(3), false).unwrap());
         assert!(!pipelines.keep(&of(3), false).unwrap());
         assert!(pipelines.finish_writes());
-        let expected = [1, 2].map(|mask| {
+        // All three were kept before their states were handed off.
+        for mask in 1..=3 {
             let recipe = pipelines.shared.recipe(&of(mask), false).unwrap().1;
             let name = recipe.name_with(&job.pair.first, None);
-            pipelines.shared.compiled.as_ref().unwrap().get(name).unwrap()
-        });
+            assert!(!pipelines.shared.compiled.as_ref().unwrap().get(name).unwrap().is_empty(), "{mask}");
+        }
+        assert!(observed.try_recv().is_err(), "the queue is held until here");
         resume.send(()).unwrap();
         drop(pipelines);
-        assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
+        // The two there was room for; the third was dropped where it was made.
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [true, true]);
+        // And what was kept is what the driver takes for these three.
+        let again = Pipelines::with(&device, pack, 1, Some(Compiled::open(&dir.0, head).unwrap())).unwrap();
+        for mask in 1..=3 {
+            let made = again.get(&of(mask), false);
+            assert!(made.wait(Duration::from_secs(20)).is_some(), "{:?}", made.failed());
+        }
+        assert_eq!(again.stats().from_disk, 3);
+        drop(again);
         assert_eq!(complaints(&device), Vec::<String>::new());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4371,7 +4998,12 @@ pub(crate) mod tests {
         assert_eq!(taken.iter().map(ToString::to_string).collect::<Vec<_>>(), ["sv_position0 (row 0, xyzw)"]);
         assert_eq!(QUAD_MASK_BINDINGS.word_count(), 4);
         let Some(again) = compiled("ps_6_0", include_str!("../../shaders/quad_mask.hlsl")) else { return };
-        assert!(again == QUAD_MASK_SHADER, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
+        // (Another DXC writes its own version into the file, so the bytes are not the same where that is not the one that made ours.)
+        if again != QUAD_MASK_SHADER {
+            let [ours, again] = [("quad-mask-ours", QUAD_MASK_SHADER), ("quad-mask-again", &again[..])].map(|(name, code)| told_by_dxc(name, code));
+            assert!(ours.iter().any(|line| line.contains("@dx.op.discard")), "{ours:#?}");
+            assert_eq!(ours, again, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
+        }
     }
 
     // -------------------------------------------------------------------
@@ -4467,7 +5099,7 @@ pub(crate) mod tests {
     /// driver sees it, so the software device tells it as well, in a twentieth of the time. And it leaves nothing on the disk: the driver
     /// keeps every pipeline it makes, some 80 KB each, which for all of the game's are many gigabytes nobody reads again. What it cannot
     /// make are the 1,230 compute programs that want waves of 32: it has waves of 4.
-    fn chosen_device(software: bool) -> ID3D12Device {
+    pub(crate) fn chosen_device(software: bool) -> ID3D12Device {
         // (Also for the software device: it turns the debug layer on where that is asked for.)
         let device = device().expect("a D3D12 device");
         let software = std::env::var("TEQUILA_WARP").map_or(software, |v| v != "0");
@@ -4498,7 +5130,8 @@ pub(crate) mod tests {
             return;
         };
         let device = chosen_device(false);
-        let pack = Arc::new(Pack::open(std::path::Path::new(&path)).unwrap());
+        let pack = Arc::new(Pack::open(std::path::Path::new(&path)).unwrap().with_reno4(true));
+        assert!(pack.has_reno4(), "the pack has no form 87 of both LUT programs");
         let pipelines = Pipelines::new(&device, pack.clone(), 1).unwrap();
         let mut marked = std::collections::HashSet::new();
         let mut roots = 0usize;
@@ -4599,6 +5232,29 @@ pub(crate) mod tests {
         went.print(began);
     }
 
+    /// Every pipeline of the game's with one of our programs for hair, on the software device, with and without the quad mask.
+    #[test]
+    #[ignore = "needs the pack (`TEQUILA_TEST_PACK`) and the list of the game's pipelines beside it"]
+    fn the_hair_pipelines_are_made() {
+        use super::super::hair::{SMOOTHED, STRANDS};
+        let device = software_device();
+        let file = real();
+        let pack = Arc::new(Pack::open(&file).unwrap());
+        let list = created::pipelines(&file.with_file_name("render.pipelines")).unwrap();
+        let (mut strands, mut smoothed) = (0, 0);
+        let mut these: Vec<(&Pipeline, bool)> = Vec::new();
+        for p in list.iter().filter(|p| p.vertex == Some(STRANDS) || p.pixel == Some(SMOOTHED)) {
+            strands += usize::from(p.vertex == Some(STRANDS));
+            smoothed += usize::from(p.pixel == Some(SMOOTHED));
+            these.extend([(p, false), (p, true)]);
+        }
+        println!("{strands} pipelines draw strands, {smoothed} lay them back smoothed");
+        let (began, mut went) = (Instant::now(), Went::default());
+        make(&device, &pack, &these, &mut went);
+        went.print(began);
+        assert!(strands > 0 && smoothed > 0 && went.failed.is_empty() && went.said.is_empty());
+    }
+
     /// Every program of the pack that traces rays, on the card (the software device traces none).
     #[test]
     #[ignore = "needs a pack with programs that trace rays (`TEQUILA_TEST_PACK`)"]
@@ -4638,6 +5294,29 @@ pub(crate) mod tests {
         make(&device, &pack, &these, &mut went);
         went.print(began);
         assert!(compute > 100 && !seen.is_empty());
+    }
+
+    /// The game's pipelines with a program the new RenoDX grades in, on the card, with and without the quad mask.
+    #[test]
+    #[ignore = "needs a pack with the new RenoDX (`TEQUILA_TEST_PACK`) and the list of the game's pipelines beside it"]
+    fn the_programs_of_the_new_renodx_are_made() {
+        use super::super::pack::RENO4;
+        let device = chosen_device(false);
+        let file = real();
+        let pack = Arc::new(Pack::open(&file).unwrap().with_reno4(true));
+        assert!(pack.has_reno4());
+        let graded: std::collections::BTreeSet<_> = pack.of_form(RENO4).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let list = created::pipelines(&file.with_file_name("render.pipelines")).unwrap();
+        let has = |hash: Option<u64>, stage| hash.is_some_and(|hash| graded.contains(&(hash, stage)));
+        let all: Vec<_> = list.into_iter().filter(|p| (has(p.compute, Stage::Compute) || has(p.pixel, Stage::Pixel)) && seen.insert((p.compute, p.mesh, p.vertex, p.pixel))).collect();
+        let programs: std::collections::BTreeSet<_> = all.iter().filter_map(|p| p.compute.or(p.pixel)).collect();
+        println!("{} pipelines of {} programs", all.len(), programs.len());
+        let these: Vec<(&Pipeline, bool)> = all.iter().flat_map(|p| [(p, false), (p, true)]).filter(|(p, quad)| !(*quad && p.compute.is_some())).collect();
+        let (began, mut went) = (Instant::now(), Went::default());
+        make(&device, &pack, &these, &mut went);
+        went.print(began);
+        assert!(!these.is_empty() && went.failed.is_empty());
     }
 
     /// (d) All of the game's pipelines, on the software device. `TEQUILA_PART=2/10`: the second tenth; `TEQUILA_QUAD=1`: with the quad

@@ -265,8 +265,12 @@ pub(crate) fn forced() -> bool {
 // queries, shader preparation and offline probes free of file side effects.
 fn start_session() {
     static START: std::sync::Once = std::sync::Once::new();
+    // Outside the Once: a run that begins forced must not use it up, or a later plain "on" has no session.
+    if !guardrails() || forced() {
+        return;
+    }
     START.call_once(|| {
-        if !guardrails() || forced() || RUN.get().is_some() {
+        if RUN.get().is_some() {
             return;
         }
         let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else {
@@ -1386,6 +1390,8 @@ impl State {
         if self.marked || !guardrails() || forced() {
             return true;
         }
+        // "Force on" may have become "on" since the presenter last asked.
+        start_session();
         let Some(run) = RUN.get() else {
             give_up("Cannot own the NR session lock".into());
             return false;

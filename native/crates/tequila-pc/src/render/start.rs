@@ -183,19 +183,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
+    crate::mods::profiles::start();
+    super::smooth::begin(crate::rows::is("fog_filter").unwrap_or("0"));
     let (came, windows_cache) = prepare::before_play(&device, places);
     let checked = Instant::now();
     let (compiled, drawn, before, anew) = kept(&device, graphics, folder.as_deref(), windows_cache);
     // What was prepared is gone if it had to be thrown away just now.
     let prepared = came == prepare::Came::Whole && !anew;
     let opened = Instant::now();
-    crate::mods::profiles::start();
     let pack = Arc::new(Pack::open(&places.programs)?
         .with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into))
         .with_enhanced_gore(&places.programs)
-        .with_profiles(&places.programs));
+        .with_profiles(&places.programs)
+        .with_reno4(super::hdr::wants_programs()));
     let mapped = Instant::now();
     super::theirs::says(&pack);
+    super::smooth::announce(&pack);
     super::hdr::use_pack(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
@@ -218,6 +221,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .keep_graphics(keep_graphics)
         .compute_stays(super::pipelines::compute_stays_asked())
         .without(broken(&device, folder.as_deref()));
+    // Start this one early. A driver fallback also changes the two rounds
+    // that run before the composite, so find out before the first frame.
+    let fog = super::smooth::improved().then(|| pipelines.get(&super::desc::Pipeline::compute(super::renewed::FOG, 0), false));
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     // SAFETY: the image and its tracker globals stay mapped for the renderer's lifetime.
@@ -230,22 +236,31 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     let viewed = Instant::now();
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
-    // starts, and draws into atlases when something appears.
+    // starts, and draws into atlases when something appears. Only what lies over the world and hides nothing of it may come late
+    // ([`super::programs::may_come_late`]): that waits `wait_budget` for a frame's time in all.
     let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
+    if let Some(fog) = fog {
+        if !fog.comes(wait) && let Some(reason) = fog.failed() {
+            super::smooth::fallback(reason);
+        }
+    }
     let wait_budget = super::programs::pipeline_wait_budget();
     if !wait.is_zero() {
         match wait_budget {
             Some(budget) => tracing::info!(
                 budget_ms = budget.as_millis() as u64,
-                "PC renderer: in-world graphics pipelines wait up to {} ms per frame before deferring (LARP_PIPELINE_WAIT_MS=0 blocks as before)",
+                "PC renderer: what mixes with the picture behind it waits up to {} ms per frame for its pipeline and is left out until then; all else waits (LARP_PIPELINE_WAIT_MS=0: nothing is left out)",
                 budget.as_millis()
             ),
             None => tracing::info!("PC renderer: LARP_PIPELINE_WAIT_MS=0: draws block until their pipeline is ready"),
         }
     }
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).with_wait_budget(wait_budget).noted_in(drawn);
+    let programs = Programs::new(pipelines, Box::new(device::described), wait).with_wait_budget(wait_budget)
+        // (What fades is drawn whole until the pipeline with its pattern is there. 0: it waits for that.)
+        .whole_at_first(super::dlss_inputs::says("LARP_PC_PIPELINES_SOLID"))
+        .noted_in(drawn);
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
-    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());
+    let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::light::forms_in(&pack), super::recorder::prove::asked(&pack)].concat());
     super::clock::start(&device);
     super::work::start(&device);
     super::trail::start(&device);
@@ -305,7 +320,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let descriptions = Arc::new(known(places).into_iter().map(created::List::new).collect::<Vec<_>>());
     if let Some(folder) = folder {
         let (known, r) = (descriptions.clone(), r.clone());
-        thread("pc-met".into(), Box::new(move || met.work(&folder, known, &|of| r.programs.soon(of))))?;
+        thread("pc-met".into(), Box::new(move || met.work(&folder, known, &|of, listed| r.programs.soon(of, listed))))?;
     }
     {
         let l = lists.clone();

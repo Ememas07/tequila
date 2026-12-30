@@ -50,7 +50,12 @@ static const uint STAT_LIVE_PARALLAX = 13u;
 static const uint STAT_LIVE_CLOUDS = 14u;
 static const uint SUN_STATS_BOUND = 4u;
 static const uint SUN_CLOUDS_VALID = 8u;
-static const uint SUN_CLOUDS_REQUIRED = 16u;
+static const uint SUN_FAR_GAP = 32u;
+static const uint SUN_CLOUDS_WANTED = 64u;
+static const uint SUN_SEED_FRAME = 128u;
+static const uint SUN_SEED_PIXEL = 256u;
+static const uint SUN_FAR_ALL = 512u;
+static const uint SUN_HAIR_SHELLS = 1024u;
 static const uint MAX_CANDIDATES = 64u;
 static const uint HIT_CLEAR = 0u;
 static const uint HIT_BLOCKED = 1u;
@@ -240,12 +245,15 @@ float CutoutHits(inout RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query, uint
     return last_commit;
 }
 
-uint NearBlocker(float3 origin, float3 dir, float least, inout bool unknown,
+uint NearBlocker(float3 origin, float3 dir, float least, bool distant, inout bool unknown,
                  inout SunTally tally) {
     for (uint walk = 0u; walk < 2u; ++walk) {
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         RayDesc ray = MakeRay(origin, dir, least, FAR_RAY);
-        query.TraceRayInline(near_scene, RAY_FLAG_NONE, NEAR_MASK, ray);
+        // Far from the camera the title asks fewer kinds of things, and only for the faces towards the sun.
+        uint kinds = distant && (sun_bias_bound & SUN_FAR_ALL) == 0u ? FAR_MASK : NEAR_MASK;
+        if ((sun_bias_bound & SUN_HAIR_SHELLS) == 0u) kinds &= ~HAIR_SHELLS;
+        query.TraceRayInline(near_scene, distant ? FAR_FACES : RAY_FLAG_NONE, kinds, ray);
         float cutout = CutoutHits(query, 0u, ray, unknown, tally);
         if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return HIT_CLEAR;
 
@@ -278,13 +286,33 @@ float3 SampleCone(float2 u, float3 axis, float3 t, float3 bt) {
     return normalize(t * (sin_t * cos(phi)) + bt * (sin_t * sin(phi)) + axis * (1.0 - drop));
 }
 
-float SampleVisibility(float3 origin, float3 dir, float least, float stock, float cover, inout SunTally tally) {
+// The title's own distant sun rays pass over what stands this close to the surface: far away the
+// scene holds stand-ins, which would shade the very building they stand for.
+float StandInGap(float3 N, float z) {
+    float away = abs(z);
+    float pixel = 2.0 * length(ray_y) * inv_size.y * away;
+    return 8.5 - 5.0 * smoothstep(140.0, 200.0, away) + 0.2 / max(0.1, abs(dot(N, to_sun))) + 2.0 * pixel;
+}
+
+// Which rays a pixel draws: one sequence for a block (the default), its own one anew in each frame, or its own one through all frames.
+BlockSequence SunSequence(uint2 px, uint samples) {
+    if ((sun_bias_bound & (SUN_SEED_FRAME | SUN_SEED_PIXEL)) == 0u) return MakeBlockSequence(px, frame_index, samples, 0u);
+    bool anew = (sun_bias_bound & SUN_SEED_FRAME) != 0u;
+    uint state = SeedPixel(px, anew ? frame_index : 0u);
+    BlockSequence own;
+    own.first = anew ? 0u : frame_index * samples;
+    own.seeds.x = NextUint(state);
+    own.seeds.y = NextUint(state);
+    return own;
+}
+
+float SampleVisibility(float3 origin, float3 dir, float least, float gap, bool distant, float stock, float cover, inout SunTally tally) {
     bool unknown = false;
-    uint near_hit = NearBlocker(origin, dir, least, unknown, tally);
+    uint near_hit = NearBlocker(origin, dir, least, distant, unknown, tally);
     bool blocked = near_hit == HIT_BLOCKED;
     unknown = unknown || near_hit == HIT_UNKNOWN;
     if (near_hit == HIT_CLEAR && Has(FAR_BOUND)) {
-        RayDesc ray = MakeRay(origin, dir, SphereExit(origin, dir), FAR_RAY);
+        RayDesc ray = MakeRay(origin, dir, max(SphereExit(origin, dir), gap), FAR_RAY);
         blocked = FarBlocker(ray, unknown, tally);
     }
     uint outcome = blocked ? STAT_BLOCKED : unknown ? STAT_CANDIDATE : STAT_CLEAR;
@@ -357,6 +385,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float z = LinearZ(depth);
     float3 P = Position(px, z);
     float weight = NearWeight(P);
+    if (sun_reach > 0.0) weight *= 1.0 - smoothstep(0.8 * sun_reach, sun_reach, length(P));
     if (!(weight > 0.0)) return;
     float3 N = DecodeTitleNormal(in_normal.Load(int3(px, 0)).yzw);
     if (!(dot(N, to_sun) > 0.0)) return;
@@ -366,15 +395,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     float parallax = ReceiverParallax(px, depth, N);
     bool live_clouds = false;
     float cover = CloudCover(P, live_clouds);
-    if ((sun_bias_bound & SUN_CLOUDS_REQUIRED) != 0u && !live_clouds) return;
+    bool clouds_lost = !live_clouds && (sun_bias_bound & SUN_CLOUDS_WANTED) != 0u;
     float k = live_bias ? live_k : 0.0005;
     float lift = 0.0025 * abs(z);
     float3 origin = live_bias ? P + N * lift : P * 0.9995 + N * max(0.015, lift);
+    // Not the depth: that changes for the same wall when the camera turns.
+    float away = length(P);
     float least = max(0.001, 2.0 * k * abs(z) + parallax);
+    if (sun_near_gap > 0.0) least = max(least, sun_near_gap * smoothstep(50.0, 140.0, away));
+    float gap = (sun_bias_bound & SUN_FAR_GAP) != 0u ? StandInGap(N, z) : 0.0;
+    // A fixed pattern over the last tenth hides the line where the rule begins.
+    float pattern = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
+    bool distant = sun_far_rule > 0.0 && away > sun_far_rule * (0.9 + 0.1 * pattern);
     float3 t, bt;
     Basis(to_sun, t, bt);
     uint samples = clamp(spp, 1u, 16u);
-    BlockSequence sequence = MakeBlockSequence(px, frame_index, samples, 0u);
+    BlockSequence sequence = SunSequence(px, samples);
     uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
     counts[STAT_LIVE_BIAS] = live_bias ? 1u : 0u;
     counts[STAT_LIVE_PARALLAX] = parallax > 0.0 ? 1u : 0u;
@@ -386,9 +422,13 @@ void main(uint3 id : SV_DispatchThreadID) {
 #define tally counts
 #endif
     for (uint i = 0u; i < samples; ++i) {
-        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, cover, tally);
+        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, gap, distant, stock, cover, tally);
     }
-    visible = lerp(stock * stock, visible / float(samples), weight);
+    visible /= float(samples);
+    // Without the map the title's own mask, which has the clouds in it, keeps the light from jumping. Both have the
+    // shadows, so the darker one counts and not the product.
+    if (clouds_lost) visible = min(visible, stock * stock);
+    visible = lerp(stock * stock, visible, weight);
     mask_out[px] = sqrt(saturate(visible));
     if ((sun_bias_bound & SUN_STATS_BOUND) == 0u) return;
 #if PT_LEAN

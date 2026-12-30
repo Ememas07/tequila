@@ -15,6 +15,9 @@
 //!
 //! The missing entry is looked for once more, as in `view_guard`, in case it came meanwhile; then this one thing is left out for this frame.
 //!
+//! While a world loads the frame can have no map yet, and the title would read through nothing (title+0x50EB81A). So the function asks for that first,
+//! before it looks at its object, and leaves the thing out as `view_guard` does: one comparison and a few jumps more for a search.
+//!
 //! Both from EngineHook (dfd0ad8, `title_fixes`: `slow_frame_break`, `draw_search.rs`; GPL-3.0-or-later), which has the first from Darner and names
 //! Shiraz for the second. The second look, the line in the log and the comparison with what fills the map are Tequila's.
 
@@ -114,6 +117,8 @@ const FILL: Site = Site {
         0x39, 0xF0, 0x0F, 0x84, 0x82, 0x00, 0x00, 0x00, // cmp eax, esi; je to make room
     ],
 };
+/// What the entry's jump takes the place of: the first three pushes of [`SEARCH`].
+const ENTRY: usize = 6;
 const SITES: [&Site; 5] = [&SEARCH, &LEAVE, &NEXT, &NOTHING, &FILL];
 
 /// The frame's map: how many groups (a power of two), and where they are.
@@ -127,8 +132,32 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static TO_ROUND: AtomicUsize = AtomicUsize::new(0);
 static TO_LEAVE: AtomicUsize = AtomicUsize::new(0);
 static TO_AGAIN: AtomicUsize = AtomicUsize::new(0);
-/// How many were left out.
+/// The address of the word that says where the map is, and the function behind [`with_a_map`].
+static MAP_AT: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// How many were left out, and how many of a frame without a map.
 static ABSENT: AtomicU64 = AtomicU64::new(0);
+static NO_MAP: AtomicU64 = AtomicU64::new(0);
+
+/// In place of the function: the function, if the frame has a map. (`rax` and the flags are nobody's at a function's start.)
+#[unsafe(naked)]
+unsafe extern "system" fn with_a_map() {
+    core::arch::naked_asm!(
+        "mov rax, qword ptr [rip + {map}]",
+        "cmp qword ptr [rax], 0",
+        "je {none}",
+        "jmp qword ptr [rip + {original}]",
+        map = sym MAP_AT, none = sym no_map, original = sym ORIGINAL,
+    )
+}
+
+#[cold]
+extern "system" fn no_map() {
+    let count = NO_MAP.fetch_add(1, Relaxed) + 1;
+    if title_code::to_say(count) {
+        tracing::warn!("the engine: the frame's map of instances is not there yet: a thing is left out of one view for this frame ({count} so far)");
+    }
+}
 
 /// In place of the jump from one group to the next: `rax` the next group (one more than the last), `rdx` the groups, `ecx` the key, `r8` the object.
 /// `rbx`, `r11`, `r13`, `r14`, `xmm1` and the flags are free: each is written before it is read, on every way on.
@@ -240,12 +269,22 @@ pub(super) unsafe fn draw_search(base: usize) -> bool {
 unsafe fn end_the_search(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe { title_code::compare(base, &SITES) }?;
-    for (to, rva) in [(&BASE, 0), (&TO_ROUND, ROUND), (&TO_LEAVE, LEAVE.at), (&TO_AGAIN, AGAIN)] {
+    for (to, rva) in [(&BASE, 0), (&TO_ROUND, ROUND), (&TO_LEAVE, LEAVE.at), (&TO_AGAIN, AGAIN), (&MAP_AT, MAP_GROUPS)] {
         to.store(base + rva, Release);
     }
     // SAFETY: a jump whose bytes were just compared, inside a function nobody runs yet. `next_group` goes on in that function, and changes only what
     // the title does not read again.
-    unsafe { larp_loader::jmp_site(base + NEXT_JUMP, &NEXT_JUMP_CODE, next_group as *const () as usize) }.map_err(|e| e.to_string())
+    unsafe { larp_loader::jmp_site(base + NEXT_JUMP, &NEXT_JUMP_CODE, next_group as *const () as usize) }.map_err(|e| e.to_string())?;
+    // SAFETY: the function's first whole instructions, compared as well, which nothing jumps back to; `with_a_map` keeps all its arguments.
+    let entry = unsafe { larp_loader::detour(base + SEARCH.at, &SEARCH.bytes[..ENTRY], &[], with_a_map as *const () as usize, &ORIGINAL) };
+    entry.map_err(|why| {
+        let jump = super::patch_pair::SavedPatch { addr: base + NEXT_JUMP, orig: NEXT_JUMP_CODE.to_vec() };
+        // SAFETY: changed just now, and nobody runs it. (If it stays, the search has its end, and `view_guard` comes before it all the same.)
+        match unsafe { jump.restore() } {
+            Ok(()) => why.to_string(),
+            Err(e) => format!("{why}; {e}"),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -425,6 +464,13 @@ mod tests {
                 absent += 1;
             }
         }
+        // Without a map everything is left out, and nothing of the object is looked at.
+        let map = image.read(MAP_GROUPS, 8);
+        image.write(MAP_GROUPS, &[0; 8]);
+        let none = NO_MAP.load(Relaxed);
+        assert_eq!([scene.object(0), 0, 1].map(find), [[u32::MAX; 4]; 3]);
+        assert_eq!((NO_MAP.load(Relaxed) - none, ABSENT.load(Relaxed) - before), (3, absent));
+        image.write(MAP_GROUPS, &map);
         // No object at all: its key is not in the map either.
         assert_eq!(find(0), [u32::MAX; 4]);
         absent += 1;
@@ -492,6 +538,48 @@ mod tests {
         }
         assert!(added > 5000, "{added}");
         assert_eq!(ABSENT.load(Relaxed) - before, (0..8000).filter(|&n| !there(n)).count() as u64);
+    }
+
+    /// Before the frame has a map, and before a pool has its objects: what `view_guard` leaves out is left out, and with the map all is as it was.
+    #[test]
+    #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
+    fn retail_goes_on_without_a_map_as_the_guard_does() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let images = [
+            // SAFETY: as in `whole`.
+            whole(|base| unsafe { super::super::view_guard::install(crate::title::BUILD, base) }),
+            // SAFETY: as above.
+            whole(|base| unsafe { end_the_search(base) }.unwrap()),
+        ];
+        let scene = Scene::new(500, |n| n % 9 != 4);
+        let mut item = [0usize; 32];
+        item[5..20].fill(1);
+        let ask = |base: usize| {
+            ADDED.take();
+            for n in 0..500 {
+                search(base)(n as u32, scene.object(n), item.as_ptr() as usize, 0x8010 | 1 << (4 + n % 8), -1, 0, (n % 16) as u8);
+            }
+            search(base)(500, 0, item.as_ptr() as usize, 0x8010, -1, 0, 0);
+            ADDED.take()
+        };
+        let set = |base: usize, at: usize, to: usize| {
+            // SAFETY: a word of the test's own image.
+            unsafe { ((base + at) as *mut usize).write(to) };
+        };
+        let [guard, ours] = images.map(|base| {
+            scene.put_into(base);
+            let with = ask(base);
+            set(base, MAP_GROUPS, 0);
+            let without = ask(base);
+            set(base, POOLS + 8 * POOL, 0);
+            let nor_a_pool = ask(base);
+            scene.put_into(base);
+            assert_eq!(ask(base), with);
+            (with, without, nor_a_pool)
+        });
+        assert!(ours.0.len() > 400 && ours.1.is_empty() && ours.2.is_empty(), "{}", ours.0.len());
+        assert_eq!(ours, guard);
+        assert!(NO_MAP.load(Relaxed) >= 1002);
     }
 
     /// What one search takes as the title has it, with `view_guard`'s own search before it, and with the end in it.

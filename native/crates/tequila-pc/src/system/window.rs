@@ -381,7 +381,8 @@ const STILL_DOWN: isize = 1 << 30;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
-fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
+/// `stays_on`: the player wants the screen kept on (`keep_awake`).
+fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, stays_on: bool) -> Option<Wish> {
     const ALT: isize = 1 << 29;
     const ENTER: usize = 13;
     const SC_SCREENSAVE: u32 = 0xF140;
@@ -391,7 +392,8 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
         WM_CLOSE | WM_DESTROY => Some(Wish::End),
         WM_SYSCOMMAND => match (wparam & 0xFFF0) as u32 {
             SC_CLOSE => Some(Wish::End),
-            SC_KEYMENU | SC_MOUSEMENU | SC_SCREENSAVE | SC_MONITORPOWER => Some(Wish::Nothing),
+            SC_KEYMENU | SC_MOUSEMENU => Some(Wish::Nothing),
+            SC_SCREENSAVE | SC_MONITORPOWER if stays_on => Some(Wish::Nothing),
             _ => None,
         },
         // (Two clicks on the icon close a window; one opens that menu.)
@@ -404,7 +406,7 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    match wish(message, wparam, lparam) {
+    match wish(message, wparam, lparam, super::comfort::stays_on()) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");
             return Some(0);
@@ -600,9 +602,22 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_saver_and_the_dark_screen_are_refused_only_while_the_screen_stays_on() {
+        // (Windows uses the lowest four bits itself.)
+        for (command, how) in [(0xF140, 0), (0xF143, 0), (SC_MONITORPOWER as usize, 1), (SC_MONITORPOWER as usize, 2)] {
+            assert_eq!(wish(WM_SYSCOMMAND, command, how, true), Some(Wish::Nothing), "{command:#x}");
+            assert_eq!(wish(WM_SYSCOMMAND, command, how, false), None, "{command:#x}");
+        }
+        for stays_on in [true, false] {
+            assert_eq!(wish(WM_SYSCOMMAND, SC_KEYMENU as usize, 0, stays_on), Some(Wish::Nothing));
+            assert_eq!(wish(WM_SYSCOMMAND, SC_CLOSE as usize, 0, stays_on), Some(Wish::End));
+        }
+    }
+
+    #[test]
     fn messages_are_told_apart() {
         const ALT: isize = 1 << 29;
-        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam);
+        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam, true);
         assert_eq!(of(WM_CLOSE, 0, 0), Some(Wish::End));
         // (Windows uses the lowest four bits itself.)
         assert_eq!(of(WM_SYSCOMMAND, SC_CLOSE | 3, 0), Some(Wish::End));

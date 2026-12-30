@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -121,7 +122,15 @@ pub fn boot_profile_mode() -> ProfileMode {
 
 pub(super) const POLL_FRAMES: u64 = 30;
 const FILE_NAME: &str = "pt_lite.ini";
-const KEYS: [(&str, &str); 25] = [
+
+/// How often the settings were read from the file, so that what is measured with some is not counted for others.
+static LOADS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn loads() -> u64 {
+    LOADS.load(Relaxed)
+}
+
+const KEYS: [(&str, &str); 36] = [
     ("LARP_PT_MODE", "mode"),
     ("LARP_PT_ENABLE_SUN", "enable_sun"),
     ("LARP_PT_SUN_CLOUDS", "sun_clouds"),
@@ -130,6 +139,13 @@ const KEYS: [(&str, &str); 25] = [
     ("LARP_PT_SUN_RADIUS", "sun_radius_deg"),
     ("LARP_PT_SUN_RADIUS_DEG", "sun_radius_deg"),
     ("LARP_PT_SUN_OVERRIDE", "sun_override"),
+    ("LARP_PT_SUN_FAR_GAP", "sun_far_gap"),
+    ("LARP_PT_SUN_FAR_RULE", "sun_far_rule"),
+    ("LARP_PT_SUN_FAR_ALL", "sun_far_all"),
+    ("LARP_PT_SUN_HAIR_SHELLS", "sun_hair_shells"),
+    ("LARP_PT_SUN_EVEN", "sun_even"),
+    ("LARP_PT_SUN_NEAR_GAP", "sun_near_gap"),
+    ("LARP_PT_SUN_REACH", "sun_reach"),
     ("LARP_PT_ENABLE_GI", "enable_gi"),
     ("LARP_PT_GI_SPP", "gi_spp"),
     ("LARP_PT_GI_RADIUS", "gi_radius"),
@@ -140,6 +156,10 @@ const KEYS: [(&str, &str); 25] = [
     ("LARP_PT_GI_BOUNCE_ALBEDO", "gi_bounce_albedo"),
     ("LARP_PT_GI_BOUNCE_RADIUS", "gi_bounce_radius"),
     ("LARP_PT_BOUNCE_SUN", "bounce_sun"),
+    ("LARP_PT_BOUNCE_SUN_CLOUDS", "bounce_sun_clouds"),
+    ("LARP_PT_BOUNCE_AIR", "bounce_air"),
+    ("LARP_PT_CONTACT_ONCE", "contact_once"),
+    ("LARP_PT_BOUNCE_LAMPS", "bounce_lamps"),
     ("LARP_PT_ENABLE_GUIDE_FILL", "enable_guide_fill"),
     ("LARP_PT_GUIDE_ROUGHNESS", "guide_roughness"),
     ("LARP_PT_SPLIT_X", "split_x"),
@@ -231,6 +251,28 @@ fn ray_mask(text: &str) -> Option<u32> {
     mask.ok().filter(|mask| (1..=0xff).contains(mask))
 }
 
+/// How the sun's rays are spread over pixels and frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum Even {
+    /// Each pixel on its own and anew in each frame, as v0.8.1 did: noise without a pattern.
+    No = 0,
+    /// One sequence for the 8 by 8 pixels of a block: the least noise in a block's mean, but a pattern within it.
+    Blocks = 1,
+    /// Each pixel on its own, with one sequence through all frames: no pattern, and even in time.
+    Frames = 2,
+}
+
+impl Even {
+    fn parse(text: &str) -> Option<Self> {
+        match switch(text) {
+            Some(false) => Some(Self::No),
+            Some(true) => Some(Self::Blocks),
+            None => (text == "2").then_some(Self::Frames),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Params {
     pub(super) mode: Mode,
@@ -240,6 +282,22 @@ pub(super) struct Params {
     pub(super) sun_spp: u32,
     pub(super) sun_radius_deg: f32,
     pub(super) sun_override: Override,
+    /// Sun rays pass over far stand-ins close to the surface, by the title's own distances.
+    /// Off: it acts on a few metres at the edge of the near scene alone.
+    pub(super) sun_far_gap: bool,
+    /// Metres from the camera where the sun's rays ask only what the title's distant ones do. 0 is never, the default:
+    /// small things lose their shadow past it, and the blocks on far buildings it was made for came from tiles sorted by an old mask.
+    pub(super) sun_far_rule: f32,
+    /// Past `sun_far_rule` the rays still ask for every kind of thing, and only the faces are the title's distant ones.
+    pub(super) sun_far_all: bool,
+    /// The sun's rays, the bounced sun's too, hit the solid shells around the heads of the nearest people. Off: the scene of the title's own
+    /// sun rays has none of them, and they put hair, ears and neck in blocky shadow.
+    pub(super) sun_hair_shells: bool,
+    pub(super) sun_even: Even,
+    /// Metres that distant surfaces' rays pass over among the real models as well. 0 is off.
+    pub(super) sun_near_gap: f32,
+    /// Metres from the camera where the title's own shadow takes over. 0 is the whole near scene.
+    pub(super) sun_reach: f32,
     pub(super) enable_gi: bool,
     pub(super) gi_spp: u32,
     pub(super) gi_radius: f32,
@@ -250,6 +308,14 @@ pub(super) struct Params {
     pub(super) gi_bounce_albedo: f32,
     pub(super) gi_bounce_radius: f32,
     pub(super) bounce_sun: bool,
+    /// Dims the bounced sun by the clouds' value as well, as the title does where its own rays hit.
+    pub(super) bounce_sun_clouds: bool,
+    /// Takes the air before the bounced sun for clear while the title's own is not bound. Off, no sun is bounced then.
+    pub(super) bounce_air: bool,
+    /// What a bounced ray hit shades only the light which that ray did not replace. Off, it shades that of the other rays too.
+    pub(super) contact_once: bool,
+    /// The title's lamps light what bounced rays hit, those outside the picture too: the brightest of a few at each point.
+    pub(super) bounce_lamps: bool,
     pub(super) enable_guide_fill: bool,
     pub(super) guide_roughness: f32,
     pub(super) split_x: f32,
@@ -269,6 +335,13 @@ impl Default for Params {
             sun_spp: 2,
             sun_radius_deg: 0.27,
             sun_override: Override::None,
+            sun_far_gap: false,
+            sun_far_rule: 0.0,
+            sun_far_all: false,
+            sun_hair_shells: false,
+            sun_even: Even::Blocks,
+            sun_near_gap: 0.0,
+            sun_reach: 0.0,
             enable_gi: true,
             gi_spp: 2,
             gi_radius: 1.75,
@@ -279,6 +352,10 @@ impl Default for Params {
             gi_bounce_albedo: 0.3,
             gi_bounce_radius: 8.0,
             bounce_sun: true,
+            bounce_sun_clouds: true,
+            bounce_air: false,
+            contact_once: false,
+            bounce_lamps: false,
             enable_guide_fill: true,
             guide_roughness: 0.25,
             split_x: 0.5,
@@ -345,6 +422,13 @@ impl Params {
             "sun_spp" => self.sun_spp = count(16)?,
             "sun_radius_deg" => self.sun_radius_deg = number(0.05, 3.0)?,
             "sun_override" => self.sun_override = Override::parse(value).ok_or_else(bad)?,
+            "sun_far_gap" => self.sun_far_gap = on()?,
+            "sun_far_rule" => self.sun_far_rule = number(0.0, 4096.0)?,
+            "sun_far_all" => self.sun_far_all = on()?,
+            "sun_hair_shells" => self.sun_hair_shells = on()?,
+            "sun_even" => self.sun_even = Even::parse(value).ok_or_else(bad)?,
+            "sun_near_gap" => self.sun_near_gap = number(0.0, 16.0)?,
+            "sun_reach" => self.sun_reach = number(0.0, 4096.0)?,
             "enable_gi" => self.enable_gi = on()?,
             "gi_spp" => self.gi_spp = count(8)?,
             "gi_radius" => self.gi_radius = number(0.25, 12.0)?,
@@ -355,6 +439,10 @@ impl Params {
             "gi_bounce_albedo" => self.gi_bounce_albedo = number(0.0, 1.0)?,
             "gi_bounce_radius" => self.gi_bounce_radius = number(0.5, 32.0)?,
             "bounce_sun" => self.bounce_sun = on()?,
+            "bounce_sun_clouds" => self.bounce_sun_clouds = on()?,
+            "bounce_air" => self.bounce_air = on()?,
+            "contact_once" => self.contact_once = on()?,
+            "bounce_lamps" => self.bounce_lamps = on()?,
             "enable_guide_fill" => self.enable_guide_fill = on()?,
             "guide_roughness" => self.guide_roughness = number(0.0, 1.0)?,
             "split_x" => self.split_x = number(0.0, 1.0)?,
@@ -423,6 +511,8 @@ pub(super) struct Watched {
     now: Profiles,
     stamp: Option<SystemTime>,
     next_poll: u64,
+    /// The log says what is in use.
+    told: bool,
 }
 
 impl Watched {
@@ -437,8 +527,13 @@ impl Watched {
             now: base,
             stamp: None,
             next_poll: 0,
+            told: false,
         };
         watched.poll(frame, ProfileMode::Lite);
+        if !watched.told {
+            // (There is no file, or none that can be used: the line of a load would be missing from the log.)
+            watched.tell("PT Lite: settings in use, none are from the file");
+        }
         watched
     }
 
@@ -449,6 +544,12 @@ impl Watched {
             self.reload();
         }
         self.now.get(mode)
+    }
+
+    /// One line with every value in use, so that two logs can be compared.
+    fn tell(&mut self, what: &str) {
+        self.told = true;
+        tracing::info!(file = ?self.path, lite = ?self.now.lite, full = ?self.now.full, "{what}");
     }
 
     fn reload(&mut self) {
@@ -471,7 +572,8 @@ impl Watched {
         }) {
             Ok(now) => {
                 self.now = now;
-                tracing::info!(lite = ?now.lite, full = ?now.full, "PT Lite: settings loaded");
+                LOADS.fetch_add(1, Relaxed);
+                self.tell("PT Lite: settings loaded");
             }
             Err(why) => tracing::warn!(why, "PT Lite: settings file rejected, the last good settings stay"),
         }
@@ -526,6 +628,8 @@ pub(super) fn current(frame: u64, owner: Owner) -> Params {
         Owner::GiOnly => Params {
             enable_sun: false,
             enable_guide_fill: false,
+            // The one choice of the file that this owner takes: its bounce has the same sun.
+            bounce_sun_clouds: current_for_mode(frame, ProfileMode::Full as u8).bounce_sun_clouds,
             ..Params::of_profile(ProfileMode::Full)
         },
     }

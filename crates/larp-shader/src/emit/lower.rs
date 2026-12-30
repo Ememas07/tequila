@@ -549,6 +549,32 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
     }
 }
 
+/// The host's set of the title's samplers for textures that take nothing of what an upscaler adds to a sampler's level lies so many places behind the
+/// first (`tequila-pc`, `render/views.rs`, `BARE`).
+pub const SAMPLERS_BARE_FROM: u32 = 384;
+
+thread_local! {
+    static SAMPLERS_BY_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with (`on`) the pixel programs' samplers of the title's heap taken as the texture asks ([`SAMPLERS_BARE_FROM`]): for a host whose heap
+/// has that set. Off outside, so for the classic version always. `LARP_TEXTURE_SHARPNESS=0`: never.
+pub fn with_samplers_by_texture<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SAMPLERS_BY_TEXTURE.set(self.0);
+        }
+    }
+    let _back = Back(SAMPLERS_BY_TEXTURE.replace(on));
+    f()
+}
+
+fn samplers_by_texture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SAMPLERS_BY_TEXTURE.get() && *ON.get_or_init(|| env_switch_on("LARP_TEXTURE_SHARPNESS"))
+}
+
 /// An opt-in switch (`1`, `on`, `true` or `yes`): off unless set. VODKA v0.7.7's
 /// `TranslatorPolicy` reads `LARP_LOOP_EXIT` and `LARP_UNIFORM_FIRST_LANE` so, and leaves
 /// `LARP_JOIN_EDGES` to native AMD hosts (off on NVIDIA).
@@ -6699,8 +6725,9 @@ impl<'a> Lower<'a> {
         // Both branches of either 64^3 LUT builder must resolve the exact
         // same descriptors. Keep its three entries in the table for both
         // Classic and the native pack, even under unified promotion.
-        let lut_builder = super::hdr_join::LUT_BAKERS.contains(&super::by_hash::current_hash());
-        if lut_builder || super::hdr_join::CALIBRATION.contains(&hash) {
+        // (Without the join they are translated like any other program.)
+        let in_table = super::hdr_join::LUT_BAKERS.contains(&hash) || super::hdr_join::CALIBRATION.contains(&hash);
+        if hdr_join && in_table {
             debug_assert!(self.promoted_cbvs.is_empty());
         } else if super::abi::unified() {
             self.plan_unified();
@@ -8379,12 +8406,21 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
-    /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
+    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on, which
+    /// rounds as the card does; what a compute program stores of it is rounded to nearest even
+    /// at the end (`bitcode/opt/near_halves.rs`), and so what the console cuts there is cut
+    /// here (`LARP_F16_NEAREST`). Otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
         if self.fast_fp() {
+            let mut f = f;
+            if rtz && !exact && self.x.native.stage == HwStage::Cs && super::f16native::nearest() {
+                let bits = self.as_int(f);
+                let k = self.s.m.i32(super::f16native::CUT);
+                let bits = self.s.m.bin(c, Bin::And, bits, k);
+                f = self.as_float(bits);
+            }
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -13554,6 +13590,62 @@ impl<'a> Lower<'a> {
         let h = self.s.heap_handle(self.cur, index, sampler, per_lane, props);
         self.block_handles.insert(key, (h, self.s.m.inst_count()));
         h
+    }
+
+    /// The handle of the heap's sampler `ss` for the texture `src`: the usual one, or, for a texture the title wants without what its upscaler
+    /// adds to a sampler's level, the same of the host's set [`SAMPLERS_BARE_FROM`] places on. The host says which where a raw view would have its
+    /// shift: in the shift bits of a table's word, which name four bytes there, and as 4 in [`super::shader::SLOT_SHIFTS`]. A texture has no shift,
+    /// and every reader of its word takes the slot alone. None: the usual handle, for a sampler that is not of the heap (nothing is added to it)
+    /// and in every program its maker does not say so of ([`with_samplers_by_texture`]).
+    /// (From Darner, CarpetHead, d9f131d1, PR 1367, GPL-3.0-or-later; there by its own packed words.)
+    fn sampler_for(&mut self, src: &Source, ss: &Source, props: (u32, u32)) -> Result<Option<V>, Why> {
+        let of_heap = |leaf: &&Source| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
+                self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)).is_some_and(|p| p.root == RootType::SamplerHeap)
+            }
+            _ => false,
+        };
+        if !self.s.pixel || !samplers_by_texture() || super::by_hash::overridden_pixels(super::by_hash::current_hash()) || !ss.leaves().iter().all(of_heap) {
+            return Ok(None);
+        }
+        let Some((word, texture_per_lane)) = self.word_of(src, false)? else { return Ok(None) };
+        let Some((usual, sampler_per_lane)) = self.word_of(ss, true)? else { return Ok(None) };
+        let c = self.cur;
+        // The mark as bit `bit` of `said`.
+        let (said, bit) = if self.packed_shifts && self.through_tables(src, true) {
+            self.note_slot(src);
+            (word, super::shader::SHIFT_PACK_SHIFT)
+        } else {
+            let slot = self.listed(src, word, false, (2, 0x409));
+            (self.shift_at(slot), 2)
+        };
+        let (bit, one, places) = (self.s.m.i32(bit), self.s.m.i32(1), self.s.m.i32(SAMPLERS_BARE_FROM));
+        let mark = self.s.m.bin(c, Bin::LShr, said, bit);
+        let mark = self.s.m.bin(c, Bin::And, mark, one);
+        let more = self.s.m.bin(c, Bin::Mul, mark, places);
+        let index = self.s.m.bin(c, Bin::Add, usual, more);
+        Ok(Some(self.cached_heap_handle(index, true, texture_per_lane || sampler_per_lane, props)))
+    }
+
+    /// The word that names the descriptor `src`, in the current block, and whether it can differ between lanes ([`Self::handle`], way by way).
+    /// None for one no heap has, and where the lowering is about to be done over ([`Self::split_join`]).
+    fn word_of(&mut self, src: &Source, sampler: bool) -> Result<Option<(V, bool)>, Why> {
+        if sampler && let Some((u8::MAX, k)) = self.sampler_place(src) {
+            return Ok(Some((self.s.m.i32(k), false)));
+        }
+        Ok(match src {
+            Source::Loaded { load, first } => Some((self.heap_index(*load, *first, sampler)?, self.x.res.waterfall.loads.contains(load))),
+            Source::Phi { block, args } => match self.split_join(src) {
+                Some(per_lane) => Some((self.descriptor_phi(*block, args, sampler, 8)?, per_lane)),
+                None => None,
+            },
+            Source::Select { scc, args } => match self.split_join(src) {
+                Some(per_lane) => Some((self.select_index(*scc, args, sampler)?, per_lane)),
+                None => None,
+            },
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => Some((self.lane_heap_index(src, sampler)?, true)),
+            Source::Constant(_) | Source::Built { .. } => None,
+        })
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -19389,7 +19481,15 @@ impl<'a> Lower<'a> {
                     chosen = Some(edge);
                     handles
                 }
-                None => vec![self.handle(site, ss, true, sprops)?],
+                None => {
+                    // (Where a level is worked out or named, and the host's samplers add to it.)
+                    let levels = kind == 2 && (matches!(op, 60 | 61 | 63 | 81) || name == "image_sample_l");
+                    let own = if levels { self.sampler_for(src, ss, sprops)? } else { None };
+                    vec![match own {
+                        Some(own) => own,
+                        None => self.handle(site, ss, true, sprops)?,
+                    }]
+                }
             };
             let sh = shs[0];
             join_sampler = (shs.len() == 1).then_some(sh);

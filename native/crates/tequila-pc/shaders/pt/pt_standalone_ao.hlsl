@@ -144,31 +144,33 @@ void main(uint3 id : SV_DispatchThreadID) {
                 uint2 seeds = uint2(sx, NextUint(state));
                 float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(frame_index >> 2u, seeds));
                 float cosine = dot(dir, Ng);
+                float occ = 0.0;
+                // A sample below the surface finds nothing, and what was known stays known.
                 if (cosine > 0.0) {
                     traced = true;
                     float nearest = NearestOccluder(origin, dir);
                     hit = nearest < gi_radius;
-                    float occ = hit ? Occlusion(nearest, cosine) * fade : 0.0;
-                    uint hist_frames = (flags >> 12u) & 15u;
-                    if (Has(AO_SR_HISTORY) && hist_frames > 0u) {
-                        float2 prev = in_history.Load(int3(b, 0));
-                        uint2 prev_off = PrevBlockOffset(frame_index);
-                        uint2 prev_px = min(b * 2u + prev_off, size - 1u);
-                        float prev_px_d = DepthAt(int2(prev_px));
-                        float prev_px_z = !IsSky(prev_px_d) ? LinearZ(prev_px_d) : 0.0;
-                        float3 prev_n = DecodeTitleNormal(in_normal.Load(int3(prev_px, 0)).yzw);
-                        float z_tol = max(0.025, 0.015 * z);
-                        bool z_ok = prev.y > 0.0 && isfinite(prev.y) && isfinite(prev.x)
-                            && abs(prev.y - z) <= z_tol
-                            && abs(prev_px_z - z) <= z_tol;
-                        bool n_ok = dot(Ns, prev_n) >= 0.8;
-                        if (z_ok && n_ok) {
-                            float alpha = 1.0 / float(min(hist_frames + 1u, 8u));
-                            occ = lerp(prev.x, occ, alpha);
-                        }
-                    }
-                    out_occ = occ;
+                    occ = hit ? Occlusion(nearest, cosine) * fade : 0.0;
                 }
+                uint hist_frames = (flags >> 12u) & 15u;
+                if (Has(AO_SR_HISTORY) && hist_frames > 0u) {
+                    float2 prev = in_history.Load(int3(b, 0));
+                    uint2 prev_off = PrevBlockOffset(frame_index);
+                    uint2 prev_px = min(b * 2u + prev_off, size - 1u);
+                    float prev_px_d = DepthAt(int2(prev_px));
+                    float prev_px_z = !IsSky(prev_px_d) ? LinearZ(prev_px_d) : 0.0;
+                    float3 prev_n = DecodeTitleNormal(in_normal.Load(int3(prev_px, 0)).yzw);
+                    float z_tol = max(0.025, 0.015 * z);
+                    bool z_ok = prev.y > 0.0 && isfinite(prev.y) && isfinite(prev.x)
+                        && abs(prev.y - z) <= z_tol
+                        && abs(prev_px_z - z) <= z_tol;
+                    bool n_ok = dot(Ns, prev_n) >= 0.8;
+                    if (z_ok && n_ok) {
+                        float alpha = 1.0 / float(min(hist_frames + 1u, 8u));
+                        occ = lerp(prev.x, occ, alpha);
+                    }
+                }
+                out_occ = occ;
             }
         }
     }

@@ -40,6 +40,12 @@ export function upscalerModeChoices(choices, saved, native) {
   return native || saved === 'native' ? choices : choices.filter(choice => choice !== 'native')
 }
 
+/** What installing DLSS Frame Generation changes in the settings: it is switched on where none is, and nothing else. */
+export function settingsForInstalledDlssFg(frameGeneration) {
+  const none = !frameGeneration || frameGeneration === 'default' || frameGeneration === 'off'
+  return none ? { frame_generation: '2x', frame_generator: 'dlss' } : {}
+}
+
 /** Mirrors `pcsetup::recommended_preset_for_ex` (Rust). */
 export function recommendedPresetFor(vramBytes, resolution, upscaler, upscalerMode = '') {
   const gb = (vramBytes ?? 0) / 2 ** 30

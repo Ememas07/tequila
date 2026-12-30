@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
-use crate::create_tap::CreateTap;
-use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, merged, stand_in, with_keys};
+use crate::create_tap::{CreateTap, Unseen};
+use crate::hotkeys::{CREATE, Hotkeys, OURS, TOUCHPAD};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, VIEW, fallback, note_input, merged, stand_in, with_keys};
 use crate::pad_bindings::Router;
 use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
@@ -304,6 +304,8 @@ struct Reader {
     bound: Router,
     gate: Gate,
     create: CreateTap,
+    /// Its presses that no frame saw.
+    unseen: Unseen,
     /// Create pressed alone is the game's View.
     create_is_view: bool,
     /// A combination of the pad opens our menu. (One that is open it always closes.)
@@ -370,6 +372,7 @@ impl Reader {
             bound: Router::default(),
             gate: Gate::default(),
             create: CreateTap::default(),
+            unseen: Unseen::default(),
             create_is_view: crate::create_tap::wanted(),
             opens: crate::chord_gate::wanted(),
             captures: &crate::hotkeys::CAPTURING,
@@ -435,6 +438,7 @@ impl Reader {
         let now = self.began.elapsed().as_micros() as u64;
         let Pads { all, used, .. } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
         self.used = used.or(self.used);
+        self.unseen.sample(&all);
         self.taps.poll(all, true, now);
     }
 
@@ -448,6 +452,7 @@ impl Reader {
             return (pad, asked);
         }
         let raw = pad.buttons;
+        let missed = self.unseen.take();
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
         if !(self.opens || out) {
@@ -458,6 +463,8 @@ impl Reader {
         if self.create_is_view {
             if out || !asked.is_empty() {
                 self.create.spend();
+            } else if missed && raw & (CREATE | TOUCHPAD | VIEW | MENU) == 0 {
+                self.create.missed(now);
             }
             self.create.step(raw, &mut pad, now);
         }
@@ -579,11 +586,13 @@ pub(crate) fn next() -> Keys {
     let used = used.or(reader.used.take().filter(|_| games));
     let nav = if games { menu_nav::requested() } else { 0 };
     reader.taps.consume(nav);
+    reader.unseen.frame(&all);
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
-    if !focused {
-        // (The pad reads as let go then, which is no press of Create.)
+    if !pad_focus || !(playstation::connected() || pads::connected()) {
+        // (The pad reads as let go then, also one that was lost, which is no press of Create.)
         reader.create.spend();
+        reader.unseen.forget();
     }
     let (all, asked) = reader.asks(out, all, Instant::now());
     *lock(&PADS_NOW) = all;
@@ -1083,6 +1092,28 @@ mod tests {
             // Pressed in our menu, and let go after it closed.
             assert_eq!([at(500, true, CREATE), at(520, false, CREATE), at(540, false, 0)], [(0, vec![]), (0, vec![]), (0, vec![])]);
         }
+    }
+
+    #[test]
+    fn create_pressed_and_let_go_within_a_long_frame_opens_the_map_once() {
+        let begin = Instant::now();
+        let pad = |buttons| PadState { buttons, ..PadState::REST };
+        let mut reader = Reader { opens: true, create_is_view: true, ..Reader::new(None) };
+        // One frame after these samples: what the game gets, and what is asked.
+        let mut at = |ms, out, samples: &[u32], buttons| {
+            samples.iter().for_each(|&buttons| reader.unseen.sample(&pad(buttons)));
+            reader.unseen.frame(&pad(buttons));
+            let (pad, asked) = reader.asks(out, pad(buttons), begin + Duration::from_millis(ms));
+            (pad.buttons, asked)
+        };
+        assert_eq!(at(0, false, &[CREATE, 0], 0), (VIEW, vec![]));
+        assert_eq!([at(16, false, &[], 0), at(100, false, &[], 0)], [(VIEW, vec![]), (0, vec![])]);
+        assert_eq!(at(200, false, &[CREATE, CREATE | TOUCHPAD | VIEW, 0], 0), (0, vec![]));
+        assert_eq!(at(300, false, &[CREATE, CREATE | MENU, 0], 0), (0, vec![]));
+        // Pressed in our menu, it is not kept for the game.
+        assert_eq!([at(400, true, &[CREATE, 0], 0), at(500, false, &[], 0), at(600, false, &[], 0)], [(0, vec![]), (0, vec![]), (0, vec![])]);
+        // One that the frame still sees is as it was.
+        assert_eq!([at(700, false, &[CREATE], CREATE), at(716, false, &[0], 0), at(800, false, &[], 0)], [(0, vec![]), (VIEW, vec![]), (0, vec![])]);
     }
 
     #[test]

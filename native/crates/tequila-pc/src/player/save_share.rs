@@ -8,14 +8,16 @@
 //! (`import-pending` in the data folder) and put in place at the next start,
 //! before the title runs: the running game holds its saves and would write
 //! over an import with its next autosave. The save it replaces is zipped into
-//! `Saves` first ("backup before import ..."), so nothing is lost.
+//! `Saves` first ("backup before import ..."), so nothing is lost. Its folders
+//! stay as well (`import-replaced-...` in the data folder) until a later start
+//! finds all their files in that zip.
 //!
 //! A zip zipped again by hand (Windows' "Compress to ZIP file", with the
 //! export's folder around it) imports too, and so does a save folder put in
 //! `Saves` as it is (as the first test build exported them).
 
 use super::zip;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -27,6 +29,11 @@ const NEEDED: &str = "saves";
 const PENDING: &str = "import-pending";
 /// Backups go here when the game folder cannot be written.
 const BACKUPS: &str = "save-backups";
+/// The folders an import replaced, in `<data>\<title id>`, until a later start: their `previous`, and
+/// in the file [`BACKUP`] where the zip of them is.
+const REPLACED: &str = "import-replaced-";
+const APPLYING: &str = "import-apply-";
+const BACKUP: &str = "backup";
 /// The game keeps its own settings (picture, controls, sound) in a save container of this name
 /// (`SettingsProfileSettings~<id>`): never exported nor imported, and the player's own is kept
 /// when an import replaces the save (an import overwrote the player's settings, 2026-11-28).
@@ -190,6 +197,11 @@ pub fn export(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     if !data.join(NEEDED).is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no save yet"));
     }
+    archive(data, share, name)
+}
+
+/// [`export`] of the parts there are, also without a save among them.
+fn archive(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     let to = share.join(format!("{name}.zip"));
     if to.exists() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", to.display())));
@@ -204,10 +216,35 @@ pub fn export(data: &Path, share: &Path, name: &str) -> io::Result<PathBuf> {
     let bytes = zip::write(&entries, dos_now())?;
     std::fs::create_dir_all(share)?;
     // Written whole under another name first: a zip is never seen half written.
+    // And on the disk, and read again: what it is a backup of may be deleted after this.
     let part = share.join(format!("{name}.zip.part"));
-    std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, &to).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    let written = write_through(&part, &bytes).and_then(|()| {
+        if zip::read(&std::fs::read(&part)?)? != entries {
+            return Err(bad(format!("{}: does not hold what was put in it", part.display())));
+        }
+        std::fs::rename(&part, &to)
+    });
+    written.inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     Ok(to)
+}
+
+/// Writes a file, and comes back when it is on the disk and not only in Windows' memory: a power cut
+/// right after an import left files of zeros.
+fn write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Copies a file in the same way. It keeps its time, which the game shows for a save.
+fn copy_through(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::create(to)?;
+    io::copy(&mut source, &mut target)?;
+    if let Ok(when) = source.metadata()?.modified() {
+        let _ = target.set_modified(when);
+    }
+    target.sync_all()
 }
 
 /// What `share` holds to import, newest first: its zip files, and save
@@ -246,7 +283,7 @@ fn copy_dir(from: &Path, to: &Path, settings: bool) -> io::Result<()> {
             }
             copy_dir(&entry.path(), &target, settings)?;
         } else {
-            std::fs::copy(entry.path(), &target)?;
+            copy_through(&entry.path(), &target)?;
         }
     }
     Ok(())
@@ -275,7 +312,7 @@ fn unzip(bytes: &[u8], to: &Path) -> io::Result<()> {
             if let Some(up) = path.parent() {
                 std::fs::create_dir_all(up)?;
             }
-            std::fs::write(&path, data)?;
+            write_through(&path, &data)?;
         }
     }
     Ok(())
@@ -367,7 +404,7 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
         .into_iter()
         .filter(|&part| part == NEEDED || pending.join(part).is_dir())
         .collect();
-    let work = Scratch::new_in(data, "import-apply-")?;
+    let work = Scratch::new_in(data, APPLYING)?;
     let prepared = work.path().join("prepared");
     let previous = work.path().join("previous");
     std::fs::create_dir(&previous)?;
@@ -397,6 +434,10 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
     } else {
         None
     };
+    if let Some(to) = &backup {
+        write_through(&work.path().join(BACKUP), to.to_string_lossy().as_bytes())?;
+    }
+    let replaces = !originals.is_empty();
 
     // Retain the original directories and the queued import until every
     // replacement is in place. Reverse only the renames that succeeded.
@@ -434,7 +475,87 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
         }
         return Err(error);
     }
+    if replaces {
+        keep_replaced(data, work);
+    }
     Ok(Some(backup.unwrap_or_else(|| data.join(PARTS[0]))))
+}
+
+/// The import is in place: the folders it replaced stay until a later start ([`forget_replaced`]).
+fn keep_replaced(data: &Path, work: Scratch) {
+    let from = work.keep();
+    for done in ["prepared", "queued"] {
+        let _ = std::fs::remove_dir_all(from.join(done));
+    }
+    let name = from.file_name().unwrap_or_default().to_string_lossy().replacen(APPLYING, REPLACED, 1);
+    if let Err(e) = std::fs::rename(&from, data.join(name)) {
+        // (Under its first name nobody deletes it, which costs room and no save.)
+        tracing::warn!(error = %e, kept = %from.display(), "save import: the save it replaced stays here");
+    }
+}
+
+/// Whether the zip `backup` has every file of `previous`, byte for byte. The game's settings do not count:
+/// no zip has them, and the import took them over ([`keep_settings`]).
+fn holds(backup: &Path, previous: &Path) -> io::Result<()> {
+    let held: std::collections::HashSet<zip::Entry> = zip::read(&std::fs::read(backup)?)?.into_iter().collect();
+    let mut files = Vec::new();
+    gather(previous, "", &mut files)?;
+    for (name, data) in files {
+        let file = (name.trim_start_matches('/').to_owned(), data);
+        if !name.ends_with('/') && !held.contains(&file) {
+            return Err(bad(format!("{}: does not hold {} as it was", backup.display(), file.0)));
+        }
+    }
+    Ok(())
+}
+
+/// An import where there was no save, only a `storage`, made no zip of it: one is made now, and noted for
+/// the start after this one. Not in `Saves`, whose zips the menu offers to import: this one has no save.
+fn back_up_storage(data: &Path, kept: &Path) -> io::Result<PathBuf> {
+    let name = format!("{} {}", kept.file_name().unwrap_or_default().to_string_lossy(), stamp());
+    let to = archive(&kept.join("previous"), &data.join(BACKUPS), &name)?;
+    // (Whole or not at all: a note cut short would name no zip for ever.)
+    let part = kept.join("backup.part");
+    write_through(&part, to.to_string_lossy().as_bytes())?;
+    std::fs::rename(&part, kept.join(BACKUP))?;
+    Ok(to)
+}
+
+/// At a start after an import: the folders it replaced go, once the import is still there and the zip of
+/// them, read from the disk, has all their files. If it does not, they are the only good copy, and stay.
+fn forget_replaced(data: &Path) {
+    for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(REPLACED) {
+            continue;
+        }
+        let kept = entry.path();
+        let previous = kept.join("previous");
+        let backed_up = match std::fs::read_to_string(kept.join(BACKUP)) {
+            // (Cut off while it was deleted: nothing of it is left.)
+            _ if matches!(previous.try_exists(), Ok(false)) => Ok(()),
+            Ok(to) => holds(Path::new(&to), &previous),
+            // (There was no save then, only a `storage`. With a save in it the note of its zip was lost, and nobody knows of a backup.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !previous.join(NEEDED).exists() => match back_up_storage(data, &kept) {
+                Ok(to) => {
+                    tracing::info!(backup = %to.display(), "save import: the storage folder it replaced had no backup, and was zipped now");
+                    continue;
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match backed_up {
+            // (The note of the zip goes last: what is left when this is cut off is still known to be in it.)
+            Ok(()) if data.join(NEEDED).is_dir() => {
+                let _ = std::fs::remove_dir_all(&previous);
+                if matches!(previous.try_exists(), Ok(false)) {
+                    let _ = std::fs::remove_dir_all(&kept);
+                }
+            }
+            Ok(()) => tracing::warn!(kept = %kept.display(), "save import: there is no save now; the one before the import stays here"),
+            Err(e) => tracing::warn!(error = %e, kept = %kept.display(), "save import: no backup zip is known to hold all of what it replaced, which stays here"),
+        }
+    }
 }
 
 /// At start, before the title runs: the folders the menu uses (`data`,
@@ -443,6 +564,7 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
 pub fn start(data: &Path, game: &Path) -> Option<String> {
     let share = game.join("Saves");
     let _ = FOLDERS.set((data.to_path_buf(), share.clone()));
+    forget_replaced(data);
     match apply(data, &share, &stamp()) {
         Ok(None) => None,
         Ok(Some(backup)) => {
@@ -503,6 +625,148 @@ mod tests {
         apply(data.path(), share.path(), "retry").unwrap().unwrap();
         assert_eq!(read(&data.path().join(SLOT)), "second progress");
         assert!(!data.path().join("storage/cache").exists());
+    }
+
+    fn replaced(data: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path());
+        entries.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("import-")).collect()
+    }
+
+    /// The save an import replaced stays as it was until a later start has read the zip of it.
+    #[test]
+    fn the_replaced_save_stays_until_its_backup_is_read_at_a_later_start() {
+        let data = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let share = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let (data, share) = (data.path(), share.path());
+        put(&data.join(SLOT), "mine");
+        put(&data.join("storage/cache"), "my storage");
+        put(&share.join("theirs").join(SLOT), "theirs");
+        put(&share.join("theirs/storage/cache"), "their storage");
+        stage(data, share, "theirs").unwrap();
+        let backup = apply(data, share, "t").unwrap().unwrap();
+        assert_eq!(read(&data.join(SLOT)), "theirs");
+        let [kept] = &replaced(data)[..] else { panic!("one folder: {:?}", replaced(data)) };
+        assert!(kept.file_name().unwrap().to_string_lossy().starts_with(REPLACED));
+        assert_eq!(read(&kept.join("previous").join(SLOT)), "mine");
+        assert_eq!(read(&kept.join("previous/storage/cache")), "my storage");
+        assert!(!kept.join("prepared").exists() && !kept.join("queued").exists());
+        // A power cut left the zip as zeros, or none, or the import itself is gone: the folder is all there is.
+        let good = std::fs::read(&backup).unwrap();
+        std::fs::write(&backup, vec![0; good.len()]).unwrap();
+        forget_replaced(data);
+        std::fs::remove_file(&backup).unwrap();
+        forget_replaced(data);
+        std::fs::write(&backup, &good).unwrap();
+        std::fs::rename(data.join(NEEDED), data.join("elsewhere")).unwrap();
+        forget_replaced(data);
+        assert_eq!(read(&kept.join("previous").join(SLOT)), "mine");
+        std::fs::rename(data.join("elsewhere"), data.join(NEEDED)).unwrap();
+        // The note of where the zip is got lost.
+        let note = read(&kept.join(BACKUP));
+        std::fs::remove_file(kept.join(BACKUP)).unwrap();
+        forget_replaced(data);
+        assert_eq!(read(&kept.join("previous").join(SLOT)), "mine");
+        put(&kept.join(BACKUP), &note);
+        forget_replaced(data);
+        assert!(replaced(data).is_empty());
+        assert_eq!(read(&data.join(SLOT)), "theirs");
+        // A first import replaces nothing, and leaves nothing.
+        let fresh = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        stage(fresh.path(), share, "theirs").unwrap();
+        apply(fresh.path(), share, "t").unwrap().unwrap();
+        assert!(replaced(fresh.path()).is_empty());
+    }
+
+    /// A zip that reads well but is of something else, or lacks a file, is no backup.
+    #[test]
+    fn the_replaced_save_stays_when_the_zip_is_not_of_it() {
+        let data = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let share = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let (data, share) = (data.path(), share.path());
+        let settings = format!("saves/{USER}/{SCID}/{SETTINGS}~0123456789abcdef/v1/0");
+        put(&data.join(SLOT), "mine");
+        put(&data.join(&settings), "my settings");
+        put(&data.join("storage/cache"), "my storage");
+        put(&share.join("theirs").join(SLOT), "theirs");
+        put(&share.join("theirs/storage/cache"), "their storage");
+        stage(data, share, "theirs").unwrap();
+        let backup = apply(data, share, "t").unwrap().unwrap();
+        let [kept] = &replaced(data)[..] else { panic!("one folder: {:?}", replaced(data)) };
+        let good = std::fs::read(&backup).unwrap();
+        let entries = zip::read(&good).unwrap();
+        let without = |name: &str| entries.iter().filter(|e| e.0 != name).cloned().collect::<Vec<_>>();
+        let mut other = without(SLOT);
+        other.push((SLOT.to_owned(), b"Mine".to_vec()));
+        for wrong in [Vec::new(), without(SLOT), without("storage/cache"), other] {
+            std::fs::write(&backup, zip::write(&wrong, (0, 0)).unwrap()).unwrap();
+            forget_replaced(data);
+            assert_eq!(read(&kept.join("previous").join(SLOT)), "mine");
+            assert_eq!(read(&kept.join("previous/storage/cache")), "my storage");
+        }
+        // (The settings are in no zip and hold nothing up: the import has them.) What a cut left of the folder goes as well.
+        std::fs::write(&backup, good).unwrap();
+        std::fs::remove_file(kept.join("previous/storage/cache")).unwrap();
+        forget_replaced(data);
+        assert!(replaced(data).is_empty());
+        put(&kept.join(BACKUP), &backup.to_string_lossy());
+        forget_replaced(data);
+        assert!(replaced(data).is_empty());
+        assert_eq!(read(&data.join(&settings)), "my settings");
+    }
+
+    /// Without a save there is no zip of the `storage` an import replaces: a start makes one, and only a later one lets the folder go.
+    #[test]
+    fn a_replaced_storage_without_a_save_is_zipped_before_it_goes() {
+        let data = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let share = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let (data, share) = (data.path(), share.path());
+        put(&data.join("storage/cache"), "my storage");
+        put(&share.join("theirs").join(SLOT), "theirs");
+        put(&share.join("theirs/storage/cache"), "their storage");
+        stage(data, share, "theirs").unwrap();
+        apply(data, share, "t").unwrap().unwrap();
+        let [kept] = &replaced(data)[..] else { panic!("one folder: {:?}", replaced(data)) };
+        let mine = kept.join("previous/storage/cache");
+        // The zip cannot be made: a file stands where its folder goes.
+        put(&data.join(BACKUPS), "in the way");
+        forget_replaced(data);
+        assert_eq!((read(&mine).as_str(), kept.join(BACKUP).exists()), ("my storage", false));
+        std::fs::remove_file(data.join(BACKUPS)).unwrap();
+        forget_replaced(data);
+        assert_eq!(read(&mine), "my storage");
+        let backup = PathBuf::from(read(&kept.join(BACKUP)));
+        assert!(backup.starts_with(data.join(BACKUPS)));
+        assert_eq!(exports(share), ["theirs"], "the menu offers no zip without a save");
+        let good = std::fs::read(&backup).unwrap();
+        std::fs::write(&backup, vec![0; good.len()]).unwrap();
+        forget_replaced(data);
+        assert_eq!(read(&mine), "my storage");
+        std::fs::write(&backup, good).unwrap();
+        forget_replaced(data);
+        assert!(replaced(data).is_empty());
+        let held = zip::read(&std::fs::read(&backup).unwrap()).unwrap();
+        assert!(held.contains(&("storage/cache".to_owned(), b"my storage".to_vec())));
+        assert_eq!(read(&data.join("storage/cache")), "their storage");
+    }
+
+    #[test]
+    fn a_copied_save_keeps_its_time_and_can_be_written_to() {
+        let at = Scratch::new_in(&std::env::temp_dir(), "larp-save-share-t").unwrap();
+        let (from, to) = (at.path().join("from"), at.path().join("to"));
+        put(&from.join("v1/manifest"), "names");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(from.join("v1/manifest")).unwrap().set_modified(when).unwrap();
+        let read_only = |on: bool| {
+            let mut may = std::fs::metadata(from.join("v1/manifest")).unwrap().permissions();
+            may.set_readonly(on);
+            std::fs::set_permissions(from.join("v1/manifest"), may).unwrap();
+        };
+        read_only(true);
+        copy_dir(&from, &to, true).unwrap();
+        read_only(false);
+        let copy = std::fs::metadata(to.join("v1/manifest")).unwrap();
+        assert_eq!((copy.modified().unwrap(), copy.permissions().readonly()), (when, false));
+        assert_eq!(read(&to.join("v1/manifest")), "names");
     }
 
     #[test]

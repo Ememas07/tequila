@@ -15,7 +15,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'launcher', 'src', 'debug-variables.json')
 NAME = r'(?:LARP|TEQUILA)_[A-Z0-9_]*[A-Z0-9]'
 # Between the launcher, the game and the build: nobody sets these by hand.
-INSIDE = {'TEQUILA_BUILD_ID', 'TEQUILA_CLASSIC', 'TEQUILA_HOME', 'TEQUILA_NATIVE_DIR', 'TEQUILA_NATIVE_EMBED_DIR'}
+INSIDE = {'TEQUILA_BUILD_ID', 'TEQUILA_CLASSIC', 'TEQUILA_HOME', 'TEQUILA_NATIVE_DIR', 'TEQUILA_NATIVE_EMBED_DIR',
+          'LARP_PC_RENDER_RAYS_APART', 'LARP_PC_RENDER_RENO4', 'TEQUILA_SHADER_OVERLAYS'}
+# Only tests read these, in files that are the game's too.
+TESTS = {'TEQUILA_RAYS_WARP', 'TEQUILA_RENO4_TEST_PACK'}
 SKIP = {'target', 'tests', 'examples', 'benches', 'node_modules', 'third-party'}
 
 
@@ -69,7 +72,12 @@ def owned():
     keys = process.split('const MANAGED_LARP_ENV_KEYS')[1].split('];')[0]
     names = set(re.findall(rf'"({NAME})"', keys))
     settings = read('crates', 'larp-game', 'src', 'settings.rs')
-    return names | set(re.findall(rf'env: Some\(\s*"({NAME})"', settings))
+    names |= set(re.findall(rf'env: Some\(\s*"({NAME})"', settings))
+    # RenoDX's rows stand in a list of their own, which settings.rs includes.
+    reno4 = set(re.findall(rf'Some\(\s*"({NAME})"', read('crates', 'larp-game', 'src', 'reno4_rows.rs')))
+    if not reno4:
+        raise SystemExit('reno4_rows.rs names no variable: owned() has to be told how its rows look now')
+    return names | reno4
 
 
 def main():
@@ -97,7 +105,7 @@ def main():
                     if name not in about and len(first) > 15:
                         about[name] = ((False, -1000), tidy(first))
 
-    skip = owned() | INSIDE
+    skip = owned() | INSIDE | TESTS
     rows = []
     for name in sorted(set(engines) - skip):
         row = {'name': name, 'in': '+'.join(sorted(engines[name], reverse=True))}

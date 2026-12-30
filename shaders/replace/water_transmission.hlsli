@@ -137,6 +137,7 @@ static const uint MAX_ELEMENT = 134217727u;
 // ---- views ----
 uint entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }   // below 2^29: no bound
 static uint3 tables;
+static float2 one_pixel;             // one by the width and height of the drawn pixels
 uint tbl_a(uint b) { return entry(tables.x, b); }   // table 0 (user-data dword 4, s[4:5])
 #ifdef TV_TILED_LOCAL_LIGHTS
 // The tile list at B+0x40 shifts the subsequent views by one descriptor.
@@ -415,10 +416,21 @@ uint2 group_min_max(bool act, uint lo, uint hi)
     meet_set ^= 1u;
     return r;
 }
+// Whether a value is a number and has an end, by its bits: a compiler may take a comparison for one of
+// numbers only.
+bool3 is_number(float3 v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
+// One pixel whose light is no number, or has no end, made all cells of its group so. Such a one is left out
+// of the sums and of their count (group_sums), and what is written is no light and clear water where it would
+// be no number, also where a group has no good pixel. (Found by larpsandwich, native v0.2.1-beta b598945,
+// GPL-3.0-or-later.) With numbers all is as it was.
+float3 or_no_light(float3 v) { return select(is_number(v), v, 0.0f); }
+float3 or_clear(float3 v) { return select(is_number(v), v, 1.0f); }
+
 // The sums of s and t and the count over the lanes in act: each host wave's sum, then wave 0's plus the others'.
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
+    act = act && all(is_number(s)) && all(is_number(t));
     uint3 waveS = asuint(WaveActiveSum(act ? s : 0.0f));
     uint3 waveT = asuint(WaveActiveSum(act ? t : 0.0f));
     uint waveCount = WaveActiveCountBits(act);
@@ -478,7 +490,7 @@ struct Setup
     bool ds_in;                      // 0x166c
     float ds_t7, ds_p7, ds_ramp;     // at 0x1ba4
     uint ds_supply;                  // what the lanes outside 0x166c hold where the quad is read (0x15f8)
-    uint fx, fy;
+    uint2 fx, fy;                    // the first and the last cell the group writes (cells_of)
     bool below;                      // 0x1f14
     // values of the scalar registers
     float s75;                       // 0.5 - B+0x280 [0x158]
@@ -495,6 +507,20 @@ struct Setup
     float s59, s60, s73;             // A+0x980 0x75c, 0x778, 0x794
     bool fog, f3c, depthClip, fadeOn, threeCascades, f778;
 };
+
+// The title has a group of 8x8 pixels write its light into the one cell of the volumes that the
+// chosen pixel lies in. A cell is less than that wide (at 1920x1080, 120x68 of 160x90 were written), and
+// panes under water in the others keep the thin mist the volumes are cleared to: dark blotches. So
+// a group writes each cell whose middle lies in it, one or two each way, and each cell has one group
+// that does. (Found by larpsandwich, native v0.2.1-beta b598945, GPL-3.0-or-later.) The game's own
+// CS_TV_Tiled for tiles without lamps does the same sum: larp-shader, by_hash/added.rs.
+uint2 cells_of(uint pixel, float one, float cells, uint own)
+{
+    uint first = pixel & ~7u;
+    precise float from = ceil(float(first) * one * cells - 0.5f);
+    precise float last = ceil(float(first + 8u) * one * cells - 0.5f) - 1.0f;
+    return last >= from ? uint2(uint(from), uint(last)) : own.xx;
+}
 
 Setup setup(uint2 p, float2 uv, float4 g160, float4 g, float m18, bool front)
 {
@@ -1196,9 +1222,9 @@ Setup setup(uint2 p, float2 uv, float4 g160, float4 g, float m18, bool front)
     P float s46m = -1.0f + k.s46;                                 // 0x1e24
     j69 = mad(-s46m, cy, j69);                                    // 0x1e34
     j70 = mad(-s46m, cx, j70);                                    // 0x1e3c
-    k.fy = uint(lmul(c1d0.y, k.v));                               // 0x1e44, 0x1e6c
+    k.fy = cells_of(k.py, one_pixel.y, c1d0.y, uint(lmul(c1d0.y, k.v)));                            // 0x1e44, 0x1e6c
     k.f778 = k.s60 > 0.0f;                                        // 0x1ee8
-    k.fx = uint(lmul(c1d0.x, k.u));                               // 0x1e58, 0x1e70
+    k.fx = cells_of(k.px, one_pixel.x, c1d0.x, uint(lmul(c1d0.x, k.u)));                            // 0x1e58, 0x1e70
     k.below = k.p0.z >= k.surf;                                   // 0x1f14
     k.j67 = j67; k.j68 = j68; k.j69 = j69; k.j70 = j70;
     return k;
@@ -1998,18 +2024,23 @@ int slice_of(float t)
 
 // The chosen lane's stores of the averages into slices lo..top of B+0x1e0 and B+0x200 (0x7a0-0x80c,
 // 0x4e80-0x4ed4, 0x52b0-0x530c, 0x5750-0x57ac): the loop stops at z == top, z >= top.
-void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint fx, uint fy)
+void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint2 fx, uint2 fy)
 {
     if (lo > top) return;
     P float r = rcp_c(count);
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
+    aS = or_no_light(aS);
+    aT = all(is_number(r)) ? or_clear(aT) : 1.0f;                 // (r: one by no pixel at all has no end.)
     RWTexture3D<float4> v1e0 = ResourceDescriptorHeap[sB_1e0];
     RWTexture3D<float4> v200 = ResourceDescriptorHeap[sB_200];
     int z = lo;
     for (;;) {
-        v1e0[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
-        v200[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
+        [unroll] for (uint c = 0u; c < 4u; c++) {
+            uint3 cell = uint3((c & 1u) != 0u ? fx.y : fx.x, (c & 2u) != 0u ? fy.y : fy.x, uint(z));
+            v1e0[cell] = float4(aS, 0.0f);
+            v200[cell] = float4(aT, 0.0f);
+        }
         if (z >= top) break;
         z++;
     }
@@ -2628,10 +2659,10 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[min(tbl_b(0x220u), NULL_SLOT)];
         bool none = K.noDepth;
-        o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
-        o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
-        o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
-        o220[uint2(K.px, K.py)] = float4(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z), 0.0f);   // 0x5874
+        o260[uint2(K.px, K.py)] = float4(or_no_light(float3(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z))), 0.0f);   // 0x585c
+        o240[uint2(K.px, K.py)] = float4(or_clear(float3(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z)), 1.0f);   // 0x5864
+        o1c0[uint2(K.px, K.py)] = float4(or_no_light(float3(D, 0.0f, 0.0f)), 0.0f);    // 0x586c
+        o220[uint2(K.px, K.py)] = float4(or_no_light(float3(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z))), 0.0f);   // 0x5874
     }
 }
 
@@ -2671,6 +2702,7 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     float2 uv;
     P float fx0 = float(p.x) + 0.5f;                             // 0x84, 0xa0
     P float fy0 = float(p.y) + 0.5f;
+    one_pixel = dimensions.zw;
     uv.x = fx0 * dimensions.z;                               // 0xac v_mul_f32
     uv.y = fy0 * dimensions.w;                               // 0xb0
     Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];

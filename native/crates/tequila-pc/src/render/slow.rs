@@ -5,8 +5,9 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::panic::Location;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What can hold a frame up.
@@ -46,10 +47,14 @@ pub(crate) enum On {
     Targets,
     /// The engine's next picture waits until the thread that shows generated ones has let go of the window.
     Window,
+    /// Somebody who copies out of a texture of the files, or looks into it, waits until it is there. ([`On::Textures`] is only what a draw waits for.)
+    Files,
+    /// Somebody stands at a lock of the files' textures ([`Watch`]). Who waits for a texture meanwhile is in [`On::Files`] too.
+    Locks,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 17;
+pub(crate) const KINDS: usize = 19;
 
 pub(super) const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -69,6 +74,8 @@ pub(super) const NAMES: [&str; KINDS] = [
     "lines for the log",
     "making the engine's textures",
     "waiting for the window",
+    "waiting for textures to copy",
+    "at the locks of the textures",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -126,6 +133,103 @@ fn covered(when: &mut [(Instant, Instant)]) -> Duration {
         until = Some(until.map_or(to, |u| u.max(to)));
     }
     all
+}
+
+/// A lock that knows where in the code it was taken last. Who finds it free pays for one more write; who stands at it is counted ([`On::Locks`]), and
+/// a long wait has a line in the log that names the place.
+pub(super) struct Watch {
+    name: &'static str,
+    at: AtomicPtr<Location<'static>>,
+    /// When the log heard of it last ([`clock`]; 0: never).
+    said: AtomicU64,
+}
+
+/// The handles of the files' textures, and the queue of jobs for the card's copies.
+pub(super) static BOOKS: Watch = Watch::new("the textures' handles");
+pub(super) static JOBS: Watch = Watch::new("the textures' copy jobs");
+
+impl Watch {
+    /// Shorter waits are the usual ones of two threads that meet.
+    const COUNTED: Duration = Duration::from_micros(20);
+    const LONG: Duration = Duration::from_millis(50);
+    /// The log hears of a lock so often at the most (milliseconds).
+    const AGAIN: u64 = 15_000;
+    /// So often [`Watch::soon`] looks, the second half of them after others had their turn.
+    const LOOKS: u32 = 64;
+
+    const fn new(name: &'static str) -> Watch {
+        Watch { name, at: AtomicPtr::new(std::ptr::null_mut()), said: AtomicU64::new(0) }
+    }
+
+    /// Where it was taken last.
+    pub(super) fn holder(&self) -> Option<&'static Location<'static>> {
+        // SAFETY: null, or what `Location::caller` gave, which is there for good.
+        unsafe { self.at.load(Relaxed).as_ref() }
+    }
+
+    fn has(&self, by: &'static Location<'static>) {
+        self.at.store(std::ptr::from_ref(by).cast_mut(), Relaxed);
+    }
+
+    /// Takes `m`, whose lock this is.
+    #[track_caller]
+    #[inline]
+    pub(super) fn lock<'a, T>(&self, m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+        let by = Location::caller();
+        let guard = match m.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => self.stand(m),
+        };
+        self.has(by);
+        guard
+    }
+
+    #[cold]
+    fn stand<'a, T>(&self, m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+        let (began, holder) = (Instant::now(), self.holder());
+        let guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waited(began.elapsed(), holder);
+        guard
+    }
+
+    /// The same, but it stands at the lock for no longer than some microseconds.
+    #[track_caller]
+    pub(super) fn soon<'a, T>(&self, m: &'a Mutex<T>) -> Option<MutexGuard<'a, T>> {
+        let by = Location::caller();
+        for n in 0..Self::LOOKS {
+            let guard = match m.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    if n < Self::LOOKS / 2 { std::hint::spin_loop() } else { std::thread::yield_now() }
+                    continue;
+                }
+            };
+            self.has(by);
+            return Some(guard);
+        }
+        None
+    }
+
+    /// Somebody could not have it for so long. `holder`: who had it when that began.
+    pub(super) fn waited(&self, took: Duration, holder: Option<&'static Location<'static>>) {
+        if took >= Self::COUNTED {
+            spent(On::Locks, took);
+        }
+        if took >= Self::LONG && self.tells(clock()) {
+            tracing::info!("PC renderer: {}", self.says(took, holder, self.holder()));
+        }
+    }
+
+    fn tells(&self, now: u64) -> bool {
+        self.said.try_update(Relaxed, Relaxed, |was| (was == 0 || now >= was + Self::AGAIN).then_some(now)).is_ok()
+    }
+
+    fn says(&self, took: Duration, first: Option<&Location<'_>>, last: Option<&Location<'_>>) -> String {
+        let place = |at: Option<&Location<'_>>| at.map_or_else(|| "nobody knows where".to_owned(), |at| format!("{}:{}", at.file(), at.line()));
+        format!("{:.1} ms at the lock of {}: taken at {} when the wait began, last at {}", ms(took), self.name, place(first), place(last))
+    }
 }
 
 /// How long since the start, of each kind (nanoseconds, all threads together).
@@ -429,6 +533,29 @@ mod tests {
         time_calls();
         let (timed, [time, times]) = after(2 * HELD);
         assert!(timed && times >= 1 && time >= 2 * HELD.as_nanos() as u64);
+    }
+
+    #[test]
+    fn a_lock_says_who_had_it_and_not_too_often() {
+        let (watch, m) = (Watch::new("a test"), Mutex::new(0));
+        assert!(watch.holder().is_none());
+        let sum = || SPENT[On::Locks as usize][0].load(Relaxed);
+        let (before, line) = (sum(), line!() + 1);
+        let held = watch.lock(&m);
+        assert_eq!(watch.holder().map(|at| (at.file(), at.line())), Some((file!(), line)));
+        assert!(watch.soon(&m).is_none(), "somebody has it");
+        std::thread::scope(|s| {
+            let other = s.spawn(|| *watch.lock(&m) += 1);
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+            other.join().unwrap();
+        });
+        assert!(sum() - before >= Duration::from_millis(5).as_nanos() as u64, "the wait counts");
+        assert_ne!(watch.holder().map(Location::line), Some(line));
+        assert_eq!(watch.soon(&m).as_deref(), Some(&1));
+        assert!(watch.tells(7) && !watch.tells(8) && !watch.tells(7 + Watch::AGAIN - 1) && watch.tells(7 + Watch::AGAIN));
+        let said = watch.says(Duration::from_millis(60), None, watch.holder());
+        assert!(said.starts_with("60.0 ms at the lock of a test: taken at nobody knows where when the wait began, last at ") && said.contains("slow.rs:"), "{said}");
     }
 
     #[test]

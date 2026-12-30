@@ -7,7 +7,7 @@
 //! when path traced sun shadows turn off.
 
 use std::sync::atomic::{
-    AtomicBool, AtomicUsize,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -39,6 +39,14 @@ const GUARDS: &[(usize, &[u8])] = &[(INSERT_CALL, &CALL), (INSERT, &INSERT_ENTRY
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static PLANTS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+/// Instances of the main scene when it was last filled, the cap in the high half, and the image it is of.
+static FILLED: AtomicU64 = AtomicU64::new(0);
+static FILLED_OF: AtomicUsize = AtomicUsize::new(0);
+
+/// Instances and cap of the main scene after its last complete fill. The live count can be that of a scene that is only half filled.
+pub(super) fn filled(base: usize) -> Option<[u32; 2]> {
+    (FILLED_OF.load(Acquire) == base).then(|| FILLED.load(Relaxed)).map(|both| [both as u32, (both >> 32) as u32])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PlantSettings {
@@ -113,19 +121,18 @@ unsafe extern "system" fn insert(scene: usize) {
             None
         };
         original(scene);
-        if let Some(applied) = applied {
-            plants::note_filled_scene(plants::FilledScene {
-                wind: applied.wind != 0,
-                dynamic_structures: [
-                    crate::title::get(base + DYNAMIC_STRUCTURES),
-                    dynamic_structure_limit(crate::title::get(base + LARGE_STRUCTURE_POOL)),
-                ],
-                instances: [
-                    crate::title::get(scene + INSTANCES),
-                    crate::title::get(scene + INSTANCE_CAP),
-                ],
-            });
-        }
+        let instances: [u32; 2] = [crate::title::get(scene + INSTANCES), crate::title::get(scene + INSTANCE_CAP)];
+        FILLED.store(u64::from(instances[0]) | u64::from(instances[1]) << 32, Relaxed);
+        FILLED_OF.store(base, Release);
+        // Without that sun too: a scene that is full lacks things in reflections as well.
+        plants::note_filled_scene(plants::FilledScene {
+            wind: applied.is_some_and(|applied| applied.wind != 0),
+            dynamic_structures: [
+                crate::title::get(base + DYNAMIC_STRUCTURES),
+                dynamic_structure_limit(crate::title::get(base + LARGE_STRUCTURE_POOL)),
+            ],
+            instances,
+        });
     }
 }
 

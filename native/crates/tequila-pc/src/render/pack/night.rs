@@ -7,7 +7,7 @@ pub(super) const DXIL: &[u8] = include_bytes!("../../../shaders/programs/7c649c4
 
 // Match both the packed bindings and the exact program tested. Leave newer packs alone.
 const BINDINGS: &str = "63f8de29dd4aaf18430231d258b31b5c3ebdfe13ca7ee9a85355d8f248b1a782";
-const ORIGINAL: &str = "b45a16099ffc780334013b5ef969408787f6a26beb8b4322473ae7c21425f3aa";
+const ORIGINAL: &str = "00262a76b2957bf72810dd7babe1c0215461998fe11ef85924c1ed9756d821fe";
 
 pub(super) fn compatible(bindings: &[u8], code: &[u8]) -> bool {
     blake3::hash(bindings).to_hex().as_str() == BINDINGS && blake3::hash(code).to_hex().as_str() == ORIGINAL

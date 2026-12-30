@@ -17,6 +17,10 @@ use std::collections::{HashMap, HashSet};
 use larp_shader::emit::container_digest;
 use larp_shader::{Container, FourCC};
 
+/// Another change to finished programs, which takes the bitcode apart and puts it together with what is here.
+#[path = "levels.rs"]
+pub(super) mod levels;
+
 const MODULE_BLOCK: u64 = 8;
 const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;

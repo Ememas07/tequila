@@ -3,6 +3,7 @@
 //! allocation, synchronization and lifetime are owned by the Native renderer.
 #[cfg(retail_pt_hooks)]
 pub(in crate::render) mod backend;
+mod bounce_lamps;
 mod camera;
 mod config;
 mod frontdoor;
@@ -175,7 +176,7 @@ fn typed(r: &Renderer, handle: u64, object: usize, tex: &Tex) -> Result<DXGI_FOR
     let (format, unordered) = match says {
         Some(Says::Shader { resource, desc }) if resource.object == object => (desc.map_or(0, |d| d[0]), false),
         Some(Says::Unordered { resource, desc }) if resource.object == object => (desc.map_or(0, |d| d[0]), true),
-        Some(Says::Placed { unordered, resource, desc }) if resource[0] != 1 => {
+        Some(Says::Placed { unordered, resource, desc, .. }) if resource[0] != 1 => {
             let address = r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
             let resolved = r.textures.target_at(address).or_else(|| r.textures.copied_at(address));
             let matches = resolved == Some(object)
@@ -350,7 +351,7 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
                     );
                     extra(Is::Read, Is::Home);
                 })
-            };
+            }.then_some(()).ok_or(Refusal::Dispatch)?;
             result?;
             if input.is_some() {
                 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};

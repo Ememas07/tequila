@@ -381,7 +381,7 @@ impl Recorder {
         let (object, words) = match says {
             Says::Shader { resource, desc } => (resource.object, desc),
             // (What a program writes is no texture it reads: its view is another kind.)
-            Says::Placed { unordered: false, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+            Says::Placed { unordered: false, resource, desc, .. } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
                 let address = self.r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
                 let object = self.r.textures.target_at(address).or_else(|| self.r.textures.copied_at(address))?;
                 (object, desc[..10].try_into().ok())

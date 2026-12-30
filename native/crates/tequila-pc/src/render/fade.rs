@@ -287,7 +287,8 @@ impl Fades {
         // The persistent keep tracks the plain heap's owner. A former
         // borrower may also need its own table word again.
         v.stands_in[slot as usize].store(t.resource().as_raw() as usize, Release);
-        v.tell(slot);
+        // (As `texture` says it: the engine may want the same file with other sharpness now. The slot's word goes to its borrowers as well.)
+        v.says_bare(slot);
         true
     }
 
@@ -339,6 +340,7 @@ impl Fades {
             {
                 let shows = fade.shows.clone();
                 drop(active);
+                v.over_live();
                 v.write_pair(slot, |seen| v.read_in(seen, slot, &shows, &words));
             } else {
                 drop(active);
@@ -349,6 +351,7 @@ impl Fades {
 
     fn finish(&self, v: &Views, slot: u32, stamp: u32) {
         if let Some(f) = self.take(slot) {
+            v.over_live();
             v.write_pair(slot, |seen| {
                 // SAFETY: the slot owns the complete SRV in the plain heap.
                 unsafe { v.device.CopyDescriptorsSimple(1, seen.at(slot), v.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };

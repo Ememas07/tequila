@@ -47,7 +47,7 @@ pub static ROWS: &[Row] = &[
     now("what_limits_fps", "LARP_WHAT_LIMITS_FPS", &["0", "1"]),
     now("advisor", "LARP_ADVISOR", &["1", "0"]),
     now("fps_line", "LARP_FPS_LINE", &["0", "1"]),
-    now("fog_filter", "LARP_FOG_FILTER", &["0", "1"]),
+    now("fog_filter", "LARP_FOG_FILTER", &["0", "1", "2"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -117,6 +117,7 @@ pub fn set(key: &str, value: &str) -> bool {
         limit::set_most(Some(u64::from(mib)).filter(|&mib| mib > 0));
         return true;
     }
+    let value = if key == "fog_filter" { fog_value(value).unwrap_or(value) } else { value };
     let Some(at) = values.iter().position(|v| *v == value.trim()) else { return false };
     AT[i].store(at, Relaxed);
     let (value, on) = (values[at], values[at] == "1");
@@ -135,7 +136,7 @@ pub fn set(key: &str, value: &str) -> bool {
             crate::panels::changed();
         }
         "advisor" => ADVICE.store(on, Relaxed),
-        "fog_filter" => render::smooth::ask_fog(on),
+        "fog_filter" => render::smooth::ask_fog(value),
         "fps_line" => {
             FPS_LINE.store(on, Relaxed);
             crate::panels::changed();
@@ -168,17 +169,19 @@ pub(crate) fn turn_limits() {
     set("what_limits_fps", if limits() { "0" } else { "1" });
 }
 
-/// What the menu's file, `text`, keeps for the fog filter: the last line for it that says something. Nothing: neither on nor off.
+/// The last non-empty setting in the menu file, including old on/off names.
 fn fog_kept(text: &str) -> Option<&'static str> {
     let lines = text.trim_start_matches('\u{feff}').lines().filter_map(|line| line.split_once('='));
     let (_, value) = lines.map(|(key, value)| (key.trim(), value.trim())).filter(|(key, value)| *key == "fog_filter" && !value.is_empty()).last()?;
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some("1"),
+    fog_value(value)
+}
+
+pub(crate) fn fog_value(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "2" | "improved" => Some("2"),
+        "1" | "on" | "true" | "yes" | "current" => Some("1"),
         "0" | "off" | "false" | "no" => Some("0"),
-        _ => {
-            tracing::warn!("menu: fog_filter = {value} is neither on nor off");
-            None
-        }
+        _ => None,
     }
 }
 
@@ -232,8 +235,10 @@ mod tests {
         for off in ["0", "Off", "false", "no"] {
             assert_eq!(fog_kept(&format!("\u{feff}fog_filter={off}")), Some("0"), "{off}");
         }
-        assert_eq!(["", "fog_filter =", "fog_filter = 2", "+fog_filter = 1", "fog_filter_2 = 1"].map(fog_kept), [None; 5]);
+        assert_eq!(["", "fog_filter =", "fog_filter = 3", "+fog_filter = 1", "fog_filter_2 = 1"].map(fog_kept), [None; 5]);
         assert_eq!(fog_kept("fog_filter = 1\nfog_filter = 0"), Some("0"));
+        assert_eq!(fog_kept("fog_filter = on\nfog_filter = 2"), Some("2"));
+        assert_eq!(["0", "on", "2", " Improved ", "7", "unknown"].map(fog_value), [Some("0"), Some("1"), Some("2"), Some("2"), None, None]);
     }
 
     #[test]
@@ -244,7 +249,10 @@ mod tests {
         assert_eq!(at_start(Some(" "), "fog_filter = 1").as_deref(), Some("1"), "empty is not set");
         assert_eq!(at_start(Some("0"), "fog_filter = 1").as_deref(), Some("0"));
         assert_eq!(at_start(Some("1"), "fog_filter = 0").as_deref(), Some("1"));
-        assert!(matches!(about("fog_filter").unwrap().does, Does::Now(["0", "1"])));
+        assert_eq!(at_start(None, "fog_filter = 2").as_deref(), Some("2"));
+        assert_eq!(at_start(Some("1"), "fog_filter = 2").as_deref(), Some("1"));
+        assert_eq!(at_start(Some("2"), "fog_filter = off").as_deref(), Some("2"));
+        assert!(matches!(about("fog_filter").unwrap().does, Does::Now(["0", "1", "2"])));
     }
 
     #[test]

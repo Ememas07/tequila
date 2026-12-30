@@ -90,6 +90,9 @@ fn main() {
     // (Those with a version for values two to a dword: `shaders/replace/packed_halves.hlsli`.)
     let halves = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#ifdef PACKED_HALVES");
     let packed: Vec<_> = usual.iter().filter(|(_, from)| halves(from)).collect();
+    // (Those with a version whose sun shadow goes over from the map to rays little by little.)
+    let blends = |from: &Path| std::fs::read_to_string(from).expect("a source").contains("#ifdef SHADOW_BLEND");
+    let blend: Vec<_> = usual.iter().filter(|(_, from)| blends(from)).collect();
     // Where each goes, its source and what it is built with.
     let mut jobs: Vec<(PathBuf, &str, &Path, &str)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from, "")).collect();
     // Darner f45d664 (GPL-3.0-or-later). Build a second version of every ray program for non-DXR devices.
@@ -97,6 +100,7 @@ fn main() {
     jobs.extend(usual.iter().filter(|(name, _)| traces(name)).map(|(name, from)| (out.join(format!("{name}.no-rays.dxil")), &**name, &**from, "NO_RAYS")));
     jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from, "")));
     jobs.extend(packed.iter().map(|(name, from)| (out.join(format!("{name}.packed.dxil")), &**name, &**from, "PACKED_HALVES=1")));
+    jobs.extend(blend.iter().map(|(name, from)| (out.join(format!("{name}.blend.dxil")), &**name, &**from, "SHADOW_BLEND=1")));
     for (name, from) in &native {
         jobs.push((out.join(format!("{name}.native.dxil")), name, from, ""));
         jobs.push((out.join(format!("{name}.native-packed.dxil")), name, from, "PACKED_HALVES=1"));
@@ -172,6 +176,11 @@ fn main() {
     for (name, _) in &raw {
         let hash = name.strip_suffix(".compute").expect("a raw version is of a compute program");
         list += &format!("(0x{hash}, include_bytes!({:?})),\n", out.join(format!("{name}.raw.dxil")));
+    }
+    list += "];\npub(crate) static BLEND: &[(u64, &[u8])] = &[\n";
+    for (name, _) in &blend {
+        let hash = name.strip_suffix(".compute").expect("a blended version is of a compute program");
+        list += &format!("(0x{hash}, include_bytes!({:?})),\n", out.join(format!("{name}.blend.dxil")));
     }
     list += "];\npub(crate) static NATIVE: &[Native] = &[\n";
     for (name, from) in &native {

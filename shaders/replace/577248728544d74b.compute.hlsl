@@ -114,6 +114,10 @@ float rcp_1_to_4(uint count)
     return asfloat(select(count == 3u, 0x3eaaaaabu, p2));
 }
 
+#ifdef IMPROVED_FOG
+#include "fog_light.hlsli"
+#endif
+
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
@@ -213,6 +217,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
         const float thr = asfloat(rawView.Load(56u + b128));
         const bool notFar = !(thr < Z); // fcmp uge, matching NaN thr handling
+#ifdef IMPROVED_FOG
+        // The same texture also holds clouds. Keep the pack's exact arithmetic
+        // for sky (including full histories) and beyond the fog's far limit.
+        const bool surface = !sky && notFar && Z > 0 && asuint(Z) < 0x7f800000u;
+        const bool full = surface && mad(3.0f, gmax, 1.0f) >= 3.99f;
+        float2 at = mad(float2(u, v), cbM[27].zw, -0.5f);
+        float2 corners[4];
+        float4 shares;
+        fogCorners(at, texel, corners, shares);
+#endif
         // Issue all four independent depth samples before testing any result.
         float depths[4];
         [unroll]
@@ -221,7 +235,11 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const bool right = (i == 1u) || (i == 2u);
             const bool bot = i >= 2u;
             const float2 tp = float2(right ? (u + hx) : (u - hx), bot ? (v - hy) : (v + hy));
+#ifdef IMPROVED_FOG
+            depths[i] = lowZ.SampleLevel(s1, full ? corners[i] : tp, 0.0f).x;
+#else
             depths[i] = lowZ.SampleLevel(s1, tp, 0.0f).x;
+#endif
         }
 
         // Both tap paths use the same exposure, including the froxel fallback.
@@ -241,6 +259,30 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
 
         precise float exposure = ex.x * ex.y;
+#ifdef IMPROVED_FOG
+        float2 slope = 0;
+        if (surface)
+            slope = fogSlope(int2(x, y), d, scale, texel);
+        const bool weighted = full && count != 0u;
+        if (weighted)
+        {
+            fogLayers(at, slope, Z, depths, passed, shares);
+            float3 sumT = 0;
+            float weight = 0;
+            [unroll]
+            for (uint i = 0; i < 4; ++i)
+            {
+                if (passed[i])
+                {
+                    sumT += shares[i] * lowT.SampleLevel(s1, corners[i], 0).rgb;
+                    weight += shares[i];
+                }
+            }
+            T = sumT / weight;
+            I = 0; // Read light below. The fit usually supplies it directly.
+        }
+        else
+#endif
         if (count != 0u)
         {
             float3 sumT = float3(0.0f, 0.0f, 0.0f);
@@ -332,6 +374,31 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             }
         }
 
+#ifdef IMPROVED_FOG
+        // Leave the volume fallback (no accepted taps) and its exposure alone.
+        if (surface && count != 0u)
+        {
+            float3 light;
+            if (fogLight(slope, Z, at, texel, light))
+                I = light * exposure;
+            else if (weighted)
+            {
+                // The four-tap gate found a corner but the fit has no mass.
+                float3 sumI = 0;
+                float weight = 0;
+                [unroll]
+                for (uint i = 0; i < 4; ++i)
+                {
+                    if (passed[i])
+                    {
+                        sumI += shares[i] * fogColour(lowI.SampleLevel(s1, corners[i], 0).rgb);
+                        weight += shares[i];
+                    }
+                }
+                I = sumI * (exposure / weight);
+            }
+        }
+#endif
         // Issue the target read before height-fog so its latency overlaps the gbuf/material/mask chain.
         const float4 c184 = cbM[184];
         const float4 o = target[uint2(x, y)];

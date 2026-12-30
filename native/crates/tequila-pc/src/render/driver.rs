@@ -6,7 +6,8 @@
 //! it can take up to 700 ms, even with the blob the driver gave us, and the driver's threads compile on behind ([`behind`]).
 //!
 //! With Windows' cache active, reading the driver's own file cost two seconds and 3.6 GB without speeding up pipeline loads. Where Windows keeps
-//! nothing, the driver's file may be the only cache of finished code. Keep it in that case, both when compiling and when playing.
+//! nothing, the driver's file may be the only cache of finished code. Keep it in that case, both when compiling and when playing. The same where Windows'
+//! file has only a small part of the code: the game does not rely on it then, and finds in the driver's what was compiled before play.
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -99,7 +100,8 @@ fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
 
 /// Only auto needs evidence before the first sampler PSO. Without a separate
 /// device (including rollback), keep the driver's cache to protect #116.
-pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
+/// `enough`: whether so many bytes in Windows' file are enough to do without the driver's.
+pub(super) fn probe_cache(compiler: &ID3D12Device, enough: impl FnOnce(u64) -> bool) -> bool {
     probe_if(cache_policy(), super::dlss_inputs::says("LARP_PC_PREPARE_PROBE_DEV"), || {
         let probe = probe_device(compiler)?;
         let own = |on: bool| {
@@ -107,14 +109,14 @@ pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
             #[cfg(test)]
             CACHE_EVENTS.with_borrow_mut(|events| events.push((if on { "enable" } else { "disable" }, probe.as_raw() as usize)));
         };
-        woken_without_its_own(own, || wake(&probe).map(|_| Place::among(&files()).is_some()))
+        woken_without_its_own(own, || wake(&probe).map(|_| Place::among(&files()).is_some_and(|place| enough(place.bytes))))
     })
 }
 
-/// Whether Windows keeps finished code, seen by `look`, which has the driver compile something. NVIDIA's own file is off by then. Woken with it on, the
-/// driver seems to stay with that file as long as the process lives, though the compiler's device has it off: it finds everything there, Windows is
-/// given nothing to keep, and the game waits for each pipeline at its first draw. (Found by xalow.)
-/// Where Windows keeps nothing it is on again: it is the only one that does, then.
+/// Whether Windows keeps enough finished code, seen by `look`, which has the driver compile something. NVIDIA's own file is off by then. Woken with it
+/// on, the driver seems to stay with that file as long as the process lives, though the compiler's device has it off: it finds everything there, Windows
+/// is given nothing to keep, and the game waits for each pipeline at its first draw. (Found by xalow; from Ememas07/tequila #47, commit 0f80d94c.)
+/// Where Windows' cache is not to be relied on it is on again: the driver's file is the one that is used, then.
 fn woken_without_its_own(own: impl Fn(bool), look: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
     own(false);
     let windows_cache = look();
@@ -146,7 +148,7 @@ pub(super) fn configure_cache(device: &ID3D12Device, windows_cache: bool) -> &'s
     } else if policy == CachePolicy::Keep {
         "kept (LARP_PC_DRIVER_CACHE=1)"
     } else {
-        "kept (no Windows D3DSCache active)"
+        "kept (no Windows D3DSCache active, or not known to have enough)"
     }
 }
 

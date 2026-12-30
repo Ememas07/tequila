@@ -528,7 +528,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // 32 frames, and a patch of light that drops and builds up again. So where a pixel covers more than a leaf,
             // the matte light keeps its history through the alarm; the tests on depth, normal and class stay.
             float pixelMetres = linearZ * (2.0f * spZW.x) * length(float3(cam8.z, cam24.y, cam40.x));
-            float farAway = select(isMat1Or2, 0.0f, saturate((pixelMetres - 0.05f) * 12.5f));
+            // Bit 31 of the shifts, which no view has: the native version's switch (LARP_FAR_LIGHT=0), set for the title's own length.
+            float farAway = select(isMat1Or2 | ((biases >> 31u) != 0u), 0.0f, saturate((pixelMetres - 0.05f) * 12.5f));
             float histKeep = (16.0f * conf) * lerp(specHistFactor, specHistScale, farAway);
             effHistCount = min((int)max(1.0f, histKeep), histCount);
             int2 maxHist = asint(cbMain_d[8].yz);

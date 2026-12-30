@@ -11,7 +11,9 @@
 //! integer arithmetic, bit casts, `Round_ne` / `Round_z` (to an integer,
 //! exact by definition) and `fptoui` of an integer-valued float under 2^11.
 //! It needs no device feature beyond SM 6.6. (When VODKA's `FAST_FP` path is
-//! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path.)
+//! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path. With
+//! `LARP_F16_NEAREST=1` the halves compute programs keep in memory are rounded
+//! to nearest even before it: [`nearest`], `bitcode/opt/near_halves.rs`.)
 //!
 //! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 43-op emulation):
 //! - `report`: emulation unchanged; every narrowing the lowering emits is
@@ -85,6 +87,52 @@ pub fn f16_native_live() -> bool {
 pub(super) fn expand() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     f16_native_live() && *ON.get_or_init(|| super::lower::env_switch_on("LARP_F16_EXPAND"))
+}
+
+/// Compute programs whose halves stay as the card's conversion gives them, stored and cut ones:
+/// the compute halves of the title's tessellation, whose numbers a mesh program works out again
+/// with its own halves left as they are. Both must come to the same bits, or the surface cracks
+/// (`larp-pack`'s `exact.rs`, whose list of compute programs this is). Only water's two,
+/// a5571b3ecf987bee and ec347263f55870e2, store a half.
+const COUNTED_TWICE: [u64; 46] = [
+    0x0cab_2df5_2637_00b8, 0x2910_93ba_fc87_37b0, 0xaad8_a460_9fc0_a232, 0xc951_05cd_c67c_2fb3,
+    0xdcb7_b180_1047_743b, 0xf932_66e6_1e93_cce5, 0x1bc3_0d0e_a256_7f45, 0x4929_4915_0c83_ef8c,
+    0x4a61_ecb2_d9d2_b19e, 0x56c0_a384_01e1_508f, 0x773a_fa98_1cc5_2a18, 0x81fa_fbc3_c8d7_bb76,
+    0xbb59_2eba_b15e_2c4b, 0xc7e8_d210_5d2a_5e58, 0xd413_8679_ab98_6ea5, 0x45b3_0d12_7989_d5b6,
+    0x49fb_3780_1c72_7142, 0x4f84_1264_02d1_c93f, 0x5f2c_4cfa_8e5d_40d3, 0x9181_6a72_91f9_f729,
+    0xa677_9788_7582_45e1, 0xab7d_f883_c07b_9149, 0xb36b_ceb4_2bc1_8359, 0xe73f_844e_996f_e0ac,
+    0xcaf5_3ff2_f87a_b080, 0xa557_1b3e_cf98_7bee, 0xec34_7263_f558_70e2, 0x124a_1580_cd80_cde1,
+    0xe057_8d21_4017_e511, 0x926e_9592_2941_5c17, 0x86d0_6db8_8ef2_7ba7, 0x3e33_8f71_5b9e_bdcd,
+    0xf7d3_c925_005c_47a3, 0xf84e_b5eb_f24e_71dc, 0x1a00_e721_4715_d63f, 0x4333_d210_0726_278a,
+    0x8499_c4cb_1eeb_f469, 0xa13e_f017_13ce_966a, 0xb158_a04b_f23a_fd41, 0xd6c7_2a00_e360_8824,
+    0x8d4d_7e1a_9864_297a, 0xbf9c_2008_bdfa_6b72, 0xf50c_6134_ea7d_e2fb, 0x6ecc_8880_790c_1716,
+    0x2fe3_f6dc_4344_d7ff, 0x64fd_bf0c_a2e1_8bc0,
+];
+
+/// Whether the program being emitted has its stored halves rounded to nearest even
+/// (`LARP_F16_NEAREST`), if it is a compute program lowered with `FAST_FP`.
+pub(super) fn nearest() -> bool {
+    super::f16_nearest() && !COUNTED_TWICE.contains(&super::by_hash::current_hash())
+}
+
+/// The bits of an f32 a normal half has: with these alone it is cut toward zero.
+pub(super) const CUT: u32 = 0xFFFF_E000;
+
+/// The f32 (as bits) of the half nearest to `x`, ties to even: the card's conversion of it is
+/// exact however it rounds. From 65520 up, where the nearest is infinity, and for infinities
+/// and NaNs `x` itself: the card's result as ever (so no history takes up an infinity it did
+/// not have). The operations `bitcode/opt/near_halves.rs` emits, on the CPU.
+pub(super) fn nearest_half(x: u32) -> u32 {
+    let magnitude = x & 0x7FFF_FFFF;
+    if magnitude < 0x3880_0000 {
+        // (24 added to the exponent; a zero or an f32 denormal becomes far less than a half)
+        let whole = f32::from_bits(x.wrapping_add(0x0C00_0000)).round_ties_even();
+        (whole * f32::from_bits(0x3380_0000)).to_bits()
+    } else if magnitude < 0x477F_F000 {
+        x.wrapping_add(0xFFF).wrapping_add(x >> 13 & 1) & CUT
+    } else {
+        x
+    }
 }
 
 /// Operations per narrowing (code count, before the clean-up passes): the
@@ -424,7 +472,7 @@ pub(crate) mod model {
 #[cfg(test)]
 mod tests {
     use super::model::{emulated, native_exact, short};
-    use super::{F16Native, parse};
+    use super::{COUNTED_TWICE, CUT, F16Native, nearest, nearest_half, parse};
 
     #[test]
     fn the_switch_parses_with_live_default() {
@@ -543,6 +591,67 @@ mod tests {
         }
     }
 
+    /// [`nearest_half`] of `x`, converted by a card that cuts and by one that rounds to nearest
+    /// even, is the console's half; from 65520 up it is `x`.
+    fn check_nearest(x: u32) {
+        let near = nearest_half(x);
+        if x & 0x7FFF_FFFF >= 0x477F_F000 {
+            assert_eq!(near, x, "x={x:#010x}");
+            return;
+        }
+        let want = ieee(x, false);
+        for card_cuts in [false, true] {
+            assert_eq!(ieee(near, card_cuts), want, "x={x:#010x} near={near:#010x} cuts={card_cuts}");
+        }
+    }
+
+    #[test]
+    fn a_nearest_half_is_the_consoles_on_any_card() {
+        sample().for_each(check_nearest);
+        for h in 0..=0xFFFFu32 {
+            assert_eq!(nearest_half(widen(h)), widen(h), "h={h:#06x}");
+        }
+        for sign in [0, 0x8000_0000] {
+            // Halfway between two denormal halves, and an ulp to either side.
+            for k in 0..1024u32 {
+                let tie = ((f64::from(k) + 0.5) * 2f64.powi(-24)) as f32;
+                for x in [tie.to_bits() - 1, tie.to_bits(), tie.to_bits() + 1] {
+                    check_nearest(sign | x);
+                }
+            }
+            // Zero, f32 denormals, the ends of the range, infinity and NaNs.
+            for x in [0, 1, 0x7F_FFFF, 0x80_0000, 0x387F_FFFF, 0x3880_0000, 0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FFF_FFFF] {
+                check_nearest(sign | x);
+            }
+            assert_eq!(nearest_half(sign), sign);
+        }
+    }
+
+    /// What is cut by its bits is the half toward zero on a card that cuts, and on any where
+    /// the half is a normal one.
+    #[test]
+    fn a_cut_value_is_the_consoles_toward_zero() {
+        for x in sample().filter(|x| x & 0x7FFF_FFFF < 0x4780_0000) {
+            assert_eq!(ieee(x & CUT, true), ieee(x, true), "x={x:#010x}");
+            if x & 0x7FFF_FFFF >= 0x3880_0000 {
+                assert_eq!(ieee(x & CUT, false), ieee(x, true), "x={x:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn programs_counted_twice_keep_the_cards_rounding() {
+        crate::emit::with_f16_nearest(true, || {
+            assert!(nearest());
+            for hash in COUNTED_TWICE {
+                let _hash = crate::emit::by_hash::enter_hash(hash);
+                assert!(!nearest(), "{hash:016x}");
+            }
+            assert!(nearest());
+        });
+        crate::emit::with_f16_nearest(false, || assert!(!nearest()));
+    }
+
     /// The exact form equals the emulation on every NaN payload (sampled) and infinity.
     #[test]
     fn exact_form_on_nans_and_infinities() {
@@ -642,5 +751,12 @@ mod tests {
                 assert_eq!(short(x, rtz, false), emulated(x, rtz), "x={x:#010x} rtz={rtz}");
             }
         }
+    }
+
+    /// Every f32 bit pattern: `cargo test --release -p larp-shader -- --ignored nearest_every_f32`.
+    #[test]
+    #[ignore = "2^32 inputs; run with --release"]
+    fn nearest_every_f32() {
+        (0..=u32::MAX).for_each(check_nearest);
     }
 }

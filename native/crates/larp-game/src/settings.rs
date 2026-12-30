@@ -50,6 +50,8 @@ pub enum Target {
     Warmth,
     /// Request finer streaming levels under upscaling and at high speed.
     SharperTextures,
+    /// Strands of hair drawn finer for DLSS (experimental).
+    HairShaders,
     /// Independent DLSS 5 histories and the fraction of the model's colour change to keep.
     NrPasses,
     NrColorTone,
@@ -97,6 +99,8 @@ pub enum Target {
     HdrUiNits,
     /// Dword in the shared RenoDX calibration buffer.
     Reno4(usize),
+    /// Which RenoDX grades the picture (`tequila-pc` `render::hdr`): 4 in the game's own programs, 0 the curve of the present before it.
+    RenoDxVersion,
     /// Rain under roofs (`tequila-pc` `engine::rain`): 0 as the title has it, 1 kept out; not chosen: as the launcher says.
     RainFix,
     /// When warnings lie over the game: 0 never, 1 when they are due, 2 always.
@@ -264,7 +268,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
-            Target::SharperTextures => Some("off"),
+            Target::SharperTextures | Target::HairShaders => Some("off"),
             Target::NrPasses => Some("1"),
             Target::NrColorTone => Some("100%"),
             Target::HudPlacement => Some("centered"),
@@ -305,6 +309,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::HdrUiNits => Some("203"),
             Target::Reno4(field) => Some(reno4_default(field)),
+            Target::RenoDxVersion => Some("4"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::F10Style => Some("tequila"),
@@ -327,6 +332,7 @@ impl Target {
             | Target::Exposure
             | Target::Warmth
             | Target::SharperTextures
+            | Target::HairShaders
             | Target::NrPasses
             | Target::NrColorTone
             | Target::HudPlacement
@@ -371,6 +377,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::HdrUiNits
             | Target::Reno4(_)
+            | Target::RenoDxVersion
             | Target::RainFix
             | Target::PerfAlerts
             | Target::F10Style
@@ -434,7 +441,7 @@ pub enum Light {
     RaysBuild,
     RaysTriangles,
     RaysCompaction,
-    /// The passes for shadows of far lights by rays: 0 left out, 1 run.
+    /// The passes for the sun's (or moon's) shadows on what is far away, by rays: 0 left out, 1 run.
     DistantShadows,
     /// The light in the water's volume: 0 left out, 1 run.
     Water,
@@ -1041,8 +1048,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hdr_paper_white",
         page: Page::Picture,
-        label: "HDR paper white",
-        about: "White level for HDR overlays and the standard HDR10 HUD in nits. RenoDX has its own UI brightness setting.",
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
         target: Target::HdrPaperWhite,
         choices: HDR_PAPER_WHITES,
         when: When::Now,
@@ -1465,6 +1472,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
+        key: "tree_quality",
+        page: Page::Picture,
+        label: "Tree quality",
+        about: "Quality of trees.",
+        target: field(0x5c8, Kind::I32),
+        choices: QUALITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "imposter_quality",
+        page: Page::Picture,
+        label: "Imposter quality",
+        about: "Quality of imposters (flat stand-ins for distant objects).",
+        target: field(0x5d0, Kind::I32),
+        choices: QUALITY,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -1685,19 +1712,17 @@ pub const SETTINGS: &[Setting] = &[
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
-    untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     // Restart-only after larp-more-better (GPL-3.0-or-later): a live toggle
     // corrupts tree geometry. The default (the title's) is left alone.
     untested(
         "tree_tessellation_enabled",
         "Tree tessellation",
-        "Tessellation of trees. Off can reduce tree flicker and GPU load; needs a restart.",
+        "Tessellation of trees. Held at off because trees flicker with it; LARP_TREE_TESSELLATION_ALLOW=1 frees it. Needs a restart.",
         0x5cc,
         Kind::Bool,
         SWITCH,
         When::Start("tessellation changes require a restart to avoid geometry corruption"),
     ),
-    untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
@@ -1856,7 +1881,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "distant_rt_shadows",
         page: Page::Picture,
         label: "Distant RT shadows",
-        about: "Off: far lights throw no shadows by rays, which is a little faster.",
+        about: "Shadows of the sun and moon on what is far away, by rays. Off: a little faster, but the last ones may stay in the picture.",
         target: Target::Light(Light::DistantShadows),
         choices: SWITCH,
         when: When::Now,
@@ -1983,11 +2008,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "sharper_textures",
         page: Page::Picture,
         label: "Sharper textures",
-        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Off by default.",
+        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Automatic by default.",
         target: Target::SharperTextures,
         choices: SWITCH,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "hair_shaders",
+        page: Page::Picture,
+        label: "Hair shaders (experimental)",
+        about: "Experimental. Draws finer strands of hair with DLSS, so that hair looks less blurry. Does nothing with other upscalers. Off by default.",
+        target: Target::HairShaders,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_HAIR_SHADERS"),
     },
     Setting {
         key: "mip_bias",
@@ -2089,6 +2124,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("f7", 0x76 as f64), c("off", 0.0)],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_KEY"),
+    },
+    Setting {
+        key: "renodx_version",
+        page: Page::Picture,
+        label: "RenoDX version",
+        about: "For RenoDX HDR. New: RenoDX 4, graded inside the game, with its own options below. Previous: the simpler curve and HUD of before.",
+        target: Target::RenoDxVersion,
+        choices: &[c("4", 4.0), c("old", 0.0)],
+        when: When::Start("the game's programs are chosen once"),
+        env: Some("LARP_RENODX_VERSION"),
     },
     Setting {
         key: "first_person_prompt",

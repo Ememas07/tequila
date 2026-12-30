@@ -41,7 +41,9 @@ mod scene {
 pub struct Head {
     /// Square of the child scene's reach, 0 without a child.
     pub v580: f32,
-    /// `[scene+400h]`, an angle in degrees, and its tangent.
+    /// `[scene+400h]`, an angle in degrees, and its tangent, or the number
+    /// that stands in for the tangent (`World::batch`): the walk uses it in
+    /// one place only, for whole batches of strands.
     pub v4e8: f32,
     pub v4ec: f32,
     /// First angle after its scale and clamp (degrees), and its tangent.
@@ -107,7 +109,8 @@ pub fn head<M: Memory, T: Tangent>(m: &M, title: &T, world: &World, s: u64) -> H
     let v4e8 = m.f32(s + scene::ANGLE_D);
     let near = m.f32(s + scene::NEAR);
     let extent = m.f32(s + scene::EXTENT);
-    let v4ec = title.tan(v4e8 * RADIANS);
+    let tangent = title.tan(v4e8 * RADIANS);
+    let v4ec = world.batch.unwrap_or(tangent);
 
     let v238 = clamped(scale(m, world, m.i32(s + scene::SCALE_A)), m.f32(s + scene::ANGLE_A));
     let v578 = title.tan(v238 * RADIANS);
@@ -212,6 +215,14 @@ mod tests {
         assert_eq!((h.x9, h.v57c), (h.x8, h.x12));
         assert_eq!(h.v4ec, (45.0 * RADIANS).tan());
         assert_eq!(h.v500, h.v578 * h.v578);
+    }
+
+    #[test]
+    fn a_number_for_whole_batches_stands_in_for_the_tangent_and_changes_nothing_else() {
+        let stock = head(&scene(), &Std, &world(), S);
+        let other = head(&scene(), &Std, &World { batch: Some(0.044), ..world() }, S);
+        assert_eq!(other, Head { v4ec: 0.044, ..stock });
+        assert_ne!(stock.v4ec, 0.044);
     }
 
     #[test]

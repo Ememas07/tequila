@@ -980,23 +980,12 @@ impl Rests {
     }
 }
 
-/// Whether our own process owns the foreground window. While another app is
-/// in front, DWM/Streamline can pause or throttle presents; counting those
-/// stalls would falsely trigger a 30–60 s driver-pacing backoff after Alt-Tab.
-fn window_focused() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let mut pid = 0;
-    // SAFETY: plain Win32 query.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    pid == std::process::id()
-}
-
 /// Whether the ticks are the world's: neither a loading screen's nor the front
 /// end's, nor while another program's window is in front.
 fn of_the_world() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING"))
-        || super::frames::world_drawn() && !tequila_input::on_loading_screen() && window_focused()
+        || super::frames::world_drawn() && !tequila_input::on_loading_screen() && super::frames::caps::in_front()
 }
 
 /// How long the hold gives up for the `n`th time (from 0).
@@ -1085,7 +1074,12 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     }
     let xemfg = super::reflex::xemfg();
     state.xemfg = xemfg;
-    let focused = window_focused();
+    // Windows and Streamline may slow the presents of a window behind another one. That says nothing of the driver, and half a count must not wait
+    // for the way back.
+    let focused = super::frames::caps::in_front();
+    if !focused {
+        state.stuck = 0;
+    }
     let at = if keep {
         // (With XeMFG the driver would not do better, but far worse: `reflex::xemfg`.)
         if focused && state.stuck() && !xemfg {

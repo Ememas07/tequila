@@ -17,6 +17,10 @@
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
+// The host's zero, as in the translation: NVIDIA drivers can return stale root constants for a row the code names. So every
+// other row is read through this.
+#define ZERO c[4].y
+uint4 rootRow(uint row) { return c[row + ZERO]; }
 ByteAddressBuffer tables : register(t252, space1);
 ByteAddressBuffer vertices_ : register(t3, space1);
 ByteAddressBuffer mesh : register(t0, space2);
@@ -41,7 +45,7 @@ Piece pieceFrom(uint2 head, uint2 desc) {
 }
 Piece pieceAt(uint gid, uint shift) {
     const uint2 head = mesh.Load2(shift);
-    const uint cmd = c[3].y;
+    const uint cmd = rootRow(3).y;
     gid &= 33554431u;
     uint which;
     [branch] if (cmd & 268435456u) {

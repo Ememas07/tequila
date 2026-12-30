@@ -1023,12 +1023,16 @@ impl<'a> Lower<'a> {
     pub(super) fn finite_bloom(&mut self, dword: V) -> V {
         let c = self.cur;
         let x = self.as_float(dword);
-        let finite = self.s.op(c, "isSpecialFloat.f32", Attr::ReadNone, self.s.t.i1, 10, &[x]);
-        let zero = self.s.m.f32(0);
-        let hi = self.s.m.f32(65504.0f32.to_bits());
-        let nonnegative = self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 35, &[x, zero]);
-        let bounded = self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 36, &[nonnegative, hi]);
-        let result = self.s.m.select(c, finite, bounded, zero);
-        self.as_int(result)
+        let bounded = finite_bloom_channel(&mut self.s, c, x);
+        self.as_int(bounded)
     }
+}
+
+/// One channel of the bloom, for itself: NaN and what is below 0 are 0 (FMax takes the number of the two), the rest,
+/// +Inf too, is capped at 65504. (With +Inf as 0 the sun had dark blocks around it, recompdev/tequila #372.)
+pub(super) fn finite_bloom_channel(s: &mut Shader, c: usize, x: V) -> V {
+    let zero = s.m.f32(0);
+    let hi = s.m.f32(65504.0f32.to_bits());
+    let nonnegative = s.op(c, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[x, zero]);
+    s.op(c, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[nonnegative, hi])
 }

@@ -11,6 +11,9 @@
 //! which a thread sees to ([`Submission::work`]): the engine's processor looks at some, and at the words of the batches.
 //! `LARP_PC_SUBMIT_REUSE_WAIT=0` registers a new queue wait on every CPU wake and polling timeout.
 //! `LARP_PC_SUBMIT_DEFER_FENCES=0` polls the end fence on the submitting thread even for dependencies only the follower needs.
+//! `LARP_PC_SUBMIT_FENCE_ORDER=0`: a word the graphics queue wrote behind the end of a frame is forgotten when that end is over, though the queue for the
+//! end may not have written it yet. On by itself: the word keeps its place until it is written, or the next value could go in front and its fence fall
+//! back (seen in a test, not in play; the order can cost overlap of frames).
 //! `LARP_PC_QUEUE_COALESCE=0` restores per-list copy lookahead, waits even for dependencies already ordered on
 //! this queue, and sharing a pending compute signal only when there were no intervening orders.
 //! `LARP_PC_SUBMIT_OPT=0`: among others, words whose places in the table of known ones collide are looked up under the lock, and memory
@@ -20,7 +23,7 @@
 //! A list and its memory are used again when the card is through with their batch. What was used last is used next, so that few are in use. To begin
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -387,8 +390,10 @@ struct End {
     waited: [bool; CARDS],
     /// Last external wait placed on each engine compute queue by alone().
     compute_wait: [u64; QUEUES],
-    /// Words it writes: the card's fences for them must not fall.
-    words: HashSet<u64>,
+    /// Words written on its queue: the card's fences for them must not fall. The signal of that queue right behind the write where that is one of the
+    /// engine's graphics queue's own, behind the end ([`Submission::go`]); 0: the end wrote it, and its signal `n` is behind that. Up to `n` it is from an
+    /// end before the last.
+    words: HashMap<u64, u64>,
     /// Lists of the engine's queue since then ([`overlap::says`]).
     nth: u64,
     /// One began since the last present.
@@ -479,9 +484,30 @@ pub(crate) struct Submission {
     across_lists: bool,
     options: Options,
     defer_fences: bool,
+    fence_order: bool,
+    /// Builds in lists that never ran, until no lock is held any more ([`Unbuilt`]); whether there are some; and who wants to know.
+    unbuilt: Mutex<Vec<(u64, u64)>>,
+    any_unbuilt: AtomicBool,
+    tell_unbuilt: std::sync::OnceLock<Box<dyn Fn(&[(u64, u64)]) + Send + Sync>>,
     /// Every call that hands lists over goes through this.
     watch: warm::Watch,
     pub(crate) counts: Counts,
+}
+
+/// Tells of [`Submission::unbuilt`] when it goes: made in front of every lock, it goes behind them. (Whoever hears of it takes locks of the structures' and
+/// the views', and those are held elsewhere while lists are asked for.)
+struct Unbuilt<'a>(&'a Submission);
+
+impl Drop for Unbuilt<'_> {
+    fn drop(&mut self) {
+        let s = self.0;
+        if s.any_unbuilt.load(Acquire) && s.any_unbuilt.swap(false, Acquire) {
+            let builds = std::mem::take(&mut *lock(&s.unbuilt));
+            if let Some(tell) = s.tell_unbuilt.get().filter(|_| !builds.is_empty()) {
+                tell(&builds);
+            }
+        }
+    }
 }
 
 // Tequila's larp-gpu/src/queues.rs::compute_type. Keep the engine's independent
@@ -540,6 +566,10 @@ impl Submission {
             across_lists: coalesce && super::dlss_inputs::says("LARP_PC_SUBMIT_COALESCE"),
             options: Options::new(),
             defer_fences: super::dlss_inputs::says("LARP_PC_SUBMIT_DEFER_FENCES"),
+            fence_order: super::dlss_inputs::says("LARP_PC_SUBMIT_FENCE_ORDER"),
+            unbuilt: Mutex::default(),
+            any_unbuilt: AtomicBool::new(false),
+            tell_unbuilt: Default::default(),
             watch: warm::Watch::new(),
             counts: Counts::default(),
         })
@@ -553,6 +583,7 @@ impl Submission {
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
+        let _unbuilt = Unbuilt(self);
         // (In front of the lock: these go when that is free again. What the queue is given stays under it, for the lock's order is the queue's.)
         let mut touched = TOUCHED.take();
         let mut orders = orders.into_iter();
@@ -595,14 +626,14 @@ impl Submission {
                                 // A discarded predecessor never established the layouts this list starts in.
                                 if open.behind != 0 {
                                     without = open.name;
-                                    self.give_back(open.number);
+                                    self.never_runs(open);
                                     continue;
                                 }
                                 // The predecessor ran but its end was discarded. End it before an independent list.
                                 if let Err(why) = self.end_split(&mut g) {
                                     tracing::error!("PC renderer: could not end a split: {why}");
                                     without = open.name;
-                                    self.give_back(open.number);
+                                    self.never_runs(open);
                                     continue;
                                 }
                             }
@@ -656,6 +687,8 @@ impl Submission {
                         // the returning barriers and any outstanding BLAS builds.
                         if g.led.is_some() && let Err(why) = self.end_split(&mut g) {
                             tracing::error!("PC renderer: could not end a split before a word write: {why}");
+                            // (Nothing behind it runs. Whoever waits for those lists, or for what they build, has to hear of it.)
+                            orders.for_each(|order| self.forget(order));
                             return;
                         }
                         self.join(&mut g);
@@ -664,10 +697,14 @@ impl Submission {
                     labels::went("writes", which, address, value);
                     let mut end = lock(&self.end);
                     if which == 0 && g.end {
-                        end.words.insert(address);
+                        end.words.insert(address, 0);
                         self.signals.write(&self.cards[LAST].queue, address, value, 0);
                     } else {
-                        if end.words.contains(&address) && self.is_ahead(&mut end, which) {
+                        let before = end.words.get(&address).copied();
+                        // (One kept from an end before the last is none of this end's: every queue has waited for that one. Only the graphics queue's
+                        // own write can still be on its way then. A compute queue is not held back for it: two queues could wait for each other for ever.)
+                        let of_this_end = before.is_some_and(|n| n == 0 || n > end.n);
+                        if of_this_end && self.is_ahead(&mut end, which) || which == 0 && before.is_some_and(|n| self.is_on_its_way(n)) {
                             // (The card's fence for the word must not fall: the end's queue says this too, behind both.)
                             g.signalled += 1;
                             let last = &self.cards[LAST].queue;
@@ -675,6 +712,10 @@ impl Submission {
                             // SAFETY: a fence that lives as long as `self`.
                             let _ = unsafe { last.Wait(&card.done, g.signalled) };
                             self.signals.write(last, address, value, 0);
+                            if self.fence_order {
+                                let n = self.signals_last(&mut end);
+                                end.words.insert(address, n);
+                            }
                         } else {
                             let sent = self.signals.write(&card.queue, address, value, self.dependency(&end));
                             if self.coalesce {
@@ -804,7 +845,8 @@ impl Submission {
         g.end = overlap::ready() && open.touch.is_some();
         if g.end {
             end.of.begin();
-            end.words.clear();
+            // (Every queue waits for the end before this one: see above.)
+            end.words.retain(|_, n| self.is_on_its_way(*n));
             if let Some(touch) = &open.touch {
                 end.of.copied(&touch.copied);
             }
@@ -925,6 +967,12 @@ impl Submission {
         end.signalled += 1;
         self.cards[LAST].signal(end.signalled, self.options.idle_fences);
         end.signalled
+    }
+
+    /// Whether the queue for the end of a frame has yet to write a word with signal `n` behind it. That can still be so when the end itself is over, or
+    /// when the engine's graphics queue has waited for that: what it writes next into that word goes behind the other write then, on the same queue.
+    fn is_on_its_way(&self, n: u64) -> bool {
+        n != 0 && !self.cards[LAST].reached(n, self.options.fences)
     }
 
     /// The signal behind the last end, if the card is not there yet.
@@ -1061,7 +1109,7 @@ impl Submission {
         if end.n != 0 && self.ahead(end) == 0 {
             end.n = 0;
             end.of.begin();
-            end.words.clear();
+            end.words.retain(|_, n| self.is_on_its_way(*n));
         }
     }
 
@@ -1482,16 +1530,29 @@ impl Submission {
     /// A list of ours that will not run.
     fn lost(&self, open: Open, how: &AtomicU64) {
         how.fetch_add(1, Relaxed);
+        self.never_runs(open);
+    }
+
+    /// The same without a count. Every way in here from outside that can have builds with it has an [`Unbuilt`] in front of its locks. (Those that only
+    /// send late lists have none: what waits there are rows.)
+    fn never_runs(&self, mut open: Open) {
+        if !open.builds.is_empty() {
+            lock(&self.unbuilt).append(&mut open.builds);
+            self.any_unbuilt.store(true, Release);
+        }
         self.give_back(open.number);
+    }
+
+    fn forget(&self, order: Order) {
+        if let Order::Run(open) | Order::Beside(open) | Order::Alone(open) | Order::Late(open) = order {
+            self.lost(open, &self.counts.stale);
+        }
     }
 
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
-        for order in orders {
-            if let Order::Run(open) | Order::Beside(open) | Order::Alone(open) | Order::Late(open) = order {
-                self.lost(open, &self.counts.stale);
-            }
-        }
+        let _unbuilt = Unbuilt(self);
+        orders.into_iter().for_each(|order| self.forget(order));
     }
 
     pub(crate) fn line(&self) -> String {
@@ -1570,7 +1631,7 @@ impl Lists for Submission {
                 (p.begun, p.since) = (true, Instant::now());
                 p.list.clone()
             };
-            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new(), builds: Vec::new() };
             super::trail::begins(&open, compute);
             return Ok(open);
         }
@@ -1590,12 +1651,13 @@ impl Lists for Submission {
             pairs.push(pair);
             pairs.len() - 1
         };
-        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new(), builds: Vec::new() };
         super::trail::begins(&open, compute);
         Ok(open)
     }
 
     fn send(&self, open: Open, token: usize) {
+        let _unbuilt = Unbuilt(self);
         // SAFETY: the list a context of the engine's has open.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
@@ -1608,6 +1670,7 @@ impl Lists for Submission {
     }
 
     fn send_late(&self, open: Open, token: usize) {
+        let _unbuilt = Unbuilt(self);
         // SAFETY: as for `send`.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Late(open)),
@@ -1616,6 +1679,7 @@ impl Lists for Submission {
     }
 
     fn send_beside(&self, open: Open, token: usize) {
+        let _unbuilt = Unbuilt(self);
         // SAFETY: as for `send`.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Beside(open)),
@@ -1624,11 +1688,16 @@ impl Lists for Submission {
     }
 
     fn send_alone(&self, open: Open, token: usize) {
+        let _unbuilt = Unbuilt(self);
         // SAFETY: as for `send`.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Alone(open)),
             None => self.lost(open, &self.counts.nowhere),
         }
+    }
+
+    fn on_unbuilt(&self, tell: Box<dyn Fn(&[(u64, u64)]) + Send + Sync>) {
+        let _ = self.tell_unbuilt.set(tell);
     }
 
     fn waste(&self, open: Open) {
@@ -2049,11 +2118,15 @@ mod tests {
             let copy = |from: usize, to: usize| {
                 let Order::Run(mut o) = b.copy(false, from as u64, to as u64) else { unreachable!() };
                 let mut t = Box::<overlap::Touch>::default();
-                // SAFETY: separate buffers kept by the bench until the batch lands.
-                unsafe {
-                    t.bytes(b.places[from].GetGPUVirtualAddress(), 4, false);
-                    t.bytes(b.places[to].GetGPUVirtualAddress(), 4, true);
-                }
+                // This bench owns separate buffers. A previous test device may have
+                // published the same addresses as its frame arena in overlap::Touch::bytes.
+                let range = |i: usize| {
+                    // SAFETY: these buffers live until the batch lands.
+                    let start = unsafe { b.places[i].GetGPUVirtualAddress() };
+                    [start, start + 4, 0]
+                };
+                t.bytes_read.push(range(from));
+                t.bytes_written.push(range(to));
                 o.touch = Some(t);
                 s.go(0, vec![Order::Run(o)]);
             };

@@ -43,7 +43,7 @@ pub(crate) fn begins(data: &Path, game: &Path) -> PathBuf {
     let plays = found.unwrap_or(&all[0]).clone();
     let own = profiles::folder(data, &plays.id);
     if listed > 1 || plays.id != profiles::MAIN {
-        tracing::info!("profile {} of {} plays ({}), with its saves in {}", plays.id, listed, plays.name, own.display());
+        tracing::info!("profile {} of {} plays, with its saves in {}", plays.id, listed, own.display());
     }
     profiles::set_active(data, plays);
     if let Some(said) = save_share::start(&own, game) {

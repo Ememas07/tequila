@@ -11,7 +11,7 @@
 pub(crate) mod dolby;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -27,7 +27,8 @@ pub enum Mode {
     Off,
     /// The picture as the game grades it.
     Hdr10,
-    /// The same, with the highlights rolled off toward the screen's peak as RenoDX does it (`screen.hlsl`).
+    /// The same, graded as RenoDX does it: by its fourth version in the game's own programs ([`graded`]), or by the one before, which rolls the
+    /// highlights off toward the screen's peak in the present (`screen.hlsl`).
     RenoDx,
 }
 
@@ -60,13 +61,83 @@ fn wanted() -> bool {
     mode() != Mode::Off
 }
 
-/// Whether the picture gets RenoDX's curve.
+/// Whether the picture gets RenoDX's curve, of either version.
 pub fn is_renodx() -> bool {
     mode() == Mode::RenoDx
 }
 
+/// Whether the player wants the new RenoDX (`renodx_version`, `LARP_RENODX_VERSION`). It counts if it comes before the pack is opened.
+static NEW: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_version(new: bool) {
+    NEW.store(new, Relaxed);
+}
+
+/// For the process that compiles before play: what [`wants_programs`] says here.
+pub(super) const PROGRAMS: &str = "LARP_PC_RENDER_RENO4";
+
+/// Whether the game's programs are to be those the new RenoDX grades in: it is chosen, and Windows has HDR on for the screen. Said once, before
+/// anything is compiled and before there is a window, so by the main screen. (The engine asks later, by [`asked`]. If it is told otherwise then,
+/// those programs do as the usual ones do.)
+pub(super) fn wants_programs() -> bool {
+    static WANTS: OnceLock<bool> = OnceLock::new();
+    *WANTS.get_or_init(|| {
+        is_renodx() && NEW.load(Relaxed) && {
+            let screen = its_screen().and_then(|screen| range(&screen));
+            screen.inspect_err(|why| tracing::info!("RenoDX: the game's programs stay the usual ones: {why}")).is_ok()
+        }
+    })
+}
+
+/// The pack's programs of the new RenoDX run ([`use_pack`]).
+static GRADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the picture is graded by the new RenoDX. If not, all of HDR is as it was before there was one.
+pub(crate) fn graded() -> bool {
+    GRADED.load(Relaxed) && is_renodx() && on()
+}
+
+/// What the present has to do with the engine's picture in HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Grading {
+    /// It is shown as it is.
+    None,
+    /// RenoDX's curve of before.
+    Curve,
+    /// The game's programs graded it. How bright white in the interface is, and what no light goes beyond (nits).
+    Programs { ui: f32, peak: f32 },
+}
+
+pub(super) fn grading() -> Grading {
+    if graded() {
+        Grading::Programs { ui: ui_nits(), peak: f32::from_bits(layer_constants()[1]) }
+    } else if is_renodx() {
+        Grading::Curve
+    } else {
+        Grading::None
+    }
+}
+
+/// Which RenoDX there is, for whoever shows the choice.
+pub(crate) fn version_status() -> String {
+    match grading() {
+        Grading::Programs { .. } => "Active: New.".into(),
+        Grading::Curve if on() && wants_programs() => "Active: Previous. The shaders have to be prepared again for the new one.".into(),
+        // (Its mode and the version stay as they were at the start: the main screen's answer alone is left.)
+        Grading::Curve if on() && NEW.load(Relaxed) => "Active: Previous. New needs Windows HDR on for the main screen when the game starts.".into(),
+        Grading::Curve if on() => "Active: Previous.".into(),
+        _ => "Only for RenoDX HDR.".into(),
+    }
+}
+
+/// What the game's own HDR peak brightness does while the new RenoDX grades.
+pub(crate) fn peak_status(mapper: u32) -> &'static str {
+    // (Vanilla leaves the grading to the game, whose curve goes up to its own peak; the present cuts at RenoDX's all the same.)
+    if mapper == 0 { "Counts with Vanilla. Light above RenoDX peak nits is cut." } else { "The new RenoDX goes by RenoDX peak nits below." }
+}
+
 /// The brightest that the engine was told of, in nits.
-pub(super) fn peak() -> f32 {
+pub(crate) fn peak() -> f32 {
     told().map_or(1000.0, |[_, most, _]| most)
 }
 
@@ -118,6 +189,9 @@ pub(crate) fn on() -> bool {
 
 /// How it stands, for whoever shows it; empty: there is nothing to say.
 pub(crate) fn status() -> String {
+    if graded() && WINDOW.load(Relaxed) == SHOWS {
+        return format!("Active: RenoDX HDR, new version (HUD white {:.0} nits).", ui_nits());
+    }
     said(WINDOW.load(Relaxed), mode(), TOLD.get().map(Option::is_some), white())
 }
 
@@ -153,9 +227,9 @@ pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
         WINDOW.store(SHOWS, Relaxed);
         send_metadata(swap, range, true);
     }
-    if let Some(ui) = renodx_ui() {
+    if graded() {
         let words = layer_constants();
-        tracing::info!("RenoDX.4 mapper {}: PQ BT.2020, scene white {} nits, peak {} nits, HUD {} nits", crate::reno4::mapper(), f32::from_bits(words[2]), f32::from_bits(words[1]), ui);
+        tracing::info!("RenoDX.4 mapper {}: PQ BT.2020, scene white {} nits, peak {} nits, HUD {} nits", crate::reno4::mapper(), f32::from_bits(words[2]), f32::from_bits(words[1]), ui_nits());
     } else {
         tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
     }
@@ -165,17 +239,23 @@ pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
 // Refresh the HDR10 declaration when F10 changes the display gamut or peak.
 fn send_metadata(swap: &IDXGISwapChain3, mut range: [f32; 3], force: bool) {
     static LAST: AtomicU32 = AtomicU32::new(0);
-    let reno = is_renodx();
+    let reno = graded();
     if reno {
         range[1] = f32::from_bits(layer_constants()[1]);
         range[2] = range[2].min(range[1]);
     }
+    // (Asked for each set of buffers and not again between them: the answer can take half a second.)
+    static DOLBY: AtomicBool = AtomicBool::new(false);
+    if force {
+        DOLBY.store(dolby::engaged(|| its_screen().ok().map(|screen| screen.DeviceName)), Relaxed);
+    }
+    let engaged = DOLBY.load(Relaxed);
     let key = (range[1].round() as u32) << 2 | crate::reno4::gamut_target();
-    if !force && LAST.load(Relaxed) == key {
+    if !force && (engaged || LAST.load(Relaxed) == key) {
         return;
     }
     LAST.store(key, Relaxed);
-    let (kind, mut of) = told_of(dolby::engaged(|| its_screen().ok().map(|screen| screen.DeviceName)), range);
+    let (kind, mut of) = told_of(engaged, range);
     if reno && let Some(of) = &mut of {
         [of.RedPrimary, of.GreenPrimary, of.BluePrimary] =
             crate::reno4::primaries().map(|xy| xy.map(|v| (v.clamp(0.0, 1.0) * 50000.0).round() as u16));
@@ -191,7 +271,7 @@ fn send_metadata(swap: &IDXGISwapChain3, mut range: [f32; 3], force: bool) {
 }
 
 pub(super) fn refresh_metadata(swap: &IDXGISwapChain3) {
-    if is_renodx() && WINDOW.load(Relaxed) == SHOWS && let Some(range) = told() {
+    if graded() && WINDOW.load(Relaxed) == SHOWS && let Some(range) = told() {
         send_metadata(swap, range, false);
     }
 }
@@ -235,16 +315,16 @@ pub(super) fn white() -> f32 {
     white_asked().unwrap_or(150.0)
 }
 
-/// Only the game interface uses this white. Keep scene and panel calibration independent.
-static UI_NITS: AtomicU32 = AtomicU32::new(203f32.to_bits());
+/// Only the game interface under the new RenoDX uses this white (`hdr_ui_nits`). Keep scene and panel calibration independent. As bits.
+static UI_NITS: AtomicU32 = AtomicU32::new(ORDINARY.to_bits());
 
 pub(crate) fn set_ui_nits(nits: f32) {
-    let nits = if nits.is_finite() { nits.clamp(48.0, 500.0) } else { 203.0 };
+    let nits = if nits.is_finite() { nits.clamp(48.0, 500.0) } else { ORDINARY };
     UI_NITS.store(nits.to_bits(), Relaxed);
 }
 
-pub(super) fn renodx_ui() -> Option<f32> {
-    is_renodx().then(|| f32::from_bits(UI_NITS.load(Relaxed)))
+fn ui_nits() -> f32 {
+    f32::from_bits(UI_NITS.load(Relaxed))
 }
 
 // The title's display probe selected the same screen as the output range.
@@ -263,20 +343,22 @@ fn layer_words(active: bool, peak: f32, paper: f32, ui: f32) -> [u32; 36] {
 }
 
 pub(super) fn layer_constants() -> [u32; 36] {
-    layer_words(is_renodx() && on(), peak(), white_asked().unwrap_or(203.0), f32::from_bits(UI_NITS.load(Relaxed)))
+    words_now(graded())
 }
 
-// The full pack owns the transform from frame one, including when the player
-// selects Vanilla. Only an old pack may use the legacy Photopic presentation pass.
-static LUT_PACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The scene's white is what `hdr_game_nits` says, else [`ORDINARY`]: the paper white is the interface's and leaves the scene alone.
+fn words_now(active: bool) -> [u32; 36] {
+    layer_words(active, peak(), ORDINARY, ui_nits())
+}
 
+// The pack's programs own the transform from frame one, including when the player
+// selects Vanilla. With an old pack the picture has the curve of before.
 pub(super) fn use_pack(pack: &super::pack::Pack) {
-    let marked = super::hdr_hooks::LUT_BAKERS.iter().any(|&hash| {
-        pack.find(hash, super::desc::Stage::Compute).is_some_and(|p| p.bindings.reno4)
-    });
-    LUT_PACK.store(marked, Relaxed);
-    if marked {
-        tracing::info!("RenoDX.4 HDR LUT pack loaded. Presentation tone mapping bypassed.");
+    GRADED.store(pack.has_reno4(), Relaxed);
+    if pack.has_reno4() {
+        tracing::info!("RenoDX.4 HDR LUT pack loaded: {} programs. Presentation tone mapping bypassed.", pack.of_form(super::pack::RENO4).count());
+    } else if wants_programs() {
+        tracing::warn!("RenoDX: the pack has no programs of the new version, so the previous one runs. Preparing the shaders again makes them.");
     }
 }
 
@@ -305,10 +387,6 @@ pub(super) fn layer_bound(hash: u64, words: &[u32; 36]) {
     }
 }
 
-pub(super) fn lut_active() -> bool {
-    LUT_PACK.load(Relaxed) || crate::reno4::mapper() != 2
-}
-
 #[test]
 fn reno4_lut_constants_match_reference() {
     assert_eq!(layer_words(false, 1000.0, 150.0, 203.0), [0; 36]);
@@ -317,6 +395,33 @@ fn reno4_lut_constants_match_reference() {
     assert_eq!(words[15], 1.0f32.to_bits());
     assert_eq!(words[13], 178.0f32.to_bits());
     assert_eq!(words[24], 0);
+}
+
+#[test]
+fn the_scene_does_not_follow_the_interfaces_white() {
+    let _one = crate::settings::alone();
+    crate::reno4::set(2, None);
+    let scene = || f32::from_bits(words_now(true)[2]);
+    for white in [None, Some(80.0), Some(500.0)] {
+        set_white(white);
+        assert_eq!(scene(), 203.0, "{white:?}");
+    }
+    crate::reno4::set(2, Some(300.0));
+    assert_eq!(scene(), 300.0);
+    crate::reno4::set(2, None);
+    set_white(None);
+}
+
+#[test]
+fn the_interface_under_renodx_has_a_white_of_its_own() {
+    let _one = crate::settings::alone();
+    set_white(Some(400.0));
+    for (nits, level) in [(203.0, 203.0), (300.0, 300.0), (1.0, 48.0), (900.0, 500.0), (f32::NAN, 203.0)] {
+        set_ui_nits(nits);
+        assert_eq!((ui_nits(), f32::from_bits(words_now(true)[13])), (level, level), "{nits}");
+    }
+    set_ui_nits(ORDINARY);
+    set_white(None);
 }
 
 /// The one of the first frame. Neural rendering keeps it: what it sees must not change with the interface's.
@@ -345,7 +450,7 @@ pub(super) fn brightness() -> f32 {
 
 /// Where the engine keeps how bright white in its interface is on a screen in HDR, in nits: it works that out from the brightest, the brightness and the
 /// black level in its settings, within 70 to 1200 (Tequila's `apps/larp/src/hooks.rs`, INTERFACE_WHITE; only this build of the program is started).
-const TITLE_WHITE: usize = 0x916_2C5C;
+pub(super) const TITLE_WHITE: usize = 0x916_2C5C;
 
 fn title_white() -> Option<f32> {
     let at = super::hooks::base()? + TITLE_WHITE;
@@ -363,8 +468,8 @@ pub(super) fn laid_as_light(shows: bool, size: [u32; 2]) -> Option<f32> {
     if !shows || !asked.unwrap_or(size == [3840, 2160]) {
         return None;
     }
-    if let Some(ui) = renodx_ui() {
-        return Some(ui);
+    if graded() {
+        return Some(ui_nits());
     }
     let (wish, title) = (white_asked(), title_white());
     let white = wish.or(title).unwrap_or(150.0);
@@ -455,6 +560,10 @@ fn pick(window: Place, screens: &[Place]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "hdr_tests.rs"]
+mod programs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -536,6 +645,12 @@ mod tests {
     fn a_number_of_nits_is_kept_in_its_range() {
         let of = |text| nits(text, 80.0, 500.0);
         assert_eq!([None, Some("x"), Some(" 250 "), Some("20"), Some("9000")].map(of), [None, None, Some(250.0), Some(80.0), Some(500.0)]);
+    }
+
+    #[test]
+    fn a_menu_is_told_which_peak_counts() {
+        assert!(peak_status(0).starts_with("Counts with Vanilla"));
+        assert!((1..=4).all(|mapper| peak_status(mapper).contains("goes by RenoDX peak nits")));
     }
 
     /// (Nothing in the tests turns it on.)

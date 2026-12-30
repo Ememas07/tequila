@@ -445,9 +445,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` of a texture with description flag 0x40 that names
+    /// memory: the title stops at a breakpoint there and goes on behind it.
+    ReleaseFlag,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1720,7 +1723,10 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508: a breakpoint, and back to 0x144FB0479. (Pictures of the
+            // title's scripts come here. After smasimar, 37b2b2ae, by way of Mandy,
+            // 1f9fc4e; GPL-3.0-or-later.)
+            warn(Warn::ReleaseFlag, || "tex_release of a texture with description flag 0x40 and memory: it goes on as the title does".into());
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.

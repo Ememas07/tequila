@@ -54,6 +54,8 @@ pub(super) struct Gate {
     // without recreating the title targets. Zero denotes no usable epoch.
     written_epoch: AtomicU64,
     bound: AtomicU64,
+    /// Frames that were lit with what an earlier one left in our target.
+    stale: AtomicU64,
 }
 
 impl Gate {
@@ -61,6 +63,7 @@ impl Gate {
         Self {
             written_epoch: AtomicU64::new(0),
             bound: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
         }
     }
 
@@ -85,9 +88,26 @@ impl Gate {
     pub fn latched(&self, serial: u64) -> bool {
         serial != 0 && self.bound.load(Acquire) == serial
     }
+
+    /// One more such frame. How many there were.
+    fn missed(&self) -> u64 {
+        self.stale.fetch_add(1, Relaxed) + 1
+    }
+
+    pub fn stale(&self) -> u64 {
+        self.stale.load(Relaxed)
+    }
 }
 
 static GATES: [Gate; 2] = [const { Gate::new() }; 2];
+
+/// At the end: how many frames were lit with an old target, if any were.
+pub(super) fn report_exit() {
+    let [indirect, sun] = GATES.each_ref().map(Gate::stale);
+    if indirect + sun != 0 {
+        tracing::info!(indirect, sun, "PT frames lit with an earlier frame's target");
+    }
+}
 
 fn reset_state() {
     *views() = Default::default();
@@ -720,6 +740,7 @@ unsafe fn write_light(
     }
 }
 
+/// What of the two lights is bound and was written in this frame.
 pub(super) fn light_frame<S: Copy>(
     gates: &[Gate; 2],
     serial: u64,
@@ -727,32 +748,40 @@ pub(super) fn light_frame<S: Copy>(
     wanted: [bool; 2],
     resolve: impl FnOnce() -> Option<S>,
     mut write: impl FnMut(S, usize, bool) -> bool,
-) {
+) -> [bool; 2] {
     let bound = gates.each_ref().map(|g| g.latched(serial));
     let scene = if wanted.contains(&true) || bound.contains(&true) {
         resolve()
     } else {
         None
     };
+    let mut filled = [false; 2];
     for i in 0..2 {
         let wrote = (wanted[i] || bound[i]) && scene.is_some_and(|s| write(s, i, wanted[i]));
         gates[i].wrote((wanted[i] && wrote).then_some(epoch));
         if bound[i] && !wrote {
-            tracing::warn!(
-                serial,
-                lane = i,
-                "PT: could not fill a bound lighting target"
-            );
+            let times = gates[i].missed();
+            // (The first, the second, the fourth and so on: whether it is rare or lasts, without a line for each.)
+            if times.is_power_of_two() {
+                tracing::warn!(
+                    serial,
+                    lane = i,
+                    times,
+                    "PT: could not fill a bound lighting target, this frame is lit with an earlier one's"
+                );
+            }
         }
+        filled[i] = bound[i] && wrote;
     }
+    filled
 }
 
-unsafe fn light(s: Sample, mode: PtWorkMode) {
+unsafe fn light(s: Sample, mode: PtWorkMode) -> [bool; 2] {
     let backend = runtime().backend;
     let key = unsafe { key_light() };
     let policy = backend.lighting_policy(s.serial, key);
     let wanted = [0, 1].map(|i| mode.lighting[i] && policy[i]);
-    unsafe {
+    let filled = unsafe {
         light_frame(
             &GATES,
             s.serial,
@@ -771,21 +800,42 @@ unsafe fn light(s: Sample, mode: PtWorkMode) {
                 Some((ctx, frame, exposure))
             },
             |(ctx, frame, exposure), i, trace| write_light(ctx, frame, exposure, i, trace),
-        );
-    }
+        )
+    };
     backend.cancel_reuse(s.viewport as u32);
+    filled
+}
+
+/// The title sorts the screen into tiles with and without sun before [`LIGHTING`], from the mask that is bound. Ours is bound by then and written only
+/// here, so the tiles were those of the frame before: with a moving camera a tile without sun a frame ago was lit without it, a dark block for a frame.
+/// They are sorted once more behind our mask. `LARP_PT_SUN_TILES=0`: not.
+pub(super) fn light_order(filled: [bool; 2], again: bool, mut run: impl FnMut(usize)) {
+    if filled[1] && again {
+        run(SUN_TILES);
+    }
+    run(LIGHTING);
+}
+
+fn tiles_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::super::enabled("LARP_PT_SUN_TILES");
+        tracing::info!(on, "PT: the tiles with sun are sorted from this frame's shadows (LARP_PT_SUN_TILES=0: not)");
+        on
+    })
 }
 
 pub(super) unsafe extern "system" fn lighting() {
     let backend = runtime().backend;
+    let mut filled = [false; 2];
     if backend.is_active() {
         if layer_zero()
             && let Some(s) = sample()
         {
-            unsafe { light(s, backend.work_mode()) };
+            filled = unsafe { light(s, backend.work_mode()) };
         } else {
             GATES.iter().for_each(|g| g.wrote(None));
         }
     }
-    unsafe { call(LIGHTING) };
+    light_order(filled, filled[1] && tiles_again(), |pass| unsafe { call(pass) });
 }

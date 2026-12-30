@@ -146,18 +146,86 @@ fn reno4_reset_single_press_preserves_hdr_and_overlay() {
     assert!(pick("hdr_ui_nits").is_some());
     press(&mut menu, menu::CONFIRM);
     assert!(menu.open);
-    for k in ["hdr_ui_nits", "hdr_tonemap", "reno4_peak_nits", "hdr_bloom"] {
+    for k in ["hdr_ui_nits", "hdr_game_nits", "hdr_tonemap", "reno4_peak_nits", "hdr_bloom"] {
         assert_eq!(pick(k), None, "{k}");
     }
     let saved = std::fs::read_to_string(&file).unwrap();
-    for line in ["hdr = renodx", "hdr_paper_white = 150", "hdr_game_nits = 203", "; external edit", "frame_rate = 60"] {
+    for line in ["hdr = renodx", "hdr_paper_white = 150", "hdr_game_nits = default", "; external edit", "frame_rate = 60"] {
         assert!(saved.lines().any(|s| s == line), "{line} in {saved}");
     }
-    let words = crate::reno4::constants(true, 446., 150., 203.).map(f32::from_bits);
+    let words = crate::reno4::constants(true, 446., 203., 203.).map(f32::from_bits);
     assert_eq!(&words[..3], &[2., 446., 203.]);
+    // The mouse finds the row too.
+    settings::choose("hdr_bloom", settings::named("hdr_bloom", "30").unwrap()).unwrap();
+    menu.show();
+    let size = [1920, 1080];
+    let _ = seen("f10-renodx-reset", size);
+    let slot = overlay::MenuHit::Row(at - menu.top[menu.page]);
+    let point = (0..180).flat_map(|y| (0..320).map(move |x| [x as f32 / 320.0, y as f32 / 180.0]))
+        .find(|&point| overlay::menu_hit((size[0], size[1]), point) == Some(slot)).expect("the row that resets");
+    menu.click(size, point, false);
+    assert_eq!(pick("hdr_bloom"), None);
     press(&mut menu, f1::TOGGLE);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(folder).unwrap();
+}
+
+/// RenoDX's own options are there where the new one is chosen; those that count with it as without it always are.
+#[test]
+fn the_options_of_the_new_renodx_stand_there_with_it_alone() {
+    let _one = settings::alone();
+    let folder = folder("reno4-rows");
+    let file = folder.join("settings.ini");
+    let keys = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        settings::load(file.clone());
+        let mut menu = menu::Menu::default();
+        menu.page = menu::HDR_FX_PAGE;
+        menu.rows()
+    };
+    let new = keys("hdr = renodx\n");
+    for (text, there) in [("", false), ("hdr = on\n", false), ("hdr = renodx\nrenodx_version = old\n", false), ("hdr = renodx\nrenodx_version = 4\n", true)] {
+        let rows = keys(text);
+        for key in ["hdr_ui_nits", "hdr_tonemap", "hdr_game_nits", "reno4_peak_nits", "hdr_vignette", "reset_reno4"] {
+            assert_eq!(rows.contains(&key), there, "{key} with {text:?}");
+        }
+        for key in ["renodx_version", "hdr_paper_white", "hdr_peak_brightness", "hdr_brightness_multiplier", "hdr_peak_nits", "exposure", "gamma"] {
+            assert!(rows.contains(&key), "{key} with {text:?}");
+        }
+        assert_eq!(rows.len(), if there { new.len() } else { new.len() - 22 }, "{text:?}");
+        // They stand together, behind what counts without them too, and the row that resets them is their last.
+        let at = |key: &str| rows.iter().position(|&k| k == key).unwrap();
+        let next = at("hdr_brightness_multiplier");
+        assert_eq!(rows[next + 1], "exposure");
+        assert_eq!(rows[next - 1], if there { "reset_reno4" } else { "hdr_paper_white" });
+        if there {
+            assert_eq!((at("hdr_ui_nits"), next - at("hdr_ui_nits")), (at("hdr_paper_white") + 1, 22));
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A level that is held back is said under its row, not only in the log.
+#[test]
+fn a_held_level_is_said() {
+    let _one = settings::alone();
+    // (Whoever runs the tests may let it run.)
+    if std::env::var_os("LARP_RT_GI_ULTRA").is_some() {
+        return;
+    }
+    let folder = folder("held-level");
+    let file = folder.join("settings.ini");
+    let said = |level: &str| {
+        std::fs::write(&file, format!("[picture]\nglobal_illumination_quality = {level}\n")).unwrap();
+        settings::load(file.clone());
+        let mut menu = menu::Menu::default();
+        menu.page = menu::QUALITY_PAGE;
+        menu.cursor[menu.page] = menu.rows().iter().position(|&key| key == "global_illumination_quality").unwrap();
+        menu.scroll();
+        menu.panel("").rows.iter().flat_map(|row| &row.spans).any(|s| s.text.starts_with("Held at high:"))
+    };
+    assert!(said("ultra") && !said("high"));
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -586,6 +654,7 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         ("nr_color_tone", menu::LEFT, "95%"),
         ("nr_passes", menu::RIGHT, "2"),
         ("sharper_textures", menu::RIGHT, "on"),
+        ("hair_shaders", menu::RIGHT, "on"),
     ] {
         let page = menu::page_of_key(key).unwrap();
         m.page = page;

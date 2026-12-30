@@ -416,6 +416,14 @@ Output main(Input input)
     float4 v1066 = tex1063.Sample(surface, float2(v1064, v1065));
     Texture2D<float4> tex1077 = ResourceDescriptorHeap[textureSlot(v38)];
     float4 v1078 = tex1077.Sample(colors, float2(v1064, v1065));
+    // The pane's alpha at four places of the pixel, from the same level (see the curve below).
+    float2 paneAcross = ddx_coarse(float2(v1064, v1065));
+    float2 paneDown = ddy_coarse(float2(v1064, v1065));
+    float4 panes = float4(
+        tex1077.Sample(colors, float2(v1064, v1065) - 0.125f * paneAcross - 0.375f * paneDown).w,
+        tex1077.Sample(colors, float2(v1064, v1065) + 0.375f * paneAcross - 0.125f * paneDown).w,
+        tex1077.Sample(colors, float2(v1064, v1065) + 0.125f * paneAcross + 0.375f * paneDown).w,
+        tex1077.Sample(colors, float2(v1064, v1065) - 0.375f * paneAcross + 0.125f * paneDown).w);
     Texture2D<float4> tex1086 = ResourceDescriptorHeap[textureSlot(v66)];
     float4 v1087 = tex1086.Sample(colors, float2(v1064, v1065));
     Texture2D<float4> tex1093 = ResourceDescriptorHeap[textureSlot(v86)];
@@ -588,6 +596,24 @@ Output main(Input input)
     float v5505 = saturate(mad(v4715, 1.2438895f, 1.2438895f * -0.19607f));
     float v5506 = (0.02f <= (1.0f - v1386.w)) ? saturate(1.0f - v4715) : 0.0f;
     float v5511 = ((0.09803922f < v4715) && (0.1764706f > v4715)) ? (0.4f + v5505) : v5505;
+    // What the alpha lets through is a steep curve: asked once a pixel, slats a pixel or two apart
+    // come out all or nothing, and crawl through distant towers at night. So it is asked at four
+    // places, and the light of the room (5495), how open the pane is (5506) and its own light (5511)
+    // are the means. A frosted pane's alpha comes from a blurred level: that one stays. As in
+    // 7bdefdfde461f6e3. (Found by larpsandwich, native v0.2.1-beta b598945, GPL-3.0-or-later. The
+    // game's thirteen programs with this curve have it in larp-shader, by_hash/added.rs.)
+    float4 paneAt = v1078.w == v4715 ? panes : v4715.xxxx;
+    bool curtain = asfloat(v1804.z) == 1.0f;
+    float most = curtain ? material[26u + zero].z : 1.0f;
+    float4 through = select(paneAt < 0.15686275f, mad(-0.9f, saturate(6.375f * paneAt), 1.0f),
+        select(paneAt > 0.15686275f, mad(saturate(1.1860465f * (paneAt - 0.15686275f)), -0.1f, 0.1f), 1.0f));
+    through = select(and(paneAt > 0.05f, curtain), most * through, 1.0f);
+    float4 open = select(0.02f <= (1.0f - v1386.w), saturate(1.0f - paneAt), 0.0f);
+    float4 own = saturate(1.2438895f * (paneAt - 0.19607f));
+    own = select(and(paneAt > 0.09803922f, paneAt < 0.1764706f), 0.4f + own, own);
+    float seen = dot(open, 1.0f), room = dot(open, through), withOwn = dot(open * through, own);
+    v5511 = room > 0.0f ? withOwn / room : v5511;
+    v5506 = 0.25f * seen;
     float v5527, v5528;
     [branch] if ((v1830 != 1.0f) || (asfloat(v1804.y) != 1.0f)) {
         v5527 = v5511;
@@ -1767,6 +1793,7 @@ Output main(Input input)
     } else {
         v5495 = 1.0f;
     }
+    v5495 = seen > 0.0f ? room / seen : v5495;
     float v5530 = exp2((((-1.442695f) * v4990.y) * mad(v5066, v4993, 1.0f)) * v5123);
     float v5531 = exp2((((-1.442695f) * v4990.x) * mad(v5066, v4992, 1.0f)) * v5123);
     float v5532 = exp2((((-1.442695f) * v4990.z) * mad(v5066, v4994, 1.0f)) * v5123);

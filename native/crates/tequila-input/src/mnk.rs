@@ -167,8 +167,8 @@ fn can_be_own(vk: u8) -> bool {
 }
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+pub(crate) const WHEEL_UP: u8 = 0x0E;
+pub(crate) const WHEEL_DOWN: u8 = 0x0F;
 /// One notch, as `WM_MOUSEWHEEL` counts.
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its key this long, then lets go this long.
@@ -1845,6 +1845,10 @@ fn lean_key(vk: u8) -> bool {
     matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
 }
 
+fn is_ctrl(vk: u8) -> bool {
+    matches!(vk, 0x11 | 0xA2 | 0xA3)
+}
+
 // Mouse RT fires while driving. Keyboard RT accelerates instead, with
 // ordinary bumper bindings also available for fire.
 fn driving_fire_keys(b: &Bindings, handbrake: u8) -> impl Iterator<Item = u8> + '_ {
@@ -2717,6 +2721,8 @@ fn eval_pad(
     // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
     let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
+    // The cinematic camera asks to hold B: a Ctrl that is B keeps its button there and leans nobody. On the road it leans.
+    let ctrl_is_back = driving && cinematic && b.buttons.iter().any(|&(vk, bit)| is_ctrl(vk) && bit == B);
     let piloting = flying && !quick_nav_held;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
     let yaw_right_vk = if piloting { b.aircraft_yaw_right } else { 0 };
@@ -2752,7 +2758,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_buttons && lean_key(vk))
+            !(driving_buttons && lean_key(vk) && !(ctrl_is_back && is_ctrl(vk)))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2881,7 +2887,7 @@ fn eval_pad(
                 && [left, right].into_iter().any(|vk| !driving_key(vk) && key_held(keys, vk))
         };
         let lean_fwd = u8::from(lean_held(0x10, 0xA0, 0xA1)) as f32;
-        let lean_back = u8::from(lean_held(0x11, 0xA2, 0xA3)) as f32;
+        let lean_back = u8::from(!ctrl_is_back && lean_held(0x11, 0xA2, 0xA3)) as f32;
         let lean = lean_fwd - lean_back;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
@@ -2966,6 +2972,12 @@ fn manual_stick_held(b: &Bindings, unlocked: bool, held: impl Fn(u8) -> bool) ->
     !unlocked && b.right_stick_mouse != 0 && held(b.right_stick_mouse) && !held(0x0D) && !held(0x09)
 }
 
+/// Whether the keys are those on foot while the mouse places a stick (`mouse_places`). With `RightStickMouse` (`manual`) they are, in a vehicle too. A
+/// key that only has the mouse place a stick (`left_stick_drag`, `right_stick_drag`) leaves them to the vehicle, except in a puzzle there.
+fn keys_as_on_foot(mouse_places: bool, manual: bool, seat: Seat, context: StickContext) -> bool {
+    mouse_places && (manual || seat == Seat::None || context == StickContext::Minigame)
+}
+
 fn control_seat(actual: Seat, keyboard_driving: bool, force_foot: bool, context: StickContext) -> Seat {
     if keyboard_driving && !force_foot && context != StickContext::Minigame {
         actual
@@ -3048,7 +3060,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let unlocked = USER_UNLOCKED.load(Relaxed) || free;
     let held = |vk: u8| !(free && (is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN))) && held(vk);
     let [drags_left, drags_right] = if ui == UiMode::None && !unlocked { crate::actions::drags(held) } else { [false; 2] };
-    let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right || manual_stick_held(b, unlocked, held));
+    let manual_stick = ui == UiMode::None && manual_stick_held(b, unlocked, held);
+    let rs_mouse_held = drags_left || drags_right || manual_stick;
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
@@ -3067,6 +3080,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
+    let as_on_foot = keys_as_on_foot(rs_mouse_held, manual_stick, actual_seat, context);
     // Keys of the game's own actions are nobody else's where these exist.
     let took = crate::actions::poll(held, actual_seat, in_world, radial_wheel);
     let (all, keys) = (held, keys.without(took.claimed));
@@ -3149,7 +3163,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let any_cinematic = crate::vehicle::is_cinematic_camera_active();
     let minigame_override = rs_mouse_held || context == StickContext::Minigame;
     let seat = control_seat(
-        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
+        actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || as_on_foot, context,
     );
     let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     let cinematic = driving && any_cinematic;
@@ -3162,14 +3176,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         bit == DOWN && vk != 0 && held(vk)
     });
     let gameplay = in_world && !radial_wheel && !quick_nav
-        && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
+        && (actual_seat == Seat::None || as_on_foot) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
     let triggers = if foot_gameplay { crate::native_actions::trigger_context() } else { TriggerContext::Idle };
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio,
         actual_seat,
         triggers,
-        rs_mouse_held,
+        as_on_foot,
     );
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
     // Both workouts and drills expect literal LT/RT even on a remapped layout.
@@ -5415,6 +5429,65 @@ mod tests {
         }
         let numpad = parse("LS = Num2\n").unwrap();
         assert_eq!(press(&numpad, 0x62).buttons, LEFT_STICK);
+    }
+
+    /// In the cinematic camera a Ctrl that is B is B and leans nobody, and the horn sounds as on the road. Any other Ctrl leans there too.
+    #[test]
+    fn in_the_cinematic_camera_ctrl_goes_back_and_the_horn_sounds() {
+        let does = |b: &Bindings, vks: &[u8], seat, cinematic, wheel| {
+            let keys = ks(vks);
+            let pad = eval_pad(
+                b, |vk| key_held(keys, vk), keys, seat, cinematic, wheel,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            );
+            (pad.buttons, pad.left_y)
+        };
+        let back = parse("MoveUp = W\nMoveDown = S\nA = Space, Enter\nB = Ctrl, Backspace\nLS = Shift\nHorn = G\nHandbrake = Space\n").unwrap();
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert_eq!([0xA2, 0xA3].map(|vk| does(&back, &[vk], seat, true, false)), [(B, 0.0); 2], "{seat:?}");
+            assert_eq!(does(&back, &[0xA3, b'W'], seat, true, false), (B, 1.0), "{seat:?}: W stays on the stick");
+            assert_eq!(does(&back, &[0xA0], seat, true, false), (0, 1.0), "{seat:?}: Shift leans");
+            assert_eq!([b'G', 0x20].map(|vk| does(&back, &[vk], seat, true, false).0), [LEFT_STICK, A], "{seat:?}: the horn, and Space");
+            assert_eq!([0xA2, b'G'].map(|vk| does(&back, &[vk], seat, false, false)), [(0, -1.0), (LEFT_STICK, 0.0)], "{seat:?}: on the road");
+            assert_eq!(does(&back, b"G", seat, true, true).0, 0, "{seat:?}: a wheel has its own buttons");
+        }
+        // The whole layouts: B is no Ctrl in any of them, so Ctrl leans, and each one's horn sounds.
+        use crate::layouts::Layout;
+        for (layout, horn) in [(Layout::Usual, b'N'), (Layout::Classic, b'G'), (Layout::Modern, b'N')] {
+            let b = parse(&with_lines(DEFAULT_BINDINGS_INI, layout.lines())).unwrap();
+            for cinematic in [false, true] {
+                assert_eq!(does(&b, &[0xA2], Seat::Driver, cinematic, false), (0, -1.0), "{layout:?}");
+                assert_eq!(does(&b, &[horn], Seat::Driver, cinematic, false), (LEFT_STICK, 0.0), "{layout:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_for_a_stick_leaves_the_gas_at_the_wheel() {
+        let b = stock_bindings();
+        // `W` held, and the mouse places a stick: by the key for it, or by `RightStickMouse`.
+        let gas = |seat, manual, context| {
+            let as_on_foot = keys_as_on_foot(true, manual, seat, context);
+            let keys = ks(b"W");
+            let pad = eval_pad(
+                &b, |vk| key_held(keys, vk), keys, control_seat(seat, true, as_on_foot, context), false, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            );
+            (pad.right_trigger, pad.left_y)
+        };
+        let (drives, walks) = ((1.0, 0.0), (0.0, 1.0));
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            for context in [StickContext::Idle, StickContext::Inferred, StickContext::Radio] {
+                assert_eq!(gas(seat, false, context), drives, "{seat:?} {context:?}");
+                assert_eq!(gas(seat, true, context), walks, "{seat:?} {context:?}: RightStickMouse is for that");
+            }
+            assert_eq!(gas(seat, false, StickContext::Minigame), walks, "{seat:?}: a puzzle");
+        }
+        assert_eq!(gas(Seat::None, false, StickContext::Idle), walks);
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::AircraftPilot, Seat::Passenger] {
+            assert!(!keys_as_on_foot(true, false, seat, StickContext::Idle), "{seat:?}");
+            assert!(!keys_as_on_foot(false, false, seat, StickContext::Minigame), "{seat:?}: nothing held");
+        }
     }
 
     #[test]
