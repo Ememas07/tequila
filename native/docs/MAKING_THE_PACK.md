@@ -285,8 +285,8 @@ Not measured: what each is worth on the card, and whether the first shows as bri
 
 Not known without a run of the game: whether the picture is right, and what the views in the root signature are worth on the card.
 
-## Fine hair experiment (form 85)
+## Fine hair (form 85)
 
-In Launcher → Debug, set `LARP_PC_RENDER_HAIR=1` before preparing shaders and keep it set for play. Restart and let Native update the pack. Remove the line and restart to disable it. Ordinary packs and Classic are unchanged by default.
+The pack has these forms by default, and Native draws with them under DLSS and DLAA. A pack from before is updated at the next start: only the two hair programs are made again. To keep the title's hair, set `LARP_PC_RENDER_HAIR=0` (or `off`, `false`, `no`, `game`) in Launcher → Debug and restart. `1` is the same as leaving it unset. FSR, XeSS and the engine's own upscaler always draw the title's hair. Classic is unchanged.
 
 Only the strand vertex program and the hair blur pixel program get additional forms. Native selects them for DLSS (including DLAA) once their pipelines are ready. The original programs stay available for other upscalers, quad masking, shader overrides, and packs missing either matching form. To compare, use the same camera and resolution, checking fine strands close up and shimmer in motion.

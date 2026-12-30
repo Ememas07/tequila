@@ -912,7 +912,7 @@
 {"name": "LARP_PC_REFLEX_FG_FIX", "in": "native", "about": "Presents also stand there as soon as the pictures reach the frame limit (40 fps, 120 shown), which must not make the hold give up. LARP_PC_REFLEX_FG_FIX=0 leaves the ticks to the driver all the same, as does 1 for LARP_SL_REFLEX_SLEEP.", "value": "0"},
 {"name": "LARP_PC_RENDER_AGAIN", "in": "native", "about": "For a start the player asked for in the menu: look: whether everything is there is looked at again"},
 {"name": "LARP_PC_RENDER_BESIDE", "in": "native", "about": "No frame is begun before the last but one is through with it: the copies of a frame wait until what the last was made of has been read. LARP_PC_RENDER_BESIDE=0: on the engine's queue, as in Tequila.", "value": "0"},
-{"name": "LARP_PC_RENDER_HAIR", "in": "native", "about": "Experimental finer hair and less close-up blur with DLSS or DLAA. Off by default. Set to 1 before preparing shaders and playing. Remove to restore normal hair.", "value": "1"},
+{"name": "LARP_PC_RENDER_HAIR", "in": "native", "about": "Finer hair and less close-up blur with DLSS or DLAA. On by default. Set to 0 for the game's own hair; remove to restore fine hair.", "value": "0"},
 {"name": "LARP_PC_RENDER_CACHED_CHECK", "in": "native", "about": "We say that for it. LARP_PC_RENDER_CACHED_CHECK=1 looks for more of that kind, in the frame heaps at each of their turns and in all of it now and then.", "value": "1"},
 {"name": "LARP_PC_RENDER_CLEAR_SCRATCH", "in": "native"},
 {"name": "LARP_PC_RENDER_COMPILE", "in": "native+classic", "about": "The pipelines made before play: the game's program once more, told to compile everything it lacks and to end (LARP_PC_RENDER_COMPILE)"},

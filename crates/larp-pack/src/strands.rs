@@ -1,4 +1,4 @@
-//! Optional Native hair variants. Adapted from TrustNo1/Darner 9b25fa7
+//! Native hair variants, made unless `LARP_PC_RENDER_HAIR` says no. Adapted from TrustNo1/Darner 9b25fa7
 //! (GPL-3.0-or-later), based on MochaMishu's LarpSandwich Native.
 //! Bake the half-width into a second form so the normal shader, Classic
 //! converter and renderer's root bindings stay unchanged.
@@ -222,7 +222,12 @@ pub(super) const HASHES: [u64; 2] = [STRANDS, BLUR];
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_HAIR").as_deref() == Ok("1"))
+    *ON.get_or_init(|| wanted(std::env::var("LARP_PC_RENDER_HAIR").ok().as_deref()))
+}
+
+/// Unset is yes. The same words as the renderer's (`tequila-pc`, `render/programs.rs`) say no.
+fn wanted(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "game"))
 }
 
 pub(super) fn variant(
@@ -268,6 +273,13 @@ pub(super) fn variant(
 mod tests {
     use super::super::Stage;
     use super::*;
+
+    #[test]
+    fn variants_are_made_unless_the_setting_says_no() {
+        assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(wanted));
+        assert!(!["0", "off", "false", "no", "game", " Off ", "GAME"].into_iter().any(|v| wanted(Some(v))));
+    }
+
     #[test]
     #[ignore = "reads the player's local shader archive"]
     fn both_programs() {

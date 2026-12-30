@@ -255,10 +255,20 @@ pub(crate) struct Counts {
     standing: AtomicU64,
 }
 
+/// `LARP_PC_RENDER_HAIR`: unset is yes. The same words as the pack maker's (`larp-pack`, `strands.rs`) say no.
+fn hair_allowed(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "game"))
+}
+
+/// Fine hair goes with DLSS (DLAA is DLSS at full size) alone: the other upscalers are made for the title's dots and blur.
+fn fine_hair(allowed: bool, who: super::upscaler::Who) -> bool {
+    allowed && who == super::upscaler::Who::Dlss
+}
+
 fn fine_candidate(of: &Pipeline, quad: bool) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     !quad && (of.vertex == Some(super::pack::STRANDS) || of.pixel == Some(super::pack::HAIR_BLUR))
-        && of.form == 0 && *ENABLED.get_or_init(|| std::env::var("LARP_PC_RENDER_HAIR").as_deref() == Ok("1"))
+        && of.form == 0 && *ENABLED.get_or_init(|| hair_allowed(std::env::var("LARP_PC_RENDER_HAIR").ok().as_deref()))
 }
 
 impl Program {
@@ -541,11 +551,13 @@ impl Programs {
             return None;
         }
         // Keep the stock pipeline ready for live upscaler changes, old packs, compilation or failure.
-        if fine_candidate(&p.of, quad) && super::upscaler::who() == super::upscaler::Who::Dlss {
+        // (`fine_candidate` has asked the setting.)
+        if fine_candidate(&p.of, quad) && fine_hair(true, super::upscaler::who()) {
             let alternative = || Pipeline { form: super::pack::FINE_HAIR, ..p.of.clone() };
             if let Some(fine) = p.hair.get_or_init(|| {
                 if !self.pipelines.has_hair_pair() {
-                    tracing::warn!("Native: fine hair needs both matching programs. Prepare shaders with LARP_PC_RENDER_HAIR=1");
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!("Native: stock hair is drawn: fine hair needs both of its programs in render.pack (prepare shaders again) and no shader mod in their place"));
                     return None;
                 }
                 Some(self.pipelines.get(&alternative(), false))
@@ -984,4 +996,16 @@ fn ready_at_defers_in_world_graphics_when_budget_is_spent() {
     assert_eq!(programs.counts.late.load(Relaxed), 2);
     // Still fails to compile/finish cleanly? Drop ensures no hang.
     let _ = whole;
+}
+
+#[test]
+fn fine_hair_is_drawn_with_dlss_unless_the_setting_says_no() {
+    use super::upscaler::Who;
+    // By default, and forced on.
+    assert!([None, Some("1")].into_iter().all(|v| fine_hair(hair_allowed(v), Who::Dlss)));
+    assert!(!["0", "off", "false", "no", "game", " Game "].into_iter().any(|v| fine_hair(hair_allowed(Some(v)), Who::Dlss)));
+    // Never with another upscaler, forced on or not.
+    for who in [Who::Own, Who::Fsr, Who::Xess] {
+        assert!(![None, Some("1")].into_iter().any(|v| fine_hair(hair_allowed(v), who)), "{who:?}");
+    }
 }
