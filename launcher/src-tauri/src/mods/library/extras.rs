@@ -431,7 +431,13 @@ mod tests {
     fn real_extras() -> Result<()> {
         let source = PathBuf::from(std::env::var("TQ_REAL").context("no archive")?);
         let game = std::env::var_os("TQ_GAME").map(PathBuf::from);
-        for native in [false, true] {
+        // (A loader put by hand would be in the way of its release.)
+        let by_hand = if std::env::var_os("TQ_VISE").is_some() {
+            1
+        } else {
+            2
+        };
+        for native in [false, true].into_iter().take(by_hand) {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             if native {
