@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
 mod assets;
+mod extras;
 mod history;
 mod settings;
 pub(crate) use settings::{IniFile, read_settings};
@@ -864,6 +865,8 @@ fn route(
     let mut skipped = Vec::new();
     let mut beside = Vec::new();
     let payload = payload_folder(items, kind);
+    let companions = extras::Companions::find(items, kind)?;
+    let mut patches = extras::Patches::default();
     let mut shader_id = None;
     // Resolve matching settings even if the archive lists them before the ASI.
     // Key by relative stem so unrelated folders and classic mods stay separate.
@@ -923,6 +926,9 @@ fn route(
             beside.push(file.to_owned());
             continue;
         }
+        if patches.take(item)? {
+            continue;
+        }
         let bin = install::has_extension(file, &["dll", "asi"]);
         if bin {
             if let Err(f) = pe::inspect(&item.from)? {
@@ -974,6 +980,8 @@ fn route(
                 continue;
             }
             format!("{folder}/{}", dirs[i + 1..].join("/"))
+        } else if let Some(dest) = companions.destination(rel).filter(|_| !bin) {
+            dest
         } else if k.ends_with(".luau") || k.ends_with(".lua") {
             format!("scripts/{short}")
         } else if bin {
@@ -1052,7 +1060,7 @@ fn route(
         // A VISE asset pack needs no script or ASI. Only import its data files.
         data.retain(|(rel, _)| assets::recognized(rel));
         ensure!(
-            !data.is_empty(),
+            !data.is_empty() || !patches.staged.is_empty(),
             "{label} has no supported plugin, script, shader profile or VISE assets"
         );
         let name = Path::new(label)
@@ -1060,7 +1068,8 @@ fn route(
             .and_then(|s| s.to_str())
             .unwrap_or(label);
         let key = hex::encode(Sha256::digest(filekey(name).as_bytes()));
-        (format!("vise-assets-{}", &key[..16]), name.to_owned())
+        let prefix = if data.is_empty() { "patch" } else { "vise-assets" };
+        (format!("{prefix}-{}", &key[..16]), name.to_owned())
     };
     if vise
         && entries
@@ -1074,6 +1083,13 @@ fn route(
         id = r.id.clone();
         title = r.name.clone();
     }
+    for (target, from) in patches.destinations(root, &id) {
+        policy(&target)?;
+        check(root, &target)?;
+        ensure!(names.insert(filekey(&target)), "Repeated path {target}");
+        data.push((target, from));
+    }
+    notes.extend(patches.note(items));
     if !skipped.is_empty() {
         notes.push(format!(
             "Skipped {} unsupported files: {}",
