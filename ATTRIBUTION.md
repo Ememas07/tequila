@@ -238,6 +238,8 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **sikrohytv125** (`#314`): full 16:9 Ultrawide HUD, menus, films, credits, title cards, scopes/binoculars, mini-games (`larp-wide`), and `hud_placement`.
   - **RenoDX** (**clshortfuse**, `#191`), **dd-drs** (`#359` power cables), **MagdalenaBaie** (`#392` warm LIFO wakes, in-place barriers, batched view sweep, guarded RAM/priority policies), **onydhserf** (`Ememas07#42` low-RAM compute retention), **nbidal18** (`Ememas07#26` dusk matte light), **r3d** (`larp-more-better`), **808squigg** (`Fidelity`), **Rahkiin27**, **Ravan404**, **jorjanion**, **ardu01**, **schema-naps**, **linx** (**WaterFB**), and **VISE v1.2.1**.
 
+- **Edward Nygma** (reported in Tequila's bug reports): found, mended and measured that Native kept the list of what the reflections' rays hit in the title's memory (`rings::alone`), which slowed Max Ray Tracing down and made Dolby Atmos over HDMI drop out.
+
 ## AMD Anti-Lag 2 SDK
 
 Native uses `ffx_antilag2_dx12.h` from AMD under the MIT license.

@@ -366,7 +366,9 @@ Buffers it reads come in rings of three: the card writes one, the engine notes t
 title's own memory is shown to the card there is nothing to do. A buffer of such a ring that has memory of the card's instead is copied right behind
 the note, and its bytes go to the title's memory when the card is through with that list (`rings.rs`; the line of the buffers counts them). The bounds
 of the particles' emitters are the card's on purpose (`rings::alone`): programs write them with atomics, seven for each particle, and over the bus
-that took 660814153af43185 ten times as long (0.30 to 0.55 ms in a storm; 0.033 to 0.043 since).
+that took 660814153af43185 ten times as long (0.30 to 0.55 ms in a storm; 0.033 to 0.043 since). So is the list
+of what the reflections' rays hit (8192 of 8 bytes), written once for each hit: 6d7fe7745ab9c6d8 took 2.5 to 2.8 ms over the bus with Max Ray Tracing in
+front of a door of glass, with dropouts of Dolby Atmos over HDMI, and 0.4 to 0.5 since, with none (an RTX 5090).
 
 ## The files' textures
 
