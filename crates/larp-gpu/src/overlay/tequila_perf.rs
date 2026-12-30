@@ -566,6 +566,148 @@ macro_rules! draw_text {
 pub(super) use draw_text;
 
 // ============================================================================
+// Feature pills: what is switched on, shared by all three sizes of F9
+// ============================================================================
+
+/// One active feature.
+#[derive(Clone, Debug)]
+pub(super) struct Pill {
+    pub(super) label: DrawText,
+    /// Said instead where the row is tight.
+    short: Option<DrawText>,
+    dot: [u8; 3],
+}
+
+impl PartialEq for Pill {
+    fn eq(&self, other: &Pill) -> bool {
+        (&*self.label, self.dot) == (&*other.label, other.dot)
+    }
+}
+
+pub(super) type Pills = smallvec::SmallVec<[Pill; 6]>;
+
+/// The active features, the one to keep longest first.
+pub(super) fn feature_pills(snap: &PerfSnapshot) -> Pills {
+    let mut pills = Pills::new();
+    let mut add = |label: DrawText, short: Option<DrawText>, dot: [u8; 3]| pills.push(Pill { label, short, dot });
+    if let Some(up) = snap.upscaler.as_deref()
+        && !up.is_empty()
+    {
+        let label = match snap.upscaler_preset.as_deref() {
+            Some(preset) if !preset.is_empty() => draw_text!("{up} {preset}"),
+            _ => draw_text!("{up}"),
+        };
+        add(label, None, [0x60, 0xA5, 0xFA]);
+    }
+    if snap.rt_active {
+        add(draw_text!("RT"), None, [0xFB, 0xBF, 0x24]);
+    }
+    if snap.ray_reconstruction {
+        add(draw_text!("RR"), None, [0x22, 0xD3, 0xEE]);
+    }
+    if snap.neural_rendering {
+        add(draw_text!("NR"), None, [0x34, 0xD3, 0x99]);
+    }
+    if let Some(m) = snap.fg_multiplier
+        && m >= 1.2
+    {
+        add(draw_text!("FG {m:.0}\u{00D7}"), Some(draw_text!("{m:.0}\u{00D7}")), [0xF4, 0x72, 0xB6]);
+    }
+    if snap.hdr_active {
+        add(draw_text!("HDR"), None, [0xA7, 0x8B, 0xFA]);
+    }
+    pills
+}
+
+/// A pill's measures before scaling.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PillSize {
+    font: f32,
+    h: f32,
+    /// Room at both ends.
+    pad: f32,
+    dot: f32,
+    /// Between the dot and the label.
+    after_dot: f32,
+    /// Between two pills.
+    gap: f32,
+}
+
+impl PillSize {
+    /// The mini bar's.
+    pub(super) const STRIP: Self = Self { font: 11.5, h: 18.0, pad: 6.0, dot: 5.0, after_dot: 4.0, gap: 5.0 };
+    /// The panels'.
+    pub(super) const PANEL: Self = Self { font: 9.5, h: 14.0, pad: 5.0, dot: 4.0, after_dot: 3.0, gap: 3.0 };
+
+    /// The same letters with less room around them.
+    fn tight(self) -> Self {
+        Self { pad: self.pad - 1.5, dot: self.dot - 0.5, after_dot: self.after_dot - 0.5, gap: self.gap - 1.0, ..self }
+    }
+
+    fn pill_w(self, label: &str, s: f32) -> f32 {
+        let text = Canvas::measure_text(FontStyle::UiSemi, self.font * s, label).0;
+        (text + (2.0 * self.pad + self.dot + self.after_dot) * s).ceil()
+    }
+}
+
+/// The pills that fit a width, measured.
+pub(super) struct PillRow<'a> {
+    pills: smallvec::SmallVec<[(&'a str, [u8; 3], f32); 6]>,
+    size: PillSize,
+    pub(super) width: f32,
+}
+
+impl PillRow<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pills.is_empty()
+    }
+}
+
+/// As many of the pills as go into `max_w` pixels at scale `s`: first with short
+/// labels, then with less room around them, and only then without the last ones.
+pub(super) fn fit_pills(pills: &[Pill], size: PillSize, s: f32, max_w: f32) -> PillRow<'_> {
+    for count in (1..=pills.len()).rev() {
+        for (short, size) in [(false, size), (true, size), (true, size.tight())] {
+            let gap = (size.gap * s).round();
+            let mut row = PillRow { pills: smallvec::SmallVec::new(), size, width: gap * (count - 1) as f32 };
+            for pill in &pills[..count] {
+                let label: &str = pill.short.as_ref().filter(|_| short).unwrap_or(&pill.label);
+                let w = size.pill_w(label, s);
+                row.pills.push((label, pill.dot, w));
+                row.width += w;
+            }
+            if row.width <= max_w {
+                return row;
+            }
+        }
+    }
+    PillRow { pills: smallvec::SmallVec::new(), size, width: 0.0 }
+}
+
+/// Draws a fitted row from `x` rightwards, centred on `cy`. `light`: on a light ground.
+pub(super) fn draw_pills(c: &mut Canvas, x: f32, cy: f32, s: f32, row: &PillRow<'_>, light: bool, text: [u8; 4]) {
+    let (fill, border) =
+        if light { ([15, 23, 42, 16], [15, 23, 42, 34]) } else { ([255, 255, 255, 18], [255, 255, 255, 38]) };
+    let size = row.size;
+    let h = (size.h * s).round();
+    let y = (cy - h * 0.5).round();
+    let line = s.round().max(1.0);
+    let mut x = x.floor();
+    for &(label, dot, w) in &row.pills {
+        c.fill_rounded_rect(Rect::new(x, y, w, h), h * 0.5, fill);
+        // (The stroke is centred on its path: half a line inside keeps it sharp.)
+        let edge = Rect::new(x + line * 0.5, y + line * 0.5, w - line, h - line);
+        c.stroke_rounded_rect(edge, edge.h * 0.5, line, border);
+        let d = size.dot * s;
+        c.fill_circle(x + size.pad * s + d * 0.5, y + h * 0.5, d * 0.5, rgba(dot, 255));
+        let font = size.font * s;
+        let top = text_top(y + h * 0.5, FontStyle::UiSemi, font, label).round();
+        c.draw_text(x + size.pad * s + d + size.after_dot * s, top, FontStyle::UiSemi, font, text, TextAlign::Left, label);
+        x += w + (size.gap * s).round();
+    }
+}
+
+// ============================================================================
 // Minimal Tequila F9: one translucent panel, a flowing column of sections
 // ============================================================================
 
@@ -740,6 +882,16 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
     let r = pen.block(Section::Header, if full { 16.0 } else { 14.0 });
     if let Some(c) = pen.canvas.as_deref_mut() {
         paint_header(c, r, s, snap, theme);
+    }
+    if !full {
+        let pills = feature_pills(snap);
+        if !pills.is_empty() {
+            pen.gap(6.0);
+            let r = pen.block(Section::Config, 14.0);
+            if let Some(c) = pen.canvas.as_deref_mut() {
+                paint_pill_line(c, r, s, &pills, theme);
+            }
+        }
     }
     pen.gap(if full { 9.0 } else { 7.0 });
 
@@ -1154,19 +1306,6 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             _ => parts.append_part(format_args!("{} native", short_res(ow, oh))),
         }
     }
-    if let Some(ref up) = snap.upscaler
-        && !up.is_empty()
-    {
-        match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => parts.append_part(format_args!("{up} {pr}")),
-            _ => parts.append_part(format_args!("{up}")),
-        }
-    }
-    if let Some(mult) = snap.fg_multiplier
-        && mult >= 1.2
-    {
-        parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
-    }
     if parts.is_empty() {
         draw_text!("v{}", snap.build_version)
     } else {
@@ -1244,44 +1383,21 @@ fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
         (_, Some((ow, oh))) if ow > 0 => draw_text!("{ow}\u{00D7}{oh} {}", super::tr("perf.hud.native", "native")),
         _ => DrawText::default(),
     };
-    let mut feats = DrawText::default();
-    if let Some(ref up) = snap.upscaler
-        && !up.is_empty()
-    {
-        match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => feats.append_part(format_args!("{up} {pr}")),
-            _ => feats.append_part(format_args!("{up}")),
-        }
-    }
-    if snap.rt_active {
-        feats.append_part(format_args!("RT"));
-    }
-    if snap.ray_reconstruction {
-        feats.append_part(format_args!("RR"));
-    }
-    if snap.neural_rendering {
-        feats.append_part(format_args!("NR"));
-    }
-    if let Some(m) = snap.fg_multiplier
-        && m >= 1.2
-    {
-        feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
-    }
-    if snap.hdr_active {
-        feats.append_part(format_args!("HDR"));
-    }
     let y = text_top(r.center_y(), FontStyle::Numeric, font, "0");
     let (rw, _) = Canvas::measure_text(FontStyle::Numeric, font, &res);
     c.draw_text(r.x, y, FontStyle::Numeric, font, rgba(p.fg_muted, 240), TextAlign::Left, &res);
-    if !feats.is_empty() {
-        let left = r.x + rw + 12.0 * s;
-        let (fw, _) = Canvas::measure_text(FontStyle::Numeric, font, &feats);
-        if left + fw <= r.right() {
-            c.draw_text(r.right(), y, FontStyle::Numeric, font, rgba(p.fg, 235), TextAlign::Right, &feats);
-        } else {
-            c.draw_text_ellipsis(left, y, r.right() - left, FontStyle::Numeric, font, rgba(p.fg, 235), &feats);
-        }
+    let pills = feature_pills(snap);
+    let taken = if res.is_empty() { 0.0 } else { rw + 8.0 * s };
+    let row = fit_pills(&pills, PillSize::PANEL, s, r.w - taken);
+    if !row.is_empty() {
+        draw_pills(c, r.right() - row.width, r.center_y(), s, &row, theme.is_light, rgba(p.fg, 240));
     }
+}
+
+/// The small card's row of features, under its header.
+fn paint_pill_line(c: &mut Canvas, r: Rect, s: f32, pills: &[Pill], theme: &GlassTheme) {
+    let row = fit_pills(pills, PillSize::PANEL, s, r.w);
+    draw_pills(c, r.x, r.center_y(), s, &row, theme.is_light, rgba(theme.palette.fg, 240));
 }
 
 fn paint_graph(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
@@ -2308,6 +2424,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn feature_pills_say_what_is_on_and_give_way_from_the_end() {
+        let snap = PerfSnapshot { neural_rendering: true, ..sample_snapshot(HudMode::Full) };
+        let pills = feature_pills(&snap);
+        let said: Vec<&str> = pills.iter().map(|p| &*p.label).collect();
+        assert_eq!(said, ["DLSS K", "RT", "RR", "NR", "FG 2\u{00D7}", "HDR"]);
+        assert!(feature_pills(&PerfSnapshot::default()).is_empty());
+        assert!(feature_pills(&PerfSnapshot { fg_multiplier: Some(1.0), ..PerfSnapshot::default() }).is_empty());
+
+        for s in [0.5625, 1.0, 1.5, 2.25] {
+            let whole = fit_pills(&pills, PillSize::PANEL, s, f32::MAX).width;
+            let mut shown = pills.len();
+            let mut short = false;
+            let mut max_w = whole;
+            while max_w > 0.0 {
+                let row = fit_pills(&pills, PillSize::PANEL, s, max_w);
+                assert!(row.width <= max_w && row.pills.len() <= shown, "{s} {max_w}");
+                for (pill, &(label, ..)) in pills.iter().zip(&row.pills) {
+                    assert!(label == &*pill.label || pill.short.as_deref() == Some(label));
+                    short |= label != &*pill.label;
+                }
+                shown = row.pills.len();
+                max_w -= 1.0;
+            }
+            assert!(short && shown == 0, "{s}");
+        }
+    }
+
+    #[test]
+    fn small_card_has_a_pill_row_only_when_a_feature_is_on() {
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let on = sample_snapshot(HudMode::Simple);
+        let off = PerfSnapshot {
+            upscaler: None,
+            ray_reconstruction: false,
+            rt_active: false,
+            hdr_active: false,
+            fg_multiplier: None,
+            ..on.clone()
+        };
+        let layout = |snap| HudLayout::compute(snap, 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        let (on, off) = (layout(&on), layout(&off));
+        assert!(off.section(Section::Config).is_none());
+        let [header, row, hero] = [Section::Header, Section::Config, Section::Hero].map(|s| on.section(s).unwrap());
+        assert!(header.bottom() <= row.y && row.bottom() <= hero.y);
+        assert!(on.canvas_h > off.canvas_h);
+    }
+
+    #[test]
     fn simple_and_full_layouts_fit_all_resolutions_and_scales_without_overlap() {
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
         let low = LimiterInfo::from_diagnosis(&Diagnosis::LowMemory { left: 1 << 30, shared: false });
@@ -2679,7 +2843,7 @@ pub(crate) mod tests {
         let Some(out_path) = std::env::var_os("TEQUILA_F9_PREVIEW_OUT") else {
             return;
         };
-        let (w, h) = (1500u32, 860u32);
+        let (w, h) = (1500u32, 1430u32);
         let mut scene = preview_scene(w, h);
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
 
@@ -2724,6 +2888,45 @@ pub(crate) mod tests {
         c_pipe2.composite_onto(&mut scene, 980, 10 + c_pipe.height as i32 + 4);
         c_alert.composite_onto(&mut scene, 960, 260);
         c_alert2.composite_onto(&mut scene, 960, 260 + c_alert.height as i32 + 4);
+
+        // Feature pills: everything on, the usual preset and nothing, on dark and light glass.
+        let every = |mode| PerfSnapshot { neural_rendering: true, ..sample_snapshot(mode) };
+        let none = |mode| PerfSnapshot {
+            upscaler: None,
+            upscaler_preset: None,
+            ray_reconstruction: false,
+            rt_active: false,
+            hdr_active: false,
+            fg_multiplier: None,
+            ..sample_snapshot(mode)
+        };
+        let light = GlassTheme::from_palette(OverlayPalette::parse("paper"));
+        let mut x = 10;
+        let native = PerfSnapshot {
+            render_size: Some((2560, 1440)),
+            output_size: Some((2560, 1440)),
+            upscaler_preset: Some("F".to_owned()),
+            ..every(HudMode::Full)
+        };
+        for (snap, theme) in [
+            (native, &theme),
+            (every(HudMode::Full), &light),
+            (none(HudMode::Full), &theme),
+        ] {
+            let (card, _) = render_perf_hud_with_layout(&snap, 1920, 1080, 96, 1080, 100, theme).unwrap();
+            card.composite_onto(&mut scene, x, 870);
+            x += card.width as i32 + 6;
+        }
+        let mut y = 870;
+        for (snap, theme) in [
+            (every(HudMode::Simple), &theme),
+            (every(HudMode::Simple), &light),
+            (none(HudMode::Simple), &theme),
+        ] {
+            let (card, _) = render_perf_hud_with_layout(&snap, 1920, 1080, 96, 1080, 100, theme).unwrap();
+            card.composite_onto(&mut scene, x, y);
+            y += card.height as i32 + 4;
+        }
 
         let rgb = scene.composite_over_rgb([0, 0, 0]);
         let png = encode_png_rgb(w, h, &rgb);
