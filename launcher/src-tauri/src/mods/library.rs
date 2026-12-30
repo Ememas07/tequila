@@ -1449,6 +1449,7 @@ struct PreviewPackage {
     files: Vec<(String, &'static str)>,
     missing: Vec<String>,
 }
+#[cfg(test)]
 pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
     preview_for(root, sources, None)
 }
