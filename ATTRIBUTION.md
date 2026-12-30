@@ -203,7 +203,7 @@ THE SOFTWARE.
 
 ## OpenRage (`or-io`)
 
-The launcher reads GTA VI's RPF9 archives with `or-io` from <https://github.com/ragetools/openrage> (revision `5f5c0d5d`), without its bundled key
+The launcher reads the game's RPF9 archives with `or-io` from <https://github.com/ragetools/openrage> (revision `5f5c0d5d`), without its bundled key
 snapshots. `launcher/src-tauri/src/mods/library/rpf9.rs` follows its in-place patch planner (`rpf9/gta6_patch.rs`).
 
 MIT License
