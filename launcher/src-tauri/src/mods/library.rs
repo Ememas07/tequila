@@ -1090,23 +1090,47 @@ fn route(
             data.push((target, &item.from));
         }
     }
-    entries.sort_by_key(|f| (!metadata(root, f).is_some(), !f.ends_with(".asi"), f.len()));
-    let (mut id, mut title) = if let Some(entry) = entries.first().copied().or(shader_id.as_deref())
-    {
+    entries.sort_by_key(|f| {
+        (
+            shared_runtime(f),
+            metadata(root, f).is_none(),
+            !f.ends_with(".asi"),
+            f.len(),
+        )
+    });
+    // A runtime DLL names the package only when the package is nothing but those.
+    let runtime_only = data
+        .iter()
+        .all(|(rel, _)| shared_runtime(install::file_part(rel)));
+    let entry = entries
+        .first()
+        .copied()
+        .filter(|f| !shared_runtime(f))
+        .or(shader_id.as_deref())
+        .or_else(|| entries.first().copied().filter(|_| runtime_only));
+    let (mut id, mut title) = if let Some(entry) = entry {
         identity(root, entry)
     } else {
         // A VISE asset pack needs no script or ASI. Only import its data files.
-        data.retain(|(rel, _)| assets::recognized(rel));
+        // One that brings runtime DLLs has scripts further down, and keeps all.
+        if entries.is_empty() {
+            data.retain(|(rel, _)| assets::recognized(rel));
+        }
         ensure!(
             !data.is_empty(),
             "{label} has no supported plugin, script, shader profile or VISE assets"
         );
+        let kind = if entries.is_empty() {
+            "vise-assets"
+        } else {
+            "pack"
+        };
         let name = Path::new(label)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(label);
         let key = hex::encode(Sha256::digest(filekey(name).as_bytes()));
-        (format!("vise-assets-{}", &key[..16]), name.to_owned())
+        (format!("{kind}-{}", &key[..16]), name.to_owned())
     };
     if vise
         && entries
@@ -1279,6 +1303,65 @@ fn loader_dll(rel: &str) -> bool {
         k.strip_prefix("native/").unwrap_or(&k),
         "vicehook.dll" | "vise_core.dll" | "xinput1_4.dll"
     )
+}
+/// A runtime library that unrelated mods bring along, so its name says nothing
+/// about which mod a package is.
+fn shared_runtime(file: &str) -> bool {
+    let k = file.to_ascii_lowercase();
+    let Some(stem) = k.strip_suffix(".dll") else {
+        return false;
+    };
+    matches!(stem, "ucrtbase" | "sqlite3" | "uikit" | "dxcompiler" | "dxil")
+        || [
+            "vcruntime140",
+            "msvcp140",
+            "python3",
+            "libcrypto-",
+            "libssl-",
+            "libffi-",
+            "zlib",
+            "zstd",
+            "sdl",
+            "openal",
+            "api-ms-win-",
+        ]
+        .iter()
+        .any(|a| stem.starts_with(a))
+}
+/// Leaves out of `p` its copies of shared runtime DLLs that an enabled mod of the
+/// library has at the same place, byte for byte. A package with nothing else
+/// stays whole.
+fn drop_shared(old: &Library, new: &Library, p: &mut Package, notes: &mut Vec<String>) {
+    let had = old.packages.get(&p.id);
+    let provided: Set<String> = p
+        .files
+        .iter()
+        .filter(|(rel, h)| {
+            shared_runtime(install::file_part(rel))
+                && !had.is_some_and(|x| x.files.keys().any(|n| install::same(n, rel)))
+                && new.packages.values().any(|o| {
+                    o.id != p.id
+                        && o.enabled
+                        && !o.manual
+                        && o.files
+                            .iter()
+                            .any(|(n, theirs)| install::same(n, rel) && theirs == *h)
+                })
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    let others = p
+        .files
+        .keys()
+        .any(|r| !config_file(r) && !provided.contains(r));
+    if provided.is_empty() || !others {
+        return;
+    }
+    p.files.retain(|rel, _| !provided.contains(rel));
+    notes.push(format!(
+        "Skipped {} shared runtime file(s) already provided by installed mods.",
+        provided.len()
+    ));
 }
 /// Leaves out of `p` its copies of loader DLLs that are there already: another
 /// package's, Marketplace's, or a file in the folder. A loader's own package,
@@ -1531,6 +1614,7 @@ pub(crate) fn add_with_replace(
             new.previous.remove(&p.id);
         }
         drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
+        drop_shared(&old, &new, &mut p, &mut out.notes);
         let mut taken = Set::new();
         if replace_owned {
             for t in take_over(&old, &mut new, &claimed, &ids, &mut p) {
@@ -1625,6 +1709,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
             p.enabled = prev.enabled;
         }
         drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
+        drop_shared(&old, &new, &mut p, &mut out.notes);
         let taken = take_over(&old, &mut new, &claimed, &ids, &mut p);
         let mut owners = Map::new();
         // Their places on disk, which `p` gets.
@@ -3425,6 +3510,40 @@ mod tests {
             ],
             b"x",
         )
+    }
+
+    #[test]
+    fn mods_bringing_the_same_runtime_keep_their_own_identity() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let input = root.join("in");
+        let dll = pe::sample::dll(&["KERNEL32.dll"]);
+        let shared = ["mods/python312.dll", "mods/UiKit.dll"];
+        for name in ["Alpha", "Beta"] {
+            let own = format!("mods/{name}LongName.dll");
+            let source = folder(&input, name, &[&own, shared[0], shared[1]], &dll)?;
+            let shown = preview(root, std::slice::from_ref(&source))?;
+            assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+            add(root, &[source], false, None)?;
+        }
+        let lib = read(root)?;
+        assert_eq!(
+            lib.packages.keys().collect::<Vec<_>>(),
+            ["alphalongname.dll", "betalongname.dll"]
+        );
+        assert_eq!(lib.packages["betalongname.dll"].files.len(), 1);
+        assert_eq!(lib.packages["alphalongname.dll"].files.len(), 3);
+        // Another build of the runtime is still a conflict.
+        let other = folder(&input, "c", &["mods/c.dll", shared[0]], &pe::sample::dll(&[]))?;
+        assert!(add(root, &[other], false, None).is_err());
+        // Nothing but provided files: refused as before, not silently emptied.
+        let only = folder(&input, "only", &[shared[0]], &dll)?;
+        assert!(add(root, &[only], false, None).is_err());
+        // A disabled owner provides nothing.
+        action(root, "toggle", "alphalongname.dll", "")?;
+        let third = folder(&input, "d", &["mods/d.dll", shared[0]], &dll)?;
+        assert!(add(root, &[third], false, None).is_err());
+        Ok(())
     }
 
     #[test]
