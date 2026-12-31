@@ -34,6 +34,8 @@ const PAGE: usize = 4096;
 const BLOCK: usize = 64 << 10;
 /// From this many bytes on the time of a copy is taken.
 const LARGE: usize = 64 << 10;
+/// With `LARP_PC_CACHED_PREFETCH=1` a copy asks for its source this many bytes ahead.
+const AHEAD: usize = 2048;
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
 
@@ -62,6 +64,7 @@ pub(crate) struct Cached {
     card: usize,
     len: usize,
     small_copy: bool,
+    prefetch: bool,
     /// One stretch (ONE) and the byte count per update, distributed over cache lines.
     sent: Box<[Sent]>,
     counters: Counters,
@@ -110,6 +113,7 @@ impl Cached {
         Cached {
             own, card, len, pieces,
             small_copy: super::dlss_inputs::says("LARP_PC_CACHED_SMALL_COPY"),
+            prefetch: super::dlss_inputs::says("LARP_PC_CACHED_PREFETCH"),
             sent: (0..shards).map(|_| Sent::default()).collect(),
             counters: Counters::default(),
             watch: checked().then(|| Watch::new(len)),
@@ -176,7 +180,7 @@ impl Cached {
     unsafe fn copy(&self, off: usize, n: usize) {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
-        unsafe { send(from, (self.card + off) as *mut u8, n, self.small_copy) };
+        unsafe { send(from, (self.card + off) as *mut u8, n, self.small_copy, self.prefetch) };
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -300,7 +304,7 @@ impl Cached {
 ///
 /// # Safety
 /// Both are `bytes` long, do not overlap, and lie alike within a [`LINE`].
-unsafe fn send(from: *const u8, to: *mut u8, bytes: usize, small_copy: bool) {
+unsafe fn send(from: *const u8, to: *mut u8, bytes: usize, small_copy: bool, prefetch: bool) {
     if small_copy && bytes < 256 {
         // SAFETY: same disjoint spans. The mapping can still be write-combined.
         unsafe {
@@ -315,7 +319,11 @@ unsafe fn send(from: *const u8, to: *mut u8, bytes: usize, small_copy: bool) {
     // SAFETY: the caller's; the parts lie one behind the other. (The game itself needs a processor with AVX2.)
     unsafe {
         std::ptr::copy_nonoverlapping(from, to, head);
-        lines_of(from.add(head), to.add(head), lines);
+        if prefetch {
+            lines_of::<true>(from.add(head), to.add(head), lines);
+        } else {
+            lines_of::<false>(from.add(head), to.add(head), lines);
+        }
         std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), bytes - head - lines);
         std::arch::x86_64::_mm_sfence();
     }
@@ -324,11 +332,15 @@ unsafe fn send(from: *const u8, to: *mut u8, bytes: usize, small_copy: bool) {
 /// # Safety
 /// As [`send`], with both on a line and whole lines of bytes.
 #[target_feature(enable = "avx")]
-unsafe fn lines_of(from: *const u8, to: *mut u8, bytes: usize) {
-    use std::arch::x86_64::{_mm256_load_si256, _mm256_stream_si256};
+unsafe fn lines_of<const PREFETCH: bool>(from: *const u8, to: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch, _mm256_load_si256, _mm256_stream_si256};
     for at in (0..bytes).step_by(LINE) {
         // SAFETY: the caller's.
         unsafe {
+            // (Never past the last line. `T0`: `NTA` was much slower where another cache held the source.)
+            if PREFETCH && at + AHEAD < bytes {
+                _mm_prefetch::<_MM_HINT_T0>(from.add(at + AHEAD).cast());
+            }
             let (a, b) = (_mm256_load_si256(from.add(at).cast()), _mm256_load_si256(from.add(at + 32).cast()));
             _mm256_stream_si256(to.add(at).cast(), a);
             _mm256_stream_si256(to.add(at + 32).cast(), b);
@@ -363,10 +375,44 @@ mod tests {
             for n in [1, 63, 64, 65, 255, 256, 257] {
                 to.0.fill(0);
                 // SAFETY: both ranges start three bytes into the arrays and fit.
-                unsafe { send(from.0.as_ptr().add(3), to.0.as_mut_ptr().add(3), n, fast) };
+                unsafe { send(from.0.as_ptr().add(3), to.0.as_mut_ptr().add(3), n, fast, false) };
                 assert_eq!((to.0[2], to.0[3 + n]), (0, 0));
                 assert_eq!(&to.0[3..3 + n], &from.0[3..3 + n]);
             }
+        }
+    }
+
+    #[test]
+    fn large_copies_are_exact_with_and_without_read_ahead() {
+        const LEN: usize = (4 << 20) + 3 * BLOCK;
+        let lined = |v: &[u8]| v.as_ptr().align_offset(LINE);
+        let mut from = vec![0u8; LEN + LINE];
+        let mut to = vec![0u8; LEN + LINE];
+        let (a, b) = (lined(&from), lined(&to));
+        let (from, to) = (&mut from[a..a + LEN], &mut to[b..b + LEN]);
+        from.iter_mut().enumerate().for_each(|(i, x)| *x = (i % 251 + 1) as u8);
+        let lengths = [0, 1, 63, 64, 65, AHEAD - 1, AHEAD, AHEAD + 1, AHEAD + LINE, BLOCK - 1, BLOCK, BLOCK + 1, (4 << 20) + 37];
+        for prefetch in [false, true] {
+            for off in [0, 1, 31, 63, BLOCK - 1, BLOCK, BLOCK + 1] {
+                for n in lengths {
+                    to.fill(0);
+                    // SAFETY: disjoint, alike within a line, and `off + n` is inside both.
+                    unsafe { send(from.as_ptr().add(off), to.as_mut_ptr().add(off), n, false, prefetch) };
+                    assert!(to[off..off + n] == from[off..off + n], "{prefetch} {off}+{n}");
+                    assert!(to[..off].iter().chain(&to[off + n..]).all(|&x| x == 0), "outside {prefetch} {off}+{n}");
+                }
+            }
+            // Through the block by block copy, over many of the 64 KiB edges.
+            to.fill(0);
+            let (own, card) = (from.as_ptr() as usize, to.as_mut_ptr() as usize);
+            // SAFETY: the test's memory, which outlives it.
+            let mut c = unsafe { Cached::new(own, card, LEN) };
+            c.prefetch = prefetch;
+            let (off, n) = (BLOCK - 3, (4 << 20) + 7);
+            // SAFETY: as above.
+            unsafe { c.written_back_whole(own + off, n) };
+            assert!(to[off..off + n] == from[off..off + n], "{prefetch}");
+            assert!(to[..off].iter().chain(&to[off + n..]).all(|&x| x == 0), "outside {prefetch}");
         }
     }
 

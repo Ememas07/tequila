@@ -695,7 +695,8 @@ impl LightingOrder {
     /// The ordering still owed this frame: a consumer whose wait the producer
     /// has already released (B on `PAST_46`, C on its `LARP_LIGHTING_3WAY_SYNC`
     /// condition) no longer needs it. Once both are released and A1 has
-    /// been claimed, the remaining phases can take the O(1) fast pop again.
+    /// left the queue (`A1_POPPED`, or claimed), the remaining phases can
+    /// take the O(1) fast pop again.
     fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
         if !split_3way && !split_4way {
             return None;
@@ -705,7 +706,7 @@ impl LightingOrder {
         let c = part_c_markers(sync);
         Self::new(
             split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire),
-            a2_first_enabled(), split_4way && a1_first_enabled(), sync,
+            a2_first_enabled(), split_4way && a1_first_enabled() && !A1_POPPED.load(Ordering::Acquire), sync,
         )?.pending(ready & PAST_46 != 0, ready & c == c)
     }
 
@@ -1648,6 +1649,40 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
     }
 }
 
+/// Notes that the head the worker is about to pop is this frame's A1. Only
+/// call under `queue_mutex`: every later pick then sees A1 gone from the ring.
+fn note_a1_pop(head_phase: usize) {
+    if is_split_source(&LIGHT_SRC_PHASE, head_phase) {
+        A1_POPPED.store(true, Ordering::Release);
+    }
+}
+
+/// Runs `note_a1_pop` on the final ring head, after any rotation, whichever
+/// way `lpt_worker_lock_and_pick` returns. The caller still holds the lock.
+struct NoteA1Pop(usize);
+
+impl Drop for NoteA1Pop {
+    fn drop(&mut self) {
+        // Zero once A1 is claimed, and on unsplit frames.
+        if LIGHT_SRC_PHASE.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let base = self.0;
+        // SAFETY: built only in `lpt_worker_lock_and_pick`, under `queue_mutex`;
+        // a non-null ring entry is a live task record.
+        unsafe {
+            if ((base + 0x9C3_BE50) as *const u32).read_volatile() == 0 {
+                return;
+            }
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let head = ((base + 0x9C3_BA30) as *const usize).add((read_idx + 1) & 127).read();
+            if head != 0 {
+                note_a1_pop((head as *const usize).read());
+            }
+        }
+    }
+}
+
 /// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in the subrender worker pop loop).
 /// While holding `queue_mutex`, if a heavy phase whose `dep_sem` was still unready at wave start
 /// (e.g. RT BVH `phase=78`, `phase=67/69/76`, `phase=11`) has now become ready (`*dep_sem < 0`),
@@ -1664,6 +1699,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     if base == 0 || mode == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
+    let _note_a1 = NoteA1Pop(base);
 
     // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
     unsafe {
@@ -2048,6 +2084,9 @@ const PART_B_DONE: u8 = 8;
 // A1 never publishes A2's marker or completion.
 const PART_A1_DONE: u8 = 16;
 static LIGHT_MARKERS: AtomicU8 = AtomicU8::new(u8::MAX);
+// A1 has left the worker queue. Not `PART_A1_DONE`, which `light_sync_reset`
+// presets when C does not wait for A1.
+static A1_POPPED: AtomicBool = AtomicBool::new(false);
 const WAITER_B: usize = 0;
 const WAITER_C: usize = 1;
 struct LightSync {
@@ -2139,6 +2178,7 @@ fn light_sync_reset(wait_for_a1: bool) -> u64 {
     let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
     g.epoch = g.epoch.wrapping_add(1);
     g.a1_claimed = false;
+    A1_POPPED.store(false, Ordering::Release);
     LIGHT_MARKERS.store(if wait_for_a1 { 0 } else { PART_A1_DONE }, Ordering::Release);
     SPLIT_EPOCH.store(g.epoch, Ordering::Release);
     // Normally drained. Release stale waiters even when a new epoch
@@ -5647,6 +5687,35 @@ mod tests {
         assert_eq!(LIGHT_MARKERS.load(Ordering::Acquire) & PART_A1_DONE, 0);
         reset(false);
         assert_ne!(LIGHT_MARKERS.load(Ordering::Acquire) & PART_A1_DONE, 0);
+    }
+
+    #[test]
+    fn fast_pop_resumes_only_once_a1_has_left_the_queue() {
+        let _guard = LIGHT_TEST.lock().unwrap();
+        let source = 12;
+        let c = PART_C_PHASE.addr();
+        // The preset `PART_A1_DONE` of a C that does not wait must not count.
+        for wait_for_a1 in [true, false] {
+            let epoch = light_sync_reset(wait_for_a1);
+            TLS_LIGHT_EPOCH.with(|e| e.set(epoch));
+            LIGHT_SRC_PHASE.store(source, Ordering::Release);
+            light_signal_past_46();
+
+            // A2 has released B and C, but A1 is still queued: C stays gated.
+            note_a1_pop(c);
+            let order = LightingOrder::current(true, true).unwrap();
+            assert_eq!(order.a1, Some(source));
+            assert_eq!(order.worker_pick(Some(c), 0, 0, None, Some(3)), 3);
+
+            // Popped but not yet claimed: nothing is owed, so the pop is O(1).
+            note_a1_pop(source);
+            assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), source);
+            assert!(LightingOrder::current(true, true).is_none());
+        }
+        // The next split set starts gated again.
+        light_sync_reset(true);
+        assert_eq!(LightingOrder::current(true, true).unwrap().a1, Some(source));
+        LIGHT_SRC_PHASE.store(0, Ordering::Release);
     }
 
     #[test]

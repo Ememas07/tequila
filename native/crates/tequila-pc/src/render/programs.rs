@@ -354,7 +354,11 @@ impl Programs {
             return Some(made);
         }
         match made.failed() {
-            Some(why) => self.say(why),
+            Some(why) => {
+                if made.first_report() {
+                    self.say(why);
+                }
+            }
             // (It may have gone because nobody wanted it for long.)
             None => self.pipelines.request_again(made, of, false),
         }
@@ -638,7 +642,9 @@ impl Programs {
         }
         if let Some(why) = made.failed() {
             self.counts.without.fetch_add(1, Relaxed);
-            self.say(why);
+            if made.first_report() {
+                self.say(why);
+            }
             return None;
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)

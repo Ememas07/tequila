@@ -138,6 +138,10 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// Set before a thread begins it ahead of its time: only then can there be a [`Maker`] to raise.
+    raisable: AtomicBool,
+    /// Whether [`Self::failed`] has been said.
+    reported: AtomicBool,
 }
 
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
@@ -444,6 +448,11 @@ impl Made {
         self.failed.get().map(String::as_str)
     }
 
+    /// True the first time only: who gets it says why this is [`Self::failed`].
+    pub(super) fn first_report(&self) -> bool {
+        !self.reported.swap(true, Ordering::Relaxed)
+    }
+
     /// [`Self::state`], after waiting for it up to `most`. None when it failed or takes longer.
     pub fn wait(&self, most: Duration) -> Option<&ID3D12PipelineState> {
         let done = lock(&self.done);
@@ -490,6 +499,10 @@ impl Made {
     fn begin(&self, ahead: bool) -> bool {
         // A draw can promote the job after next() hands it out. Only an urgent worker may
         // claim NOW. If AHEAD wins this race, its Maker is already visible to raise().
+        if ahead {
+            // (Before the claim: whoever finds it begun finds this set too.)
+            self.raisable.store(true, Ordering::Release);
+        }
         let begins = self.asked.try_update(Ordering::AcqRel, Ordering::Acquire, |a| (a == AHEAD || (!ahead && a == NOW)).then_some(BEGUN)).is_ok();
         if begins {
             self.since.store(clock(), Ordering::Release);
@@ -560,6 +573,8 @@ impl Made {
             said: name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            raisable: AtomicBool::new(false),
+            reported: AtomicBool::new(false),
         }
     }
 }
@@ -1362,6 +1377,9 @@ impl Shared {
 
     /// A draw waits for what a thread of low rank has begun already: that thread gets the rank of those that make what a draw waits for.
     fn raise(&self, made: &Arc<Made>) {
+        if !made.raisable.load(Ordering::Acquire) {
+            return;
+        }
         let mut makers = lock(&self.makers);
         let Some(maker) = makers.iter_mut().find(|m| !m.raised && Arc::ptr_eq(&m.of, made)) else { return };
         maker.raised = true;
@@ -1629,8 +1647,10 @@ impl Shared {
         }
         let (began, at_work) = (Instant::now(), AtWork::now());
         let mut hit = Hit::default();
+        // What was compiled here, to be kept once no draw waits for it any more.
+        let mut new = None;
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(self, &mut hit);
+        let make = || recipe.make(self, &mut hit, &mut new);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if !ahead && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -1666,6 +1686,10 @@ impl Shared {
         made.finish(result);
         if there {
             lock(&self.there).push(made.clone());
+        }
+        // (The writer's queue may be full: the draw does not wait for that.)
+        if let Some(((name, blob), compiled)) = new.zip(self.compiled.as_ref()) {
+            compiled.put(name, blob);
         }
         // (Behind the draw's back: this may write a file.)
         if let Some(work) = work {
@@ -2127,8 +2151,8 @@ impl Recipe {
         })
     }
 
-    /// The pipeline, and whether the driver had made it before and only had to be given that back.
-    fn make(&self, shared: &Shared, hit: &mut Hit) -> Result<(ID3D12PipelineState, bool), String> {
+    /// The pipeline, and whether the driver had made it before and only had to be given that back. `new`: what is to be kept of one it had not.
+    fn make(&self, shared: &Shared, hit: &mut Hit, new: &mut Option<(Name, Vec<u8>)>) -> Result<(ID3D12PipelineState, bool), String> {
         let device = &shared.device;
         let broken = shared.broken.get();
         let mut left_out = None;
@@ -2162,7 +2186,7 @@ impl Recipe {
                 }
                 compiled.refused();
             }
-            self.compile(device, first, pixel, compiled, name).map(|state| Some((state, false)))
+            self.compile(device, first, pixel, name, new).map(|state| Some((state, false)))
         })?;
         made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
     }
@@ -2225,11 +2249,10 @@ impl Recipe {
         Ok(true)
     }
 
-    fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, name: Name) -> Result<ID3D12PipelineState, String> {
+    fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, name: Name, new: &mut Option<(Name, Vec<u8>)>) -> Result<ID3D12PipelineState, String> {
         let state = self.make_of(device, first, pixel, None)?;
-        if let Some(blob) = blob(&state) {
-            compiled.put(name, blob);
-        }
+        // (The driver is asked for the blob before anybody else has the state.)
+        *new = blob(&state).map(|blob| (name, blob));
         Ok(state)
     }
 

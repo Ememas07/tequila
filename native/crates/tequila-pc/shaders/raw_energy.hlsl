@@ -44,8 +44,8 @@ RWTexture2D<uint> second_lit : register(u1);
 static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 
 // Each pixel looks at the 9x9 around it, and their weights come from the 9x9 around each of those: a tile reaches eight pixels past its group. For
-// 16x16 pixels that makes four times as many cells as pixels, so one group of every four does the 32x32 of all of them, from a tile of 48x48, and
-// the other three do nothing.
+// 16x16 pixels that makes four times as many cells as pixels, so a group does 32x32 pixels, from a tile of 48x48: one group is dispatched for each
+// 32x32 of the picture.
 /// How bright a cell is; from the second weights on, those.
 groupshared float tile_y[2304];
 /// How it faces, in whole 511ths, and how rough it is, as half floats. Such whole numbers are exact in them, and the 256 roughnesses of the engine's
@@ -227,9 +227,8 @@ void weigh(uint at, int2 base, float4 nr0, bool even, out float w2, out float w1
 
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
-    if (((gid.x | gid.y) & 1u) != 0u) return;
     if (counted != 0u && any(engine_groups.Load3(0u) == 0u)) return;
-    int2 base = int2(gid.xy) * 16 - 8;
+    int2 base = int2(gid.xy) * 32 - 8;
 
     float in_scale = asfloat(scales_buf.Load(0u));
     float out_scale = asfloat(scales_buf.Load(4u));
@@ -259,7 +258,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
     // A thread has four pixels, one below the other: a row of the tile that it reads serves all four. 32 threads in a row have 16x8 pixels.
     uint2 place = uint2((tid & 15u) | ((tid >> 1u) & 16u), (((tid >> 4u) & 1u) | ((tid >> 5u) & 6u)) * 4u);
-    uint2 first = gid.xy * 16u + place;
+    uint2 first = gid.xy * 32u + place;
     uint own_at = (8u + place.y) * 48u + 8u + place.x;
     float3 rgbs[4];
     // The pixels that are weighed, and those of them that are not too rough for it.

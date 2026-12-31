@@ -470,7 +470,7 @@ pub(super) struct Shadows {
 
 impl Shadows {
     pub(super) fn configured() -> Option<Self> {
-        says("LARP_PC_BUFFER_DIFF").then(|| Self::new(if super::screen::on("LARP_PC_BUFFER_DIFF_WIDE") { Limits::WIDE } else { Limits::SMALL }))
+        says("LARP_PC_BUFFER_DIFF").then(|| Self::new(if says("LARP_PC_BUFFER_DIFF_WIDE") { Limits::WIDE } else { Limits::SMALL }))
     }
 
     fn new(limits: Limits) -> Self {
@@ -3685,7 +3685,7 @@ mod tests {
         let mut space = Space::new(&gpu.device).unwrap();
         assert_eq!(space.shadows.is_some(), says("LARP_PC_BUFFER_DIFF"));
         if let Some(shadows) = &space.shadows {
-            assert_eq!(shadows.limits.max, if crate::render::screen::on("LARP_PC_BUFFER_DIFF_WIDE") { SHADOW_MAX } else { 4 << 20 });
+            assert_eq!(shadows.limits.max, if says("LARP_PC_BUFFER_DIFF_WIDE") { SHADOW_MAX } else { 4 << 20 });
         }
         space.shadows = Some(Shadows::new(Limits::WIDE));
         let space = Arc::new(space);

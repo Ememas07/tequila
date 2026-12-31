@@ -40,7 +40,7 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -484,6 +484,8 @@ struct Second {
     granules: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
     of: HashMap<(u64, u32), u32>,
+    /// `of` in the order of the second addresses: the first of them, then the granules it is for. They do not overlap.
+    by_from: BTreeMap<u32, (u64, u32)>,
     /// All of them that show a granule.
     at: HashMap<u64, Vec<u32>>,
     /// Contiguous runs in granules, shared by aliases and permanent copies.
@@ -986,6 +988,8 @@ pub(crate) struct Space {
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
+    /// Not one granule of them was free at the last try, and none was given back since. Written under the backing's lock.
+    second_full: AtomicBool,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
@@ -1146,6 +1150,7 @@ impl Second {
             from,
             granules,
             of: HashMap::new(),
+            by_from: BTreeMap::new(),
             at: HashMap::new(),
             free: ShortRanges::new(granules),
         }
@@ -1157,7 +1162,10 @@ impl Second {
 
     fn name(&mut self, first: u64, count: u32) -> Option<u32> {
         let n = self.free.take(count)?;
-        self.of.insert((first, count), n);
+        if let Some(old) = self.of.insert((first, count), n) {
+            self.by_from.remove(&old);
+        }
+        self.by_from.insert(n, (first, count));
         for k in 0..count {
             self.at.entry(first + u64::from(k)).or_default().push(n + k);
         }
@@ -1168,13 +1176,14 @@ impl Second {
     fn forget(&mut self, granule: u64) -> u64 {
         let mut gone = 0;
         while let Some(&n) = self.at.get(&granule).and_then(|all| all.last()) {
-            let Some((&(first, count), &from)) = self.of.iter().find(|((first, count), from)| {
-                (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
+            let Some((&from, &(first, count))) = self.by_from.range(..=n).next_back().filter(|&(&from, &(first, count))| {
+                n < from + count && (first..first + u64::from(count)).contains(&granule)
             }) else {
                 self.at.remove(&granule);
                 break;
             };
             self.of.remove(&(first, count));
+            self.by_from.remove(&from);
             self.free.give(from, count);
             for (k, g) in (first..first + u64::from(count)).enumerate() {
                 if let Some(all) = self.at.get_mut(&g) {
@@ -1226,6 +1235,7 @@ impl Space {
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
+            second_full: AtomicBool::new(false),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
             counts: Counts::default(),
@@ -2064,6 +2074,9 @@ impl Space {
                         p.second[(g % PER) as usize].store(0, Release);
                     }
                     let gone = second.forget(g);
+                    if gone != 0 {
+                        self.second_full.store(false, Release);
+                    }
                     self.counts.second.fetch_sub(gone, Relaxed);
                 }
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
@@ -2560,6 +2573,7 @@ impl Space {
         let short = second.from + u64::from(at) * GRANULE;
         if let Err(why) = self.window(short / STEP) {
             second.free.give(at, count as u32);
+            self.second_full.store(false, Release);
             return Err(why);
         }
         Ok(Near { short, count: count as u32 })
@@ -2648,11 +2662,20 @@ impl Space {
         if let Some(n) = alone.map(|a| a.load(Acquire)).filter(|&n| n != 0) {
             return Some(self.second_from + u64::from(n - 1) * GRANULE + address % GRANULE);
         }
+        // None is free, and this one has none: no need for the lock. (Its slot is read again: it may have been named before they ran out.)
+        if count == 1
+            && self.second_full.load(Acquire)
+            && self.part(first / PER).is_none_or(|p| p.second[(first % PER) as usize].load(Acquire) == 0)
+        {
+            return None;
+        }
         let mut b = self.lock();
         let b = &mut *b;
         let second = b.second.as_mut()?;
         let (from, window) = (second.from, second.from / STEP);
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
+        // Every second address of one granule is noted in its slot: the check above relies on that.
+        let alone = (count == 1).then(|| &self.part_of(first / PER).second[(first % PER) as usize]);
         let known = |n: u32| {
             if let Some(a) = alone {
                 a.store(n + 1, Release);
@@ -2663,7 +2686,13 @@ impl Space {
             return place(n);
         }
         self.window(window).ok()?;
-        let n = second.name(first, count)?;
+        let Some(n) = second.name(first, count) else {
+            // (More than one may not fit while one still would.)
+            if count == 1 {
+                self.second_full.store(true, Release);
+            }
+            return None;
+        };
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
             // (Without memory yet: it is shown here too as soon as it has some.)
@@ -2672,8 +2701,10 @@ impl Space {
             }
         }
         self.counts.second.fetch_add(u64::from(count), Relaxed);
-        if !runs.is_empty() {
-            self.map(b, runs).ok()?;
+        if !runs.is_empty() && self.map(b, runs).is_err() {
+            // The name stays, and whoever asks next gets it.
+            known(n);
+            return None;
         }
         known(n);
         place(n)
@@ -5108,6 +5139,98 @@ mod tests {
         assert_eq!(s.free.take(1), Some(4));
         assert_eq!(s.free.take(1), None);
         assert_eq!(s.of[&(9, 1)], 0);
+    }
+
+    #[test]
+    fn the_ordered_index_forgets_what_a_look_at_every_name_forgets() {
+        // The former search: over all names, for the one that has this second address and this granule.
+        fn scan(s: &mut Second, granule: u64) -> u64 {
+            let mut gone = 0;
+            while let Some(&n) = s.at.get(&granule).and_then(|all| all.last()) {
+                let Some((&(first, count), &from)) = s.of.iter().find(|((first, count), from)| {
+                    (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
+                }) else {
+                    s.at.remove(&granule);
+                    break;
+                };
+                s.of.remove(&(first, count));
+                s.free.give(from, count);
+                for (k, g) in (first..first + u64::from(count)).enumerate() {
+                    if let Some(all) = s.at.get_mut(&g) {
+                        all.retain(|&m| m != from + k as u32);
+                        if all.is_empty() {
+                            s.at.remove(&g);
+                        }
+                    }
+                }
+                gone += u64::from(count);
+            }
+            gone
+        }
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let (mut new, mut old) = (Second::new(0, 96), Second::new(0, 96));
+        let mut kept = Vec::new();
+        for _ in 0..20_000 {
+            match below(8) {
+                0..4 => {
+                    let (first, count) = (below(40), 1 + below(5) as u32);
+                    if !new.of.contains_key(&(first, count)) {
+                        assert_eq!(new.name(first, count), old.name(first, count));
+                    }
+                }
+                4..6 => {
+                    let g = below(48);
+                    assert_eq!(new.forget(g), scan(&mut old, g));
+                }
+                6 => {
+                    let count = 1 + below(4);
+                    let at = new.permanent(count);
+                    assert_eq!(at, old.permanent(count));
+                    kept.extend(at.map(|at| (at, count as u32)));
+                }
+                _ if !kept.is_empty() => {
+                    let (at, count) = kept.swap_remove(below(kept.len() as u64) as usize);
+                    new.free.give(at, count);
+                    old.free.give(at, count);
+                }
+                _ => {}
+            }
+            assert_eq!((&new.of, &new.at), (&old.of, &old.at));
+            assert_eq!((new.free.tail, &new.free.by_size), (old.free.tail, &old.free.by_size));
+            let ordered: BTreeMap<u32, (u64, u32)> = new.of.iter().map(|(&key, &from)| (from, key)).collect();
+            assert_eq!(new.by_from, ordered);
+        }
+    }
+
+    #[test]
+    fn with_no_low_address_free_a_granule_without_one_is_refused_without_the_lock() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let gib = 1u64 << 30;
+        let (named, other, unused) = (5 * gib, 5 * gib + GRANULE, 90 * gib);
+        let short = space.short(named, 256).expect("a short address");
+        while space.lock().second.as_mut().unwrap().permanent(1).is_some() {}
+        assert_eq!(space.short(other, 256), None);
+        assert!(space.second_full.load(Relaxed));
+        {
+            let _held = space.lock();
+            assert_eq!(space.short(other, 256), None);
+            assert_eq!(space.short(unused, 256), None);
+            assert_eq!(space.short(named, 256), Some(short));
+        }
+        assert_eq!(space.counts.no_second.load(Relaxed), 3);
+        // What is given back can be had again.
+        space.hold(named, 256).expect("held");
+        space.let_go(named, 256);
+        (0..FRAMES + 1).for_each(|_| space.frame());
+        assert!(!space.second_full.load(Relaxed));
+        assert_eq!(space.short(other, 256), Some(short));
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! description that comes again lie ready here. They are *unused*: nothing was ever recorded with them, so what is handed out is exactly what
 //! [`super::committed`] would have made, empty as Windows gives it, and one that is not wanted can go at any time, without a word to the card.
 //!
+//! Large ones (targets of the screen's size) lie ready only while memory is not scarce at all: one of a description, with a limit of their own.
+//!
 //! That a request takes what lies ready and a thread of its own makes up for it, that the reserve has a limit which follows the card's memory, that it
 //! goes when nobody asks, and that a taker never waits for the lock are EngineHook's (`resource/alloc/{reserve,reserve_thread}.rs`,
 //! `resource/recycle.rs`, GPL-3.0-or-later), which keeps heaps so. This is written anew: whole textures, and no texture's place is used twice.
@@ -23,7 +25,7 @@ use super::super::limit::{self, Pressure};
 /// Descriptions that are remembered.
 const LINES: usize = 64;
 /// Nobody asked for one for so long: it may go for another, and after the longer time it goes in any case.
-const OLD: Duration = Duration::from_secs(5);
+pub(super) const OLD: Duration = Duration::from_secs(5);
 const GOES: Duration = Duration::from_secs(60);
 /// So often the thread looks after what lies ready.
 const LOOKS: Duration = Duration::from_millis(250);
@@ -87,11 +89,19 @@ pub(super) struct Limit {
 impl Limit {
     /// Two of one description only up to this size.
     const SMALL: u64 = 1 << 20;
+    /// In all, of small ones, while memory is not scarce.
+    const NORMAL: u64 = 24 << 20;
+    /// What takes more is large: more than a third of [`Self::NORMAL`], so that it never was among the small ones.
+    const LARGE_OVER: u64 = Self::NORMAL / 3;
+    /// No larger one lies ready.
+    const LARGE_EACH: u64 = 64 << 20;
+    /// Of large ones in all, beside [`Self::bytes`].
+    const LARGE_ALL: u64 = 128 << 20;
 
     pub(super) fn of(pressure: Pressure, full: bool) -> Self {
         match pressure {
             _ if full => Self { bytes: 0, each: 0 },
-            Pressure::Normal => Self { bytes: 24 << 20, each: 2 },
+            Pressure::Normal => Self { bytes: Self::NORMAL, each: 2 },
             Pressure::Small => Self { bytes: 6 << 20, each: 1 },
             Pressure::Tight => Self { bytes: 2 << 20, each: 1 },
         }
@@ -109,6 +119,25 @@ impl Limit {
             _ if bytes > Self::SMALL => self.each.min(1),
             _ => self.each,
         }
+    }
+
+    fn is_large(bytes: u64) -> bool {
+        bytes > Self::LARGE_OVER
+    }
+
+    /// Bytes of large ones that may lie ready: none unless this is the limit of [`Pressure::Normal`].
+    fn large_all(self) -> u64 {
+        if self.bytes >= Self::NORMAL { Self::LARGE_ALL } else { 0 }
+    }
+
+    /// The limit in all for those of `bytes` each: small and large ones are counted apart.
+    fn all(self, bytes: u64) -> u64 {
+        if Self::is_large(bytes) { self.large_all() } else { self.bytes }
+    }
+
+    /// How many of one description may lie ready.
+    fn most(self, bytes: u64) -> usize {
+        if Self::is_large(bytes) { usize::from(bytes <= Self::LARGE_EACH.min(self.large_all())) } else { self.count(bytes) }
     }
 }
 
@@ -144,6 +173,10 @@ impl<R> Shelf<R> {
         self.lines.iter().map(Line::held).sum()
     }
 
+    fn held_of(&self, large: bool) -> u64 {
+        self.lines.iter().filter(|l| Limit::is_large(l.bytes) == large).map(Line::held).sum()
+    }
+
     fn take(&mut self, recipe: &Recipe) -> Option<(R, u64)> {
         let line = self.lines.iter_mut().find(|l| !l.ready.is_empty() && l.recipe == *recipe)?;
         line.ready.pop().map(|r| (r, line.bytes))
@@ -173,15 +206,19 @@ impl<R> Shelf<R> {
     fn make_room(&mut self, recipe: &Recipe, limit: Limit, now: Instant) -> (bool, Vec<R>) {
         let Some(line) = self.lines.iter().find(|l| l.recipe == *recipe) else { return (false, Vec::new()) };
         let bytes = line.bytes;
-        if line.seen < recipe.after() || line.ready.len() >= limit.count(bytes) {
+        if line.seen < recipe.after() || line.ready.len() >= limit.most(bytes) {
             return (false, Vec::new());
         }
-        let mut free = limit.bytes.saturating_sub(self.held());
+        let large = Limit::is_large(bytes);
+        let mut free = limit.all(bytes).saturating_sub(self.held_of(large));
         if free >= bytes {
             return (true, Vec::new());
         }
-        let mut old: Vec<&mut Line<R>> =
-            self.lines.iter_mut().filter(|l| !l.ready.is_empty() && now.saturating_duration_since(l.asked) >= OLD).collect();
+        let mut old: Vec<&mut Line<R>> = self
+            .lines
+            .iter_mut()
+            .filter(|l| Limit::is_large(l.bytes) == large && !l.ready.is_empty() && now.saturating_duration_since(l.asked) >= OLD)
+            .collect();
         if free + old.iter().map(|l| l.held()).sum::<u64>() < bytes {
             return (false, Vec::new());
         }
@@ -199,9 +236,9 @@ impl<R> Shelf<R> {
 
     /// One was made. It comes back if there is no place for it any more.
     fn put(&mut self, recipe: &Recipe, made: R, limit: Limit) -> Option<R> {
-        let held = self.held();
+        let held = [self.held_of(false), self.held_of(true)];
         match self.lines.iter_mut().find(|l| l.recipe == *recipe) {
-            Some(line) if held + line.bytes <= limit.bytes && line.ready.len() < limit.count(line.bytes) => {
+            Some(line) if held[usize::from(Limit::is_large(line.bytes))] + line.bytes <= limit.all(line.bytes) && line.ready.len() < limit.most(line.bytes) => {
                 line.ready.push(made);
                 None
             }
@@ -217,13 +254,14 @@ impl<R> Shelf<R> {
     /// What nobody asked for in a minute, and what is over the limit, those first that wait longest.
     #[must_use]
     fn trim(&mut self, limit: Limit, now: Instant) -> Vec<R> {
-        let mut held = self.held();
+        let mut held = [self.held_of(false), self.held_of(true)];
         let mut all: Vec<&mut Line<R>> = self.lines.iter_mut().filter(|l| !l.ready.is_empty()).collect();
         all.sort_unstable_by_key(|l| l.asked);
         let mut gone = Vec::new();
         for line in all {
-            if held > limit.bytes || now.saturating_duration_since(line.asked) >= GOES {
-                held -= line.held();
+            let held = &mut held[usize::from(Limit::is_large(line.bytes))];
+            if *held > limit.all(line.bytes) || now.saturating_duration_since(line.asked) >= GOES {
+                *held -= line.held();
                 gone.append(&mut line.ready);
             }
         }
@@ -373,3 +411,60 @@ impl Drop for Spares {
 #[cfg(test)]
 #[path = "spare_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod large_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn recipe(width: u64) -> Recipe {
+        let desc = D3D12_RESOURCE_DESC1 { Width: width, Height: 1080, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+        Recipe::new(desc, D3D12_BARRIER_LAYOUT_COMMON, Cow::Borrowed(&[]), None)
+    }
+
+    #[test]
+    fn large_ones_are_capped_go_under_pressure_and_are_used_again() {
+        let [normal, small, tight] = [Pressure::Normal, Pressure::Small, Pressure::Tight].map(|p| Limit::of(p, false));
+        let full = Limit::of(Pressure::Normal, true);
+        assert_eq!([9 * MIB, 64 * MIB, 64 * MIB + 1].map(|b| normal.most(b)), [1, 1, 0]);
+        assert_eq!([small, tight, full].map(|l| (l.large_all(), l.most(9 * MIB))), [(0, 0); 3]);
+        let now = Instant::now();
+        let mut shelf = Shelf::<u32>::default();
+        let [a, b, c, little] = [1, 2, 3, 4].map(recipe);
+        for (r, bytes) in [(&a, 64 * MIB), (&b, 64 * MIB), (&c, 9 * MIB), (&little, MIB)] {
+            for _ in 0..2 {
+                assert!(shelf.ask(r, bytes, now).is_empty());
+            }
+        }
+        for (r, name) in [(&a, 1), (&b, 2), (&little, 4)] {
+            assert_eq!(shelf.make_room(r, normal, now), (true, vec![]));
+            assert!(shelf.put(r, name, normal).is_none());
+        }
+        assert_eq!(shelf.make_room(&a, normal, now), (false, vec![]), "one of a large one");
+        assert_eq!(shelf.put(&a, 9, normal), Some(9));
+        // The large ones are at their limit and all wanted. The small one took nothing of it.
+        assert_eq!(shelf.make_room(&c, normal, now), (false, vec![]));
+        assert_eq!(shelf.put(&c, 3, normal), Some(3));
+        assert_eq!((shelf.held_of(true), shelf.held_of(false)), (128 * MIB, MIB));
+        // One is taken and made up for.
+        assert_eq!(shelf.take(&a), Some((1, 64 * MIB)));
+        assert_eq!(shelf.make_room(&a, normal, now), (true, vec![]));
+        assert!(shelf.put(&a, 5, normal).is_none());
+        // An old large one makes room for another large one, and the small one stays.
+        let later = now + OLD;
+        assert!(shelf.ask(&a, 64 * MIB, later).is_empty());
+        assert_eq!(shelf.make_room(&c, normal, later), (true, vec![2]));
+        assert!(shelf.put(&c, 3, normal).is_none());
+        // Pressure: every large one goes at once, the small one as before.
+        let mut gone = shelf.trim(small, later);
+        gone.sort_unstable();
+        assert_eq!((gone, shelf.held_of(true), shelf.held()), (vec![3, 5], 0, MIB));
+        assert_eq!(shelf.put(&a, 6, small), Some(6));
+        // A refusal empties everything.
+        assert!(shelf.put(&a, 6, normal).is_none());
+        let mut gone = shelf.empty();
+        gone.sort_unstable();
+        assert_eq!((gone, shelf.held()), (vec![4, 6], 0));
+    }
+}

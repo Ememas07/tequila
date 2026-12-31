@@ -839,11 +839,13 @@ fn committed(
 /// The first copy into a file texture makes it the engine's own (transfer::side). These come
 /// in bursts of like descriptions throughout play. Keep a few *unused* destinations ready:
 /// a copy can cover just one region, so a retired resource's old pixels cannot be reused.
-struct Spare {
+struct Spare<R = ID3D12Resource> {
     desc: D3D12_RESOURCE_DESC1,
     bytes: u64,
-    resource: ID3D12Resource,
+    resource: R,
     since: Instant,
+    /// When one of this description was last asked for.
+    wanted: Instant,
 }
 
 struct Copies {
@@ -857,6 +859,25 @@ struct Copies {
 impl Copies {
     fn budget(pressure: Pressure, full: bool) -> u64 {
         if full { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
+    }
+
+    /// Whether `bytes` more of `desc` fit under `limit`, and what goes for them: of other descriptions nobody asked for lately, those first that wait
+    /// longest. (If those are not enough, none goes: what is wanted would only take turns.)
+    #[must_use]
+    fn make_room<R>(ready: &mut VecDeque<Spare<R>>, desc: &D3D12_RESOURCE_DESC1, bytes: u64, limit: u64, now: Instant) -> (bool, Vec<Spare<R>>) {
+        let may = |s: &Spare<R>| s.desc != *desc && now.saturating_duration_since(s.wanted) >= spare::OLD;
+        let mut free = limit.saturating_sub(ready.iter().map(|s| s.bytes).sum());
+        let mut gone = Vec::new();
+        if free + ready.iter().filter(|s| may(s)).map(|s| s.bytes).sum::<u64>() < bytes {
+            return (false, gone);
+        }
+        while free < bytes {
+            let Some((i, _)) = ready.iter().enumerate().filter(|(_, s)| may(s)).min_by_key(|(_, s)| s.wanted) else { break };
+            let Some(old) = ready.remove(i) else { break };
+            free += old.bytes;
+            gone.push(old);
+        }
+        (free >= bytes, gone)
     }
 
     fn new(device: ID3D12Device10, share_casts: bool) -> Option<Self> {
@@ -880,6 +901,10 @@ impl Copies {
                 let mut gone = Vec::new();
                 {
                     let mut ready = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok((desc, _)) = &request {
+                        let now = Instant::now();
+                        ready.iter_mut().filter(|s| s.desc == *desc).for_each(|s| s.wanted = now);
+                    }
                     held = ready.iter().map(|s| s.bytes).sum::<u64>();
                     while let Some(old) = ready.pop_front_if(|s| held > limit || s.since.elapsed() >= Duration::from_secs(10)) {
                         held -= old.bytes;
@@ -890,8 +915,18 @@ impl Copies {
                 let Ok((desc, bytes)) = request else { continue };
                 let (_, casts) = cast_formats(desc.Format.0 as u32, false, share_casts, false);
                 // One producer. Other threads can only take from the reserve while the driver works.
-                while held + bytes <= limit && held + bytes <= budget() {
-                    if pool.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.desc == desc).count() >= 3 {
+                loop {
+                    let (room, gone) = {
+                        let mut ready = pool.lock().unwrap_or_else(|e| e.into_inner());
+                        if ready.iter().filter(|s| s.desc == desc).count() >= 3 {
+                            break;
+                        }
+                        let made_room = Self::make_room(&mut ready, &desc, bytes, limit.min(budget()), Instant::now());
+                        held = ready.iter().map(|s| s.bytes).sum();
+                        made_room
+                    };
+                    drop(gone);
+                    if !room {
                         break;
                     }
                     let resource = match committed(&device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &casts, None, true) {
@@ -906,7 +941,8 @@ impl Copies {
                     }
                     held += bytes;
                     count.fetch_add(1, Relaxed);
-                    pool.lock().unwrap_or_else(|e| e.into_inner()).push_back(Spare { desc, bytes, resource, since: Instant::now() });
+                    let now = Instant::now();
+                    pool.lock().unwrap_or_else(|e| e.into_inner()).push_back(Spare { desc, bytes, resource, since: now, wanted: now });
                 }
             }
         };
@@ -1724,9 +1760,21 @@ impl Textures {
         for (plane, twin) in twins.planes.iter_mut().enumerate().take(planes as usize) {
             let format = family(twin_format(format, plane as u32));
             let desc = description(title, format, UNORDERED);
-            let made = card::again(|| committed(&self.cards.device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &[], None, false), || self.give_back());
-            *twin = Some(made.map_err(|e| e.to_string()).and_then(|r| r.ok_or("nothing came back".into())).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?);
-            twins.bytes += self.size(title, format, UNORDERED);
+            // One made ahead is unused, so it holds what a new one holds.
+            let spares = self.cards.spares.as_ref().map(|s| (s, spare::Recipe::new(desc, D3D12_BARRIER_LAYOUT_COMMON, Cow::Borrowed(&[]), None)));
+            let (resource, bytes) = match spares.as_ref().and_then(|(spares, recipe)| spares.take(recipe)) {
+                Some(ready) => ready,
+                None => {
+                    let made = card::again(|| committed(&self.cards.device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &[], None, false), || self.give_back());
+                    let made = made.map_err(|e| e.to_string()).and_then(|r| r.ok_or("nothing came back".into()));
+                    (made.map_err(|e| format!("{title:?}, the one shaders write: {e}"))?, self.size(title, format, UNORDERED))
+                }
+            };
+            if let Some((spares, recipe)) = spares.filter(|_| self.frame.load(Relaxed) >= REST_START) {
+                spares.ask(recipe, bytes);
+            }
+            *twin = Some(resource);
+            twins.bytes += bytes;
         }
         Ok(twins)
     }
@@ -3047,6 +3095,57 @@ mod tests {
         for pressure in [Pressure::Normal, Pressure::Small, Pressure::Tight] {
             assert_eq!(Copies::budget(pressure, true), 0);
         }
+    }
+
+    #[test]
+    fn a_full_copy_reserve_gives_up_what_was_wanted_longest_ago() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let desc = |width| D3D12_RESOURCE_DESC1 { Width: width, ..Default::default() };
+        let spare = |width, name: u32, s| Spare { desc: desc(width), bytes: 1, resource: name, since: at(0), wanted: at(s) };
+        let mut ready: VecDeque<_> = [spare(1, 10, 2), spare(2, 20, 0), spare(2, 21, 0), spare(3, 30, 6)].into();
+        let mut ask = |width, bytes, s| {
+            let (room, gone) = Copies::make_room(&mut ready, &desc(width), bytes, 4, at(s));
+            (room, gone.iter().map(|s| s.resource).collect::<Vec<_>>())
+        };
+        assert_eq!(ask(4, 1, 4), (false, vec![]), "all were wanted lately");
+        assert_eq!(ask(4, 4, 7), (false, vec![]), "none goes for nothing");
+        assert_eq!(ask(2, 2, 7), (false, vec![]), "a description does not give up its own");
+        assert_eq!(ask(4, 1, 7), (true, vec![20]), "the longest ago, and no more than has to");
+        assert_eq!(ask(4, 1, 7), (true, vec![]));
+        assert_eq!(ask(4, 3, 7), (true, vec![21, 10]));
+        assert_eq!(ready.len(), 1);
+    }
+
+    #[test]
+    fn twins_are_taken_from_what_was_made_ahead() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).unwrap();
+        if all.cards.spares.is_none() {
+            return;
+        }
+        all.frame.store(REST_START, Relaxed);
+        let used = || {
+            let line = all.cards.spares.as_ref().unwrap().line();
+            line.split(" made ahead, ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<u64>().ok()).unwrap()
+        };
+        let shape = words(3, 256, 256, 3, 1, 53, 1, DEPTH | UNORDERED);
+        let began = Instant::now();
+        for object in 1usize.. {
+            assert!(began.elapsed() < Duration::from_secs(20), "no twin came from the reserve");
+            let t = all.of(object, &shape).unwrap();
+            let (taken, bytes) = (used(), all.bytes_there());
+            assert!(all.to_write(object, &t));
+            let twins = t.twins().unwrap();
+            assert_eq!(all.bytes_there() - bytes, twins.bytes, "counted once");
+            if used() > taken {
+                let desc = description(&t.title, family(twin_format(t.format, 0)), UNORDERED);
+                assert_eq!(twins.bytes, all.size(&t.title, desc.Format.0 as u32, UNORDERED));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

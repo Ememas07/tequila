@@ -461,6 +461,7 @@ struct ReadyWrites {
     records: AtomicU64,
     buffers: AtomicU64,
     constants: AtomicU64,
+    ours: AtomicU64,
 }
 const _: () = assert!(size_of::<ReadyWrites>() == 64);
 
@@ -905,6 +906,8 @@ pub(super) struct DrawViews {
     valid: u64,
     recent: Recent,
     written: u64,
+    /// Views of one draw that are not buffers.
+    others: u64,
     reused: u64,
 }
 
@@ -920,7 +923,7 @@ impl DrawViews {
         } else {
             Recent::Two(Box::new([ReadSet::default(); 64]))
         };
-        Self { block: 0, used: BLOCK, valid: 0, recent, written: 0, reused: 0 }
+        Self { block: 0, used: BLOCK, valid: 0, recent, written: 0, others: 0, reused: 0 }
     }
 
     pub(super) fn begin(&mut self, new_frame: bool) {
@@ -946,6 +949,9 @@ impl DrawViews {
             let count = std::mem::take(&mut self.written);
             views.counts.transient.fetch_add(count, Relaxed);
             views.counts.buffers.fetch_add(count, Relaxed);
+        }
+        if self.others != 0 {
+            views.counts.transient.fetch_add(std::mem::take(&mut self.others), Relaxed);
         }
         if self.reused != 0 {
             views.counts.reused.fetch_add(std::mem::take(&mut self.reused), Relaxed);
@@ -2514,7 +2520,7 @@ impl Views {
         // Keep the normal nulls, diagnostics and lifetime handling for all
         // non-buffers, invalid descriptions and objects that disappeared.
         let slot = ring.take(self, 1);
-        self.counts.transient.fetch_add(1, Relaxed);
+        ring.others += 1;
         match says {
             Some(r) => self.describe(slot, &r),
             None => self.null(slot, 4),
@@ -2775,7 +2781,7 @@ impl Views {
     }
 
     fn own_with(&self, slot: u32, object: usize, shape: &[u32; 14], words: Option<&[u32; 10]>, unordered: bool, mut tex: Option<Arc<Tex>>) {
-        self.counts.ours.fetch_add(1, Relaxed);
+        self.one_more(&self.counts.ours, |w| &w.ours);
         if tex.is_none() {
             let nothing = || self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             if !Self::of_ring(slot) {
@@ -3153,7 +3159,7 @@ impl Views {
             c.copied.load(Relaxed),
             c.copied_bytes.load(Relaxed) >> 10,
             c.changed.load(Relaxed),
-            c.ours.load(Relaxed),
+            c.all(&c.ours, |w| &w.ours),
             c.empty.load(Relaxed),
             c.files.load(Relaxed),
             c.files_shown.load(Relaxed),
@@ -4553,6 +4559,21 @@ mod tests {
             }
             assert_eq!(ring.written, if four { 8 } else { 12 });
         }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_draws_view_that_is_no_buffer_is_counted_when_its_list_reports() {
+        let Some(gpu) = Gpu::get() else { return };
+        let v = lighting_views(&gpu);
+        let mut ring = DrawViews::new();
+        let record: Words = Default::default();
+        // SAFETY: the record is on this thread's stack for the whole call.
+        unsafe { v.draw_slot(&mut ring, std::ptr::from_ref(&record) as u64) };
+        assert_eq!(v.counts.transient.load(Relaxed), 0);
+        ring.report(&v);
+        ring.report(&v);
+        assert_eq!([&v.counts.transient, &v.counts.buffers].map(|n| n.load(Relaxed)), [1, 0]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
