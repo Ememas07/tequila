@@ -1140,8 +1140,12 @@ pub(super) fn guides_in<'a>(
         clean
     };
     let done = raw.filter(|_| !untraced).map(|raw| raw.record(device, batch, writes[2], writes[3]));
-    dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
+    let raw_done = done.is_some();
+    dlss_inputs::guide_barriers(batch.list, guides, clean, false, raw_done);
     done.transpose()?;
+    if raw_done && super::raw::specmv() {
+        words[15] |= reflections::SCENE_RAYS;
+    }
     if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
     }
