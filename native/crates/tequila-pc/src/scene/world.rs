@@ -232,6 +232,8 @@ pub(super) struct Fake {
     pub(super) saves: std::cell::Cell<bool>,
     /// The title makes no camera for the scene.
     pub(super) no_camera: std::cell::Cell<bool>,
+    /// Wanted levels and invincibility, as asked (each `go` asks the second too).
+    pub(super) player_asks: std::cell::RefCell<Vec<String>>,
 }
 
 #[cfg(test)]
@@ -243,8 +245,12 @@ impl World for Fake {
         self.at.get()
     }
     fn request_collision(&self, _at: [f32; 3]) {}
-    fn max_wanted_level(&self, _level: i32) {}
-    fn invincible(&self, _ped: Ped, _on: bool) {}
+    fn max_wanted_level(&self, level: i32) {
+        self.player_asks.borrow_mut().push(format!("wanted {level}"));
+    }
+    fn invincible(&self, _ped: Ped, on: bool) {
+        self.player_asks.borrow_mut().push(format!("invincible {on}"));
+    }
     fn start_teleport(&self, at: [f32; 3], _radians: f32) {
         self.at.set(at);
         self.did.borrow_mut().push(format!("go {} {}", at[0], at[1]));

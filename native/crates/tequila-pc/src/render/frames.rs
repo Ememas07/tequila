@@ -158,13 +158,18 @@ mod caps {
         (!in_front()).then_some(asked)
     }
 
-    fn in_front() -> bool {
+    pub(super) fn in_front() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let mut of = 0;
         // SAFETY: plain questions.
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut of)) };
         of == std::process::id()
     }
+}
+
+/// Whether this program's window is the one in front.
+pub(crate) fn in_front() -> bool {
+    caps::in_front()
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -240,7 +245,7 @@ pub(crate) fn loading(phase: &str) {
 }
 
 /// How many the window has shown.
-pub(super) fn so_far() -> u64 {
+pub(crate) fn so_far() -> u64 {
     SHOWN.all.load(Relaxed)
 }
 
