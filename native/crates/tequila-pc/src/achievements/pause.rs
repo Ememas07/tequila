@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualProtec
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 mod native_exit;
+mod quit_text;
 mod trophy;
 
 const O: Ordering = Ordering::SeqCst;
@@ -475,7 +476,9 @@ unsafe extern "system" fn text_lookup(ctx: *mut c_void, key: u32, flag: u32) -> 
     // SAFETY: the detour's copy of the title's function.
     let f: TextFn = unsafe { std::mem::transmute(ORIGINAL_TEXT.load(Ordering::Relaxed)) };
     // SAFETY: the title's arguments.
-    unsafe { f(ctx, key, flag) }
+    let original = unsafe { f(ctx, key, flag) };
+    // SAFETY: forwarded result of the title's text lookup.
+    unsafe { quit_text::append(original) }
 }
 
 /// A widget's children (through the title's container cast; UI thread only).

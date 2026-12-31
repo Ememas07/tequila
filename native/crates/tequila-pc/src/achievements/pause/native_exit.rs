@@ -189,6 +189,7 @@ unsafe fn ask(
     original: Activate,
     otherwise: impl FnOnce(),
 ) -> usize {
+    super::quit_text::refresh();
     let name = TO_GAME_EXIT;
     // SAFETY: by contract; the function only reads the name and the page.
     if unsafe { transition(&name, ptr(button, PAGE).unwrap_or(0), inputs as u32) } == NOT_TAKEN {

@@ -215,7 +215,7 @@ fn local_clock(at: SystemTime) -> Option<String> {
     Some(format!("{:02}:{:02}", local.wHour, local.wMinute))
 }
 
-fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
+pub(crate) fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
     use crate::achievements::text;
     let Some((clock, minutes)) = saved.and_then(|(at, minutes)| Some((local_clock(at)?, minutes))) else {
         return text("exit_game.autosave_unavailable");
