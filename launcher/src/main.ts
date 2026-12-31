@@ -17,6 +17,7 @@ import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
 import { allowsNative, parseResolution, recommendedPresetFor, upscalerModeChoices } from './preset'
+import { asyncComputeNote, withoutAsyncOn } from './async-compute'
 import { settleMultiplier, xemfgActive } from './xemfg-multiplier'
 import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
@@ -2534,21 +2535,27 @@ function nativeMfgNote(): string {
 function cpuProfileNotes(): string {
   const id = config.launch.cpuProfile
   let detail: string
+  let asyncNote = ''
+  const note = (workers: number, on: boolean): string => asyncComputeNote(workers, on, settingValue('async_compute_enabled') === 'default' ? undefined : settingValue('async_compute_enabled'))
   if (config.launch.engine === 'native' && config.launch.waterSparkles) {
     detail = 'The water sparkle workaround keeps async compute off for this profile.'
   } else if (id === 'custom') {
     detail = 'Uses your manual Subrender Workers and Async Compute settings.'
+    asyncNote = note(config.launch.subrenderWorkers, config.launch.asyncCompute)
   } else if (id === 'auto') {
+    if (hardware) asyncNote = note(hardware.cpuAuto.values.workers, hardware.cpuAuto.values.asyncCompute)
     detail = hardware
-      ? hardware.cpuAuto.reason
+      ? withoutAsyncOn(hardware.cpuAuto.reason)
       : 'Detecting your CPU…'
   } else {
     const p = hardware?.cpuProfiles.find(profile => profile.id === id)
-    detail = p ? `Applies ${describeCpuValues(p.workers, p.asyncCompute)}.` : ''
+    detail = p ? withoutAsyncOn(`Applies ${describeCpuValues(p.workers, p.asyncCompute)}.`) : ''
+    if (p) asyncNote = note(p.workers, p.asyncCompute)
   }
   return `
         <p class="setting-desc exp-note">Experimental — values are still being tuned with tester feedback. Switch back to Custom if anything gets worse.</p>
-        ${detail ? `<p class="setting-desc cpu-detect">${esc(detail)}</p>` : ''}`
+        ${detail ? `<p class="setting-desc cpu-detect">${esc(detail)}</p>` : ''}
+        ${asyncNote ? `<p class="setting-desc cpu-detect">${esc(asyncNote)}</p>` : ''}`
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
