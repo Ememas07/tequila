@@ -336,17 +336,29 @@ mod tests {
         cleanup();
     }
 
+    // Separate counter and callbacks: tests run in parallel and each resets its counter.
+    static CHAIN_ORDER: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn chain_before(_regs: *mut Regs) {
+        CHAIN_ORDER.fetch_add(10, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn chain_target() -> u64 {
+        CHAIN_ORDER.store(CHAIN_ORDER.load(Ordering::SeqCst) * 10 + 1, Ordering::SeqCst);
+        42
+    }
+
     #[test]
     fn redirect_call_chain_wraps_existing_e8_target() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
-        // SAFETY: allocate an RWX page within rel32 reach of `existing_target` (we place a relay on the page if needed).
+        // SAFETY: allocate an RWX page within rel32 reach of `chain_target` (we place a relay on the page if needed).
         let buf = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
         assert_ne!(buf, 0);
         let site = buf;
         let relay = buf + 64;
-        let target_addr = existing_target as *const () as usize as u64;
+        let target_addr = chain_target as *const () as usize as u64;
         unsafe {
-            // relay: FF 25 00 00 00 00 <abs64 existing_target>
+            // relay: FF 25 00 00 00 00 <abs64 chain_target>
             let r = relay as *mut u8;
             r.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
             r.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
@@ -357,17 +369,17 @@ mod tests {
             p.add(1).copy_from_nonoverlapping(rel.to_le_bytes().as_ptr(), 4);
             p.add(5).write(0xC3);
 
-            let prev = redirect_call_chain(site, first_before).unwrap();
+            let prev = redirect_call_chain(site, chain_before).unwrap();
             assert_eq!(prev, relay);
-            ORDER.store(0, Ordering::SeqCst);
+            CHAIN_ORDER.store(0, Ordering::SeqCst);
             let f: extern "system" fn() -> u64 = std::mem::transmute(site);
             assert_eq!(f(), 42);
-            assert_eq!(ORDER.load(Ordering::SeqCst), 101);
+            assert_eq!(CHAIN_ORDER.load(Ordering::SeqCst), 101);
 
             // Non-call bytes are rejected cleanly.
             let bad = buf + 128;
             (bad as *mut u8).write_bytes(0x90, 8);
-            assert!(redirect_call_chain(bad, first_before).is_err());
+            assert!(redirect_call_chain(bad, chain_before).is_err());
 
             let _ = VirtualFree(buf as _, 0, MEM_RELEASE);
         }
