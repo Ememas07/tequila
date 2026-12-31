@@ -26,6 +26,10 @@ const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+/// The memory governor's cache target brings thinning forward by no more than this.
+const EARLIEST: u64 = 512 * MIB;
+/// Under the governor, a level taken for card memory is held until there is so much room below the target.
+const RELEASE: u64 = 256 * MIB;
 
 /// Whether the dynamic VRAM pressure & tier guard is active (`LARP_VRAM_GUARD=0` or `PROSECCO_STREAM6=0` disables).
 pub(crate) fn enabled() -> bool {
@@ -202,6 +206,26 @@ fn over_budget_floor(tight_card: bool) -> u32 {
     if tight_card { CARD_OVER_MOST } else { MOST_PRESSURE }
 }
 
+/// The least level card memory asks for. While the memory governor trims (`cache_target` below `u64::MAX`), what Windows moved out counts
+/// against the card a second time, as room it evidently does not have, and thinning starts near the governor's cache target.
+fn card_floor_for([used, room]: [u64; 2], dedicated: u64, cache_target: u64, demoted: u64, level: u32) -> u32 {
+    let (effective, target) = target_for(room, dedicated);
+    let governed = cache_target != u64::MAX;
+    let demoted = if governed && demoted >= super::strayed::WORTH_A_WORD { demoted } else { 0 };
+    let used = used.saturating_add(demoted);
+    if used > effective {
+        return over_budget_floor(is_tight_card(dedicated, room));
+    }
+    let target = if governed { target.min(cache_target.max(target.saturating_sub(EARLIEST))) } else { target };
+    if used > target {
+        CARD_OVER_MOST
+    } else if governed && used > target.saturating_sub(RELEASE) {
+        level.min(CARD_OVER_MOST)
+    } else {
+        0
+    }
+}
+
 static LEVEL: AtomicU32 = AtomicU32::new(0);
 static TIER: AtomicU32 = AtomicU32::new(0);
 static TIER_COOL: AtomicU32 = AtomicU32::new(0);
@@ -349,16 +373,9 @@ pub(crate) fn frame() {
         TIER_COOL.store(0, Relaxed);
     }
 
-    let card_floor = memory.map(|[used, room]| {
-        let (effective, target) = target_for(room, dedicated);
-        if used > effective {
-            over_budget_floor(is_tight_card(dedicated, room))
-        } else if used > target {
-            CARD_OVER_MOST
-        } else {
-            0
-        }
-    });
+    let demoted = super::strayed::known();
+    let cache_target = card::governor::cache_target();
+    let card_floor = memory.map(|m| card_floor_for(m, dedicated, cache_target, demoted, LEVEL.load(Relaxed)));
 
     let [pool_used, pool_budget, refused_total] = crate::system::streamed_pressure_sample().unwrap_or([0; 3]);
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -380,6 +397,7 @@ pub(crate) fn frame() {
             tier = TIER.load(Relaxed),
             used_mb,
             target_mb,
+            demoted_mb = demoted >> 20,
             effective_budget_mb = eff_mb,
             pool_mb = pool_used >> 20,
             pool_budget_mb = pool_budget >> 20,
@@ -449,6 +467,34 @@ mod tests {
         let (eff12, tgt12) = target_for(11_147 * MIB, 12_282 * MIB);
         assert_eq!(eff12, 11_147 * MIB);
         assert_eq!(tgt12, eff12 - (eff12 / 32).max(256 * MIB));
+    }
+
+    #[test]
+    fn a_16_gb_card_thins_for_demoted_memory_only_while_the_governor_trims() {
+        let (card, room) = (16_045 * MIB, 14_481 * MIB);
+        let floor = |used: u64, target: u64, demoted: u64, level| {
+            let target = if target == u64::MAX { target } else { target * MIB };
+            card_floor_for([used * MIB, room], card, target, demoted * MIB, level)
+        };
+        let governor = 13_521;
+        for demoted in [320, 544] {
+            // Below the DXGI target of 14,028 MiB.
+            assert_eq!(floor(13_800, governor, demoted, 0), CARD_OVER_MOST);
+            // Governor off or only watching: as before.
+            assert_eq!(floor(13_800, u64::MAX, demoted, 0), 0);
+        }
+        assert_eq!(floor(13_800, governor, 704, 2), MOST_PRESSURE);
+        // The governor's target alone never takes the nearest band.
+        assert_eq!(floor(13_600, governor, 0, 0), CARD_OVER_MOST);
+        assert_eq!(floor(13_600, u64::MAX, 0, 0), 0);
+        // A level is held in the 256 MiB below the target, and not raised there.
+        assert_eq!([0, 1, 2, 4].map(|level| floor(13_400, governor, 0, level)), [0, 1, 2, 2]);
+        assert_eq!(floor(13_200, governor, 0, 2), 0);
+        // A much lower governor target moves the start by 512 MiB at most.
+        assert_eq!(floor(13_400, 12_000, 0, 0), 0);
+        assert_eq!(floor(13_600, 12_000, 0, 0), CARD_OVER_MOST);
+        // Much demoted with plenty of room is left alone.
+        assert_eq!(floor(8_000, governor, 2_370, 0), 0);
     }
 
     #[test]

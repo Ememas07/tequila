@@ -1605,7 +1605,8 @@ impl Card {
         let mut back = lock(&self.back);
         let beside = limit::beside();
         let (now, stayed) = *back;
-        if let Some(next) = fetch_back_step(now, stayed, sample, budget, beside, at) {
+        let governed = governed_budget(budget, super::card::governor::tight(), super::card::governor::cache_target());
+        if let Some(next) = fetch_back_step(now, stayed, sample, governed, beside, at) {
             match (next.0, now, sample, budget) {
                 (Back::Moving(_, _), Back::Wanted(_), Some(s), _) => {
                     tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", s.bytes >> 20);
@@ -1614,7 +1615,7 @@ impl Card {
                     tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, s.bytes >> 20);
                 }
                 (Back::No, Back::Moving(since, _), Some(s), Some((room, used))) if s.fresh(at) && s.valid_since <= since => {
-                    tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped ({} of {} MiB used)", used >> 20, room >> 20);
+                    tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped or the memory governor holds it back ({} of {} MiB used)", used >> 20, room >> 20);
                 }
                 (Back::No, Back::Moving(_, _), _, _) => {
                     tracing::info!("PC renderer: stopping evicted texture recovery until memory readings are steady again");
@@ -4942,6 +4943,26 @@ mod tests {
     }
 
     #[test]
+    fn fetch_back_refuses_while_the_governor_is_tight_or_short_of_headroom() {
+        let at = Instant::now();
+        let (room, used) = (14 << 30, 12 << 30);
+        let sample = Some(super::super::strayed::Sample { bytes: OUTSIDE, at, valid_since: at });
+        let moves = |state, tight, target| {
+            let budget = governed_budget(Some((room, used)), tight, target);
+            fetch_back_step(state, 0, sample, budget, false, at).map(|(s, _)| s)
+        };
+        assert!(matches!(moves(Back::No, false, u64::MAX), Some(Back::Wanted(_))));
+        assert!(matches!(moves(Back::No, false, used + ROOM), Some(Back::Wanted(_))));
+        for (tight, target) in [(true, u64::MAX), (false, used + ROOM - 1)] {
+            assert!(matches!(moves(Back::No, tight, target), Some(Back::No)));
+            assert!(matches!(moves(Back::Wanted(at), tight, target), Some(Back::No)));
+        }
+        // A recovery under way stops as well.
+        assert!(matches!(moves(Back::Moving(at, OUTSIDE), true, u64::MAX), Some(Back::No)));
+        assert!(matches!(moves(Back::Moving(at, OUTSIDE), false, used), Some(Back::No)));
+    }
+
+    #[test]
     fn stale_memory_cannot_complete_the_recovery_grace_period() {
         let since = Instant::now();
         let at = since + STEADY;
@@ -5038,6 +5059,12 @@ fn live_recovery(now: Back, sample: Option<super::strayed::Sample>, at: Instant)
     } else {
         None
     }
+}
+
+/// The budget recovery may go by under the memory governor: none of it while the governor is tight, and never more than its cache may take.
+/// (Without a governor, or with one that only watches, it is not tight and its target is `u64::MAX`.)
+fn governed_budget(budget: Option<(u64, u64)>, tight: bool, cache_target: u64) -> Option<(u64, u64)> {
+    budget.map(|(room, used)| (if tight { 0 } else { room.min(cache_target) }, used))
 }
 
 fn fetch_back_step(
