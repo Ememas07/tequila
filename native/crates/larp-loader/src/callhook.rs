@@ -155,6 +155,29 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Replaces the 5-byte `E9 rel32` jump at `site` with a jump through an
+/// absolute relay straight to `to`, preserving registers, arguments, stack
+/// and return address so `to` can tail-call the previous target. Refuses
+/// (and changes nothing) unless the byte at `site` is `0xE9`.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet, and `to` matches the
+/// hooked function's calling convention and signature.
+pub unsafe fn redirect_jmp_chain(site: usize, to: usize) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if found[0] != 0xE9 {
+        bail!("bytes at {site:#x} are {found:02x?}, not a relative jump (E9 rel32)");
+    }
+    let mut relay = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    relay[6..14].copy_from_slice(&(to as u64).to_le_bytes());
+    let thunk = place(site, &relay)?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &jump) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -311,5 +334,51 @@ mod tests {
             assert!(hook_existing_jmp(entry_bad, first_before).is_err());
         }
         cleanup();
+    }
+
+    static JMP_CHAIN_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static JMP_CHAIN_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn jmp_chain_target(a: usize, b: usize) -> u8 {
+        (a.wrapping_add(b)) as u8
+    }
+
+    unsafe extern "system" fn jmp_chain_hook(a: usize, b: usize) -> u8 {
+        JMP_CHAIN_SEEN.store(a ^ (b << 8), Ordering::SeqCst);
+        let original = JMP_CHAIN_ORIGINAL.load(Ordering::Acquire);
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> u8>(original)(a, b) }
+    }
+
+    #[test]
+    fn redirect_jmp_chain_replaces_e9_and_forwards_args() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(buf, 0);
+        let site = buf;
+        let relay = buf + 64;
+        let target_addr = jmp_chain_target as *const () as usize as u64;
+        unsafe {
+            let r = relay as *mut u8;
+            r.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            r.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            let p = site as *mut u8;
+            let rel = (relay as i64 - (site + 5) as i64) as i32;
+            p.write(0xE9);
+            p.add(1).copy_from_nonoverlapping(rel.to_le_bytes().as_ptr(), 4);
+            p.add(5).write(0xCC);
+
+            JMP_CHAIN_ORIGINAL.store(relay, Ordering::Release);
+            JMP_CHAIN_SEEN.store(0, Ordering::SeqCst);
+            redirect_jmp_chain(site, jmp_chain_hook as *const () as usize).unwrap();
+            let f: unsafe extern "system" fn(usize, usize) -> u8 = std::mem::transmute(site);
+            assert_eq!(f(17, 25), 42);
+            assert_eq!(JMP_CHAIN_SEEN.load(Ordering::SeqCst), 17 ^ (25 << 8));
+
+            let bad = buf + 128;
+            (bad as *mut u8).write_bytes(0x90, 8);
+            assert!(redirect_jmp_chain(bad, jmp_chain_hook as *const () as usize).is_err());
+
+            let _ = VirtualFree(buf as _, 0, MEM_RELEASE);
+        }
     }
 }

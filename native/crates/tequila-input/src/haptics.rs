@@ -39,10 +39,15 @@
 //! 3 kHz samples in HID report 0x32. Both links are low-passed below the
 //! pad's fold-back (`crate::band`) with the PS5 feel on.
 //!
+//! With the pad's speaker taking more than the radio, the voices of phone
+//! calls play on it too: the line start marks a call's line, the voice slot it
+//! takes is remembered, and the mixer reads that slot's route as the pad
+//! speaker's (6).
+//!
 //! `dualsense-ps5.dll` in a mods folder does all of this itself: with it,
 //! nothing here is placed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -123,6 +128,40 @@ const SOUND_STOP: usize = 0x95_19a0;
 const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
 const RADIO_SEEN_MAX: usize = 64;
+
+/// The title's speech line start, `(line, params) -> byte`, and its first 12
+/// bytes (eight register pushes, position independent).
+const LINE_PLAY: usize = 0x1aa_9bb0;
+const LINE_PLAY_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+static LINE_PLAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// `params+0x60` of a phone call's line (ambient and world dialogue carry `0xffffffff`).
+const PHONE_ROUTE_HASH: u32 = 0x0008_77b9;
+
+/// `movsx edi, byte ptr [rsi+0x52e]`: where the mixer reads each voice's output route.
+const ROUTE_READ: usize = 0x4de_6766;
+const ROUTE_READ_BYTES: [u8; 7] = [0x0f, 0xbe, 0xbe, 0x2e, 0x05, 0x00, 0x00];
+const ROUTE_READ_NEXT: usize = ROUTE_READ + ROUTE_READ_BYTES.len();
+
+/// Pool of 8 `SpchDsp` submix groups (routes 107..=114), its acquire function
+/// and the two calls to it.
+const SPCHDSP_POOL: usize = 0xaa3_68e8;
+const SPCHDSP_ACQUIRE: usize = 0x84_0aa0;
+const SPCHDSP_CALL_A: usize = 0x195_b7dd;
+const SPCHDSP_CALL_A_BYTES: [u8; 5] = [0xe8, 0xbe, 0x52, 0xee, 0xfe];
+const SPCHDSP_CALL_B: usize = 0x2a9_c37e;
+const SPCHDSP_CALL_B_BYTES: [u8; 5] = [0xe8, 0x1d, 0x47, 0xda, 0xfd];
+static SPCHDSP_BASE: AtomicUsize = AtomicUsize::new(0);
+type SpchDspAcquire = unsafe extern "system" fn(usize, u32, u32) -> usize;
+
+/// The pool's slots that hold a phone call's voice, one bit each.
+static PHONE_SLOTS: AtomicU8 = AtomicU8::new(0);
+/// `PHONE_SLOTS` while they are to play on the pad speaker, else zero; the mixer reads it.
+static PHONE_ROUTING: AtomicU8 = AtomicU8::new(0);
+static PHONE_ROUTE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_PHONE_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -603,6 +642,7 @@ fn refresh_route_six() {
     if RADIO_WAS_ON.swap(on, Ordering::Relaxed) != on {
         RADIO_GEN.fetch_add(1, Ordering::Relaxed);
     }
+    sync_phone_routing();
 }
 
 fn set_playing(playing: bool) {
@@ -1084,6 +1124,208 @@ fn start_trigger_rumble() {
     set_strength(TRIGGER_KEY, trigger_strength() * gain);
 }
 
+fn phone_voices_allowed() -> bool {
+    PHONE_ROUTE_ENABLED.load(Ordering::Relaxed)
+        && SPEAKER.load(Ordering::Relaxed)
+        && !ONLY_RADIO.load(Ordering::Relaxed)
+        && speaker_live()
+}
+
+fn sync_phone_routing() {
+    let mask = if phone_voices_allowed() {
+        PHONE_SLOTS.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    PHONE_ROUTING.store(mask, Ordering::Release);
+}
+
+fn set_phone_slot(route: i32, is_phone: bool) {
+    if !(107..=114).contains(&route) {
+        return;
+    }
+    let bit = 1u8 << (route - 107) as u32;
+    if is_phone {
+        PHONE_SLOTS.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        PHONE_SLOTS.fetch_and(!bit, Ordering::AcqRel);
+    }
+    sync_phone_routing();
+}
+
+/// `N` bytes of our own process; none for an address that is not readable.
+fn peek<const N: usize>(at: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    if at == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut got = 0;
+    // SAFETY: reads into `out`; a bad address only fails.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), N, &mut got) };
+    (ok != 0 && got == N).then_some(out)
+}
+
+fn peek_u32(base: usize, offset: usize) -> Option<u32> {
+    (base != 0).then(|| peek(base.wrapping_add(offset)))?.map(u32::from_le_bytes)
+}
+
+/// Remembers whether the slot `item`, just taken from the pool, holds a phone call.
+fn note_phone_slot(pool: usize, item: usize, is_phone: bool) {
+    let base = SPCHDSP_BASE.load(Ordering::Relaxed);
+    if base == 0 || pool != base.wrapping_add(SPCHDSP_POOL) || item == 0 {
+        return;
+    }
+    if let Some(route) = peek_u32(item, 0x10) {
+        set_phone_slot(route as i32, is_phone);
+    }
+}
+
+/// # Safety
+/// Called only in place of the title's own calls, with their arguments.
+unsafe fn spchdsp_acquire(pool: usize, owner_key: u32, speaker_hash: u32, is_phone: bool) -> usize {
+    let target = SPCHDSP_BASE.load(Ordering::Acquire).wrapping_add(SPCHDSP_ACQUIRE);
+    // SAFETY: the function the replaced call went to.
+    let item = unsafe { std::mem::transmute::<usize, SpchDspAcquire>(target)(pool, owner_key, speaker_hash) };
+    note_phone_slot(pool, item, is_phone);
+    item
+}
+
+/// The call outside a line's start: the slot it takes holds no phone call.
+unsafe extern "system" fn spchdsp_acquire_a(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    // SAFETY: as the title called it.
+    unsafe { spchdsp_acquire(pool, owner_key, speaker_hash, false) }
+}
+
+/// The call inside a line's start.
+unsafe extern "system" fn spchdsp_acquire_b(pool: usize, owner_key: u32, speaker_hash: u32) -> usize {
+    let is_phone = IN_PHONE_LINE.with(std::cell::Cell::get);
+    // SAFETY: as the title called it.
+    unsafe { spchdsp_acquire(pool, owner_key, speaker_hash, is_phone) }
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_phone_slots(base: usize, size: usize) {
+    SPCHDSP_BASE.store(base, Ordering::Release);
+    for (rva, bytes, ours) in [
+        (SPCHDSP_CALL_A, &SPCHDSP_CALL_A_BYTES, spchdsp_acquire_a as SpchDspAcquire as usize),
+        (SPCHDSP_CALL_B, &SPCHDSP_CALL_B_BYTES, spchdsp_acquire_b as SpchDspAcquire as usize),
+    ] {
+        if rva + bytes.len() > size {
+            tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+            continue;
+        }
+        // SAFETY: a call in mapped code, checked against its bytes; the hook has its signature.
+        if let Err(error) = unsafe { larp_loader::call_site(base + rva, bytes, ours) } {
+            tracing::warn!(%error, "haptics: phone voices stay off the pad speaker, the slot call differs");
+        }
+    }
+}
+
+type LinePlay = unsafe extern "system" fn(usize, usize) -> u8;
+
+/// The title's line start: marks a phone call's line on this thread, for the
+/// slot it takes inside.
+unsafe extern "system" fn line_play(line: usize, params: usize) -> u8 {
+    let is_phone = peek_u32(params, 0x60) == Some(PHONE_ROUTE_HASH);
+    let prev = IN_PHONE_LINE.with(|flag| flag.replace(is_phone));
+    let original = LINE_PLAY_ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: the trampoline, or the hook that was there before, with the same signature.
+    let result = unsafe { std::mem::transmute::<usize, LinePlay>(original)(line, params) };
+    IN_PHONE_LINE.with(|flag| flag.set(prev));
+    result
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_line_play(base: usize, size: usize) {
+    let ours: LinePlay = line_play;
+    if LINE_PLAY + LINE_PLAY_PROLOGUE.len() > size {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+        return;
+    }
+    let site = base + LINE_PLAY;
+    // SAFETY: eight whole pushes of a function in mapped code; the hook has its signature.
+    let res = unsafe {
+        larp_loader::detour(site, &LINE_PLAY_PROLOGUE, &[], ours as usize, &LINE_PLAY_ORIGINAL)
+    };
+    let Err(error) = res else { return };
+    // Another hook's jump may be there already: go in front of it.
+    if let Some(existing) = peek::<12>(site)
+        && existing[0] == 0xE9
+        && existing[6..12] == LINE_PLAY_PROLOGUE[6..12]
+    {
+        let rel = i32::from_le_bytes([existing[1], existing[2], existing[3], existing[4]]);
+        let target = (site + 5).wrapping_add(rel as isize as usize);
+        LINE_PLAY_ORIGINAL.store(target, Ordering::Release);
+        // SAFETY: a jump in mapped code, its target saved above.
+        if let Err(error) = unsafe { larp_loader::callhook::redirect_jmp_chain(site, ours as usize) } {
+            tracing::warn!(?error, "haptics: phone voices stay off the pad speaker, the line start could not be chained");
+        }
+        return;
+    }
+    tracing::warn!(?error, "haptics: phone voices stay off the pad speaker, the line start differs");
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn hook_phone_route(base: usize, size: usize) {
+    if ROUTE_READ + ROUTE_READ_BYTES.len() > size {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the title differs");
+        return;
+    }
+    let site = base + ROUTE_READ;
+    if peek::<7>(site) != Some(ROUTE_READ_BYTES) {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the route read differs");
+        return;
+    }
+    // SAFETY: `base` is the mapped title.
+    let page = unsafe { alloc_near(base) };
+    let rel = i32::try_from(page as i64 - (site + 5) as i64);
+    let (false, Ok(rel)) = (page.is_null(), rel) else {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, no memory near the title");
+        return;
+    };
+    let code = phone_route_stub(PHONE_ROUTING.as_ptr() as usize, base + ROUTE_READ_NEXT);
+    // SAFETY: a fresh executable page.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    let mut jump = [0xe9, 0, 0, 0, 0, 0x90, 0x90];
+    jump[1..5].copy_from_slice(&rel.to_le_bytes());
+    // SAFETY: the verified 7-byte instruction at `site`.
+    if !unsafe { write_image(site, &jump) } {
+        tracing::warn!("haptics: phone voices stay off the pad speaker, the route read could not be written");
+    }
+}
+
+/// Runs `movsx edi, byte ptr [rsi+0x52e]`, sets `edi` to 6 when the route is in
+/// `107..=114` and its bit is set in `*mask`, keeps `rax` and `rcx` and jumps to
+/// `back`. The flags are overwritten by `test rdx, rdx` at [`ROUTE_READ_NEXT`].
+fn phone_route_stub(mask: usize, back: usize) -> [u8; 64] {
+    let mut c = [0u8; 64];
+    let mut i = 0;
+    let mut push = |bytes: &[u8]| {
+        c[i..i + bytes.len()].copy_from_slice(bytes);
+        i += bytes.len();
+    };
+    push(&ROUTE_READ_BYTES);
+    push(&[0x50, 0x51]); // push rax; push rcx
+    push(&[0x40, 0x0f, 0xb6, 0xcf]); // movzx ecx, dil
+    push(&[0x83, 0xe9, 107]); // sub ecx, 107
+    push(&[0x83, 0xf9, 7]); // cmp ecx, 7
+    push(&[0x77, 0x17]); // ja +23 (to pop)
+    push(&[0x48, 0xb8]); // mov rax, mask
+    push(&(mask as u64).to_le_bytes());
+    push(&[0x0f, 0xb6, 0x00]); // movzx eax, byte ptr [rax]
+    push(&[0x0f, 0xa3, 0xc8]); // bt eax, ecx
+    push(&[0x73, 0x05]); // jnc +5 (to pop)
+    push(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
+    push(&[0x59, 0x58]); // pop rcx; pop rax
+    push(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
+    push(&(back as u64).to_le_bytes());
+    c
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -1131,6 +1373,16 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     let speaker = only_radio || speaker_enabled(asked.as_deref());
     SPEAKER.store(speaker, Ordering::Relaxed);
     ONLY_RADIO.store(only_radio, Ordering::Relaxed);
+    let route_phone_voices = should_hook_pad_speaker(speaker, crate::ds4_audio::route().is_some()) && !only_radio;
+    PHONE_ROUTE_ENABLED.store(route_phone_voices, Ordering::Relaxed);
+    if route_phone_voices {
+        // SAFETY: the caller's promise.
+        unsafe {
+            hook_line_play(base, size);
+            hook_phone_route(base, size);
+            hook_phone_slots(base, size);
+        }
+    }
     let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
     BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -2128,7 +2380,7 @@ mod player {
                         .iter_mut()
                         .zip(&speaker_frames[..got_speaker])
                     {
-                        *dst = (src[0] * spk_gain).clamp(-1.0, 1.0);
+                        *dst = soft_limit(src[0] * spk_gain);
                     }
                     speaker_mono[got_speaker..].fill(0.0);
                     speaker_tail = BT_SPEAKER_TAIL;
@@ -2236,6 +2488,40 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_route_stub_moves_only_marked_slots_to_the_pad_speaker() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let mut voice = [0u8; 0x530];
+        // SAFETY: a fresh executable page of our own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let stub = page as usize;
+            let mask = AtomicU8::new((1 << 0) | (1 << 1) | (1 << 7)); // routes 107, 108, 114
+            let code = phone_route_stub(mask.as_ptr() as usize, stub + 128);
+            page.copy_from_nonoverlapping(code.as_ptr(), code.len());
+            // back: mov eax, edi; ret
+            page.add(128).copy_from_nonoverlapping([0x89, 0xf8, 0xc3].as_ptr(), 3);
+            // push rsi; push rdi; mov rsi, rcx; mov rax, stub; call rax; pop rdi; pop rsi; ret
+            let mut wrap = vec![0x56, 0x57, 0x48, 0x89, 0xce, 0x48, 0xb8];
+            wrap.extend_from_slice(&(stub as u64).to_le_bytes());
+            wrap.extend_from_slice(&[0xff, 0xd0, 0x5f, 0x5e, 0xc3]);
+            page.add(192).copy_from_nonoverlapping(wrap.as_ptr(), wrap.len());
+            let call: unsafe extern "system" fn(*const u8) -> i32 = std::mem::transmute(stub + 192);
+            for (route, expect) in [(106u8, 106i32), (107, 6), (108, 6), (109, 109), (113, 113), (114, 6), (115, 115), (2, 2), (0xfe, -2)] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), expect, "route={route}");
+            }
+            mask.store(0, Ordering::Relaxed);
+            for route in [107u8, 108, 114] {
+                voice[0x52e] = route;
+                assert_eq!(call(voice.as_ptr()), i32::from(route));
+            }
+            let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
