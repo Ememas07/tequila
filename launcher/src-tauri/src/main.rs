@@ -9,6 +9,7 @@ mod cpu_profile;
 mod debug_vars;
 mod devmode;
 mod discord_rpc;
+mod flicker_test;
 mod foreground;
 mod game_state;
 mod hardware;
@@ -358,7 +359,29 @@ fn start_process(
         .try_lock()
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false)))
+    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false), None))
+}
+
+/// Off the main thread: the player's data is copied first.
+#[tauri::command]
+async fn start_flicker_test(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    scene_path: Option<PathBuf>,
+) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+        let _settings = state.settings_io.lock().unwrap();
+        let request = flicker_test::Request { scene: scene_path };
+        reply(state.runner.start(app, &state.base, config, process::Kind::Play, Values::default(), false, Some(&request)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1254,7 +1277,7 @@ fn play_saved(app: &AppHandle, config: Result<Config>) -> Result<()> {
         }
     });
     config
-        .and_then(|config| state.runner.start(app.clone(), &state.base, config, process::Kind::Play, Values::new(), false))
+        .and_then(|config| state.runner.start(app.clone(), &state.base, config, process::Kind::Play, Values::new(), false, None))
         .inspect_err(|error| log_play_error(&state.base, error))
         .context("The game could not be started. Open the launcher without --play to check its settings")?;
     // (What fails from here on is in the log already.)
@@ -1467,6 +1490,9 @@ fn main() {
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,
+            start_flicker_test,
+            flicker_test::latest_flicker_test,
+            flicker_test::open_flicker_test_folder,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

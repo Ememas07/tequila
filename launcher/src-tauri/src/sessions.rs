@@ -228,7 +228,7 @@ impl Session {
         let mut said = self.text.lines().filter_map(|line| line.strip_prefix(SAYS));
         said.next();
         said.filter(|line| {
-            ["Play", "Game stopped", "Benchmark finished", "Operation canceled", "Prepare Shaders", "Shader"].iter().any(|word| line.starts_with(word))
+            ["Play", "Game stopped", "Benchmark finished", "Flicker test finished", "Operation canceled", "Prepare Shaders", "Shader"].iter().any(|word| line.starts_with(word))
                 || line.contains("0x")
                 || line.contains("graphics card stopped answering")
                 || line.contains("cannot start")
@@ -298,7 +298,7 @@ impl Session {
             End::Refused
         } else if self.faulted() {
             End::Crash
-        } else if ["Play finished", "Prepare Shaders finished", "Shader translation finished", "Game stopped", "Benchmark finished", "Operation canceled"].iter().any(|good| verdict.starts_with(good)) {
+        } else if ["Play finished", "Prepare Shaders finished", "Shader translation finished", "Game stopped", "Benchmark finished", "Flicker test finished", "Operation canceled"].iter().any(|good| verdict.starts_with(good)) {
             End::Closed
         } else {
             End::Crash

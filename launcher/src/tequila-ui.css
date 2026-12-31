@@ -3669,6 +3669,37 @@ button.fact-item:hover {
   text-transform: uppercase;
 }
 
+/* The flicker test: the benchmark bar with a title, and its last result below */
+.flicker-card {
+  flex: none;
+}
+
+.flicker-card .benchmark-bar {
+  flex-wrap: wrap;
+}
+
+.flicker-about {
+  display: flex;
+  flex: 1 1 280px;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.flicker-note {
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.flicker-result {
+  max-height: 96px;
+  overflow: auto;
+  padding: 0 16px 10px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
 .pill-bar {
   display: inline-flex;
   align-items: center;

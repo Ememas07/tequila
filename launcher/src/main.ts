@@ -301,6 +301,15 @@ let outsideGame = false
 /** Only a development build has a benchmark beside its launcher. */
 let benchmarkAvailable = false
 let benchmarkResult: string | null = null
+interface FlickerSummary {
+  run: string
+  outcome: string
+  error: string | null
+  stops: { name: string; status: string; error: string | null; unfocused: boolean; shots: string[] }[]
+}
+let flickerSummary: FlickerSummary | null = null
+/** A scene file of the player's own for the flicker test; null: the built-in one. */
+let flickerScene: string | null = null
 /** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
 let mfgStatus: MfgStatus | undefined
 let mfgRequest = 0
@@ -1302,6 +1311,7 @@ function updatePaletteTrigger(): void {
 function updateChrome(): void {
   el('app-frame')?.setAttribute('data-tab', tab)
   updateBenchmark()
+  updateFlickerTest()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-tab]')) {
     const selected = btn.dataset.tab === tab
     btn.setAttribute('aria-selected', String(selected))
@@ -4550,7 +4560,7 @@ function syncReportButtons(): void {
 function renderConsole(): string {
   const counts = logFilterCounts()
   return `
-    <div class="console-shell">${renderBenchmark()}
+    <div class="console-shell">${renderBenchmark()}${renderFlickerTest()}
       <div class="console-toolbar">
         <div class="pill-bar" role="group" aria-label="Console output filter">
           <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="${logFilter === 'all'}">
@@ -4622,6 +4632,62 @@ async function refreshBenchmarkAvailability(): Promise<void> {
   else benchmarkResult = null
   if (changed && tab === 'Console') renderPane()
   else updateBenchmark()
+}
+
+/** The flicker test: a native start that plays one scene on a copy of the saves. */
+function renderFlickerTest(): string {
+  return `
+      <div class="card flicker-card" role="group" aria-label="Flicker Test">
+        <div class="benchmark-bar">
+          <div class="flicker-about">
+            <strong>Flicker Test</strong>
+            <span class="flicker-note">Fixed-camera lighting and flicker check at sunny noon, apart from the benchmark. Runs on a copy of your save and reads summary.json for each stop.</span>
+          </div>
+          <div class="console-actions">
+            <button type="button" class="btn sm primary" id="start-flicker-test" data-action="start-flicker-test">Run Flicker Test</button>
+            <button type="button" class="btn sm" data-action="pick-flicker-scene">Custom scene file</button>
+            <button type="button" class="btn sm" data-action="clear-flicker-scene" id="clear-flicker-scene" hidden>Use built-in scene</button>
+            <button type="button" class="btn sm" data-action="open-flicker-folder">${icons.folder}<span>Open folder</span></button>
+          </div>
+        </div>
+        <div class="flicker-result" id="flicker-result" data-no-i18n></div>
+      </div>`
+}
+
+function flickerResultText(): string {
+  const lines = flickerScene ? [`Scene: ${flickerScene}`] : []
+  const summary = flickerSummary
+  if (!summary) return [...lines, t('No flicker test result yet')].join('\n')
+  const outcome = summary.outcome === 'missing' ? 'no summary.json' : summary.outcome
+  lines.push(`${summary.run}: ${outcome}${summary.error ? ` (${summary.error})` : ''}`)
+  for (const stop of summary.stops) {
+    lines.push(`${stop.name}: ${stop.status.replace('_', ' ')}${stop.error ? ` (${stop.error})` : ''}${stop.unfocused ? ', unfocused' : ''}${stop.shots.length ? `, shots: ${stop.shots.map(shot => shot.split(/[\\/]/).pop()).join(', ')}` : ''}`)
+  }
+  return lines.join('\n')
+}
+
+function updateFlickerTest(): void {
+  const start = el<HTMLButtonElement>('start-flicker-test')
+  if (start) start.disabled = !ready || isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling
+  const clear = el<HTMLButtonElement>('clear-flicker-scene')
+  if (clear) clear.hidden = !flickerScene
+  const result = el('flicker-result')
+  if (!result) return
+  const text = flickerResultText()
+  if (result.textContent !== text) result.textContent = text
+  result.title = flickerSummary?.stops.flatMap(stop => stop.shots).join('\n') ?? ''
+}
+
+async function refreshFlickerTest(): Promise<void> {
+  flickerSummary = await invoke<FlickerSummary | null>('latest_flicker_test').catch(() => null)
+  updateFlickerTest()
+}
+
+async function pickFlickerScene(): Promise<void> {
+  const chosen = await open({ title: 'Select a scene file', multiple: false, filters: [{ name: 'Scene', extensions: ['txt'] }] })
+  if (typeof chosen !== 'string') return
+  flickerScene = chosen
+  updateFlickerTest()
 }
 
 function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
@@ -5153,7 +5219,7 @@ async function mayPlayWithoutMaxRt(): Promise<boolean> {
   }
 }
 
-async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void> {
+async function launchProcess(kind: ProcessKind, benchmark = false, flicker = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
   if (kind === 'play' && !await mayPlayWithoutMaxRt()) return
@@ -5166,7 +5232,8 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
     settleXemfgMultiplier()
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
-    await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
+    if (flicker) await invoke<void>('start_flicker_test', { config, scenePath: flickerScene })
+    else await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -6690,6 +6757,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (benchmarkAvailable && !gameRuns() && !updateInstalling) await launchProcess('play', true)
       break
     case 'benchmark-results': await invoke<void>('open_benchmark_results'); break
+    case 'start-flicker-test':
+      if (!gameRuns() && !updateInstalling) await launchProcess('play', false, true)
+      break
+    case 'pick-flicker-scene': await pickFlickerScene(); break
+    case 'clear-flicker-scene':
+      flickerScene = null
+      updateFlickerTest()
+      break
+    case 'open-flicker-folder': await invoke<void>('open_flicker_test_folder'); break
     case 'open-logs':
       await invoke<void>('open_logs')
       break
@@ -7979,6 +8055,7 @@ async function main(): Promise<void> {
   syncPlaytimeTicker()
   updatePlaytimeUi()
   void refreshBenchmark()
+  void refreshFlickerTest()
   syncGameRunning()
 
   await Promise.all([
@@ -8013,6 +8090,7 @@ async function main(): Promise<void> {
         }
         if (process.kind === 'play') {
           void refreshBenchmark()
+          void refreshFlickerTest()
           void refreshSettings()
           if (tab === 'Setup') void refreshSetup()
         } else if (process.kind === 'shaders' && tab === 'Setup') {

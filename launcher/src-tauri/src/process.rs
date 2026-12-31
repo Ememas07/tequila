@@ -1675,6 +1675,8 @@ struct Follow {
     ended: Option<ExitStatus>,
     /// Another player than the first plays. The classic version has no profiles: it would play with the first one's saves.
     own_saves: bool,
+    /// A flicker test, which the classic version cannot run.
+    scene: bool,
 }
 
 impl Follow {
@@ -1686,19 +1688,19 @@ impl Follow {
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None, own_saves: own_saves(first) })
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None, own_saves: own_saves(first), scene: first.get_envs().any(|(key, value)| key == "LARP_SCENE_END" && value.is_some()) })
     }
 
     /// The classic version is there, or about to be, with the saves of somebody else.
     fn wrong_saves(&self) -> bool {
-        self.own_saves && self.classic
+        (self.own_saves || self.scene) && self.classic
     }
 
     /// A line of `tequila.exe`'s own.
     fn read_starter(&mut self, line: &str) {
         self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
         // (Said before the classic version starts; for the first player `Runner::look` finds it once it runs.)
-        self.classic |= self.own_saves && line.split_whitespace().eq(["engine", "classic"]);
+        self.classic |= (self.own_saves || self.scene) && line.split_whitespace().eq(["engine", "classic"]);
         if let Some(why) = line.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
             self.why = Some(why.trim().to_owned());
         }
@@ -1896,10 +1898,24 @@ impl Runner {
         kind: Kind,
         changes: Values,
         benchmark: bool,
+        flicker: Option<&crate::flicker_test::Request>,
     ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         ensure!(!native::running(), native::RUNNING);
+        // A flicker test is a native start on a copy of the player's data: nothing below sees the real one.
+        let flicker = match flicker {
+            Some(request) => {
+                ensure!(kind == Kind::Play && !benchmark && changes.is_empty(), "Only a start of the game can be a flicker test");
+                config.validate()?;
+                let run = crate::flicker_test::prepare(request, &config.paths.data_dir)?;
+                config.paths.data_dir = run.data.clone();
+                config.launch.engine = config::ENGINE_NATIVE.into();
+                Some(run)
+            }
+            None => None,
+        };
+        let testing = flicker.is_some();
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
         let debug = debug_vars(&config.launch.debug_vars).active;
@@ -1918,6 +1934,9 @@ impl Runner {
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
             crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
+        }
+        if let Some(run) = &flicker {
+            crate::flicker_test::apply(&mut first, run);
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
@@ -1987,7 +2006,7 @@ impl Runner {
                 failed: false,
             },
             game_pid: None,
-            track_playtime: kind == Kind::Play && !benchmark,
+            track_playtime: kind == Kind::Play && !benchmark && !testing,
             launcher_minimized: false,
             held: Held::default(),
         };
@@ -2035,7 +2054,7 @@ impl Runner {
             if optiscaler_missing {
                 output.note("OptiScaler + dlssg-to-xefg MFG is enabled, but OptiScaler, dlssg-to-xefg, or Intel XeSS runtime files are missing. Install them in Settings -> Upscaling or Runtimes. MFG-Unlocker stays disabled while this mode is on.");
             }
-            let named = if kind == Kind::Play && !benchmark && native::chosen(&config) {
+            let named = if kind == Kind::Play && !benchmark && !testing && native::chosen(&config) {
                 runner.choose_player(&mut first, &config, &mut output)
             } else {
                 Ok(())
@@ -2062,7 +2081,7 @@ impl Runner {
             output.note(format!("Ended {}{}", sessions::stamp_now(), code.map(|code| format!(" with {:#010x}", code as u32)).unwrap_or_default()));
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
-            if kind==Kind::Play && !benchmark && !active.cancelled {
+            if kind==Kind::Play && !benchmark && !testing && !active.cancelled {
                 if let Err(e)=crate::mods::library::session(&root,result.as_ref().is_ok_and(|r| r.exit.success() && !r.lost)){output.note(format!("Mod Manager: {e}"))}
             }
             let message = if active.cancelled {
@@ -2077,6 +2096,7 @@ impl Runner {
                         "Shader translation finished in compatibility mode".into()
                     }
                     Ok(report) if report.exit.success() && benchmark => "Benchmark finished".into(),
+                    Ok(report) if report.exit.success() && testing => "Flicker test finished".into(),
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
@@ -2851,6 +2871,7 @@ mod tests {
                 why: None,
                 ended: None,
                 own_saves: false,
+                scene: false,
             };
             starter.iter().for_each(|line| follow.read_starter(line));
             follow.message()
