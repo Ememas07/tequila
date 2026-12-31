@@ -1491,7 +1491,7 @@ fn main() {
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,
             start_flicker_test,
-            flicker_test::latest_flicker_test,
+            flicker_test::flicker_test_history,
             flicker_test::open_flicker_test_folder,
         ])
         .run(tauri::generate_context!())

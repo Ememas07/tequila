@@ -20,6 +20,7 @@ import { allowsNative, parseResolution, recommendedPresetFor, upscalerModeChoice
 import { settleMultiplier, xemfgActive } from './xemfg-multiplier'
 import { MAX_PERCENT, MIN_PERCENT, RENDER_SCALE_PRESETS, customScale, drawnSize, modeOfPercent, percentOfMode, scaleOfMode } from './render-scale'
 import { playSignatureSplash } from './splash'
+import { measureFigures, runTime, runTotals, shownRun, statusPill, type FlickerRun, type FlickerStop } from './flicker-summary'
 import {
   advancedEngineFields,
   advancedGroup,
@@ -301,13 +302,10 @@ let outsideGame = false
 /** Only a development build has a benchmark beside its launcher. */
 let benchmarkAvailable = false
 let benchmarkResult: string | null = null
-interface FlickerSummary {
-  run: string
-  outcome: string
-  error: string | null
-  stops: { name: string; status: string; error: string | null; unfocused: boolean; shots: string[] }[]
-}
-let flickerSummary: FlickerSummary | null = null
+/** The newest runs of Benchmark v2, the newest first. */
+let flickerRuns: FlickerRun[] = []
+/** The run whose stops are shown: undefined, the newest; null, none. */
+let flickerChosen: string | null | undefined
 /** A scene file of the player's own for the flicker test; null: the built-in one. */
 let flickerScene: string | null = null
 /** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
@@ -4634,19 +4632,20 @@ async function refreshBenchmarkAvailability(): Promise<void> {
   else updateBenchmark()
 }
 
-/** The flicker test: a native start that plays one scene on a copy of the saves. */
+/** Benchmark v2 (the flicker test): a native start that plays one scene on a copy of the saves. */
 function renderFlickerTest(): string {
   return `
-      <div class="card flicker-card" role="group" aria-label="Flicker Test">
+      <div class="card flicker-card" role="group" aria-label="Benchmark v2">
         <div class="benchmark-bar">
           <div class="flicker-about">
-            <strong>Flicker Test</strong>
+            <strong>Benchmark v2</strong>
             <span class="flicker-note">Fixed-camera lighting and flicker check at sunny noon, apart from the benchmark. Runs on a copy of your save and reads summary.json for each stop.</span>
           </div>
           <div class="console-actions">
-            <button type="button" class="btn sm primary" id="start-flicker-test" data-action="start-flicker-test">Run Flicker Test</button>
+            <button type="button" class="btn sm primary" id="start-flicker-test" data-action="start-flicker-test">Run Benchmark v2</button>
             <button type="button" class="btn sm" data-action="pick-flicker-scene">Custom scene file</button>
             <button type="button" class="btn sm" data-action="clear-flicker-scene" id="clear-flicker-scene" hidden>Use built-in scene</button>
+            <button type="button" class="btn sm" data-action="refresh-flicker-test">Refresh</button>
             <button type="button" class="btn sm" data-action="open-flicker-folder">${icons.folder}<span>Open folder</span></button>
           </div>
         </div>
@@ -4654,17 +4653,71 @@ function renderFlickerTest(): string {
       </div>`
 }
 
-function flickerResultText(): string {
-  const lines = flickerScene ? [`Scene: ${flickerScene}`] : []
-  const summary = flickerSummary
-  if (!summary) return [...lines, t('No flicker test result yet')].join('\n')
-  const outcome = summary.outcome === 'missing' ? 'no summary.json' : summary.outcome
-  lines.push(`${summary.run}: ${outcome}${summary.error ? ` (${summary.error})` : ''}`)
-  for (const stop of summary.stops) {
-    lines.push(`${stop.name}: ${stop.status.replace('_', ' ')}${stop.error ? ` (${stop.error})` : ''}${stop.unfocused ? ', unfocused' : ''}${stop.shots.length ? `, shots: ${stop.shots.map(shot => shot.split(/[\\/]/).pop()).join(', ')}` : ''}`)
-  }
-  return lines.join('\n')
+function flickerPill(status: string): string {
+  const pill = statusPill(status)
+  return `<span class="flicker-pill" data-tone="${pill.tone}">${esc(t(pill.label))}</span>`
 }
+
+function flickerStopHtml(run: FlickerRun, stop: FlickerStop): string {
+  const figures = stop.measures.map(measure => {
+    const f = measureFigures(measure)
+    if (!f) return ''
+    return `<div class="flicker-figures">${[
+      measure.name,
+      t('{0} FPS', f.fps),
+      t('avg {0} ms', f.avgMs),
+      t('p99 {0} ms', f.p99Ms),
+      t('longest {0} ms', f.worstMs),
+      t('{0} frames', f.frames),
+    ].filter(Boolean).map(text => `<span>${esc(text)}</span>`).join('')}</div>`
+  }).join('')
+  const shots = stop.shots.map(shot => `<button type="button" class="flicker-shot" data-action="open-flicker-shot" data-run="${esc(run.run)}" data-shot="${esc(shot)}">${esc(shot)}</button>`).join('')
+  return `<li class="flicker-stop">
+    <div class="flicker-line"><strong>${esc(stop.name)}</strong>${flickerPill(stop.status)}${stop.unfocused ? `<span class="flicker-pill" data-tone="neutral">${esc(t('Unfocused'))}</span>` : ''}</div>
+    ${stop.error ? `<div class="flicker-error">${esc(stop.error)}</div>` : ''}${figures}
+    ${shots ? `<div class="flicker-shots">${shots}</div>` : ''}
+  </li>`
+}
+
+function flickerRunHtml(run: FlickerRun, shown: boolean): string {
+  const totals = runTotals(run)
+  const facts = [
+    totals.total ? t('{0}/{1} stops passed', totals.passed, totals.total) : '',
+    totals.fps === null ? '' : t('avg {0} FPS', totals.fps.toFixed(1)),
+  ].filter(Boolean)
+  const row = `<button type="button" class="flicker-run-row" data-action="toggle-flicker-run" data-run="${esc(run.run)}" aria-expanded="${shown}">
+    <span class="chevron">${icons.chevron}</span><span class="flicker-time">${esc(runTime(run.run))}</span>${flickerPill(run.outcome)}
+    <span class="flicker-facts">${facts.map(esc).join(' &middot; ')}</span>
+  </button>`
+  if (!shown) return `<div class="flicker-run">${row}</div>`
+  const meta = [
+    run.benchmark ?? '',
+    totals.frames ? t('Measured {0} frames in {1} s', totals.frames, (totals.durationMs / 1000).toFixed(1)) : '',
+  ].filter(Boolean)
+  const error = run.outcome === 'missing' ? t('No readable summary.json') : run.error
+  return `<div class="flicker-run is-open">${row}
+    <div class="flicker-detail">
+      <div class="flicker-meta">
+        <span title="${esc(run.path)}">${meta.map(esc).join(' &middot; ')}</span>
+        <button type="button" class="btn sm" data-action="open-flicker-run" data-run="${esc(run.run)}">${icons.folder}<span>${esc(t('Open run'))}</span></button>
+      </div>
+      ${error ? `<div class="flicker-error">${esc(error)}</div>` : ''}
+      <ul class="flicker-stops">${run.stops.map(stop => flickerStopHtml(run, stop)).join('')}</ul>
+    </div>
+  </div>`
+}
+
+function flickerHistoryHtml(): string {
+  const scene = flickerScene ? `<div class="flicker-scene">${esc(t('Scene: {0}', flickerScene))}</div>` : ''
+  const [newest, ...older] = flickerRuns
+  if (!newest) return `${scene}<div class="flicker-empty">${esc(t('No Benchmark v2 runs yet. Each run and its summary is listed here.'))}</div>`
+  const shown = shownRun(flickerRuns, flickerChosen)
+  const html = (run: FlickerRun) => flickerRunHtml(run, run.run === shown)
+  return `${scene}${html(newest)}${older.length ? `<div class="flicker-heading">${esc(t('Previous runs'))}</div>${older.map(html).join('')}` : ''}`
+}
+
+/** What each result element was last filled with: it is not filled again with the same. */
+const flickerDrawn = new WeakMap<HTMLElement, string>()
 
 function updateFlickerTest(): void {
   const start = el<HTMLButtonElement>('start-flicker-test')
@@ -4673,13 +4726,27 @@ function updateFlickerTest(): void {
   if (clear) clear.hidden = !flickerScene
   const result = el('flicker-result')
   if (!result) return
-  const text = flickerResultText()
-  if (result.textContent !== text) result.textContent = text
-  result.title = flickerSummary?.stops.flatMap(stop => stop.shots).join('\n') ?? ''
+  const html = flickerHistoryHtml()
+  if (flickerDrawn.get(result) === html) return
+  flickerDrawn.set(result, html)
+  // A row that was pressed keeps the keyboard, and the list its place.
+  const focused = document.activeElement instanceof HTMLElement && result.contains(document.activeElement) ? document.activeElement : null
+  const top = result.scrollTop
+  result.innerHTML = html
+  result.scrollTop = top
+  if (focused) {
+    const { action, run, shot } = focused.dataset
+    Array.from(result.querySelectorAll<HTMLElement>('button'))
+      .find(b => b.dataset.action === action && b.dataset.run === run && b.dataset.shot === shot)
+      ?.focus({ preventScroll: true })
+  }
 }
 
 async function refreshFlickerTest(): Promise<void> {
-  flickerSummary = await invoke<FlickerSummary | null>('latest_flicker_test').catch(() => null)
+  const runs = await invoke<FlickerRun[]>('flicker_test_history').catch(() => [])
+  // A new run is the one to look at.
+  if (runs[0]?.run !== flickerRuns[0]?.run) flickerChosen = undefined
+  flickerRuns = runs
   updateFlickerTest()
 }
 
@@ -6766,6 +6833,15 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateFlickerTest()
       break
     case 'open-flicker-folder': await invoke<void>('open_flicker_test_folder'); break
+    case 'open-flicker-run': await invoke<void>('open_flicker_test_folder', { run: triggerBtn?.dataset.run }); break
+    case 'open-flicker-shot': await invoke<void>('open_flicker_test_folder', { run: triggerBtn?.dataset.run, shot: triggerBtn?.dataset.shot }); break
+    case 'refresh-flicker-test': await refreshFlickerTest(); break
+    case 'toggle-flicker-run': {
+      const run = triggerBtn?.dataset.run
+      flickerChosen = shownRun(flickerRuns, flickerChosen) === run ? null : run
+      updateFlickerTest()
+      break
+    }
     case 'open-logs':
       await invoke<void>('open_logs')
       break

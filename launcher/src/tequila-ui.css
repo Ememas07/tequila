@@ -3669,7 +3669,7 @@ button.fact-item:hover {
   text-transform: uppercase;
 }
 
-/* The flicker test: the benchmark bar with a title, and its last result below */
+/* Benchmark v2: the benchmark bar with a title, and the summaries of its runs below */
 .flicker-card {
   flex: none;
 }
@@ -3691,13 +3691,168 @@ button.fact-item:hover {
 }
 
 .flicker-result {
-  max-height: 96px;
+  max-height: min(34vh, 380px);
   overflow: auto;
-  padding: 0 16px 10px;
+  padding: 0 12px 10px;
   color: var(--text-2);
   font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
-  white-space: pre-line;
+}
+
+.flicker-scene,
+.flicker-empty {
+  padding: 2px 4px 6px;
+}
+
+.flicker-heading {
+  padding: 10px 4px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.flicker-run {
+  border-top: 1px solid var(--line);
+}
+
+.flicker-run.is-open {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+}
+
+.flicker-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.flicker-run-row:hover {
+  background: var(--track);
+}
+
+.flicker-run-row .chevron {
+  display: inline-flex;
+  width: 14px;
+  transform: rotate(-90deg);
+}
+
+.flicker-run-row[aria-expanded="true"] .chevron {
+  transform: none;
+}
+
+.flicker-run-row .chevron svg {
+  width: 14px;
+  height: 14px;
+}
+
+.flicker-time,
+.flicker-line strong {
+  color: var(--fg);
+  font-weight: 650;
+}
+
+.flicker-facts {
+  margin-left: auto;
+}
+
+.flicker-detail {
+  padding: 0 10px 8px;
+}
+
+.flicker-meta,
+.flicker-line,
+.flicker-figures,
+.flicker-shots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.flicker-meta {
+  justify-content: space-between;
+}
+
+.flicker-stops {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.flicker-stop {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 0 2px;
+}
+
+.flicker-stop + .flicker-stop {
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.flicker-line {
+  gap: 8px;
+}
+
+.flicker-error {
+  color: var(--danger-ink);
+}
+
+.flicker-pill {
+  --tone: var(--text-2);
+  --tone-fill: var(--track);
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: var(--tone-fill);
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.flicker-pill[data-tone="ok"] {
+  --tone: var(--ok-ink);
+  --tone-fill: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.flicker-pill[data-tone="warn"] {
+  --tone: var(--warn-ink);
+  --tone-fill: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.flicker-pill[data-tone="danger"] {
+  --tone: var(--danger-ink);
+  --tone-fill: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.flicker-shot {
+  padding: 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--font-mono, monospace);
+  cursor: pointer;
+}
+
+.flicker-shot:hover {
+  background: var(--track);
+  color: var(--fg);
 }
 
 .pill-bar {
