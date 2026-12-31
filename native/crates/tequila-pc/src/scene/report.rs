@@ -3,7 +3,6 @@
 //! `go` and the steps up to the next; a failed one is recorded and the scene goes on with the next.
 //!
 //! The contract (what was run, what was measured, a run without frames has failed, an unfinished run says so) follows
-//! PengVIn's benchmark, GPL-3, `docs/benchmark.md`; the code is our own.
 
 use std::path::PathBuf;
 

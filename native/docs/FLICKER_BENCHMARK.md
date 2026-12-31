@@ -2,7 +2,7 @@
 
 A short gameplay run for reproducing and comparing reports of flickering and lighting: the same place, time, weather,
 camera and settings every time, pictures of a world standing still, and a moving part with its frame times. It is a
-scene (`docs/scenes/pengvin-flicker.txt`) run by the scene runner; `LARP_BENCHMARK`, the settings advisor's
+scene (`docs/scenes/flicker-test.txt`) run by the scene runner; `LARP_BENCHMARK`, the settings advisor's
 benchmark, is something else and must not be set.
 
 ## Run it
@@ -14,7 +14,7 @@ benchmark that leans on it depends on what the player last saved there.
 
 ```powershell
 $env:LARP_DATA_DIR = 'D:\bench\data'      # a copy of your data folder
-$env:LARP_SCENE = 'D:\bench\pengvin-flicker.txt'
+$env:LARP_SCENE = 'D:\bench\flicker-test.txt'
 $env:LARP_SCENE_SHOTS = 'D:\bench\run-a'  # a new folder for every run
 $env:LARP_SCENE_END = 'quit'
 # then start the game as usual
@@ -65,7 +65,7 @@ The log of a build with the view log says where a picture was taken from:
 view: go repro -652.87 -182.82 2.39 - | camera -652.50 -186.00 4.10 -8.0 179.0 50.0 | clock 12:30 | weather 0x614a1f91
 ```
 
-Copy one of the stops in `pengvin-flicker.txt`, give it a new name, and replace its lines:
+Copy one of the stops in `flicker-test.txt`, give it a new name, and replace its lines:
 
 | in the `view:` line | in the stop |
 | --- | --- |
@@ -103,5 +103,5 @@ traffic.
 
 ## Where the design is from
 
-PengVIn's benchmark (GPL-3): a fixed time and weather, a run that says what was measured, one without frames counted as
+Fixed time and weather, a run that says what was measured, one without frames counted as
 failed, an unfinished one marked as such, and no stall on a window that lost the focus. See `ATTRIBUTION.md`.

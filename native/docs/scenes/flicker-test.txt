@@ -1,4 +1,4 @@
-# The flicker and lighting benchmark (docs/BENCHMARK_PENGVIN.md). Run it with LARP_SCENE; the steps' grammar is at the
+# The flicker and lighting benchmark (docs/FLICKER_BENCHMARK.md). Run it with LARP_SCENE; the steps' grammar is at the
 # top of test-spot.txt, and `benchmark`, `wanted`, `invincible` and `glide` are described in that document.
 #
 # Each stop: noon, clear sky, three pictures of a world standing still from the same camera, then a measured turn of the
@@ -6,7 +6,7 @@
 #
 # The place is the test spot of test-spot.txt. The camera poses (2.5 m above the feet) have NOT been looked at in the
 # game yet: check the first run's pictures, and put your own place in from a `view:` line (see the document).
-benchmark pengvin-flicker
+benchmark flicker-test
 wanted 0
 empty on
 player hide

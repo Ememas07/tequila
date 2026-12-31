@@ -37,7 +37,7 @@
 //! `benchmark NAME` as a scene's first step makes it a benchmark: a stop (a `go`
 //! and what follows it) that fails is recorded and the next one runs, and
 //! `summary.json` says what came of each (`report.rs`;
-//! `docs/BENCHMARK_PENGVIN.md`). A `measure` in which no frame was shown fails.
+//! `docs/FLICKER_BENCHMARK.md`). A `measure` in which no frame was shown fails.
 //!
 //! A benchmark is not taken over: touches (a drifting stick, a nudged mouse) are
 //! ignored by the scene, which neither lets go nor begins anything again. Escape
@@ -1652,8 +1652,8 @@ mod tests {
 
     #[test]
     fn the_flicker_benchmark_parses_and_holds_its_contract() {
-        let steps = parse(include_str!("../../../../docs/scenes/pengvin-flicker.txt")).unwrap();
-        assert!(matches!(&steps[0], Step::Benchmark(name) if name == "pengvin-flicker"), "{steps:?}");
+        let steps = parse(include_str!("../../../../docs/scenes/flicker-test.txt")).unwrap();
+        assert!(matches!(&steps[0], Step::Benchmark(name) if name == "flicker-test"), "{steps:?}");
         for want in [Step::Wanted(0), Step::Invincible(true), Step::Clock(12, 0), Step::Weather("am_sunny".into()), Step::Freeze(true), Step::Freeze(false)] {
             assert!(steps.contains(&want), "{want:?} is not in {steps:?}");
         }
@@ -1663,7 +1663,7 @@ mod tests {
         assert_eq!(count(|s| matches!(s, Step::Measure(..))), 2);
         assert_eq!(count(|s| matches!(s, Step::Glide(_))), 2);
         // It runs to its end with every stop passed.
-        let text = include_str!("../../../../docs/scenes/pengvin-flicker.txt");
+        let text = include_str!("../../../../docs/scenes/flicker-test.txt");
         let (end, summary, ..) = benchmark("flicker", text, |_, _| {});
         assert_eq!((end, summary["outcome"].as_str(), statuses(&summary)), (End::Done, Some("completed"), vec!["passed", "passed"]), "{summary}");
     }
