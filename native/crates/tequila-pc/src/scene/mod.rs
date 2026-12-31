@@ -38,6 +38,10 @@
 //! and what follows it) that fails is recorded and the next one runs, and
 //! `summary.json` says what came of each (`report.rs`;
 //! `docs/BENCHMARK_PENGVIN.md`). A `measure` in which no frame was shown fails.
+//!
+//! A benchmark is not taken over: touches (a drifting stick, a nudged mouse) are
+//! ignored by the scene, which neither lets go nor begins anything again. Escape
+//! in the title's window cancels it, and the summary says `cancelled`.
 
 pub mod bench;
 mod camera;
@@ -131,6 +135,8 @@ const KEYS: [(&str, u8); 15] = [
 enum End {
     Done,
     Lost(String),
+    /// The player pressed Escape during a benchmark.
+    Cancelled,
 }
 
 /// Where in the run a line of the log is, for reading it against the title's.
@@ -420,8 +426,11 @@ struct Scene {
     returns: bool,
     /// How long ago the player last touched the controls.
     touched: fn() -> Option<Duration>,
-    /// They have them.
+    /// They have them. (Never in a benchmark.)
     theirs: bool,
+    /// Escape was pressed in the title's window: it cancels a benchmark, which then does not end under their hands.
+    escape: fn() -> bool,
+    cancelled: bool,
     /// A measure they touched is thrown away and begins again, with what settles the world before it.
     resettles: bool,
     bench: Option<bench::Bench>,
@@ -461,7 +470,7 @@ impl Scene {
         };
         Scene {
             steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None,
-            strayed: false, returns: false, touched, theirs: false, resettles: true, bench: None, report, camera: None, glide: None, saving_ms: None,
+            strayed: false, returns: false, touched, theirs: false, escape: escape_pressed, cancelled: false, resettles: true, bench: None, report, camera: None, glide: None, saving_ms: None,
             gone_ms: None, shown: crate::render::frames::so_far, frame_times: crate::render::frames::last_minute, focused: crate::render::frames::in_front,
         }
     }
@@ -481,15 +490,17 @@ impl Scene {
         true
     }
 
-    /// The scene is over, and nobody plays.
+    /// The scene is over, and nobody plays. (A benchmark that was not cancelled ignores touches to its end.)
     fn may_end(&self) -> bool {
-        matches!(self.doing, Doing::Done) && (self.touched)().is_none_or(|ago| ago >= STAYS)
+        matches!(self.doing, Doing::Done) && (self.report.is_some() && !self.cancelled || (self.touched)().is_none_or(|ago| ago >= STAYS))
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
     fn tick(&mut self, frame: u32, ped_exists: bool, world: &dyn World) -> Option<End> {
         // (The scripts that start tests read these two lines: a game that is played in is not closed.)
-        let theirs = (self.touched)().is_some_and(|ago| ago < THEIRS);
+        let theirs = self.report.is_none() && (self.touched)().is_some_and(|ago| ago < THEIRS);
+        // (Asked at every tick, so that a press from before the world is not kept for later.)
+        let escape = (self.escape)();
         if theirs != self.theirs {
             tracing::info!("scene: the player {} the controls, {}", if theirs { "takes" } else { "has left" }, stamp(frame));
             self.theirs = theirs;
@@ -497,6 +508,11 @@ impl Scene {
         self.strayed |= theirs;
         if matches!(self.doing, Doing::Done) {
             return None;
+        }
+        if escape && self.report.is_some() && !matches!(self.doing, Doing::World(0)) {
+            tracing::info!("scene: the benchmark is cancelled by Escape, {}", stamp(frame));
+            self.cancelled = true;
+            return Some(self.ends(End::Cancelled, world));
         }
         if !ped_exists {
             if self.ready >= READY_TICKS {
@@ -544,10 +560,11 @@ impl Scene {
     fn ends(&mut self, end: End, world: &dyn World) -> End {
         self.hold.release(world);
         if let Some(report) = &mut self.report {
-            report.ends(match &end {
-                End::Done => None,
-                End::Lost(why) => Some(why),
-            });
+            match &end {
+                End::Done => report.ends(None),
+                End::Lost(why) => report.ends(Some(why)),
+                End::Cancelled => report.cancels(),
+            }
         }
         self.doing = Doing::Done;
         end
@@ -812,6 +829,7 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         match scene.tick(frame, ped_exists, world) {
             Some(End::Done) => tracing::info!("scene: finished"),
             Some(End::Lost(why)) => tracing::error!("scene: lost: {why}"),
+            Some(End::Cancelled) => tracing::info!("scene: cancelled"),
             None => {}
         }
         scene.may_end()
@@ -824,6 +842,15 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         tracing::info!("scene: the title ends (LARP_SCENE_END=quit)");
         crate::system::end("the scene has ended");
     }
+}
+
+/// Escape is down, or went down since the last asking, with the title's window in front. (A scene's own `key escape` is a window message and
+/// does not count.)
+fn escape_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: a plain query.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) };
+    state != 0 && crate::render::frames::in_front()
 }
 
 /// The scene file, read (at most 1 MiB) and parsed.
@@ -926,6 +953,7 @@ mod tests {
         static NOW_MS: Cell<u128> = const { Cell::new(0) };
         /// When the player last touched the controls.
         static TOUCH_MS: Cell<Option<u128>> = const { Cell::new(None) };
+        static ESCAPE: Cell<bool> = const { Cell::new(false) };
         /// Since when the window has shown nothing.
         static STALL_MS: Cell<Option<u128>> = const { Cell::new(None) };
     }
@@ -974,8 +1002,10 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let camera = Camera { take, fails, waited: 0, pending: None, asked: asked.clone() };
         STALL_MS.with(|c| c.set(None));
+        ESCAPE.with(|c| c.set(false));
         let mut scene = Scene::new(parse(text).unwrap(), Path::new("/shots"), Box::new(camera), now, touched);
         (scene.shown, scene.frame_times, scene.focused) = (presented, frame_times, || true);
+        scene.escape = || ESCAPE.with(Cell::get);
         (scene, asked)
     }
 
@@ -1565,6 +1595,51 @@ mod tests {
         let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join(SUMMARY)).unwrap()).unwrap();
         assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("failed"), vec!["failed"]));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The stick drifts: a touch at every tick.
+    fn drifts() {
+        TOUCH_MS.with(|c| c.set(Some(now())));
+    }
+
+    #[test]
+    fn a_benchmark_ignores_touches_and_runs_straight_through() {
+        let text = "benchmark drift\ngo a 10 20 3\nfreeze on\nwait 1\nshot a1\nmeasure still 2\ngo b 30 40 3\nshot b1\nmeasure other 2";
+        let quiet = benchmark("quiet", text, |_, _| {});
+        let (end, summary, did, _) = benchmark("drift", text, |scene, _| {
+            drifts();
+            assert!(!scene.theirs && !scene.strayed);
+        });
+        assert_eq!(end, End::Done);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("completed"), vec!["passed", "passed"]));
+        assert_eq!(did, quiet.2, "the world is asked the same as with nobody there: held, and no way back");
+        assert!(summary["stops"].as_array().unwrap().iter().all(|stop| stop["player_took_over"] == false), "{summary}");
+    }
+
+    #[test]
+    fn a_plain_scene_still_yields_to_touches_and_ignores_escape() {
+        let (mut scene, _) = scene("go a 10 20 3\nmeasure still 2", 1, false);
+        let world = Fake::default();
+        ESCAPE.with(|c| c.set(true));
+        for frame in 0..2_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            drifts();
+            assert_eq!(scene.tick(frame, true, &world), None, "a measure does not end under their hands");
+        }
+        assert!(scene.theirs && scene.strayed && !scene.may_end());
+    }
+
+    #[test]
+    fn escape_cancels_a_benchmark_and_the_summary_says_so() {
+        let text = "benchmark stop\ngo a 10 20 3\nfreeze on\nwait 1\nwait 3600\ngo b 30 40 3";
+        let (end, summary, did, _) = benchmark("cancel", text, |scene, _| {
+            drifts();
+            // (In the second wait: the freeze has been applied by then.)
+            ESCAPE.with(|c| c.set(scene.next == 5));
+        });
+        assert_eq!(end, End::Cancelled);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("cancelled"), vec!["cancelled", "not_run"]));
+        assert!(did.contains(&"scale 1".to_owned()), "the freeze is let go: {did:?}");
     }
 
     #[test]

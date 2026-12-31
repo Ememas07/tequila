@@ -40,7 +40,7 @@ impl Measured {
 #[derive(Debug, Clone, Default)]
 struct Stop {
     name: String,
-    /// `not_run`, `running`, `passed` or `failed`.
+    /// `not_run`, `running`, `passed`, `failed` or `cancelled`.
     status: &'static str,
     error: Option<String>,
     conditions: Conditions,
@@ -72,7 +72,7 @@ pub(super) struct Report {
     /// How many `go`s have begun.
     begun: usize,
     pub(super) conditions: Conditions,
-    /// `completed`, `failed`, or while it runs `incomplete`.
+    /// `completed`, `failed`, `cancelled`, or while it runs `incomplete`.
     outcome: &'static str,
     error: Option<String>,
 }
@@ -149,6 +149,18 @@ impl Report {
         }
         let passed = self.stops.iter().all(|stop| stop.status == "passed");
         self.outcome = if lost.is_none() && passed { "completed" } else { "failed" };
+        self.write();
+    }
+
+    /// The player ended the run: the stop under way is cancelled with it.
+    pub(super) fn cancels(&mut self) {
+        let conditions = self.conditions.clone();
+        if let Some(stop) = self.stop() {
+            stop.status = "cancelled";
+            stop.conditions = conditions;
+        }
+        self.current = None;
+        self.outcome = "cancelled";
         self.write();
     }
 
