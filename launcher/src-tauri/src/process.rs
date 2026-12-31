@@ -1906,7 +1906,7 @@ impl Runner {
         // A flicker test is a native start on a copy of the player's data: nothing below sees the real one.
         let flicker = match flicker {
             Some(request) => {
-                ensure!(kind == Kind::Play && !benchmark && changes.is_empty(), "Only a start of the game can be a flicker test");
+                ensure!(kind == Kind::Play && !benchmark && changes.is_empty(), "Only a start of the game can be Benchmark v2");
                 config.validate()?;
                 let run = crate::flicker_test::prepare(request, &config.paths.data_dir)?;
                 config.paths.data_dir = run.data.clone();
@@ -2096,7 +2096,7 @@ impl Runner {
                         "Shader translation finished in compatibility mode".into()
                     }
                     Ok(report) if report.exit.success() && benchmark => "Benchmark finished".into(),
-                    Ok(report) if report.exit.success() && testing => "Flicker test finished".into(),
+                    Ok(report) if report.exit.success() && testing => "Benchmark v2 finished".into(),
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()

@@ -57,7 +57,7 @@ fn prepare_in(runs: &Path, stamp: &str, request: &Request, data_dir: &Path) -> R
     let title = data_dir.join(saves::TITLE);
     ensure!(
         title.join("saves").is_dir(),
-        "The flicker test needs a saved game, and there is none in {}: play once first",
+        "Benchmark v2 needs a saved game, and there is none in {}: play once first",
         title.display()
     );
     fs::create_dir_all(runs).with_context(|| format!("Creating {}", runs.display()))?;
@@ -331,7 +331,7 @@ pub fn open_flicker_test_folder(run: Option<String>, shot: Option<String>) -> Re
         process::command(explorer)
             .arg(target)
             .spawn()
-            .context("Opening the flicker test folder")?;
+            .context("Opening the Benchmark v2 folder")?;
         Ok(())
     })())
 }
