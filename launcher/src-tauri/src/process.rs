@@ -2615,7 +2615,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
         }
         0xC000_0005 => {
             if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
-                "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
+                "The game stopped responding for 30 seconds and ended itself (0xC0000005). Send the report from Open Logs Folder. If it repeats, try turning off Frame Generation and the Steam overlay.".into()
             } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
             } else if lower.contains("nvgpucomp64.dll") {
@@ -2639,13 +2639,13 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
-                "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
+                "Game Assertion (0x80000003): the game could not get a block of memory it needed. Lower texture quality or resolution, close other programs, and keep the Windows pagefile System Managed.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x56abfa5") {
                 "Game Assertion (0x80000003): No graphics memory was left for a ray tracing structure. Close other programs that use the graphics card, or lower Texture Quality or the output resolution.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
-                "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
+                "The game stopped responding for 30 seconds and ended itself (0x80000003). Send the report from Open Logs Folder. If it repeats, try turning off Frame Generation and the Steam overlay.".into()
             } else {
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
