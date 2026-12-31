@@ -409,6 +409,26 @@ pub fn path_of(base: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// `summary` with the version the newest session ran under its own `Build id:` line: the launcher that makes the report
+/// may have been updated since.
+fn with_last_session(summary: &str, session: Option<&Session>, launcher: &str, anonymizer: &Anonymizer) -> String {
+    let Some((version, build)) = session.map(|session| (session.version(), session.build())) else { return summary.to_owned() };
+    if version.is_none() && build.is_none() {
+        return summary.to_owned();
+    }
+    let build = build.map_or_else(String::new, |build| format!(" (build {})", build.trim_end_matches(';')));
+    // (Not "session: ", which the anonymizer takes for a secret's name.)
+    let mut said = format!("Last game session ran: {}{build}\n", version.unwrap_or("unknown version"));
+    if let Some(version) = version.filter(|version| *version != launcher) {
+        said += &format!("Warning: the last session ran {version}, not this launcher's {launcher}.\n");
+    }
+    let said = anonymizer.clean(&said) + "\n";
+    let mut out = summary.to_owned();
+    let at = out.find("\nBuild id: ").and_then(|at| out[at + 1..].find('\n').map(|end| at + end + 2)).unwrap_or(0);
+    out.insert_str(at, &said);
+    out
+}
+
 pub fn make(request: &Request) -> Result<Report> {
     let logs = request.base.join("logs");
     let config = request.base.join("launcher-config.json").is_file().then(|| Config::load(request.base).ok()).flatten();
@@ -464,6 +484,7 @@ pub fn make(request: &Request) -> Result<Report> {
         files.text("settings/bindings.ini", &text_of(&bindings).unwrap_or_default(), anonymizer);
     }
     let (summary, _) = support::collect(request.base, request.hardware, request.launch_env, request.build_id)?;
+    let summary = with_last_session(&summary, all.first(), updater::CURRENT_VERSION, anonymizer);
     files.text("summary.txt", &summary, anonymizer);
     collect_extra_logs(&mut files, request.base, config.as_ref(), anonymizer);
 
@@ -757,6 +778,27 @@ mod tests {
         assert!(String::from_utf8_lossy(&files["settings/launch.json"]).contains("<path>"));
         // What it was made from is as it was.
         assert_eq!(fs::read(base.join("data").join(saves::TITLE).join("saves").join("SGTA50000")).unwrap(), b"THE-SAVE");
+    }
+
+    #[test]
+    fn the_summary_says_which_version_the_last_session_ran() {
+        let summary = "Tequila support bundle\nVersion: 1.0.1-rc2\nBuild id: new\nOS: windows\n";
+        let session = |text: &str| Session { play: true, text: text.into(), ..Session::default() };
+        let told = |session: Option<&Session>| with_last_session(summary, session, "1.0.1-rc2", &Anonymizer::new(None, None));
+        let older = session("[launcher] Play \u{2022} x\n[launcher] Launcher 1.0.1-rc1 (9b288f8643a0-20261226000000) 2026-12-26T18:00:00Z\n");
+        assert_eq!(
+            told(Some(&older)),
+            "Tequila support bundle\nVersion: 1.0.1-rc2\nBuild id: new\nLast game session ran: 1.0.1-rc1\nWarning: the last session ran 1.0.1-rc1, not this launcher's 1.0.1-rc2.\nOS: windows\n"
+        );
+        // The game's own word goes before the launcher's.
+        let classic = session("[launcher] Launcher 1.0.1-rc2 (b) x\n[stderr] INFO tequila: tequila build version=\"1.0.0\" build=\"TEQUILA-BUILD-ID:14e6d25729b8-20261222202315;\"\n");
+        assert!(told(Some(&classic)).contains("Last game session ran: 1.0.0 (build 14e6d25729b8-20261222202315)\nWarning:"));
+        let same = session("[launcher] Launcher 1.0.1-rc2 (b) x\n");
+        assert!(told(Some(&same)).contains("Last game session ran: 1.0.1-rc2\nOS:"));
+        let native = session("[stdout] INFO tequila_pc::start: this version: cccccccccccc-20261226000000\n");
+        assert!(told(Some(&native)).contains("Last game session ran: unknown version (build cccccccccccc-20261226000000)\nOS:"));
+        assert_eq!(told(Some(&session("nothing\n"))), summary);
+        assert_eq!(told(None), summary);
     }
 
     #[test]
