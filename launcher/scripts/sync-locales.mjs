@@ -184,6 +184,7 @@ function collectAllKeys() {
     'mods/mods.ts',
     'picker/picker.ts',
     'trophies/trophies.ts',
+    'version-menu.ts',
   ]) {
     extractFromTs(path.join(SRC, rel), keys)
   }
