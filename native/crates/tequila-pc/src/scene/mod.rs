@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use camera::Pose;
 use go::{CAMERA_M, Go, Height, Stop};
+pub(crate) use go::MIDDLE as PLAYER_MIDDLE;
 use hold::Hold;
 use world::{World, camera_away};
 
@@ -146,6 +147,14 @@ fn latest(times: &[f32], ms: f32) -> Vec<f32> {
     times[times.len() - n.count()..].to_vec()
 }
 
+/// A weather step's word as the title knows it: a name, or the hash itself (`0x54a69840`).
+fn weather_hash(word: &str) -> Option<u32> {
+    match word.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => Some(joaat(word)),
+    }
+}
+
 fn number(s: &str, what: &str) -> Result<f32, String> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{what} `{s}` is not a number"))
 }
@@ -203,7 +212,11 @@ fn step(words: &[&str]) -> Result<Step, String> {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("weather `{name}` is not a name"));
             }
-            Ok(Step::Weather(name.to_ascii_lowercase()))
+            let name = name.to_ascii_lowercase();
+            if weather_hash(&name).is_none() {
+                return Err(format!("weather `{name}` is not a 32-bit hash"));
+            }
+            Ok(Step::Weather(name))
         }
         "wait" => {
             let seconds = number(one("SECONDS")?, "seconds")?;
@@ -284,18 +297,22 @@ fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     let mut names = std::collections::HashSet::new();
     for (n, line) in text.lines().enumerate() {
-        let words: Vec<&str> = line.split('#').next().unwrap_or_default().split_whitespace().collect();
-        if words.is_empty() {
-            continue;
+        // (A `view:` line of the log is steps with `|` between them.)
+        let line = line.split('#').next().unwrap_or_default().trim_start();
+        for part in line.strip_prefix("view:").unwrap_or(line).split('|') {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            let at = |e: String| format!("line {}: {e}", n + 1);
+            let step = step(&words).map_err(at)?;
+            if let Step::Shot(name) = &step
+                && !names.insert(name.clone())
+            {
+                return Err(at(format!("a second shot named `{name}`")));
+            }
+            steps.push(step);
         }
-        let at = |e: String| format!("line {}: {e}", n + 1);
-        let step = step(&words).map_err(at)?;
-        if let Step::Shot(name) = &step
-            && !names.insert(name.clone())
-        {
-            return Err(at(format!("a second shot named `{name}`")));
-        }
-        steps.push(step);
     }
     if steps.is_empty() {
         return Err("no steps".into());
@@ -492,7 +509,7 @@ impl Scene {
                             tracing::info!("scene: clock set to {h:02}:{m:02}, reads {nh:02}:{nm:02}, {}", stamp(frame));
                         }
                         Step::Weather(name) => {
-                            world.set_weather(joaat(&name));
+                            world.set_weather(weather_hash(&name).unwrap_or_default());
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
@@ -1200,6 +1217,32 @@ mod tests {
         assert_eq!(shots_folder(None, os("logs/run.log"), &temp), Path::new("logs"));
         assert_eq!(shots_folder(None, os("run.log"), &temp), temp.join("scenes"), "a bare file name has no folder");
         assert_eq!(shots_folder(None, None, &temp), temp.join("scenes"));
+    }
+
+    #[test]
+    fn a_view_line_of_the_log_is_pasted_as_it_is() {
+        use crate::engine::view_log::{Sample, View, line};
+        let at = Sample { feet: [1.0, -2.0, 3.0], camera: [4.0, 5.0, 6.0], pitch: -7.0, heading: 90.0, clock: (6, 5), weather: 0 };
+        let view = View { at, fov: 45.0, weather: 0x54A6_9840, next: 0x614A_1F91 };
+        let steps = parse(&line(&view)).unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Go(Stop { name: "repro".into(), x: 1.0, y: -2.0, z: Height::Feet(3.0), heading: None }),
+                Step::Camera(Some(Pose { at: [4.0, 5.0, 6.0], pitch: -7.0, heading: 90.0, fov: 45.0 })),
+                Step::Clock(6, 5),
+                Step::Weather("0x54a69840".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_weather_is_a_name_or_its_hash() {
+        assert_eq!(weather_hash("sunny"), Some(0x614A_1F91));
+        assert_eq!(weather_hash("0x614a1f91"), Some(0x614A_1F91));
+        assert_eq!(parse("weather 0X614A1F91").unwrap(), [Step::Weather("0x614a1f91".into())]);
+        assert!(parse("weather 0x").is_err());
+        assert!(parse("weather 0x100000000").is_err());
     }
 
     #[test]

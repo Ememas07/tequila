@@ -28,6 +28,8 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The lens of the last published frame, in degrees from bottom to top (a float; 0: none yet).
+static LENS: AtomicU32 = AtomicU32::new(0);
 /// The angle the player asks for, in degrees from side to side (a float; 0: the engine's own).
 static ASKED: AtomicU32 = AtomicU32::new(0);
 /// The same for the camera behind the player.
@@ -42,6 +44,12 @@ pub fn set(angle: Option<f32>) {
 /// The angle of the camera behind the player, in degrees from side to side of a 16:9 picture.
 pub fn set_third_person(angle: Option<f32>) {
     ASKED_THIRD.store(angle.unwrap_or(0.0).to_bits(), Ordering::Release);
+}
+
+/// The lens of the last frame the title published, in degrees from bottom to top.
+pub(super) fn lens() -> Option<f32> {
+    let lens = f32::from_bits(LENS.load(Ordering::Relaxed));
+    (1.0..=130.0).contains(&lens).then_some(lens)
 }
 
 fn trace_lens() -> bool {
@@ -204,6 +212,8 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     }
     // SAFETY: as above, on the camera thread with the verified image mapped.
     super::first_person::saw(unsafe { view_mode(base) });
+    // SAFETY: checked publisher call: RCX is the caller's stack frame, read only here.
+    LENS.store(unsafe { ((regs.rcx as usize + FOV) as *const u32).read() }, Ordering::Relaxed);
     let asked = [&ASKED_THIRD, &ASKED].map(|angle| f32::from_bits(angle.load(Ordering::Acquire)));
     if asked == [0.0; 2] {
         return;
@@ -219,6 +229,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
         let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
         let before = *lens;
         apply(lens, native, horizontal);
+        LENS.store(lens.to_bits(), Ordering::Relaxed);
         if !eyes && !SAID.swap(true, Ordering::Relaxed) {
             tracing::info!("third-person FOV: {horizontal} degrees asked for; the title's lens is {native:.1} degrees high here, now {:.1}", *lens);
         }

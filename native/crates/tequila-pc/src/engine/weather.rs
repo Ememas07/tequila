@@ -78,6 +78,19 @@ fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
 }
 
+/// The types on screen and next at the last update, for the view's log.
+static NOW_TYPE: AtomicI32 = AtomicI32::new(-1);
+static NEXT_TYPE: AtomicI32 = AtomicI32::new(-1);
+
+/// The name hashes of the weather on screen and of the one it turns into (0: not known). Looked
+/// up when asked, so that the weather update itself only notes the types.
+pub(super) fn kinds() -> (u32, u32) {
+    let Some(t) = AT.get() else { return (0, 0) };
+    // SAFETY: the hooks are in, so the title's globals are mapped; a type's record is read with care.
+    let kind = |of: &AtomicI32| unsafe { type_kind(t, of.load(Ordering::Relaxed)) }.unwrap_or(0);
+    (kind(&NOW_TYPE), kind(&NEXT_TYPE))
+}
+
 // Original trampolines populated by `larp_loader::detour`.
 static ORIG_CLEAR_WEATHER_PERSIST: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RESET_WEATHER_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
@@ -1886,6 +1899,8 @@ fn update_dynamic(t: &At, now: Instant) {
         let next_type = get::<i32>(t.g(g.next_type_idx));
         let interp = get::<f32>(t.g(g.type_interp));
         let on_screen = if next_type >= 0 && interp >= 0.5 { next_type } else { prev_type };
+        NOW_TYPE.store(on_screen, Ordering::Relaxed);
+        NEXT_TYPE.store(next_type, Ordering::Relaxed);
 
         let limits = lock_limits();
         let every_hold = Hold {
