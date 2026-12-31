@@ -1868,7 +1868,7 @@ list of ours where they stand.
 | `upscaler` | `LARP_UPSCALER` | `dlss`, `fsr`, `xess` (`xess.rs`; Intel's `libxess.dll` from `LARP_XESS_PATH` or the folder `xess`, loaded only for this choice), or `off` for the engine's own (then `LARP_PC_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `LARP_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
 | `upscaler_mode` | `LARP_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `ray_reconstruction` | `LARP_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
-| `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: E from balanced up and F below that if not set; E where the driver is older than 580.00 |
+| `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: D if not set; E stands in for F where the driver is older than 580.00 |
 | `dlss_preset` | `LARP_DLSS_PRESET` | DLSS model A–O or an unsigned 32-bit number. Automatic selection tries M with K as fallback, or K on older cards |
 | `fsr4_int8` | `LARP_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `%LOCALAPPDATA%\darner\fsr4-int8`, in a copy of AMD's folder; not with `LARP_FSR_PATH` |
 | `upscaler_sharpening` | `LARP_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |

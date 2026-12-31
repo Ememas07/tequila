@@ -582,7 +582,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'rrPreset',
     label: 'DLSS Ray Reconstruction Preset',
-    description: 'Applies when Ray Reconstruction is on. Auto keeps your in-game choice. With no override, DLSS uses E and requests F for Performance and Ultra Performance where supported.',
+    description: 'Applies when Ray Reconstruction is on. Auto keeps your in-game choice. With no override, DLSS uses preset D.',
     control: 'select',
     choices: [['default', 'Auto (E · Perf: F)'], ...pairChoices('F', 'E', 'D')],
   },

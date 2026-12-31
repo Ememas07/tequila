@@ -707,6 +707,7 @@ fn quality(render: [u32; 2], output: [u32; 2]) -> i32 {
 const PRESET_K: u32 = 11;
 const PRESET_M: u32 = 13;
 /// Ray Reconstruction's two of now.
+const RAYS_D: u32 = 4;
 const RAYS_E: u32 = 5;
 const RAYS_F: u32 = 6;
 /// The whole u32 range is a valid explicit request. Keep Auto outside it.
@@ -807,12 +808,11 @@ fn models(asked: Option<u32>, older: bool) -> Vec<u32> {
     }
 }
 
-/// Ray Reconstruction's model for a mode ([`quality`]'s number). Nothing chosen (0): E from Balanced up, F below that. F keeps hair, skin and signs
-/// sharper while the camera turns, but trembles more in the dark. A driver before 580.00 has no F.
-fn rays_model(asked: u32, performance: bool, has_f: bool) -> u32 {
+/// Ray Reconstruction's model for a mode ([`quality`]'s number). Nothing chosen (0): D, avoiding the road and tail-light ghosting reported with E and F.
+/// E and F remain selectable explicitly; a driver before 580.00 has no F.
+fn rays_model(asked: u32, _performance: bool, has_f: bool) -> u32 {
     match asked {
-        0 if performance && has_f => RAYS_F,
-        0 => RAYS_E,
+        0 => RAYS_D,
         RAYS_F if !has_f => RAYS_E,
         asked => asked,
     }
@@ -2290,7 +2290,7 @@ mod tests {
         assert!(!["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 2070", "Quadro RTX 4000", "NVIDIA RTX PRO 6000 Blackwell"].into_iter().any(is_ada));
         assert!(["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA L40S"].into_iter().all(is_ada));
         let asked = |model| [(false, true), (true, true), (true, false)].map(|(performance, has_f)| rays_model(model, performance, has_f));
-        assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[5, 6, 5], [6, 6, 5], [4, 4, 4]]);
+        assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[4, 4, 4], [6, 6, 5], [4, 4, 4]]);
     }
 
     /// Run alone with LARP_PC_DLSS_RESET_RETIRE=0 and 1. Measure the two reported

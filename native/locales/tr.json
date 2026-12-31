@@ -2004,7 +2004,7 @@
         "setting.resolution.label": "Çözünürlük",
         "setting.rr_mode.about": "Render scale while DLSS Ray Reconstruction is active. Default follows Upscaler mode.",
         "setting.rr_mode.label": "Ray Reconstruction mode",
-        "setting.rr_preset.about": "Choose D, E or F. Auto uses F, and E with an NVIDIA driver older than 580.",
+        "setting.rr_preset.about": "Choose D, E or F. Auto uses D to avoid road and tail-light ghosting.",
         "setting.rr_preset.label": "Ray Reconstruction preset",
         "setting.rt_directional_shadows.about": "Işın izlemeli güneş gölgeleri.",
         "setting.rt_directional_shadows.label": "RT güneş gölgeleri",
