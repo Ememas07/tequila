@@ -735,7 +735,7 @@ export default {
   "Disabled while OptiScaler + dlssg-to-xefg MFG is active.": "Đã tắt khi OptiScaler + dlssg-to-xefg MFG đang hoạt động.",
   "Install OptiScaler XeFG": "Cài đặt OptiScaler XeFG",
   "Allow dev updates": "Nhận bản cập nhật thử nghiệm",
-  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Mặc định bật. Đề xuất cả bản pre-release và release candidate từ Ememas07/tequila, có thể kém ổn định hơn. Bản chính thức từ recompdev/tequila luôn được ưu tiên.",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Mặc định tắt. Đề xuất cả bản pre-release và release candidate từ Ememas07/tequila, có thể kém ổn định hơn. Bản chính thức từ recompdev/tequila luôn được ưu tiên.",
   "Reflections in water and glass look sharper. Costs some FPS.": "Phản chiếu trên mặt nước và kính nét hơn. Tốn thêm một ít FPS.",
   "Xbox impulse triggers": "Rung cò Xbox",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Gửi phản hồi tăng tốc và phanh của xe đến mô-tơ cò trên tay cầm Xbox One và Series. Tắt để bỏ rung cò mà vẫn giữ rung thường của tay cầm.",

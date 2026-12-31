@@ -633,10 +633,13 @@ fn allow_dev_updates(state: &Launcher) -> bool {
     saved_allow_dev_updates(&state.base)
 }
 
-/// Nothing saved yet: the default. A file that does not read allows nothing, as it may say off.
+/// Nothing saved yet: the default. A file that does not read allows nothing, and neither does the old default
+/// (on) in a file that is not reviewed yet.
 fn saved_allow_dev_updates(base: &Path) -> bool {
     match fs::read(base.join("launcher-config.json")) {
-        Ok(bytes) => Config::parse_saved(&bytes).is_ok_and(|config| config.launch.allow_dev_updates),
+        Ok(bytes) => Config::parse_saved(&bytes).is_ok_and(|config| {
+            config.launch.allow_dev_updates && config.launch.dev_updates_reviewed
+        }),
         Err(error) => {
             error.kind() == std::io::ErrorKind::NotFound && LaunchOptions::default().allow_dev_updates
         }
@@ -644,13 +647,14 @@ fn saved_allow_dev_updates(base: &Path) -> bool {
 }
 
 #[test]
-fn dev_updates_are_allowed_unless_switched_off_or_unreadable() {
+fn dev_updates_are_allowed_only_where_the_player_turned_them_on() {
     let tmp = tempfile::tempdir().unwrap();
-    assert!(saved_allow_dev_updates(tmp.path()));
+    assert!(!saved_allow_dev_updates(tmp.path()));
     for (saved, allowed) in [
-        (r#"{}"#, true),
-        (r#"{"launch":{"vsync":true}}"#, true),
-        (r#"{"launch":{"allowDevUpdates":true}}"#, true),
+        (r#"{}"#, false),
+        (r#"{"launch":{"vsync":true}}"#, false),
+        (r#"{"launch":{"allowDevUpdates":true}}"#, false),
+        (r#"{"launch":{"allowDevUpdates":true,"devUpdatesReviewed":true}}"#, true),
         (r#"{"launch":{"allowDevUpdates":false}}"#, false),
         (r#"{"launch":{"allowDevUpdates":fal"#, false),
     ] {

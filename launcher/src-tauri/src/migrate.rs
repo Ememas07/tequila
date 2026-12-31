@@ -543,6 +543,7 @@ pub fn import_from_vk(
         launch.frame_cap = current_config.launch.frame_cap.clone();
         launch.debug_vars = current_config.launch.debug_vars.clone();
         launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        launch.dev_updates_reviewed = current_config.launch.dev_updates_reviewed;
         // (Nor this mark, without which the next start moves the imported Series S to Series X.)
         launch.console_reviewed = true;
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
@@ -1391,6 +1392,7 @@ pub fn import_from_tequila(
         let mut launch = tcfg.launch;
         // Where this install's updates come from is its own choice, and so is what is being tried here.
         launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        launch.dev_updates_reviewed = current_config.launch.dev_updates_reviewed;
         launch.debug_vars = current_config.launch.debug_vars.clone();
         if launch.subrender_workers != 0 {
             launch.subrender_workers = launch.subrender_workers.clamp(5, 8);

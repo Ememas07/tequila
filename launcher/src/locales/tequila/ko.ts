@@ -690,7 +690,7 @@ export default {
   "Disabled while OptiScaler + dlssg-to-xefg MFG is active.": "OptiScaler + dlssg-to-xefg MFG가 활성화된 동안 비활성화됩니다.",
   "Install OptiScaler XeFG": "OptiScaler XeFG 설치",
   "Allow dev updates": "개발 버전 업데이트 허용",
-  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "기본값은 켜짐입니다. Ememas07/tequila의 사전 출시 및 출시 후보 테스트 빌드도 제공하며, 안정성이 떨어질 수 있습니다. recompdev/tequila의 공식 릴리스가 항상 우선합니다.",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "기본값은 꺼짐입니다. Ememas07/tequila의 사전 출시 및 출시 후보 테스트 빌드도 제공하며, 안정성이 떨어질 수 있습니다. recompdev/tequila의 공식 릴리스가 항상 우선합니다.",
   "Full-detail reflections": "전체 디테일 반사",
   "Reflections in water and glass look sharper. Costs some FPS.": "물과 유리의 반사가 더 선명해집니다. FPS가 조금 낮아집니다.",
   "Xbox impulse triggers": "Xbox 임펄스 트리거",

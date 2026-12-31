@@ -690,7 +690,7 @@ export default {
   "Disabled while OptiScaler + dlssg-to-xefg MFG is active.": "Отключено, пока активен OptiScaler + dlssg-to-xefg MFG.",
   "Install OptiScaler XeFG": "Установить OptiScaler XeFG",
   "Allow dev updates": "Разрешить обновления для разработчиков",
-  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "По умолчанию включено. Также предлагает тестовые предварительные сборки и релиз-кандидаты из Ememas07/tequila, которые могут быть менее стабильными. Официальные выпуски из recompdev/tequila всегда имеют приоритет.",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "По умолчанию выключено. Также предлагает тестовые предварительные сборки и релиз-кандидаты из Ememas07/tequila, которые могут быть менее стабильными. Официальные выпуски из recompdev/tequila всегда имеют приоритет.",
   "Full-detail reflections": "Отражения в полной детализации",
   "Reflections in water and glass look sharper. Costs some FPS.": "Отражения в воде и стекле чётче. Немного снижает FPS.",
   "Xbox impulse triggers": "Импульсные триггеры Xbox",

@@ -507,7 +507,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'allowDevUpdates',
     label: 'Allow dev updates',
-    description: 'On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.',
+    description: 'Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.',
     control: 'toggle',
   },
   {

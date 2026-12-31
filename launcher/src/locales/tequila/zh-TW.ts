@@ -690,7 +690,7 @@ export default {
   "Disabled while OptiScaler + dlssg-to-xefg MFG is active.": "OptiScaler + dlssg-to-xefg MFG 啟用期間已停用。",
   "Install OptiScaler XeFG": "安裝 OptiScaler XeFG",
   "Allow dev updates": "允許開發版更新",
-  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "預設為開啟。也會提供來自 Ememas07/tequila 的預先發行版與候選發行測試版，穩定性可能較低。recompdev/tequila 的官方版本一律優先。",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "預設為關閉。也會提供來自 Ememas07/tequila 的預先發行版與候選發行測試版，穩定性可能較低。recompdev/tequila 的官方版本一律優先。",
   "Full-detail reflections": "全細節反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面和玻璃上的反射更清晰。會略微降低 FPS。",
   "Xbox impulse triggers": "Xbox 扳機震動",
