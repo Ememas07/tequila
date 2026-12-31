@@ -175,16 +175,19 @@ fn read_debug_vars(text: String) -> debug_vars::Read {
 }
 
 #[tauri::command(async)]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<Option<String>> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
+    // Saved either way. The page is told when OptiScaler is off and its files would not go.
+    let mut left_behind = None;
     if let Ok(root) = process::runtime_dir(&config.paths.larp_exe) {
         if let Some(warning) = process::sync_optiscaler_xefg(&root, &config, hardware::detect().vendor_id) {
             eprintln!("OptiScaler XeFG: {warning}");
+            left_behind = (!config.launch.optiscaler_xefg).then_some(warning);
         }
     }
     state.discord.update_config(config.discord);
-    Ok(())
+    Ok(left_behind)
 }
 
 /// The controller combination as it is now, after the game's menu may have changed it: `(on, combination)`, or nothing new.

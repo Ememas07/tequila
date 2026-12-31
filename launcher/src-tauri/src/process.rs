@@ -1179,6 +1179,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     } else {
+        // Off means off: nothing inherited may turn it on again.
+        child.env_remove("LARP_OPTISCALER_XEFG");
         if kind == Kind::Play
             && !dry_run
             && let Some(warning) = sync_optiscaler_xefg(root, config, crate::hardware::detect().vendor_id)
@@ -2020,6 +2022,15 @@ impl Runner {
             // (These two lines date the session and name its version for a report: a start that fails at once has no
             // line with a time.)
             output.note(format!("Launcher {} ({}) {}", env!("CARGO_PKG_VERSION"), env!("TEQUILA_BUILD_ID"), sessions::stamp_now()));
+            output.note(format!("OptiScaler XeFG setting (optiscaler_xefg): {}", if config.launch.optiscaler_xefg { "on" } else { "off" }));
+            // A removal that failed while the command was prepared is tried once more, and said where a report has it.
+            if kind == Kind::Play
+                && !config.launch.optiscaler_xefg
+                && !is_dry_run()
+                && let Some(warning) = sync_optiscaler_xefg(&root, &config, None)
+            {
+                output.note(format!("OptiScaler XeFG cleanup: {warning}"));
+            }
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
@@ -3542,6 +3553,9 @@ mod tests {
         // Switching OptiScaler XeFG back off cleanly removes every Tequila-managed file.
         config.launch.optiscaler_xefg = false;
         assert_eq!(env(&config, "LARP_OPTISCALER_XEFG"), None);
+        // Removed by name, not merely left unset, so the game cannot inherit it.
+        let off = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(off.get_envs().any(|(key, value)| key == "LARP_OPTISCALER_XEFG" && value.is_none()));
         assert!(!root.join(optiscaler_xefg::PROXY_DLL).exists());
         assert!(!root.join(optiscaler_xefg::CONFIG_FILE).exists());
         assert!(!root.join(optiscaler_xefg::OPTI_FOLDER).exists());
