@@ -741,7 +741,7 @@ pub(crate) struct Views {
     /// The record of each sampler the card was told of, and what was added to them.
     sampled: Mutex<((u32, u32), HashMap<u32, samplers::Record>)>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    shows: ShardMap<Shown>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Views that show a texture that may be given back when idle ([`Tex::rests`]), by the object: what writes them anew.
@@ -758,7 +758,7 @@ pub(crate) struct Views {
     /// Exact membership of the persistent slots in keeps. Writers hold making(slot)
     /// and publish changes under the shard lock. Buffer-to-buffer writes only read it.
     kept: Option<Box<[AtomicBool]>>,
-    keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    keeps: ShardMap<Keep>,
     fades: Option<fade::Fades>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
@@ -784,6 +784,124 @@ pub(crate) struct Views {
 }
 
 const SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct Pad<T>(T);
+
+/// Keep independent shard locks off shared cache lines and use `fast::Map`
+/// for `u32` slot keys (`LARP_PC_VIEWS_SHARD_OPT=0` restores packed `HashMap`).
+enum ShardMap<V> {
+    Fast(Box<[Pad<Mutex<Map<u32, V>>>]>),
+    Legacy(Box<[Mutex<HashMap<u32, V>>]>),
+}
+
+enum ShardGuard<'a, V> {
+    Fast(MutexGuard<'a, Map<u32, V>>),
+    Legacy(MutexGuard<'a, HashMap<u32, V>>),
+}
+
+enum ShardIter<'a, V> {
+    Fast(std::collections::hash_map::Iter<'a, u32, V>),
+    Legacy(std::collections::hash_map::Iter<'a, u32, V>),
+}
+
+impl<'a, V> Iterator for ShardIter<'a, V> {
+    type Item = (&'a u32, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Fast(it) => it.next(),
+            Self::Legacy(it) => it.next(),
+        }
+    }
+}
+
+impl<V> ShardMap<V> {
+    fn new(fast: bool) -> Self {
+        if fast {
+            Self::Fast((0..SHARDS).map(|_| Pad(Mutex::new(Map::default()))).collect())
+        } else {
+            Self::Legacy((0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect())
+        }
+    }
+
+    #[inline]
+    fn lock(&self, slot: u32) -> ShardGuard<'_, V> {
+        self.lock_shard(slot as usize % SHARDS)
+    }
+
+    #[inline]
+    fn lock_shard(&self, index: usize) -> ShardGuard<'_, V> {
+        match self {
+            Self::Fast(all) => ShardGuard::Fast(all[index].0.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Legacy(all) => ShardGuard::Legacy(all[index].lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    #[cfg(test)]
+    fn shard_ptr(&self, index: usize) -> usize {
+        match self {
+            Self::Fast(all) => std::ptr::from_ref(&all[index].0).addr(),
+            Self::Legacy(all) => std::ptr::from_ref(&all[index]).addr(),
+        }
+    }
+}
+
+impl<V> ShardGuard<'_, V> {
+    #[inline]
+    fn get(&self, slot: &u32) -> Option<&V> {
+        match self {
+            Self::Fast(m) => m.get(slot),
+            Self::Legacy(m) => m.get(slot),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, slot: &u32) -> bool {
+        match self {
+            Self::Fast(m) => m.contains_key(slot),
+            Self::Legacy(m) => m.contains_key(slot),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u32, value: V) -> Option<V> {
+        match self {
+            Self::Fast(m) => m.insert(slot, value),
+            Self::Legacy(m) => m.insert(slot, value),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: &u32) -> Option<V> {
+        match self {
+            Self::Fast(m) => m.remove(slot),
+            Self::Legacy(m) => m.remove(slot),
+        }
+    }
+
+    #[inline]
+    fn retain(&mut self, f: impl FnMut(&u32, &mut V) -> bool) {
+        match self {
+            Self::Fast(m) => m.retain(f),
+            Self::Legacy(m) => m.retain(f),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> ShardIter<'_, V> {
+        match self {
+            Self::Fast(m) => ShardIter::Fast(m.iter()),
+            Self::Legacy(m) => ShardIter::Legacy(m.iter()),
+        }
+    }
+}
+
+fn views_shard_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_VIEWS_SHARD_OPT"))
+}
 
 /// The complete identity of a decoded buffer SRV. Format zero denotes raw.
 /// For a typed SRV decode::buffer derives the texel size from the format.
@@ -1022,14 +1140,14 @@ impl Views {
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shows: ShardMap::new(views_shard_opt()),
             unborn: Mutex::default(),
             large: Mutex::default(),
             beside: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
-            keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            keeps: ShardMap::new(views_shard_opt()),
             fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
@@ -1725,7 +1843,7 @@ impl Views {
         if keep.is_none() && self.unkept(slot) {
             return self.advance_turn(slot);
         }
-        let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let mut shard = self.keeps.lock(slot);
         let turn = self.advance_turn(slot);
         let before = self.replace_keep(&mut shard, slot, keep);
         drop(shard);
@@ -1743,7 +1861,7 @@ impl Views {
         self.kept.as_ref().is_some_and(|kept| !kept[slot as usize].load(Acquire))
     }
 
-    fn replace_keep(&self, shard: &mut HashMap<u32, Keep>, slot: u32, keep: Option<Keep>) -> Option<Keep> {
+    fn replace_keep(&self, shard: &mut ShardGuard<'_, Keep>, slot: u32, keep: Option<Keep>) -> Option<Keep> {
         let present = keep.is_some();
         let before = match keep {
             Some(k) => shard.insert(slot, k),
@@ -1840,7 +1958,7 @@ impl Views {
                         if self.of(place) != place {
                             if self.guards.as_ref().is_some_and(|g| g.has(place))
                                 || self.kept.as_ref().map_or_else(
-                                    || self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place),
+                                    || self.keeps.lock(place).contains_key(&place),
                                     |kept| kept[place as usize].load(Acquire),
                                 )
                             {
@@ -1909,7 +2027,7 @@ impl Views {
         if !unsure(stands.load(Acquire)) {
             return false;
         }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = self.keeps.lock(slot);
         !self.found_kept(shard.get(&slot), stands)
     }
 
@@ -2005,7 +2123,7 @@ impl Views {
                 if from == to {
                     continue;
                 }
-                let shard = self.keeps[s].lock().unwrap_or_else(|e| e.into_inner());
+                let shard = self.keeps.lock_shard(s);
                 for &slot in &grouped[from..to] {
                     if !self.found_kept(shard.get(&slot), &self.stands_in[slot as usize]) {
                         stale.push(slot);
@@ -2080,7 +2198,7 @@ impl Views {
         if self.unkept(place) && self.guards.as_ref().is_none_or(|g| !g.has(place)) {
             return;
         }
-        match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
+        match self.keeps.lock(place).get(&place) {
             None if self.guards.as_ref().is_none_or(|g| !g.has(place)) => return,
             Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
@@ -2133,7 +2251,7 @@ impl Views {
 
     fn empty_slots_of(&self, these: &HashSet<u32>) -> usize {
         let is = |k: &Keep| matches!(k, Keep::Ours(t) if these.contains(&t.id));
-        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = |slot: u32| self.keeps.lock(slot);
         let mut count = 0;
         let slots: Vec<u32> = if self.options.retire {
             let mut slots = Vec::new();
@@ -2350,16 +2468,16 @@ impl Views {
         if !Self::of_ring(slot) {
             let turn = self.turns[slot as usize].load(Relaxed) + 1;
             let shown = Shown { what, says: says.clone(), turn };
-            self.shows[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
+            self.shows.lock(slot).insert(slot, shown);
         }
     }
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
         let mut n = 0;
-        for shard in &self.shows {
+        for s in 0..SHARDS {
             let slots: Vec<(u32, u32, Says)> = {
-                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shard = self.shows.lock_shard(s);
                 // (Slots that show something else by now are forgotten on the way.)
                 shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
                 shard
@@ -2640,7 +2758,7 @@ impl Views {
         if Self::of_ring(slot) || self.unkept(slot) {
             return None;
         }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = self.keeps.lock(slot);
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
             Keep::File(t, _) => super::listing::file(t),
@@ -2652,7 +2770,7 @@ impl Views {
         if Self::of_ring(slot) || self.unkept(slot) {
             return None;
         }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = self.keeps.lock(slot);
         match shard.get(&slot)? {
             Keep::Ours(t) if self.options.opt3 => {
                 let t = t.clone();
@@ -2927,7 +3045,7 @@ impl Views {
         let before = if what.is_none() && self.unkept(slot) {
             None
         } else {
-            let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            let mut shard = self.keeps.lock(slot);
             self.replace_keep(&mut shard, slot, what.map(|t| Keep::File(t, levels)))
         };
         self.waits_for(slot, coming);
@@ -3912,7 +4030,7 @@ mod tests {
         let mut seen = 0;
         for slot in 1..=200 {
             let stands = v.stands_in[slot as usize].load(Relaxed);
-            let shard = v.keeps[slot as usize % SHARDS].lock().unwrap();
+            let shard = v.keeps.lock(slot);
             let keeps = shard.get(&slot).map_or(0, |k| if let Keep::Ours(t) = k { t.resource.as_raw() as usize } else { 0 });
             assert_eq!(stands, if keeps == 0 { 0 } else { keeps | SEEN_KEPT }, "slot {slot}");
             seen += usize::from(stands != 0);
@@ -5980,6 +6098,79 @@ mod tests {
         assert_eq!(batched.1, (7, [true; 4], true, [false; 5], [false, false]));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn shard_map_pads_cache_lines_and_matches_legacy() {
+        let fast = ShardMap::<u64>::new(true);
+        let legacy = ShardMap::<u64>::new(false);
+        for i in 0..SHARDS {
+            let addr = fast.shard_ptr(i);
+            assert_eq!(addr % 64, 0, "shard {i} not 64-byte aligned: {addr:#x}");
+            if i + 1 < SHARDS {
+                assert!(fast.shard_ptr(i + 1).abs_diff(addr) >= 64, "shards {i} and {} share a cache line", i + 1);
+            }
+        }
+        for m in [&fast, &legacy] {
+            for slot in 0..256u32 {
+                let mut g = m.lock(slot);
+                assert!(!g.contains_key(&slot));
+                assert_eq!(g.insert(slot, u64::from(slot) * 3), None);
+                assert!(g.contains_key(&slot));
+                assert_eq!(g.get(&slot).copied(), Some(u64::from(slot) * 3));
+            }
+            for s in 0..SHARDS {
+                let mut g = m.lock_shard(s);
+                g.retain(|&slot, _| slot % 2 == 0);
+            }
+            let mut got: Vec<(u32, u64)> = Vec::new();
+            for s in 0..SHARDS {
+                let g = m.lock_shard(s);
+                got.extend(g.iter().map(|(&k, &v)| (k, v)));
+            }
+            got.sort_unstable();
+            let expected: Vec<(u32, u64)> = (0..256u32).filter(|s| s % 2 == 0).map(|s| (s, u64::from(s) * 3)).collect();
+            assert_eq!(got, expected);
+            for slot in 0..256u32 {
+                let removed = m.lock(slot).remove(&slot);
+                let want = (slot % 2 == 0).then_some(u64::from(slot) * 3);
+                assert_eq!(removed, want);
+            }
+        }
+    }
+
+    #[test]
+    fn shard_map_concurrent_updates_preserve_all_slots() {
+        for fast in [true, false] {
+            let map = ShardMap::<u64>::new(fast);
+            std::thread::scope(|scope| {
+                for tid in 0..8u32 {
+                    let map = &map;
+                    scope.spawn(move || {
+                        let base = tid * 1024;
+                        for i in 0..1024u32 {
+                            let slot = base + i;
+                            let mut g = map.lock(slot);
+                            g.insert(slot, u64::from(slot) + 1);
+                            assert_eq!(g.get(&slot).copied(), Some(u64::from(slot) + 1));
+                            if i % 4 == 0 {
+                                assert_eq!(g.remove(&slot), Some(u64::from(slot) + 1));
+                            }
+                        }
+                    });
+                }
+            });
+            let mut remaining = 0usize;
+            for s in 0..SHARDS {
+                let g = map.lock_shard(s);
+                for (&slot, &val) in g.iter() {
+                    assert_eq!(val, u64::from(slot) + 1);
+                    assert_ne!(slot % 4, 0);
+                    remaining += 1;
+                }
+            }
+            assert_eq!(remaining, 8 * 768);
+        }
     }
 }
 
