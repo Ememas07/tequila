@@ -62,6 +62,7 @@ impl Hook {
 static HOOK: OnceLock<Hook> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static BIAS: AtomicU32 = AtomicU32::new((MIP_STABLE as f32).to_bits());
+static TIGHT_HELD: AtomicBool = AtomicBool::new(false);
 static GLIDE: Mutex<Glide> = Mutex::new(Glide { last: None, tight: None, requested: None });
 
 pub(crate) fn sharper(value: Option<f64>) {
@@ -116,6 +117,13 @@ pub(super) fn saving() -> f32 {
     thrift(crate::render::card_memory(), crate::render::card_memory_pressure())
 }
 
+/// Whether memory is tight for texture upgrades: drops on the first tight sample
+/// and stays true through [`CALM`] when [`levels`] is active, so driving upgrades
+/// do not flap alongside single-byte swings at the free-memory threshold.
+pub(super) fn tight() -> bool {
+    (HOOK.get().is_some() && TIGHT_HELD.load(Relaxed)) || saving() == 1.0
+}
+
 #[derive(Default)]
 struct Glide {
     last: Option<(f32, Instant)>,
@@ -167,6 +175,7 @@ extern "system" fn levels() -> f32 {
     let saved = saving();
     let mut glide = GLIDE.lock().unwrap_or_else(PoisonError::into_inner);
     let level = glide.step(Instant::now(), target, saved);
+    TIGHT_HELD.store(glide.tight.is_some(), Relaxed);
     if let Some(saved) = glide.changed(target, saved) {
         drop(glide);
         tracing::info!(

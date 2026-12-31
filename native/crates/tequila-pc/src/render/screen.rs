@@ -1472,7 +1472,12 @@ impl Out {
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool, generated: bool) -> Result<(), String> {
         hdr::refresh_metadata(&self.swap);
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        let even = if paced {
+            refresh::clear_holds();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)

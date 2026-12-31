@@ -111,7 +111,7 @@ extern "system" fn becomes(wanted: u8, now: u8, thing: usize) -> u32 {
     let Some(&(state, mode)) = HOOK.get() else { return wanted.into() };
     let mode = if mode == FOLLOW { MENU.load(Relaxed) } else { mode };
     // SAFETY: the title calls the replacement with its own object and the installed snapshot.
-    unsafe { grade(state, mode, wanted, now, thing, || super::texture_distance::saving() == 1.0) }.into()
+    unsafe { grade(state, mode, wanted, now, thing, super::texture_distance::tight) }.into()
 }
 
 /// # Safety

@@ -32,6 +32,12 @@ pub(super) fn holds() -> bool {
     pace > 0 || pace < 0 && HOLDS.load(Relaxed) || interval() != 0 && !super::tickhold::roomy()
 }
 
+/// Clears the cached `auto` hold state when pacing skips [`wait`] (for example while
+/// frame generation owns presentation), so [`holds`] cannot stay stale in pauses or cutscenes.
+pub(super) fn clear_holds() {
+    HOLDS.store(false, Relaxed);
+}
+
 /// How long the refreshes are that a present of this window waits for (none: it waits for none, or nobody knows).
 pub(super) fn waited(window: usize) -> Option<Duration> {
     static LAST: Mutex<Option<(Instant, usize, Option<Duration>)>> = Mutex::new(None);
@@ -347,5 +353,15 @@ mod tests {
     #[test]
     fn a_present_waits_only_for_the_launchers_vsync() {
         assert_eq!(interval(), u32::from(super::super::screen::on("LARP_VSYNC")));
+    }
+
+    #[test]
+    fn clearing_holds_resets_auto_hold_flag() {
+        let prev_pace = PACE.swap(-1, Relaxed);
+        HOLDS.store(true, Relaxed);
+        assert!(holds());
+        clear_holds();
+        assert!(!HOLDS.load(Relaxed));
+        PACE.store(prev_pace, Relaxed);
     }
 }
