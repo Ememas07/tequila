@@ -22,7 +22,8 @@ use crate::{config::Config, process};
 
 /// Asked first, and the only one where the player turned off "Allow dev updates".
 pub const OFFICIAL_REPO: &str = "recompdev/tequila";
-/// Dev and release-candidate builds, asked only with "Allow dev updates" on (the default).
+/// Dev and release-candidate builds. An update comes from here only with "Allow dev updates" on (the default). The
+/// version menu lists them for everybody, and installs the one the player picks there ([`dev_builds_open`]).
 pub const DEV_REPO: &str = "Ememas07/tequila";
 
 /// A build made with `TEQUILA_UPDATE_REPO` knows that repository alone.
@@ -113,6 +114,11 @@ pub struct ReleaseEntry {
     pub checksums_url: String,
     pub source: String,
     pub is_current: bool,
+    /// Newer than this build.
+    pub is_newer: bool,
+    /// A release candidate or another version before a full one, by its tag: the dev repository publishes its
+    /// release candidates as full releases, so `prerelease` does not tell.
+    pub candidate: bool,
 }
 
 #[derive(Deserialize)]
@@ -559,6 +565,7 @@ fn filter_releases(
                 return None;
             }
             let version = r.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+            let is_newer = current_ver.as_ref().is_some_and(|cur| &parsed > cur);
             let is_current = current_ver.as_ref().is_some_and(|cur| cur == &parsed)
                 || version.eq_ignore_ascii_case(current.trim().trim_start_matches(['v', 'V']));
             let name = if r.name.trim().is_empty() {
@@ -577,6 +584,8 @@ fn filter_releases(
                 checksums_url,
                 source: source.name.to_owned(),
                 is_current,
+                is_newer,
+                candidate: !parsed.pre.is_empty(),
             })
         })
         .collect()
@@ -646,13 +655,26 @@ fn fetch_releases_for(source: Source) -> Result<Vec<ReleaseEntry>> {
     ))
 }
 
-/// Lists recent verifiable releases from `recompdev/tequila` (and `Ememas07/tequila` when dev updates are allowed)
-/// that include both `tequila-win64.zip` and `SHA256SUMS.txt`.
-pub fn list_releases(allow_dev_updates: bool) -> Result<Vec<ReleaseEntry>> {
+/// Whether a release `tag` may come from [`DEV_REPO`]: with "Allow dev updates" on, or because the player picked that
+/// one version in the version menu. The menu never opens the experimental test builds.
+fn dev_builds_open(tag: &str, allow_dev_updates: bool, from_menu: bool) -> bool {
+    allow_dev_updates || (from_menu && (!experimental_tag(tag) || experimental_updates_allowed()))
+}
+
+/// Lists recent verifiable releases from `recompdev/tequila` (and `Ememas07/tequila` when dev updates are allowed, or
+/// for the version menu) that include both `tequila-win64.zip` and `SHA256SUMS.txt`.
+pub fn list_releases(allow_dev_updates: bool, for_menu: bool) -> Result<Vec<ReleaseEntry>> {
     if REPO.is_empty() {
         return Ok(Vec::new());
     }
-    let main_res = fetch_releases_for(MAIN);
+    list_sources((allow_dev_updates || for_menu) && PINNED_REPO.is_none(), fetch_releases_for)
+}
+
+fn list_sources(
+    dev_builds: bool,
+    mut fetch: impl FnMut(Source) -> Result<Vec<ReleaseEntry>>,
+) -> Result<Vec<ReleaseEntry>> {
+    let main_res = fetch(MAIN);
     let mut combined = Vec::new();
     let main_err = match main_res {
         Ok(list) => {
@@ -661,8 +683,8 @@ pub fn list_releases(allow_dev_updates: bool) -> Result<Vec<ReleaseEntry>> {
         }
         Err(err) => Some(err),
     };
-    if allow_dev_updates && PINNED_REPO.is_none() {
-        match fetch_releases_for(DEV) {
+    if dev_builds {
+        match fetch(DEV) {
             Ok(list) => combined.extend(list),
             Err(err) => {
                 eprintln!("updater: {} releases could not be listed: {err:#}", DEV.repo);
@@ -1370,6 +1392,8 @@ pub fn install_and_restart(
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch TEQUILA to a specific selected release tag.
+/// `from_menu`: the player picked it in the version menu ([`dev_builds_open`]).
+#[allow(clippy::too_many_arguments)]
 pub fn install_release(
     app: &AppHandle,
     base: &Path,
@@ -1378,8 +1402,10 @@ pub fn install_release(
     asset_url: String,
     checksums_url: String,
     allow_dev_updates: bool,
+    from_menu: bool,
 ) -> Result<UpdateInfo> {
-    let (version, source) = validate_release_request(&tag, &asset_url, &checksums_url, allow_dev_updates)?;
+    let dev_builds = dev_builds_open(&tag, allow_dev_updates, from_menu);
+    let (version, source) = validate_release_request(&tag, &asset_url, &checksums_url, dev_builds)?;
     let info = UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version: version,
@@ -2160,6 +2186,70 @@ mod tests {
                 ("0.8.0", MAIN.name, false),
             ]
         );
+    }
+
+    #[test]
+    fn release_list_tells_candidates_and_what_is_newer() {
+        // As published: a release candidate that GitHub calls a full release.
+        let mut rc = release(DEV, "v1.0.1-rc2");
+        rc["prerelease"] = false.into();
+        let list = |current: &str| {
+            let raw = serde_json::json!([rc.clone(), release(DEV, "v1.0.1-rc1"), release(MAIN, "v1.0.0"), release(MAIN, "v0.8.2")]);
+            let raw: Vec<GitHubRelease> = serde_json::from_value(raw).unwrap();
+            let (dev, main) = raw.into_iter().partition(|r| r.tag_name.contains('-'));
+            let mut entries = filter_releases(MAIN, main, current, false);
+            entries.extend(filter_releases(DEV, dev, current, false));
+            merge_release_entries(entries).iter().map(|r| (r.candidate, r.is_newer, r.is_current)).collect::<Vec<_>>()
+        };
+        assert_eq!(list("1.0.0"), [(true, true, false), (true, true, false), (false, false, true), (false, false, false)]);
+        assert_eq!(list("1.0.1-rc2"), [(true, false, true), (true, false, false), (false, false, false), (false, false, false)]);
+        // A build of our own, which is not in the list.
+        assert_eq!(list("0.9.0"), [(true, true, false), (true, true, false), (false, true, false), (false, false, false)]);
+    }
+
+    #[test]
+    fn only_the_menu_lists_dev_builds_without_dev_updates() {
+        let entries = |source, tags: &[&str]| {
+            let raw = tags.iter().map(|tag| release(source, tag)).collect::<Vec<_>>();
+            filter_releases(source, serde_json::from_value(raw.into()).unwrap(), "1.0.0", false)
+        };
+        let listed = |dev_builds: bool, main_up: bool, dev_up: bool| {
+            let mut asked = Vec::new();
+            let list = list_sources(dev_builds, |source| {
+                asked.push(source.repo);
+                match (source == MAIN, main_up, dev_up) {
+                    (true, true, _) => Ok(entries(MAIN, &["v1.0.0"])),
+                    (false, _, true) => Ok(entries(DEV, &["v1.0.1-rc2"])),
+                    _ => bail!("offline"),
+                }
+            });
+            (list.map(|list| list.into_iter().map(|r| r.tag).collect::<Vec<_>>()).ok(), asked)
+        };
+        let tags = |tags: &[&str]| Some(tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>());
+        assert_eq!(listed(false, true, true), (tags(&["v1.0.0"]), vec![MAIN.repo]));
+        assert_eq!(listed(true, true, true), (tags(&["v1.0.1-rc2", "v1.0.0"]), vec![MAIN.repo, DEV.repo]));
+        // One of the two is enough; without both it is an error and not an empty list.
+        assert_eq!(listed(true, true, false).0, tags(&["v1.0.0"]));
+        assert_eq!(listed(true, false, true).0, tags(&["v1.0.1-rc2"]));
+        assert_eq!(listed(true, false, false).0, None);
+        assert_eq!(listed(false, false, true), (None, vec![MAIN.repo]));
+    }
+
+    #[test]
+    fn the_menu_opens_the_dev_repository_for_the_picked_version_only() {
+        let request = |repo: &str, tag: &str, allow: bool, from_menu: bool| {
+            let base = format!("https://github.com/{repo}/releases/download/{tag}");
+            let (zip, sums) = (format!("{base}/{ASSET_NAME}"), format!("{base}/{CHECKSUMS_NAME}"));
+            validate_release_request(tag, &zip, &sums, dev_builds_open(tag, allow, from_menu)).map(|(_, source)| source)
+        };
+        assert!(request(DEV_REPO, "v1.0.1-rc2", false, false).is_err());
+        assert_eq!(request(DEV_REPO, "v1.0.1-rc2", false, true).unwrap(), DEV);
+        assert_eq!(request(MAIN.repo, "v1.0.0", false, true).unwrap(), MAIN);
+        // The addresses are checked as strictly as before, and test builds stay out.
+        assert!(request("attacker/tequila", "v1.0.1-rc2", false, true).is_err());
+        for tag in ["v0.8.3-rc1.exp", "v0.8.2-rc4-exp"] {
+            assert!(request(DEV_REPO, tag, false, true).is_err(), "{tag}");
+        }
     }
 
     #[test]

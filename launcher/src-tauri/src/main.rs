@@ -696,9 +696,10 @@ async fn install_update(
 }
 
 #[tauri::command]
-async fn list_releases(state: State<'_, Launcher>) -> Reply<Vec<updater::ReleaseEntry>> {
+async fn list_releases(state: State<'_, Launcher>, for_menu: Option<bool>) -> Reply<Vec<updater::ReleaseEntry>> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || reply(updater::list_releases(allow_dev_updates(&state))))
+    let for_menu = for_menu.unwrap_or(false);
+    async_runtime::spawn_blocking(move || reply(updater::list_releases(allow_dev_updates(&state), for_menu)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -711,6 +712,7 @@ async fn install_release(
     tag: String,
     asset_url: String,
     checksums_url: String,
+    from_menu: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -735,6 +737,7 @@ async fn install_release(
                 asset_url,
                 checksums_url,
                 allow_dev_updates(&state),
+                from_menu.unwrap_or(false),
             )
         })())
     })

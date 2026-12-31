@@ -219,7 +219,8 @@ pub struct LaunchOptions {
     /// The Debug tab's text ([`crate::debug_vars`]), one variable to a line.
     pub debug_vars: String,
     /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
-    /// also for files from before the option. Off: that repository is not asked at all.
+    /// also for files from before the option. Off: no update is offered from that repository, and only the version
+    /// menu lists its builds.
     pub allow_dev_updates: bool,
 }
 
