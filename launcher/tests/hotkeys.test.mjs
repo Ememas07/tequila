@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
-import { HOTKEYS, hotkeyProblem } from '../src/hotkeys.js'
+import { HOTKEYS, boundKeys, hotkeyProblem } from '../src/hotkeys.js'
 
 const KEYS = { RS: ['C', 'Mouse3'], A: ['Shift', 'Enter'], Dive: ['LCtrl'], ToggleOnFoot: ['F5'] }
 
@@ -30,6 +30,18 @@ test('the page, the launcher\'s file and both engines have the same lines', () =
     '../../native/crates/tequila-input/src/mnk.rs',
   ]) {
     const text = read(path)
-    for (const name of HOTKEYS) assert.ok(text.includes(name), `${name} in ${path}`)
+    // The classic engine has no screenshot key.
+    const names = path.includes('larp-hle') ? HOTKEYS.filter(name => name !== 'Screenshot') : HOTKEYS
+    for (const name of names) assert.ok(text.includes(name), `${name} in ${path}`)
   }
+})
+
+test('the screenshot key shows F12 until set, and can be removed', () => {
+  assert.deepEqual(boundKeys('Screenshot', {}), ['F12'])
+  assert.deepEqual(boundKeys('Screenshot', { Screenshot: [] }), [])
+  assert.deepEqual(boundKeys('Screenshot', { Screenshot: ['F9'] }), ['F9'])
+  assert.deepEqual(boundKeys('A', {}), [])
+  assert.equal(hotkeyProblem('Screenshot', 'F12', KEYS), null)
+  assert.equal(hotkeyProblem('Screenshot', 'C', KEYS), 'taken')
+  assert.equal(hotkeyProblem('Screenshot', 'Mouse4', KEYS), 'unusable')
 })

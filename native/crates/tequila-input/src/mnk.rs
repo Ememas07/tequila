@@ -538,7 +538,7 @@ fn flag(input: &str) -> Option<bool> {
     }
 }
 
-fn is_unbound(input: &str) -> bool {
+pub(crate) fn is_unbound(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "" | "none" | "unbound" | "off")
 }
 
@@ -1220,6 +1220,10 @@ fn decode_bindings(file: &str) -> Decoded {
                 let (keys, all) = keys_of(input);
                 b.aircraft_power[i].extend(keys);
                 return if all { Ok(()) } else { Err(err()) };
+            }
+            // (Read by `controls_ini::screenshot_keys`, which also has to know it with mouse and keyboard off.)
+            if out.eq_ignore_ascii_case("Screenshot") {
+                return Ok(());
             }
             // (Nor are Tequila's own. The last line counts.)
             if let Some(i) = own_line(out) {
@@ -1996,6 +2000,30 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, axis(4)),
         (C::LeftStickUp, axis(5)),
     ]
+}
+
+/// The `bindings.ini` that counts now; with mouse and keyboard off, the file as it stands.
+pub(crate) fn bindings_text() -> String {
+    if let Some(live) = store() {
+        return live.raw_text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    let (path, exists) = configured_path();
+    if exists { text_of(&path).unwrap_or_default() } else { String::new() }
+}
+
+/// Another number each time `bindings.ini` counts anew.
+pub(crate) fn config_rev() -> u64 {
+    CONFIG_REV.load(Acquire)
+}
+
+pub(crate) fn set_screenshot_line(value: &str) -> Result<PathBuf, String> {
+    if store().is_some() {
+        return mutate_key("Screenshot", &[], value);
+    }
+    let (path, _) = configured_path();
+    let text = text_of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    save_atomic(&path, &upsert_ini_key(&text, "Screenshot", &[], value)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 pub fn bindings_path() -> Option<PathBuf> {

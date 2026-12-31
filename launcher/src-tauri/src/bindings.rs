@@ -50,7 +50,20 @@ pub const ACTION_KEYS: &[&str] = &[
     "ToggleCursorLock",
     "ToggleFirstPerson",
     "CycleAutoCenter",
+    SCREENSHOT,
 ];
+
+/// Has no line until the player sets one: without it the game uses `screenshot` of `controls.ini`, or F12.
+const SCREENSHOT: &str = "Screenshot";
+
+/// The actions every file has, with or without keys.
+fn no_keys() -> BTreeMap<String, Vec<String>> {
+    ACTION_KEYS
+        .iter()
+        .filter(|&&k| k != SCREENSHOT)
+        .map(|&k| (k.to_owned(), Vec::new()))
+        .collect()
+}
 
 /// Tequila's own keys and newer native/vehicle/minigame action keys whose defaults are filled in when
 /// loading an older `bindings.ini` that didn't mention them at all.
@@ -338,10 +351,7 @@ fn parse_file(text: &str, compat: bool) -> Result<Bindings> {
         native_actions: defaults.native_actions,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "click".to_owned(),
-        keys: ACTION_KEYS
-            .iter()
-            .map(|&k| (k.to_owned(), Vec::new()))
-            .collect(),
+        keys: no_keys(),
         others: Vec::new(),
         extra_lines: Vec::new(),
         extra_keys: BTreeMap::new(),
@@ -460,10 +470,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
         .context("Vehicle auto-center must be auto, off, or on")?
         .to_owned();
 
-    let mut normalized_keys: BTreeMap<String, Vec<String>> = ACTION_KEYS
-        .iter()
-        .map(|&k| (k.to_owned(), Vec::new()))
-        .collect();
+    let mut normalized_keys = no_keys();
     for (action, list) in b.keys {
         let Some(canon) = canonical_action(&action) else {
             bail!("Unknown keybind action '{action}'");
@@ -580,6 +587,9 @@ pub fn format_ini(b: &Bindings) -> String {
         "CycleAutoCenter",
     ] {
         write_action(&mut out, action, true);
+    }
+    if b.keys.contains_key(SCREENSHOT) {
+        write_action(&mut out, SCREENSHOT, true);
     }
     for line in &b.extra_lines {
         out.push_str(line);
@@ -773,6 +783,20 @@ mod tests {
         let again = parse_file(&saved, false).unwrap();
         assert!(again.keys["ToggleNeuralRendering"].is_empty());
         assert_eq!(format_ini(&again), saved);
+    }
+
+    #[test]
+    fn a_screenshot_line_is_written_only_once_set() {
+        // Without the line, `controls.ini` keeps counting, also after a launcher save.
+        for b in [Bindings::default(), parse("MoveUp = W\n").unwrap()] {
+            let saved = format_ini(&validate_and_normalize(b).unwrap());
+            assert!(!saved.contains("Screenshot"));
+        }
+        for (line, keys) in [("Screenshot = none\n", &[][..]), ("Screenshot = F9, Home\n", &["F9", "Home"][..])] {
+            let b = parse_file(&format!("MoveUp = W\n{line}"), false).unwrap();
+            assert_eq!(b.keys["Screenshot"], keys);
+            assert!(format_ini(&validate_and_normalize(b).unwrap()).contains(line), "{line}");
+        }
     }
 
     #[test]

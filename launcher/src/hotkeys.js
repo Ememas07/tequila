@@ -1,6 +1,10 @@
 // Tequila's own keys in bindings.ini. Both engines know the same lines (`OWN` in their `mnk.rs`) and the same rules.
+// `Screenshot` is the native engine's only.
 
-export const HOTKEYS = ['ToggleNeuralRendering', 'ToggleOnFoot', 'ToggleCursorLock', 'ToggleFirstPerson', 'CycleAutoCenter']
+export const HOTKEYS = ['ToggleNeuralRendering', 'ToggleOnFoot', 'ToggleCursorLock', 'ToggleFirstPerson', 'CycleAutoCenter', 'Screenshot']
+
+/** The keys to show for an action. Without a `Screenshot` line the game takes F12 (or `screenshot` of controls.ini). */
+export const boundKeys = (action, keys) => keys[action] ?? (action === 'Screenshot' ? ['F12'] : [])
 
 // The mouse is the game's, F10 the menu's, and what is pressed with Alt is Windows'.
 const NEVER = /^(mouse[1-5]|wheel(up|down)|[lr]?alt|f10|0x(0[124-6ef]|12|79|a4|a5))$/i

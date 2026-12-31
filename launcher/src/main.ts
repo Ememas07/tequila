@@ -66,7 +66,7 @@ import {
   type LaunchOptions,
   type SegmentedOption,
 } from './controls'
-import { HOTKEYS, hotkeyProblem } from './hotkeys'
+import { HOTKEYS, boundKeys, hotkeyProblem } from './hotkeys'
 import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
 import {
   applyThemeToDocument,
@@ -3100,7 +3100,7 @@ function commitCapturedKey(token: string): void {
     )
     return
   }
-  const current = [...(bindingsState.keys[action] ?? [])]
+  const current = [...boundKeys(action, bindingsState.keys)]
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
   if (index === null) {
     if (existingIdx === -1) current.push(token)
@@ -3496,7 +3496,7 @@ function renderKeybindsTab(): string {
       const rowsHtml = group.actions
         .map(action => {
           const prompt = HOTKEYS.includes(action.key) ? t('Press key…') : t('Press key / mouse…')
-          const bound = b.keys[action.key] ?? []
+          const bound = boundKeys(action.key, b.keys)
           const isCapturingHere = capturingBind?.action === action.key
           const pillsHtml = bound
             .map((token, idx) => {
@@ -7239,7 +7239,7 @@ function wireEvents(): void {
       } else if (button.dataset.kbRemove && button.dataset.kbIndex !== undefined && bindingsState) {
         const action = button.dataset.kbRemove
         const idx = Number.parseInt(button.dataset.kbIndex, 10)
-        const list = [...(bindingsState.keys[action] ?? [])]
+        const list = [...boundKeys(action, bindingsState.keys)]
         if (idx >= 0 && idx < list.length) {
           list.splice(idx, 1)
           bindingsState.keys[action] = list
