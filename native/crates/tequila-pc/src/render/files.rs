@@ -1035,18 +1035,129 @@ unsafe fn sum_aes(bytes: &[u8]) -> u64 {
     lo ^ hi.rotate_left(29).wrapping_mul(ODD)
 }
 
-fn use_aes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && super::dlss_inputs::says("LARP_PC_FILES_SUM_AES"))
+/// Hardware-accelerated 4-accumulator VAES + AVX-512F sum (256 bytes/iter, 16 parallel AES lanes).
+///
+/// Delegates inputs shorter than 256 bytes to [`sum_aes`].
+/// Only compared in-memory against itself to detect changes in title-owned textures.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,vaes")]
+unsafe fn sum_vaes512(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_set_epi64x, _mm_srli_si128,
+        _mm512_aesenc_epi128, _mm512_castsi512_si128, _mm512_extracti32x4_epi32,
+        _mm512_loadu_si512, _mm512_set_epi64,
+    };
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    if bytes.len() < 256 {
+        // SAFETY: VAES/AVX-512F CPUs always support AES-NI.
+        return unsafe { sum_aes(bytes) };
+    }
+    let len = bytes.len() as i64;
+    let mut a = _mm512_set_epi64(
+        0x4528_21e6_38d0_1377_u64 as i64, len ^ 3,
+        0x082e_fa98_ec4e_6c89_u64 as i64, len ^ 2,
+        0xa409_3822_299f_31d0_u64 as i64, len ^ 1,
+        0x243f_6a88_85a3_08d3_u64 as i64, len,
+    );
+    let mut b = _mm512_set_epi64(
+        0x1319_8a2e_0370_7344_u64 as i64, len ^ 7,
+        0xbe54_66cf_34e9_0c6c_u64 as i64, len ^ 6,
+        0xc0ac_29b7_c97c_50dd_u64 as i64, len ^ 5,
+        0x3f84_d5b5_b547_0917_u64 as i64, len ^ 4,
+    );
+    let mut c = _mm512_set_epi64(
+        0x9216_d5d9_8979_fb1b_u64 as i64, len ^ 11,
+        0xd131_0ba6_98df_b5ac_u64 as i64, len ^ 10,
+        0x2ffd_72db_d01a_dfb7_u64 as i64, len ^ 9,
+        0xb8e1_afed_6a26_7e96_u64 as i64, len ^ 8,
+    );
+    let mut d = _mm512_set_epi64(
+        0xba7c_9045_f12c_7f99_u64 as i64, len ^ 15,
+        0x24a1_9947_b391_6cf7_u64 as i64, len ^ 14,
+        0x0801_f2e2_858e_fc16_u64 as i64, len ^ 13,
+        0x6369_20d8_7157_4e69_u64 as i64, len ^ 12,
+    );
+    let (blocks, rest) = bytes.as_chunks::<256>();
+    for block in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` is 256 readable bytes; unaligned loads are allowed.
+        unsafe {
+            let v0 = _mm512_loadu_si512(p.cast());
+            let v1 = _mm512_loadu_si512(p.add(64).cast());
+            let v2 = _mm512_loadu_si512(p.add(128).cast());
+            let v3 = _mm512_loadu_si512(p.add(192).cast());
+            a = _mm512_aesenc_epi128(a, v0);
+            b = _mm512_aesenc_epi128(b, v1);
+            c = _mm512_aesenc_epi128(c, v2);
+            d = _mm512_aesenc_epi128(d, v3);
+        }
+    }
+    let (chunks64, rem) = rest.as_chunks::<64>();
+    for chunk in chunks64 {
+        // SAFETY: `chunk` is 64 readable bytes; unaligned loads are allowed.
+        let v = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
+        a = _mm512_aesenc_epi128(a, v);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        // SAFETY: `tail` is 64 readable bytes on the stack.
+        let v = unsafe { _mm512_loadu_si512(tail.as_ptr().cast()) };
+        b = _mm512_aesenc_epi128(b, v);
+    }
+    let ab = _mm512_aesenc_epi128(a, b);
+    let cd = _mm512_aesenc_epi128(c, d);
+    let merged = _mm512_aesenc_epi128(ab, cd);
+    let l0 = _mm512_castsi512_si128(merged);
+    let l1 = _mm512_extracti32x4_epi32::<1>(merged);
+    let l2 = _mm512_extracti32x4_epi32::<2>(merged);
+    let l3 = _mm512_extracti32x4_epi32::<3>(merged);
+    let len_mix = _mm_set_epi64x(len.wrapping_mul(ODD as i64), len);
+    let lab = _mm_aesenc_si128(l0, l1);
+    let lcd = _mm_aesenc_si128(l2, l3);
+    let m0 = _mm_aesenc_si128(lab, lcd);
+    let m1 = _mm_aesenc_si128(m0, lab);
+    let m2 = _mm_aesenc_si128(m1, len_mix);
+    let lo = _mm_cvtsi128_si64(m2) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(m2)) as u64;
+    lo ^ hi.rotate_left(29).wrapping_mul(ODD)
+}
+
+#[derive(Clone, Copy)]
+enum SumMode {
+    Scalar,
+    Aes,
+    #[cfg(target_arch = "x86_64")]
+    Vaes512,
+}
+
+fn sum_mode() -> SumMode {
+    static MODE: OnceLock<SumMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !std::arch::is_x86_feature_detected!("aes") || !super::dlss_inputs::says("LARP_PC_FILES_SUM_AES") {
+            return SumMode::Scalar;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("vaes")
+            && super::dlss_inputs::says("LARP_PC_AVX512")
+            && super::dlss_inputs::says("LARP_PC_FILES_SUM_VAES")
+        {
+            return SumMode::Vaes512;
+        }
+        SumMode::Aes
+    })
 }
 
 /// A sum of bytes, to see whether they changed.
 fn sum(bytes: &[u8]) -> u64 {
-    if use_aes() {
-        // SAFETY: `use_aes()` verified CPU support for AES-NI.
-        unsafe { sum_aes(bytes) }
-    } else {
-        sum_scalar(bytes)
+    match sum_mode() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `sum_mode()` verified CPU support for AVX-512F and VAES.
+        SumMode::Vaes512 => unsafe { sum_vaes512(bytes) },
+        // SAFETY: `sum_mode()` verified CPU support for AES-NI.
+        SumMode::Aes => unsafe { sum_aes(bytes) },
+        SumMode::Scalar => sum_scalar(bytes),
     }
 }
 
@@ -3086,7 +3197,9 @@ mod pressure_tests {
     #[test]
     fn sum_detects_single_bit_and_length_changes() {
         let has_aes = std::arch::is_x86_feature_detected!("aes");
-        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 131, 4096] {
+        #[cfg(target_arch = "x86_64")]
+        let has_vaes = has_aes && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("vaes");
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 131, 255, 256, 257, 511, 512, 513, 4096] {
             let mut data = vec![0u8; len];
             for (i, b) in data.iter_mut().enumerate() {
                 *b = ((i * 37) ^ (i >> 3) ^ 0x5a) as u8;
@@ -3098,13 +3211,20 @@ mod pressure_tests {
                 let aes = unsafe { sum_aes(&data) };
                 assert_eq!(aes, unsafe { sum_aes(&data) }, "sum_aes repeatable at len={len}");
             }
+            #[cfg(target_arch = "x86_64")]
+            if has_vaes {
+                let vaes = unsafe { sum_vaes512(&data) };
+                assert_eq!(vaes, unsafe { sum_vaes512(&data) }, "sum_vaes512 repeatable at len={len}");
+            }
         }
-        let mut buf = vec![0u8; 131];
+        let mut buf = vec![0u8; 523];
         for (i, b) in buf.iter_mut().enumerate() {
             *b = ((i * 53) + 11) as u8;
         }
         let base_scalar = sum_scalar(&buf);
         let base_aes = has_aes.then(|| unsafe { sum_aes(&buf) });
+        #[cfg(target_arch = "x86_64")]
+        let base_vaes = has_vaes.then(|| unsafe { sum_vaes512(&buf) });
         for i in 0..buf.len() {
             for bit in 0..8 {
                 buf[i] ^= 1 << bit;
@@ -3112,17 +3232,39 @@ mod pressure_tests {
                 if let Some(base) = base_aes {
                     assert_ne!(unsafe { sum_aes(&buf) }, base, "aes missed flip at byte={i} bit={bit}");
                 }
+                #[cfg(target_arch = "x86_64")]
+                if let Some(base) = base_vaes {
+                    assert_ne!(unsafe { sum_vaes512(&buf) }, base, "vaes512 missed flip at byte={i} bit={bit}");
+                }
                 buf[i] ^= 1 << bit;
             }
         }
-        let zero_lens = [0usize, 1, 31, 32, 63, 64, 65];
+        let zero_lens = [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513];
         let mut seen_scalar = BTreeSet::new();
         let mut seen_aes = BTreeSet::new();
+        #[cfg(target_arch = "x86_64")]
+        let mut seen_vaes = BTreeSet::new();
         for len in zero_lens {
             let zeros = vec![0u8; len];
             assert!(seen_scalar.insert(sum_scalar(&zeros)), "scalar length collision at len={len}");
             if has_aes {
                 assert!(seen_aes.insert(unsafe { sum_aes(&zeros) }), "aes length collision at len={len}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            if has_vaes {
+                assert!(seen_vaes.insert(unsafe { sum_vaes512(&zeros) }), "vaes512 length collision at len={len}");
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_vaes {
+            let base_buf: Vec<u8> = (0..1024).map(|i| ((i * 29) ^ (i >> 2) ^ 0x3c) as u8).collect();
+            let base = unsafe { sum_vaes512(&base_buf) };
+            for blk in [16usize, 64, 256] {
+                let mut swapped = base_buf.clone();
+                for i in 0..blk {
+                    swapped.swap(i, blk + i);
+                }
+                assert_ne!(unsafe { sum_vaes512(&swapped) }, base, "vaes512 missed {blk}B block swap");
             }
         }
     }
@@ -3175,6 +3317,8 @@ mod pressure_tests {
     #[ignore = "files::sum and files::with_copy benchmark; run with --release --ignored --nocapture"]
     fn bench_files_sum_and_with_copy() {
         let has_aes = std::arch::is_x86_feature_detected!("aes");
+        #[cfg(target_arch = "x86_64")]
+        let has_vaes = has_aes && std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("vaes");
         for &(len, iters) in &[(4096usize, 40_000usize), (65536, 4_000), (1 << 20, 400), (4 << 20, 100)] {
             let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
             let measure = |f: fn(&[u8]) -> u64| -> f64 {
@@ -3196,6 +3340,23 @@ mod pressure_tests {
             if has_aes {
                 let aes_fn = |b: &[u8]| unsafe { sum_aes(b) };
                 let t_aes = measure(aes_fn);
+                #[cfg(target_arch = "x86_64")]
+                if has_vaes {
+                    let vaes_fn = |b: &[u8]| unsafe { sum_vaes512(b) };
+                    let t_vaes = measure(vaes_fn);
+                    println!(
+                        "sum {:>7} B: orig {:.2} GB/s | scalar {:.2} GB/s | aes {:.2} GB/s ({:.2}x vs orig) | vaes512 {:.2} GB/s ({:.2}x vs aes, {:.2}x vs orig)",
+                        len,
+                        gb(t_orig),
+                        gb(t_scal),
+                        gb(t_aes),
+                        t_orig / t_aes,
+                        gb(t_vaes),
+                        t_aes / t_vaes,
+                        t_orig / t_vaes,
+                    );
+                    continue;
+                }
                 println!(
                     "sum {:>7} B: orig {:.2} GB/s ({:.0} ns) | scalar {:.2} GB/s ({:+.1}%) | aes {:.2} GB/s ({:.0} ns, {:.2}x vs orig)",
                     len,
