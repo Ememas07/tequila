@@ -2,6 +2,7 @@
 // BINDS: f30d50412d8d8f93
 // SWAP_ENV: LARP_PC_W12_5CF00DC39042EDAF
 // Scalar v numbers track form-0 rounding points and branch merges.
+// One thing is not the title's: a tile that only contact shadows darken is smoothed too (contactLane).
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Fo 5cf00dc39042edaf.compute.dxil shaders/native/5cf00dc39042edaf.compute.hlsl
 cbuffer Roots : register(b0) { uint4 roots[2]; }
 cbuffer Constants0 : register(b128, space1) { uint4 constants0[4096]; }
@@ -963,6 +964,7 @@ void main(uint3 group : SV_GroupID)
                                     bool v1777 = and(or(v1775, v1229), (0.0f < v1770));
                                     precise float v8751, v8752, v8753;
                                     uint v8754, v8755;
+                                    uint contactLane = 0u;
                                     if (v1777) {
                                         bool v1780 = (v1541 == 1u);
                                         uint v1783 = v1338.x;
@@ -4596,6 +4598,7 @@ void main(uint3 group : SV_GroupID)
                                             v8752 = v8748;
                                             v8753 = v8745;
                                             v8754 = v8062;
+                                            contactLane = select(or(v8740 < 1.0f, v8741 < 1.0f), 1u, 0u);
                                             v8755 = v8742;
                                         }
                                     } else {
@@ -4785,6 +4788,10 @@ void main(uint3 group : SV_GroupID)
                                     precise float sumSquares = WaveActiveSum((visibility * visibility));
                                     uint activeCount = WaveActiveCountBits(true);
                                     uint shadowCount = WaveActiveCountBits(v8754 != 0u);
+                                    // A contact shadow is one jittered march through the depth buffer, so single pixels go dark in one
+                                    // frame and not in the next. The title counts only the shadow map's penumbra here and leaves the rest
+                                    // to TAA; Ray Reconstruction keeps such pixels, as dark dots under lamps.
+                                    bool contactNoise = WaveActiveAnyTrue(contactLane != 0u);
                                     uint tileWord = 0u;
                                     if (lane == 0u) {
                                         // Only this lane reserves records. There is no second prefix
@@ -4805,7 +4812,7 @@ void main(uint3 group : SV_GroupID)
                                             if (next < queueLimits.y) {
                                                 index = next;
                                                 storageView(slot).InterlockedMax(base + 4u, next);
-                                                if (shadowCount >= queueLimits.z) {
+                                                if (or(contactNoise, shadowCount >= queueLimits.z)) {
                                                     uint at;
                                                     storageView(slot).InterlockedAdd(base + 16u, 1u, at);
                                                     uint packed = 0x02000000u | ((tile.y & 1023u) << 14u) | (tile.x & 16383u);
