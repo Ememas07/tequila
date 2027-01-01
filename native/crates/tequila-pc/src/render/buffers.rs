@@ -1925,6 +1925,24 @@ impl Buffers {
         self.counts.streamed_out.fetch_add(held, Relaxed);
     }
 
+    /// The addresses of all buffers of the card's alone that look like the one at this address (as many bytes, bound the same way, in memory of the same
+    /// kind), in order.
+    pub(super) fn alike(&self, address: u64) -> Option<Vec<u64>> {
+        let look = |r: &Record, object: usize| {
+            // SAFETY: the engine releases an object before freeing it, and its entry is locked meanwhile.
+            let s = unsafe { Seen::at(object) };
+            (!r.shown).then_some((r.len, s.bind, s.flags))
+        };
+        let books = || self.books.shards.iter().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()));
+        let it = books().find_map(|b| b.by_object.iter().find(|(_, r)| r.address == address).and_then(|(&o, r)| look(r, o)))?;
+        let mut all = Vec::new();
+        for b in books() {
+            all.extend(b.by_object.iter().filter(|&(&o, r)| r.len == it.0 && look(r, o) == Some(it)).map(|(_, r)| r.address));
+        }
+        all.sort_unstable();
+        Some(all)
+    }
+
     /// Every buffer there is, by address: its bytes, bind and memory flags, whether the card reads the title's own memory there, and for those
     /// that are meant to be read there what the system says of that memory.
     ///

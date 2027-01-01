@@ -63,6 +63,9 @@ use super::views::Mapped;
 use crate::d3d::err;
 use crate::system::pieces;
 
+#[path = "shared_buffers.rs"]
+mod shared_buffers;
+
 /// Title addresses lie below this, as all of a program's do. (The title's own heaps lie where Windows puts them: terabytes up.)
 pub(crate) const SPAN: u64 = 1 << 47;
 /// How far apart the windows begin, and the longest thing that surely lies in one.
@@ -613,6 +616,8 @@ struct Backing {
     local: u64,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
+    /// Tiles that lie behind more than one granule, and behind how many more (`shared_buffers.rs`).
+    together: HashMap<(u32, u32), u32>,
     /// How many hold each granule that somebody holds.
     held: HashMap<u64, Hold>,
     /// How many need the title's own memory in each granule that somebody needs it in ([`Wants`]).
@@ -669,6 +674,10 @@ impl Backing {
             return false;
         }
         self.places.remove(&g);
+        if self.left_to_others(tile) {
+            return true;
+        }
+        let heap = &mut self.heaps[tile.0 as usize];
         heap.used -= 1;
         if heap.used == 0 {
             self.empty.push_back((now, tile.0, Instant::now()));
@@ -1852,6 +1861,7 @@ impl Space {
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
         let mut b = self.lock();
+        self.apart(&mut b, address, len);
         let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
         // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
@@ -1933,6 +1943,7 @@ impl Space {
         if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
             return Ok(None);
         }
+        self.apart(&mut b, address, len);
         // A recorder which observes a newly backed tile must also observe
         // either this marker or the completed bitmap publication below.
         if self.opt {

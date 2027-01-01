@@ -293,6 +293,17 @@ of the engine's says so. **Whatever has a fixed size and holds constants has to 
   most a frame used of each.
 * **Memory for lists**: one object for a page, see Submission.
 
+### Work buffers of the traced reflections
+
+`shared_buffers.rs`. The engine traces reflections three times a frame (what is solid, water, glass), and has five work buffers for each: the rays, which
+of them are traced, what they hit, and two lists of the hits by material. They are alike, none is used while another pass runs, and the programs that come
+first in a pass only write them. So the same memory lies behind all three: 130 MiB less at 1968x1104, whether water is in sight or not. Each keeps its
+address and its views; only the tiles behind change (`Space::share`). Which buffers they are, the programs that write them say, and the other two are those
+that look just like them: if there are not three in all, each keeps its own. It happens when such a program is recorded, to those of the three that nobody
+wrote for more than six frames, so at the first frame of the world, or after a pause. Only 64 KiB granules that one buffer has for itself go together. A
+buffer that later comes to such an address gets memory of its own again. The first write of each buffer in a pass waits for the programs before it, for two
+passes can share a list. The log says it (`the work buffer at ... lies where the one at ... does`). `LARP_PC_SHARED_BUFFERS=0` gives each its own.
+
 ## Textures
 
 `textures.rs`. A target, a depth texture or one that shaders write is a texture of ours, made from the engine's description in the PC's own layout

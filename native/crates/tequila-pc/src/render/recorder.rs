@@ -2169,6 +2169,11 @@ impl Recorder {
         }
     }
 
+    /// What is written next lies where somebody else read before, in this list perhaps (`shared_buffers.rs`).
+    pub(super) fn waits_its_turn(&mut self) {
+        self.wait(Wait::SUMS);
+    }
+
     /// What comes waits for what was before it.
     fn wait(&mut self, w: Wait) {
         // (What a compute queue knows no word for is not worth telling apart.)
@@ -2576,6 +2581,7 @@ impl Recorder {
             if waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
+            self.takes_turns(pipe);
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
             let role = self.role();
