@@ -328,6 +328,16 @@ The log's line `textures:` has how many depth textures have twins, their MiB (`t
 was given up and is held yet. `LARP_PC_LAZY_DEPTH_TWINS=0` makes the twins with their texture, as before; `LARP_PC_IDLE_TEX_EVICT=0` lets nothing go
 for want of memory.
 
+### Work textures of the traced reflections
+
+`textures/shared.rs`. The engine traces reflections three times a frame (what is solid, water, glass), and has a set of five work textures as large as the
+picture for each: how far and where a ray went, what it is for, its colour. The sets are alike, none is used while another is, and none outlives the
+frame. So they lie in the same memory: 37 MiB less at 1968x1104, and 75 once water was in sight. Which textures they are, the programs that write them
+say. Until then each has its own; that goes when no frame on its way can show it (nobody used it for six frames, or the world is not shown), so it can
+take until the next menu or loading screen. They stay textures of their own in all books but one: whoever compares what two lists touch takes them for one.
+The log says it of each (`work texture tex... lies where tex... does`). The marks of what is solid stay out of it: mirrors read them behind the glass.
+`LARP_PC_SHARED_RAYS=0` gives each its own memory, as before.
+
 ### Targets made ahead
 
 The title has a set of shadow maps for its lamps, in a handful of sizes from 128 to 1024 texels with one, three or six slices, and first draws into one

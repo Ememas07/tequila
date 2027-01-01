@@ -568,7 +568,7 @@ impl End {
         let mut anew = 0;
         let views = std::mem::take(&mut touch.instead);
         for i in &views {
-            let id = i.tex.id;
+            let id = super::textures::shared::one(i.tex.id);
             let of_now = self.copied.contains_key(&(Arc::as_ptr(&i.twin) as usize))
                 && !touch.writes.contains(&id)
                 && match side {

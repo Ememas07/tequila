@@ -1745,6 +1745,7 @@ impl Recorder {
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
         if let Some(touch) = &mut open.touch {
             self.tracker.touched(|texture, written| if written { touch.writes.push(texture) } else { touch.reads(texture, By::Test) });
+            super::textures::shared::as_one(touch);
         }
         let read = if split {
             self.tracker.carry();
@@ -2646,6 +2647,7 @@ impl Recorder {
             if rr::on() {
                 self.tell_of_rays(pipe);
             }
+            self.tell_of_shared(pipe);
             if super::pt::is_active() {
                 super::pt::sun::capture(self, pipe);
             }

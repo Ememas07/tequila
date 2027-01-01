@@ -34,6 +34,8 @@ use crate::title::get;
 
 #[path = "textures/spare.rs"]
 mod spare;
+#[path = "textures/shared.rs"]
+pub(super) mod shared;
 
 pub(crate) const TARGET: u32 = 1;
 pub(crate) const DEPTH: u32 = 2;
@@ -2030,7 +2032,10 @@ impl Textures {
     #[cold]
     fn create(&self, object: usize, words: &[u32; 14], shape: Shape) -> Option<Arc<Tex>> {
         let began = Instant::now();
-        let made = self.make_with_clear(shape, self.initial_clear(object, shape.flags));
+        let made = match shared::instead(self, object, words[11], &shape) {
+            Some(t) => Ok(t),
+            None => self.make_with_clear(shape, self.initial_clear(object, shape.flags)),
+        };
         let took = began.elapsed();
         slow::spent(On::Targets, took);
         if took >= LONG {
@@ -2141,6 +2146,7 @@ impl Textures {
             self.released(object, id);
         }
         self.address_of.write().unwrap_or_else(|e| e.into_inner()).remove(&object);
+        shared::forget(object);
         self.cold_meta.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
     }
 
@@ -2717,6 +2723,7 @@ impl Textures {
         if in_world && now.is_multiple_of(COLD_LOOK) {
             self.reclaim_cold_alias();
         }
+        shared::unite(self, now, in_world);
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
