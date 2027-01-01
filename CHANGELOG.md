@@ -1,5 +1,10 @@
 # Changelog — Tequila
 
+## Unreleased
+
+### New
+- **Cars and people are in reflections from much farther away (Classic and Native, off by default):** they came in all at once at about 100 m for a car, or 150 m with Far RT Reflections, which one saw on wet roads. With `LARP_RT_FARTHER_OBJECTS=1` it is about 300 m. It costs some FPS. By **freshdyn0**.
+
 ## v1.2.0-rc2 (2027-01-01)
 
 **A closed test:** the launcher asks for the test's password at the first Play. Without it, a released version can be chosen again from the same window.

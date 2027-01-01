@@ -1408,6 +1408,7 @@
 {"name": "LARP_RT_COMPACT_PREBUILT", "in": "classic"},
 {"name": "LARP_RT_COMPILE_AHEAD", "in": "classic", "about": "Our own passes, compiled earlier."},
 {"name": "LARP_RT_EXPERIMENTAL", "in": "native+classic", "about": "Three independent layers: - **Always-on Q3 guards (bug fixes, never disabled):** patches the 5 degenerate [1, 1, 1, 1] roughness/remap vectors (1 / (e1 - e0) = NaN), keeps +0x6B4DF58 (SR_UPSCALE) synchronized with active GI tier (eliminates the 8x8 blue/purple dot grid on cars/metal), and clears …"},
+{"name": "LARP_RT_FARTHER_OBJECTS", "in": "native+classic", "about": "With LARP_RT_FARTHER_OBJECTS=1 cars and people are in the ray-traced reflections from half a degree on, about 300 m for a car. Off by default.", "value": "1"},
 {"name": "LARP_RT_FAST_BUILD_TLAS", "in": "classic", "about": "PREFER_FAST_BUILD on dynamic TLAS (LARP_RT_FAST_BUILD_TLAS, default ON)."},
 {"name": "LARP_RT_FAST_READ", "in": "classic", "about": "Wave 4: VEH-protected in-place reads for RT build descriptors (default ON)"},
 {"name": "LARP_RT_FAST_TRACE", "in": "classic"},

@@ -241,9 +241,19 @@ fn the_engine_has_the_numbers_for_rays_that_are_known() {
     };
     let people = || [0x70, 0xC0, 0xC4, 0xC8, 0xCC, 0x90].map(|n| get(STRUCTURE + 0x140 + n));
     let holes = |row: usize| [0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8].map(|n| get(ROWS + 0x100 * row + n));
-    // SAFETY: the program lies there for good.
-    unsafe { larp_rays::install(laid.base) };
+    // SAFETY: the program lies there for good; nothing else reads the switch.
+    unsafe {
+        std::env::set_var("LARP_RT_FARTHER_OBJECTS", "1");
+        larp_rays::install(laid.base);
+    }
     let far = |m: f32| m.to_bits();
+    let angles = || [0x24, 0x28].map(|n| f32::from_bits(get(STRUCTURE + 0x140 + n)));
+    for (level, own) in [(0, 2.0), (1, 1.5), (2, 1.5), (3, 1.5)] {
+        sets(level);
+        assert_eq!(angles(), [own; 2], "the engine's, level {level}");
+        larp_rays::frame();
+        assert_eq!(angles(), [0.5; 2], "ours, level {level}");
+    }
     sets(2);
     let lower = people();
     larp_rays::frame();
