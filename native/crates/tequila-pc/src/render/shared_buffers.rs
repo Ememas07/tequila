@@ -97,7 +97,7 @@ impl Recorder {
         let own = &own[..entries.len()];
         // SAFETY: the caller's.
         let rays = if self.hashes()[0] == Some(TRACES.0) { unsafe { self.bytes_at(pipe, WRITES, TRACES.1) } } else { None };
-        self.waits_its_turn();
+        let in_turn = self.waits_its_turn();
         let r = self.shared();
         let now = r.space.frames();
         // (Held to the end: nobody else may begin to write one of them meanwhile.)
@@ -107,11 +107,15 @@ impl Recorder {
             written.now(address, now);
         }
         // (While paths leave out some of these programs, less is known of what rests.)
-        if !rested || pipe != Pipe::Graphics || vipt::open() {
+        if !rested || !in_turn || vipt::open() {
             return;
         }
-        let Some(alike) = r.buffers.alike(own[0].0) else { return };
-        for (n, others) in others(own, &alike).into_iter().enumerate() {
+        let alike = r.buffers.alike(own[0].0).unwrap_or_default();
+        let others = others(own, &alike);
+        if others.is_empty() {
+            tracing::info!("PC renderer: the work buffer at {:#x} keeps its own memory: {} look like it, frame {now}", own[0].0, alike.len());
+        }
+        for (n, others) in others.into_iter().enumerate() {
             let (this, len) = own[n];
             let Some((kept, others)) = keeper(this, &others, |address| written.rests(address)) else { continue };
             for other in others {

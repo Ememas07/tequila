@@ -2169,9 +2169,11 @@ impl Recorder {
         }
     }
 
-    /// What is written next lies where somebody else read before, in this list perhaps (`shared_buffers.rs`).
-    pub(super) fn waits_its_turn(&mut self) {
+    /// What is written next lies where somebody else read before, in this list perhaps (`shared_buffers.rs`). Whether the list runs on the
+    /// queue that does one thing after the other.
+    pub(super) fn waits_its_turn(&mut self) -> bool {
         self.wait(Wait::SUMS);
+        !self.compute_queue
     }
 
     /// What comes waits for what was before it.
