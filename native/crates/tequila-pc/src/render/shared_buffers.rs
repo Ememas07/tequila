@@ -113,9 +113,8 @@ impl Recorder {
         let Some(alike) = r.buffers.alike(own[0].0) else { return };
         for (n, others) in others(own, &alike).into_iter().enumerate() {
             let (this, len) = own[n];
-            for that in others {
-                // (This one rested, or we were not here. One that did not keeps its memory.)
-                let (kept, other) = if written.rests(that) { (this, that) } else { (that, this) };
+            let Some((kept, others)) = keeper(this, &others, |address| written.rests(address)) else { continue };
+            for other in others {
                 match r.space.share(kept, other, len) {
                     Ok(0) => {}
                     Ok(bytes) => tracing::info!(
@@ -141,10 +140,25 @@ fn others(own: &[(u64, u64)], alike: &[u64]) -> Vec<Vec<u64>> {
     (0..n).map(|i| sets().map(|set| set[i]).filter(|&address| address != own[i].0).collect()).collect()
 }
 
+/// Whose memory all get, and who gets it. `this` rested. If one of the others did not, it keeps its own and the rest come to it; else `this` does. If two
+/// did not, nothing may change behind either of them: another pause may be longer.
+fn keeper(this: u64, others: &[u64], rests: impl Fn(u64) -> bool) -> Option<(u64, Vec<u64>)> {
+    let (rest, busy): (Vec<u64>, Vec<u64>) = others.iter().partition(|&&address| rests(address));
+    match busy[..] {
+        [] => Some((this, rest)),
+        [kept] => Some((kept, rest.into_iter().chain([this]).collect())),
+        _ => None,
+    }
+}
+
 impl Space {
     /// The memory behind the `len` bytes at `kept` lies behind those at `other` too from now on, and what lay there is free. Only granules that are
     /// wholly inside, have one buffer, and memory of the same kind. How many bytes that were. The caller knows that no list on its way reads or writes
     /// at `other`.
+    ///
+    /// Lists recorded now find the new tiles: [`Space::map`] only writes the mappings down, but whoever submits lists first lets their queue wait for all that
+    /// was written down until then (`Mapper::before`, in front of each `ExecuteCommandLists` in `submit.rs`). And what lay at `other` may go to anybody at
+    /// once, as in [`Space::frame`]: frames only count when the card is through with older lists (`ends.rs`), and nobody used it for more than [`FRAMES`].
     fn share(&self, kept: u64, other: u64, len: u64) -> Result<u64, String> {
         if kept == other || kept % GRANULE != other % GRANULE || !Self::holds(kept, len) || !Self::holds(other, len) {
             return Ok(0);
@@ -157,7 +171,7 @@ impl Space {
         for (from, g) in inside(kept).zip(inside(other)) {
             let alone = |g: u64| b.users(g) == 1 && !b.meant.contains_key(&g) && !b.copied.contains(&g) && self.shown_at(g) == 0 && self.granule(g) != 0;
             let (Some(&tile), Some(&own)) = (b.places.get(&from), b.places.get(&g)) else { continue };
-            if tile == own || b.together.contains_key(&own) || !alone(from) || !alone(g) {
+            if tile == own || !alone(from) || !alone(g) {
                 continue;
             }
             let [to, was] = [tile, own].map(|t| b.heap(t.0).map(|h| (h.local, h.spill)));
@@ -251,6 +265,40 @@ mod tests {
         // (Two of one pass must never lie in one place.)
         assert!(others(&[(11, 8), (20, 8)], &all).is_empty() && others(&[(31, 8), (30, 8)], &all).is_empty());
         assert!(FIRST.iter().all(|(h, e)| first_writes(*h) == Some(*e)) && first_writes(1).is_none());
+    }
+
+    #[test]
+    fn one_that_is_in_use_keeps_its_memory_and_all_others_come_to_it() {
+        let busy = |list: &'static [u64]| move |address: u64| !list.contains(&address);
+        assert_eq!(keeper(1, &[2, 3], busy(&[])), Some((1, vec![2, 3])));
+        assert_eq!(keeper(1, &[2, 3], busy(&[3])), Some((3, vec![2, 1])));
+        assert_eq!(keeper(1, &[2, 3], busy(&[2])), Some((2, vec![3, 1])));
+        assert_eq!(keeper(1, &[2, 3], busy(&[2, 3])), None);
+    }
+
+    /// Two lie in one memory and the third does not: whichever order they come in, all end in one, and each tile is counted right.
+    #[test]
+    fn two_that_lie_together_come_to_the_third() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let (len, at) = (4 * GRANULE, [3u64 << 30, 40 << 30, 50 << 30]);
+        at.iter().for_each(|&a| _ = space.hold(a, len).expect("held"));
+        let used = || space.lock().heaps.iter().map(|t| t.used).sum::<u32>();
+        assert_eq!(space.share(at[0], at[1], len), Ok(len));
+        let (kept, others) = keeper(at[0], &at[1..], |address| address != at[2]).expect("one is in use");
+        assert_eq!((kept, used()), (at[2], 8));
+        others.iter().for_each(|&other| assert_eq!(space.share(kept, other, len), Ok(len)));
+        assert_eq!((used(), space.in_common()), (4, 2 * len));
+        let (window, from) = space.place(at[1]).expect("a window");
+        gpu.write_buffer(window, from, &vec![7; len as usize]);
+        for a in at {
+            let (window, from) = space.place(a).expect("a window");
+            assert!(gpu.read_buffer(window, from, len) == vec![7; len as usize]);
+            space.let_go(a, len);
+        }
+        (0..FRAMES).for_each(|_| space.frame());
+        assert_eq!((used(), space.in_common()), (0, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// Three buffers in one memory, through every address the card has for them, and what becomes of it as they go and others come.
