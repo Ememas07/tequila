@@ -35,6 +35,8 @@ const FIRST: [(u64, &[u32]); 6] = [
 ];
 const WRITES: u8 = 1;
 const PASSES: usize = 3;
+/// The one that traces adds to the rays, and runs on where somebody leaves out the program that lays them out (paths do).
+const TRACES: (u64, u32) = (0x6d7f_e774_5ab9_c6d8, 16);
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -93,13 +95,18 @@ impl Recorder {
             }
         }
         let own = &own[..entries.len()];
+        // SAFETY: the caller's.
+        let rays = if self.hashes()[0] == Some(TRACES.0) { unsafe { self.bytes_at(pipe, WRITES, TRACES.1) } } else { None };
         self.waits_its_turn();
         let r = self.shared();
         let now = r.space.frames();
         // (Held to the end: nobody else may begin to write one of them meanwhile.)
         let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         let rested = own.iter().filter(|(address, _)| written.now(*address, now)).count() == own.len();
-        // (Paths leave out some of these programs, and not those behind them: then nobody knows what rests.)
+        if let Some((address, _)) = rays {
+            written.now(address, now);
+        }
+        // (While paths leave out some of these programs, less is known of what rests.)
         if !rested || pipe != Pipe::Graphics || vipt::open() {
             return;
         }
@@ -111,7 +118,11 @@ impl Recorder {
                 let (kept, other) = if written.rests(that) { (this, that) } else { (that, this) };
                 match r.space.share(kept, other, len) {
                     Ok(0) => {}
-                    Ok(bytes) => tracing::info!("PC renderer: the work buffer at {other:#x} lies where the one at {kept:#x} does, {} KiB less", bytes >> 10),
+                    Ok(bytes) => tracing::info!(
+                        "PC renderer: the work buffer at {other:#x} lies where the one at {kept:#x} does, {} KiB less, {} MiB in all, frame {now}",
+                        bytes >> 10,
+                        r.space.in_common() >> 20
+                    ),
                     Err(why) => tracing::warn!(why, "PC renderer: a work buffer keeps its own memory"),
                 }
             }
@@ -180,6 +191,11 @@ impl Space {
         Ok(moves.len() as u64 * GRANULE)
     }
 
+    /// So many bytes more there would be if each had its own.
+    fn in_common(&self) -> u64 {
+        self.lock().together.values().map(|&n| u64::from(n)).sum::<u64>() * GRANULE
+    }
+
     /// A buffer is about to lie at these bytes. Another may have lain there just now that had its memory in common with others: the new one gets its own.
     /// (Under the lock. What [`Space::back_with`] finds without memory it maps anew in every place.)
     pub(super) fn apart(&self, b: &mut Backing, address: u64, len: u64) {
@@ -204,6 +220,9 @@ impl Backing {
         *others -= 1;
         if *others == 0 {
             self.together.remove(&tile);
+            if self.together.is_empty() {
+                tracing::info!("PC renderer: no work buffers lie in one memory any more");
+            }
         }
         true
     }
@@ -263,7 +282,7 @@ mod tests {
             assert_eq!(space.share(at[0], other, len), Ok(4 * GRANULE));
             assert_eq!(space.share(at[0], other, len), Ok(0), "once is enough");
         }
-        assert_eq!(before - used(), 8);
+        assert_eq!((before - used(), space.in_common()), (8, 8 * GRANULE));
         // What the card writes through one it finds in the others, but for the granule that is not theirs alone.
         let (window, from) = space.place(at[2]).expect("a window");
         gpu.write_buffer(window, from, &vec![9; len as usize]);
