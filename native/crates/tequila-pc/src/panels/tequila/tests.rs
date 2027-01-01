@@ -989,6 +989,18 @@ fn the_start_shows_how_many_pipelines_there_are() {
     assert_eq!((starts.shown, overlay::lay([2560, 1440]).len()), (None, before));
 }
 
+#[test]
+fn the_lamps_in_water_are_set_below_max_ray_tracing() {
+    let keys = ["beer_rr", "water_steady", "water_brightness", "water_sharpness"];
+    let all = larp_game::settings::SETTINGS;
+    let of = |key: &str| all.iter().find(|s| s.key == key).unwrap();
+    assert!(keys.iter().all(|key| menu::page_of_key(key) == Some(menu::RAY_TRACING_PAGE)));
+    assert!(keys[1..].iter().all(|key| of(key).when == larp_game::settings::When::Now));
+    // (Each step of the slider is one the renderer knows: quarters up to four times.)
+    assert!(of("water_brightness").choices.iter().enumerate().all(|(i, c)| c.value == 1.0 + i as f64 / 4.0 && c.text == format!("{:.0}%", c.value * 100.0)));
+    assert!(of("water_brightness").choices.len() == 13 && of("water_sharpness").choices.iter().any(|c| c.text == "normal" && c.value == 2.0));
+}
+
 /// Every visible setting in `settings::shown()` must map explicitly to one
 /// of the 11 F10 categories (zero dropped or silently uncategorized settings).
 #[test]

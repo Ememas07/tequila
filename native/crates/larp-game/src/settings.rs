@@ -228,6 +228,12 @@ pub enum Ours {
     CutsceneGate,
     /// Light from walls and floors is kept from more frames, and steadier (`render::renewed`): 0 the title's own way, 1 on.
     SteadyLight,
+    /// With Max Ray Tracing, lamps in water are gathered over frames and do not flash (`render::raw`): 0 off to 3.
+    WaterSteady,
+    /// How bright those lamps are shown there, 1 to 4 times as they are.
+    WaterBrightness,
+    /// From spread and smooth (0) to as the rays found them (4).
+    WaterSharpness,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
     /// The light of the finished picture on a screen in HDR, times this.
@@ -401,7 +407,9 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
-            Self::DolbyVision | Self::SteadyLight => "off",
+            Self::DolbyVision | Self::SteadyLight | Self::WaterSteady => "off",
+            Self::WaterBrightness => "100%",
+            Self::WaterSharpness => "normal",
             Ours::PadFirstPerson | Ours::AntiLag2 => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -701,6 +709,21 @@ scene_levels!(
     76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100
 );
 
+const WATER_BRIGHTNESS: &[Choice] = &[
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("175%", 1.75),
+    c("200%", 2.0),
+    c("225%", 2.25),
+    c("250%", 2.5),
+    c("275%", 2.75),
+    c("300%", 3.0),
+    c("325%", 3.25),
+    c("350%", 3.5),
+    c("375%", 3.75),
+    c("400%", 4.0),
+];
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Depth of field: also in cutscenes alone. (Off stays first and on last, as in a switch.)
 const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
@@ -1838,6 +1861,36 @@ pub const SETTINGS: &[Setting] = &[
         about: "The left half of the picture keeps the game's own light, the right half has VIPT's.",
         target: Target::ViptSplit,
         choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_steady",
+        page: Page::Picture,
+        label: "Steady water lights",
+        about: "Lamps and signs mirrored in water do not flicker. Higher is calmer. Needs Max Ray Tracing and Water in Ray Reconstruction.",
+        target: Target::Ours(Ours::WaterSteady),
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_brightness",
+        page: Page::Picture,
+        label: "Water light brightness",
+        about: "How bright lamps and signs are in water. 100% is as the rays found them. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterBrightness),
+        choices: WATER_BRIGHTNESS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_sharpness",
+        page: Page::Picture,
+        label: "Water sharpness",
+        about: "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterSharpness),
+        choices: &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)],
         when: When::Now,
         env: None,
     },

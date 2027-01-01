@@ -134,7 +134,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "frame_generator" | "frame_generation" | "cutscene_gate" | "reflex" | "amd_anti_lag2" | "frame_warp" | "frame_warp_reach" => FRAME_GEN_PAGE,
 
         // 4. Ray Tracing
-        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
+        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "path_tracing"
         | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
@@ -221,7 +221,7 @@ const UPSCALING_ORDER: &[&str] = &[
 /// Who makes them, how many, when they rest, then the delay.
 const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutscene_gate", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"];
 const RAY_TRACING_ORDER: &[&str] = &[
-    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr",
+    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness",
     "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
@@ -438,7 +438,7 @@ fn text(o: &Shown, pick: Pick) -> String {
         // And a frame rate from the launcher's field.
         None if between_rates(o).is_some() => format!("custom ({})", o.usual),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice | Ours::WaterBrightness)) => o.usual.clone(),
         None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
         Some(i) if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -461,7 +461,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume | Ours::WaterBrightness))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -479,7 +479,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
     if edit == 0 && o.def.target == Target::Reno4(1) {
         return index(o.def.choices.iter().position(|c| c.text == "1000"));
     }
-    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume | Ours::WaterBrightness)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -487,7 +487,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
 
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
-    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures) || (def.key == "vignette" && def.when == When::Now)
+    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures | Target::Ours(Ours::WaterSteady | Ours::WaterSharpness)) || (def.key == "vignette" && def.when == When::Now)
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -578,6 +578,7 @@ fn status(o: &Shown) -> String {
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
+        Target::Ours(what @ (Ours::WaterSteady | Ours::WaterBrightness | Ours::WaterSharpness)) => render::raw::water_status(what != Ours::WaterSteady).into(),
         _ => String::new(),
     }
 }

@@ -787,6 +787,9 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
         Ours::CutsceneGate => crate::render::generate::rest_in_cutscenes(value == Some(1.0)),
+        Ours::WaterSteady => crate::render::raw::ask_water_steady(value.unwrap_or(0.0) as u32),
+        Ours::WaterBrightness => crate::render::raw::ask_water_brightness(value.unwrap_or(1.0)),
+        Ours::WaterSharpness => crate::render::raw::ask_water_sharpness(value.unwrap_or(2.0) as u32),
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),

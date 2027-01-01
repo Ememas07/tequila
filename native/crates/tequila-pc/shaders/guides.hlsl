@@ -12,6 +12,7 @@
 #define WATER_RAYS (1u << 17)
 #define MOTION (1u << 18)
 #define OBJECTS (1u << 19)
+#define WATER_HIT (1u << 20)
 #define MISS 65504.0
 #define LARP_SKY_HIT 64.0
 #define LARP_ROUGH_CUTOFF 0.48
@@ -602,6 +603,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         float2 motion = m.surface;
         [branch] if (own) motion = reflected(id.xy, at.xy, nr, tap, m);
         if (inside) albedo_out[id.xy] = float4(motion, 0, 0);
+        return;
+    }
+    // Behind raw_distance.hlsl, which knows only the rays of solid things and has written those of the ground below.
+    [branch] if ((flags & WATER_HIT) != 0u) {
+        float4 water;
+        float depth;
+        if (id.x < width && id.y < height && water_at(id.xy, depth_in[id.xy], water, depth))
+            hit_out[id.xy] = (flags & WATER_RAYS) != 0u ? resolved(water_hit_in, water_grid[uint2(0,0)], id.xy) : 0.0;
         return;
     }
     [branch] if ((flags & (KEEP_WATER | KEEP_RAYS)) != 0u) {

@@ -28,6 +28,8 @@ use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+#[path = "rr_glow.rs"]
+pub(super) mod glow;
 #[path = "rr_reflections.rs"]
 mod reflections;
 #[path = "rr_objects.rs"]
@@ -309,6 +311,11 @@ pub(crate) fn ask_force(on: bool) {
 
 pub(super) fn hold_force() {
     FORCE_HELD.store(true, Relaxed);
+}
+
+/// It is told of the water (`LARP_RR_WATER`).
+pub(super) fn knows_water() -> bool {
+    reflections::water()
 }
 
 /// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`, or because the light is that of paths ([`super::vipt`]), which nothing
@@ -635,6 +642,27 @@ impl View {
         let mut all = [p[2][2]; 13];
         [axis(right, p[0][0]), axis(up, p[1][1]), axis(back, p[3][2])].iter().enumerate().for_each(|(i, row)| all[4 * i..4 * i + 4].copy_from_slice(row));
         all
+    }
+
+    /// The camera of the next frame, if it goes on as from `before` to this one.
+    fn next(&self, before: &View) -> View {
+        // (Both turn only: the way back is the matrix on its side.)
+        let turned: Matrix = std::array::from_fn(|i| std::array::from_fn(|j| {
+            (0..4).flat_map(|k| (0..4).map(move |l| (k, l))).map(|(k, l)| self.turned[i][k] * before.turned[l][k] * self.turned[l][j]).sum()
+        }));
+        let back = std::array::from_fn(|i| std::array::from_fn(|j| turned[j][i]));
+        View { turned, back, eye: std::array::from_fn(|i| 2.0 * self.eye[i] - before.eye[i]), ..*self }
+    }
+
+    /// Whether it looks from the same place the same way as another, and makes a picture alike.
+    fn same(&self, other: &View) -> bool {
+        self.eye == other.eye && self.turned == other.turned && self.alike(other)
+    }
+
+    /// Whether it makes a picture as another does, from less than a hundred metres away: that of a shadow or a mirror does not.
+    fn alike(&self, other: &View) -> bool {
+        let lens = |v: &View| [v.projection[0][0], v.projection[1][1]];
+        lens(self).iter().zip(lens(other)).all(|(a, b)| (a / b - 1.0).abs() < 0.05) && (0..3).map(|i| (self.eye[i] - other.eye[i]).powi(2)).sum::<f32>() < 1e4
     }
 
     /// Whether a picture drawn with it is moved by so many pixels.
@@ -1083,7 +1111,8 @@ fn poll(short: bool) {
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
     objects::poll(retire, pressure, through);
-    reflections::poll(retire, pressure, through);
+    reflections::poll(retire, pressure, &through);
+    glow::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -1231,9 +1260,13 @@ pub(super) fn guides_in<'a>(
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    if raw.is_none() {
-        found.snapshots.bind(&mut reads, &mut words);
+    let rays = raw.is_some();
+    found.snapshots.bind(&mut reads, &mut words, rays);
+    let tries = super::raw::tries();
+    if rays && !tries.guides {
+        words[15] &= !(reflections::WATER | reflections::WATER_RAYS);
     }
+    let moves = super::raw::specmv() || tries.motion;
     let clean = {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
@@ -1252,10 +1285,17 @@ pub(super) fn guides_in<'a>(
     let raw_done = done.is_some();
     dlss_inputs::guide_barriers(batch.list, guides, clean, false, raw_done);
     done.transpose()?;
-    if raw_done && super::raw::specmv() {
+    if rays && words[15] & reflections::WATER != 0 {
+        reflections::record_water_hit(device, batch, words, &reads, writes[3], found.nothing).ok_or("the water's distances have no pass")?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("Max Ray Tracing: Ray Reconstruction is told of the water, and not of the ground below it"));
+    }
+    if raw_done && moves {
         words[15] |= reflections::SCENE_RAYS;
     }
-    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+    // (With raw rays the model finds the movement of what is mirrored by the distances. The water's alone would give all else the ground's.)
+    if (!super::raw::goes() || moves)
+        && let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
     }
     let [a, b, c, d, mask] = guides;

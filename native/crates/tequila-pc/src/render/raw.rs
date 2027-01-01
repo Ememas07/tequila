@@ -607,12 +607,115 @@ fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) 
     Ok(())
 }
 
+/// For tries while the game runs, `LARP_RR_RAW_WATER_TRY`: a file with `guides=1 motion=0 smooth=0 cap=0 keep=0 spread=0 even=0 waves=0 gain=0`, read again and again. Without it those count.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Tries {
+    /// Ray Reconstruction is told of the water.
+    pub(super) guides: bool,
+    /// And of how what is mirrored moves.
+    pub(super) motion: bool,
+    /// Over how many pixels each way the water's rays are evened out.
+    smooth: u32,
+    /// No ray of the water's counts for more than two to the power of this times what is usual around it (0: all count in full).
+    cap: u32,
+    /// What it had above that is gathered over 6 << `keep` frames (0: it is lost), and `spread` fifths of it go to what is around in each.
+    keep: u32,
+    spread: u32,
+    /// How readily that of few rays is spread along the reflection, in halves (0: never).
+    even: u32,
+    /// How much the waves of now shape the light, in halves (0: not at all).
+    waves: u32,
+    /// How much brighter than it is that light is shown, in quarters.
+    gain: u32,
+}
+
+impl Tries {
+    const USUAL: Tries = Tries { guides: true, motion: false, smooth: 0, cap: 0, keep: 0, spread: 0, even: 0, waves: 0, gain: 0 };
+
+    fn read(text: &str) -> Tries {
+        let of = |name: &str| text.split_whitespace().filter_map(|w| w.split_once('=')).find(|(k, _)| *k == name).and_then(|(_, v)| v.parse::<u32>().ok());
+        Tries { guides: of("guides").unwrap_or(1) != 0, motion: of("motion").unwrap_or(0) != 0, smooth: of("smooth").unwrap_or(0).min(7), cap: of("cap").unwrap_or(0).min(7), keep: of("keep").unwrap_or(0).min(3), spread: of("spread").unwrap_or(0).min(3), even: of("even").unwrap_or(0).min(7), waves: of("waves").unwrap_or(0).min(7), gain: of("gain").unwrap_or(0).min(12) }
+    }
+
+    /// As the settings say. A level that is steadier cuts what one ray may bring sooner and gathers it for longer; a sharper one spreads less
+    /// and has more of the waves' shape.
+    fn chosen([steady, gain, sharp]: [u32; 3]) -> Tries {
+        let (cap, keep) = [(0, 0), (3, 2), (2, 3), (1, 3)][steady.min(3) as usize];
+        let (even, waves) = [(7, 0), (6, 2), (4, 4), (2, 6), (0, 7)][sharp.min(4) as usize];
+        if cap == 0 { Tries::USUAL } else { Tries { cap, keep, even, waves, gain, ..Tries::USUAL } }
+    }
+
+    /// Whether [`rr::glow`] is asked for.
+    pub(super) fn glows(self) -> bool {
+        self.cap != 0 && self.keep != 0
+    }
+
+    /// As [`layer`] takes them.
+    fn evens(self) -> u32 {
+        self.smooth | self.cap << 3
+    }
+}
+
+/// What the player chose for the lamps in water: how steady (0: not at all), how many quarters brighter, how sharp.
+static WATER: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(2)];
+
+pub(crate) fn ask_water_steady(level: u32) {
+    WATER[0].store(level, Relaxed);
+}
+
+/// So many times as bright as they are.
+pub(crate) fn ask_water_brightness(times: f64) {
+    WATER[1].store(((times - 1.0) * 4.0).round().clamp(0.0, 12.0) as u32, Relaxed);
+}
+
+pub(crate) fn ask_water_sharpness(level: u32) {
+    WATER[2].store(level, Relaxed);
+}
+
+/// Why a choice for the lamps in water has no effect now, for its row in the menu. `needs_steady`: it is not the one that turns them steady.
+pub(crate) fn water_status(needs_steady: bool) -> &'static str {
+    if !armed() {
+        "No effect now: Max Ray Tracing is off."
+    } else if !rr::knows_water() {
+        "No effect now: turn on Water in Ray Reconstruction in the launcher."
+    } else if needs_steady && !tries().glows() {
+        "No effect now: Steady water lights is off."
+    } else {
+        ""
+    }
+}
+
+/// What `LARP_RR_RAW_WATER_TRY` says, if it is given: it goes before the settings.
+fn tried() -> Option<Tries> {
+    static NOW: OnceLock<Option<&'static Mutex<Tries>>> = OnceLock::new();
+    let now = NOW.get_or_init(|| {
+        static SAID: Mutex<Tries> = Mutex::new(Tries::USUAL);
+        let path = std::env::var("LARP_RR_RAW_WATER_TRY").ok()?;
+        tracing::info!("Max Ray Tracing: water is tried as {path} says");
+        let _ = std::thread::Builder::new().name("water tries".into()).spawn(move || loop {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let tries = Tries::read(&text);
+                if std::mem::replace(&mut *held(&SAID), tries) != tries {
+                    tracing::info!("Max Ray Tracing: water is tried with {tries:?}");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        Some(&SAID)
+    });
+    now.map(|said| *held(said))
+}
+
+pub(super) fn tries() -> Tries {
+    tried().unwrap_or_else(|| Tries::chosen(WATER.each_ref().map(|w| w.load(Relaxed))))
+}
+
 /// The samples of what water or glass mirrors, and whose they are, go into the two targets of the engine's. `counted`: as [`Energy::counted`];
 /// `nothing`: an address of noughts; `water`: keeps the engine's result where a water pixel was filled from history.
-fn layer(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, reads: [Seen; 2], writes: [Seen; 2], size: [u32; 2], counted: Option<u64>, nothing: u64, water: bool) -> Result<(), String> {
+fn layer(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, reads: [Seen; 2], writes: [Seen; 2], size: [u32; 2], counted: Option<u64>, nothing: u64, water: Option<u32>) -> Result<(), String> {
     let mut passes = held(&PASSES);
     let pass = &mut passes.as_mut().ok_or("no programs of ours")?.layers;
-    let flags = u32::from(counted.is_some()) | (u32::from(water) << 1);
+    let flags = u32::from(counted.is_some()) | (u32::from(water.is_some()) << 1) | (water.unwrap_or(0) << 2);
     let words = [size[0], size[1], (writes[0].0 != writes[1].0).into(), flags];
     written(list, [writes[0].0, writes[1].0], || pass.run_with(device, &Batch::new(list), &words, &reads.map(Some), &writes, &[counted.unwrap_or(nothing)], size.map(|n| n.div_ceil(8))));
     Ok(())
@@ -1082,7 +1185,19 @@ impl Recorder {
             let (read, written) = ([samples.tex.clone(), owners.tex.clone()], outputs.map(|t| t.tex.clone()));
             let mut done = Err("no list to be had".to_owned());
             let buffers = counted.map(|va| (va, 12));
-            self.aside_reading(&read, &written, buffers.as_slice(), |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing, water));
+            self.aside_reading(&read, &written, buffers.as_slice(), |list| {
+                let (tries, writes) = (tries(), [outputs[0].seen(), outputs[1].seen()]);
+                if water && tries.glows() {
+                    let of = rr::glow::Layer { samples: samples.seen(), owners: owners.seen(), writes, size, counted, nothing };
+                    let how = rr::glow::How { times: (1 << tries.cap) as f32, frames: (6 << tries.keep) as f32, spread: tries.spread as f32 * 0.2, evenly: tries.even as f32 * 0.5, waves: tries.waves as f32 * 0.5, gain: 1.0 + tries.gain as f32 * 0.25 };
+                    match rr::glow::record(&r.device, list, r.space.frames(), &of, how) {
+                        Ok(true) => return done = Ok(()),
+                        Ok(false) => {}
+                        Err(why) => return done = Err(why),
+                    }
+                }
+                done = layer(&r.device, list, [samples.seen(), owners.seen()], writes, size, counted, nothing, water.then(|| tries.evens()));
+            });
             done
         }
     }

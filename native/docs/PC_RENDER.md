@@ -1969,6 +1969,16 @@ and everything is as without it then. While Ray Reconstruction works, reflection
 (`raw.rs`); the quality of reflections stays at Ultra, and another upscaler has to wait for the next start. `LARP_RAW_SHADOWS=sun` or `1` does the same for
 shadows (`raw_shadows.rs`, form 81), from picture to picture. The programs of both are compiled before play. Nobody has yet seen the game run with either.
 
+Few rays of water find a lamp, and each that does would flash. With `LARP_RR_WATER` on, F10 > Ray Tracing has for that, at once:
+
+| Setting | What it does |
+| --- | --- |
+| `water_steady` | what a ray brings above 8, 4 or 2 times the usual around it is gathered over some 24, 48 or 48 frames (`low`, `medium`, `high`; off by default) |
+| `water_brightness` | shows that light up to four times as bright, and nothing else of the water |
+| `water_sharpness` | `softest` spreads the light of few rays along the reflection, `sharpest` leaves it as the waves shape it, with more spots |
+
+They have no variables (`rr_glow.rs`, `raw_water.hlsl`). `LARP_RR_RAW_WATER_TRY=<file>` goes before them, for trying single numbers while the game runs.
+
 ## Light by paths (VIPT)
 
 `render/vipt.rs`, F10 > Ray Tracing > VIPT Path Tracing (`vipt`; off by default), after VIPT 0.4.2 by noasden. It is a hybrid: the engine draws its surfaces and
