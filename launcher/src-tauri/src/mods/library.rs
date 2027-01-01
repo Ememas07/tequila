@@ -2529,6 +2529,9 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 impl Overview {
+    pub(super) fn has_package(&self, id: &str) -> bool {
+        self.packages.iter().any(|p| p.id == id)
+    }
     /// Puts each warning of the compatibility scan on the packages it names.
     pub(super) fn attribute(&mut self, root: &Path, warnings: &[String]) {
         let rules = catalog::rules(root);
@@ -2740,7 +2743,25 @@ pub(crate) fn overview(dir: &Path) -> Overview {
         },
     }
 }
+/// `overview` for the Mods page, which shows one package: only `id` is checked
+/// against the disk and keeps its files. The others stay for the enabled count
+/// and `gone`.
+pub(crate) fn page_overview(dir: &Path, id: &str) -> Overview {
+    match describe_only(dir, Some(id)) {
+        Ok(mut view) => {
+            view.catalog.clear();
+            view
+        }
+        Err(e) => Overview {
+            error: format!("{e:#}"),
+            ..Default::default()
+        },
+    }
+}
 fn describe(dir: &Path) -> Result<Overview> {
+    describe_only(dir, None)
+}
+fn describe_only(dir: &Path, only: Option<&str>) -> Result<Overview> {
     let root = root_of(dir)?;
     let l = current(root)?;
     let mut v = Overview {
@@ -2786,6 +2807,15 @@ fn describe(dir: &Path) -> Result<Overview> {
             .push((row[0].into(), row[1].into(), row[2].into()));
     }
     for p in &mut v.packages {
+        if only.is_some_and(|id| id != p.id) {
+            if p.enabled && gone(root, p) {
+                v.gone.insert(p.id.clone());
+            }
+            p.files.clear();
+            p.defaults.clear();
+            p.shared.clear();
+            continue;
+        }
         if p.enabled {
             // (A missing settings file is one the mod writes again.)
             let mut lost = deleted(root, p);

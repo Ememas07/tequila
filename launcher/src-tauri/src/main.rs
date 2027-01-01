@@ -1533,6 +1533,7 @@ fn main() {
             inspect_vk_profile,
             import_from_vk,
             mods::list_mods,
+            mods::mods_overview,
             mods::set_mod_profile,
             mods::manage_library,
             mods::preview_mods,

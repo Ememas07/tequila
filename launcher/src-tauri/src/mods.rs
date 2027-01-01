@@ -83,6 +83,24 @@ pub struct InstallReport {
     notes: Vec<String>,
 }
 
+/// What the Mods page shows: `ModList` without the checks of every mod file.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModsOverview {
+    library: library::Overview,
+    all_off: bool,
+    env_off: bool,
+    game_folder: Option<PathBuf>,
+}
+
+/// What a `manage_library` change did. The page reads the state again itself.
+#[derive(Debug, Serialize)]
+pub struct ChangeReport {
+    installed: Vec<String>,
+    conflicts: Vec<String>,
+    notes: Vec<String>,
+}
+
 /// The mods that load `.asi` files themselves, in lower case: `ASI_HOSTS` of
 /// both engines.
 const ASI_HOSTS: [&str; 1] = ["vicehook.dll"];
@@ -146,6 +164,22 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
         mods,
         dir,
     })
+}
+
+fn page(dir: PathBuf) -> ModsOverview {
+    let mut library = library::page_overview(&dir, "vise");
+    // Only an installed package can be given a warning.
+    if let Some(root) = dir.parent()
+        && library.has_package("vise")
+    {
+        library.attribute(root, &compat::scan(&dir).warnings);
+    }
+    ModsOverview {
+        library,
+        all_off: larp_modman::is_all_off(&dir),
+        env_off: larp_modman::env_off(),
+        game_folder: larp_modman::game_folder_of(&dir),
+    }
 }
 
 fn is_asi_host(name: &str) -> bool {
@@ -268,6 +302,14 @@ pub fn list_mods(config: Config) -> Reply<ModList> {
     reply(mods_dir(&config).and_then(snapshot))
 }
 
+/// `list_mods` for the Mods page, off the window's thread.
+#[tauri::command]
+pub async fn mods_overview(config: Config) -> Reply<ModsOverview> {
+    tauri::async_runtime::spawn_blocking(move || reply(mods_dir(&config).map(page)))
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+}
+
 #[tauri::command]
 pub fn set_mod_enabled(config: Config, name: String, enabled: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
@@ -309,7 +351,7 @@ pub fn move_mod(config: Config, name: String, position: usize) -> Reply<ModList>
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mods_off(config: Config, off: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
         Ok(larp_modman::set_all_off(dir, off)?)
@@ -364,16 +406,22 @@ fn find_mod_tool(root: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub fn mod_tool_status(config: Config) -> Reply<ModToolStatus> {
+pub async fn mod_tool_status(config: Config) -> Reply<ModToolStatus> {
+    tauri::async_runtime::spawn_blocking(move || tool_status(&config))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn tool_status(config: &Config) -> ModToolStatus {
     let root = process::runtime_dir(&config.paths.larp_exe).ok();
     let tool = find_mod_tool(root.as_deref());
-    reply(Ok(ModToolStatus {
+    ModToolStatus {
         found: tool.is_some(),
         path: tool.map(|tool| tool.display().to_string()).unwrap_or_default(),
         bisect_active: root.as_deref().is_some_and(library::bisect_active),
         safe_mode: root.as_deref().is_some_and(library::safe_mode),
         pending: root.is_some_and(|root| root.join("ModLibrary").join("pending.json").is_file()),
-    }))
+    }
 }
 
 /// Starts the mod tool on the folder of tequila.exe and does not wait for it.
@@ -460,11 +508,11 @@ pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModLi
 }
 
 #[tauri::command(async)]
-pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool, replace_owned:Option<bool>)->Reply<InstallReport>{
+pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool, replace_owned:Option<bool>)->Reply<ChangeReport>{
  reply((||{
  let _operation=state.operations.try_lock().map_err(|_|anyhow::anyhow!("Another launcher operation is in progress"))?;
  ensure!(!state.runner.busy() && !crate::native::running(),"Close the game before changing mods");
- let (out,dir)=exclusive(&config,|dir|{
+ let (out,_)=exclusive(&config,|dir|{
   ensure_no_bisect(dir)?;
   install::check_writable(dir)?;
   let root=dir.parent().context("No installation")?;
@@ -473,7 +521,7 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
   if op=="add" { library::add_with_replace(root,&sources,overwrite,None,replace_owned.unwrap_or(false),Some(&config.paths.game_dir)) }
   else { Ok(install::Outcome{notes:library::action(root,&op,&id,&value)?,..Default::default()}) }
  })?;
- Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
+ Ok(ChangeReport{installed:out.installed,notes:out.notes,conflicts:out.conflicts})
  })())
 }
 

@@ -7,27 +7,6 @@ import { getLanguage, t } from '../i18n'
 import { communityNoticeHtml } from './community.js'
 import strings from './strings.json'
 
-type ProblemCode = 'broken' | 'not64Bit' | 'notDll' | 'unreadable' | 'duplicate' | 'missingDlls'
-
-export interface ModProblem {
-  code: ProblemCode
-  /** The missing DLLs. */
-  names: string[]
-}
-
-export interface ModRow {
-  name: string
-  path: string
-  kind: string
-  size: number
-  enabled: boolean
-  position: number | null
-  /** The enabled mod that loads this one in Tequila's place. */
-  host: string | null
-  isHost: boolean
-  problem: ModProblem | null
-}
-
 interface Package {
   id: string, title: string, version: string, enabled: boolean, manual: boolean, files: Record<string,string>
 }
@@ -38,17 +17,15 @@ interface Library {
   off_inside: string[], deleted: Record<string,string[]>, modified?: Record<string,string[]>,
   gone: string[], broken: string[]
 }
-export interface ModList {
+/** `mods_overview`: only VISE Runner's package is checked and has its files. */
+export interface ModsOverview {
   library?: Library
-  dir: string
   allOff: boolean
   envOff: boolean
   gameFolder: string | null
-  mods: ModRow[]
 }
 
-interface InstallReport {
-  list: ModList
+interface ChangeReport {
   installed: string[]
   conflicts: string[]
   notes: string[]
@@ -92,7 +69,7 @@ const TOOL_MISSING = 'tequila-modtool.exe was not found. Put it in the tools fol
 export function createModsPage(host: ModsHost): ModsPage {
   const { esc, icons } = host
 
-  let list: ModList | undefined
+  let list: ModsOverview | undefined
   let tool: ToolStatus | undefined
   let failed: string | undefined
   let busy = false
@@ -257,7 +234,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const config = host.config()
     const [status, mods] = await Promise.allSettled([
       invoke<ToolStatus>('mod_tool_status', { config }),
-      invoke<ModList>('list_mods', { config }),
+      invoke<ModsOverview>('mods_overview', { config }),
     ])
     if (mine !== request) return
     tool = status.status === 'fulfilled' ? status.value : undefined
@@ -293,7 +270,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     confirming = false
     notes = []
     working = op === 'install' ? 'Downloading and checking the release\u2026' : 'Applying changes\u2026'
-    const result = await run<InstallReport>('manage_library', { op, id, value, sources: [], overwrite: false })
+    const result = await run<ChangeReport>('manage_library', { op, id, value, sources: [], overwrite: false })
     if (!result) return
     notes = result.notes
     redraw()
@@ -394,7 +371,7 @@ export function createModsPage(host: ModsHost): ModsPage {
           await manage('preset', 'Custom')
           return true
         case 'mods-all-on':
-          await run<ModList>('set_mods_off', { off: false })
+          await run('set_mods_off', { off: false })
           return true
         case 'mods-notes-dismiss':
           notes = []
