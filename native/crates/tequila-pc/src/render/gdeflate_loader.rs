@@ -49,7 +49,7 @@ const STAGING: [u32; 2] = [16 << 20, 32 << 20];
 const SMALL_CARD: u64 = 10 << 30;
 /// Textures the cache lacks that are noted at most.
 const WANTED: usize = 4096;
-/// Files of the cache that stay open.
+/// Files of the cache that stay open when nobody reads them.
 const OPEN: usize = 64;
 /// Textures nobody has any more that stay whole for the next ones like them ([`Ring`]): bytes of one, of all, how many, and for how long.
 pub(super) const RING_ONE: u64 = 8 << 20;
@@ -719,6 +719,46 @@ impl<K: PartialEq, T> Ring<K, T> {
     }
 }
 
+/// The cache's files that are open, the one asked for last at the end, each with the last batch that reads from it.
+///
+/// DirectStorage has no hold of its own on a file: one that is let go while a request for it is on its way is read after it is gone. So a file
+/// stays until its batch is over, however many there are then.
+struct Opened<T> {
+    all: VecDeque<(PathBuf, T, u64)>,
+    /// The batch that requests go to now.
+    batch: u64,
+}
+
+impl<T> Default for Opened<T> {
+    fn default() -> Self {
+        Opened { all: VecDeque::new(), batch: 1 }
+    }
+}
+
+impl<T: Clone> Opened<T> {
+    /// The file, for a request of the batch that is open now.
+    fn get(&mut self, path: &Path) -> Option<T> {
+        let at = self.all.iter().position(|(p, ..)| p == path)?;
+        let (path, file, _) = self.all.remove(at)?;
+        self.all.push_back((path, file.clone(), self.batch));
+        Some(file)
+    }
+
+    /// The same for one that was not open. `reached` is the last batch that is over.
+    fn add(&mut self, path: &Path, file: T, reached: u64) {
+        // (A card that is gone says that all is over. It is not: DirectStorage may still read.)
+        let reached = if reached == u64::MAX { 0 } else { reached };
+        while self.all.len() >= OPEN && self.all.front().is_some_and(|(.., batch)| *batch <= reached) {
+            self.all.pop_front();
+        }
+        self.all.push_back((path.to_owned(), file, self.batch));
+    }
+
+    fn ended(&mut self, batch: u64) {
+        self.batch = batch + 1;
+    }
+}
+
 /// DirectStorage 1.4 (`dstorage.h`, SDK version 400), by its vtables.
 mod direct {
     use std::mem::offset_of;
@@ -820,7 +860,7 @@ mod direct {
         queue: IUnknown,
         statuses: IUnknown,
         codec: Mutex<Codec>,
-        files: Mutex<VecDeque<(PathBuf, IUnknown)>>,
+        files: Mutex<Opened<IUnknown>>,
         fence: ID3D12Fence,
         staging: u32,
         pub(super) said: String,
@@ -935,11 +975,7 @@ mod direct {
 
         fn file(&self, path: &Path) -> Result<IUnknown, String> {
             let mut files = lock(&self.files);
-            if let Some(at) = files.iter().position(|(p, _)| p == path)
-                && let Some(one) = files.remove(at)
-            {
-                let file = one.1.clone();
-                files.push_back(one);
+            if let Some(file) = files.get(path) {
                 return Ok(file);
             }
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -948,11 +984,7 @@ mod direct {
                 let open: unsafe extern "system" fn(*mut c_void, *const u16, *const GUID, *mut *mut c_void) -> HRESULT = call(&self.factory, 4);
                 made("a file of the cache", &FILE, |id, to| open(self.factory.as_raw(), wide.as_ptr(), id, to))?
             };
-            if files.len() >= OPEN {
-                // (Requests on their way have their own hold on it.)
-                files.pop_front();
-            }
-            files.push_back((path.to_owned(), file.clone()));
+            files.add(path, file.clone(), self.reached());
             Ok(file)
         }
     }
@@ -961,7 +993,7 @@ mod direct {
         fn request(&self, path: &Path, region: Region, into: &ID3D12Resource, part: u32) -> Result<(), String> {
             let file = self.file(path)?;
             let request = request(file.as_raw() as u64, region, into.as_raw() as u64, part);
-            // SAFETY: `EnqueueRequest(request)`. The queue takes its own hold on the file and the texture.
+            // SAFETY: `EnqueueRequest(request)`. `files` keeps the file until the batch is over, and the files' books keep the texture.
             unsafe {
                 let f: unsafe extern "system" fn(*mut c_void, *const Request) = call(&self.queue, 3);
                 f(self.queue.as_raw(), &request);
@@ -980,6 +1012,7 @@ mod direct {
                 let f: unsafe extern "system" fn(*mut c_void) = call(&self.queue, 6);
                 f(q);
             }
+            lock(&self.files).ended(value);
         }
 
         fn reached(&self) -> u64 {
@@ -1356,7 +1389,7 @@ mod tests {
     }
 
     impl Bench {
-        fn new(gpu: Gpu, wire: Box<dyn Wire>, store: Arc<Cache>) -> Bench {
+        fn new(gpu: Gpu, wire: Box<dyn Wire>, store: Arc<dyn Store>) -> Bench {
             limit::Pressure::Normal.publish();
             let card = Card::new(&gpu.device).unwrap();
             let loader = Arc::new(Loader::over(wire));
@@ -1544,6 +1577,90 @@ mod tests {
         assert_eq!(b.card.ringed_bytes(), 0);
         let (all, free) = b.card.memory();
         assert_eq!(all, free);
+    }
+
+    #[test]
+    fn a_file_stays_open_until_its_batch_is_over() {
+        let mut files = Opened::default();
+        let name = |n: usize| PathBuf::from(n.to_string());
+        let file = Arc::new(());
+        let ask = |files: &mut Opened<Arc<()>>, n: usize, reached: u64| {
+            if files.get(&name(n)).is_none() {
+                files.add(&name(n), file.clone(), reached);
+            }
+        };
+        // One batch that reads from more files than stay open.
+        (0..3 * OPEN).for_each(|n| ask(&mut files, n, 0));
+        assert_eq!(files.all.len(), 3 * OPEN, "all of them are read from");
+        files.ended(1);
+        // The first is asked for again by the next one, and the card is not through with either.
+        ask(&mut files, 0, 0);
+        ask(&mut files, 1000, 0);
+        assert_eq!(files.all.len(), 3 * OPEN + 1);
+        files.ended(2);
+        // The first batch is over: what only that one read goes.
+        ask(&mut files, 1001, 1);
+        assert_eq!(files.all.len(), OPEN);
+        assert!(files.get(&name(0)).is_some() && files.get(&name(1000)).is_some());
+        files.ended(3);
+        (2000..2000 + OPEN).for_each(|n| ask(&mut files, n, u64::MAX));
+        assert!(files.get(&name(0)).is_some(), "a card that is gone ends nothing");
+        files.ended(4);
+        ask(&mut files, 3000, 4);
+        assert_eq!(files.all.len(), OPEN);
+        assert_eq!(Arc::strong_count(&file), 1 + OPEN, "what is not kept is let go");
+    }
+
+    /// Textures that each lie in a file of their own.
+    struct Apart(Vec<Arc<Cache>>);
+
+    impl Store for Apart {
+        fn find(&self, ask: &Ask) -> Found {
+            self.0.get(ask.content.index as usize).map_or(Found::Missing, |one| Found::Here(one.entry.clone()))
+        }
+        fn stored(&self, _: &Entry, _: &Region) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    /// Many more files at once than stay open. (`LARP_PC_DSTORAGE_DIR` as below.)
+    #[test]
+    #[ignore = "needs DirectStorage 1.4 (LARP_PC_DSTORAGE_DIR) and a card"]
+    fn directstorage_reads_from_more_files_than_stay_open() {
+        const FILES: u32 = 6 * OPEN as u32;
+        let gpu = Gpu::get().expect("a card");
+        let codec = direct::codec().expect("DirectStorage");
+        let folder = std::env::temp_dir().join(format!("tequila-gdeflate-many-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let key = described(3, 300, 200, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let (all, mut pieces): (Vec<_>, Vec<_>) = (0..FILES)
+            .map(|n| {
+                let (_, pieces) = painted(&layout, n);
+                let path = folder.join(format!("{n}.bin"));
+                let cache = Cache::of(&key, &pieces, &path, |raw| codec.pack(raw));
+                std::fs::write(&path, &cache.bytes).unwrap();
+                (cache, pieces[&(0, 0)].clone())
+            })
+            .unzip();
+        let wire = direct::Direct::open(&gpu.device, STAGING[0]).unwrap();
+        let mut b = Bench::new(gpu, Box::new(wire), Arc::new(Apart(all)));
+        for index in 0..FILES {
+            let h = hand_out(&Range { content: Some(Content { path: 7, index: index as _ }), ..range(key, Kind::InPlace, 0) });
+            assert!(!wants_reads(h), "it is in the cache");
+            handle_api::issued(h);
+        }
+        b.settle();
+        println!("{}", b.loader.line());
+        assert_eq!(b.loader.counts.failed.load(Relaxed), 0, "{}", b.loader.line());
+        assert_eq!(b.filled.len(), FILES as usize);
+        for tex in &b.filled {
+            let came = b.card.read(tex, &layout, 0).expect("read back");
+            let at = pieces.iter().position(|one| *one == came).expect("the bytes of one of the files, and each once");
+            pieces.swap_remove(at);
+        }
+        assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The whole way with DirectStorage itself: `LARP_PC_DSTORAGE_DIR` names the folder of dstorage.dll and dstoragecore.dll 1.4.
