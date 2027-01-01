@@ -1030,8 +1030,9 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   in a pool (`u254`), and a top level has a list, one word for each instance, of where (`u248`, `u249`). The word is `all ones` where there is
   none: the program has a path for it. All six want the corners for nothing but the direction the triangle faces, so that is what is kept: 8 bytes
   a triangle (`rays_normals.hlsl`, `renewed/normals.rs`) in place of 36. The six read both forms (`shaders/programs/kept_normals.hlsli`); the
-  highest bit of the first word says which it is. The corners are kept as before with `LARP_PC_RT_NORMALS=0`, on every NVIDIA card that
-  traces rays (VIPT reads them and can be turned on at any time), with Tequila's own path tracing on at the start,
+  highest bit of the first word says which it is. The corners are kept as before with `LARP_PC_RT_NORMALS=0`, for every structure built while
+  VIPT is on (of older ones it reads the direction, and the size, 12 bits in the same 8 bytes: `vipt/kept_triangle.hlsli`; with
+  `LARP_PC_VIPT_CORNERS=1` it waits for the next start instead), with Tequila's own path tracing on at the start,
   where one of the six is not ours, and where a shader the six are made from was changed since: `build_normals.rs` sees that and warns, and
   `shaders/programs/build_normals.py` makes them anew. (For the change of #147 a second program is there, and the build takes it.) That path tracing switched
   on later finds no corners and goes without them.

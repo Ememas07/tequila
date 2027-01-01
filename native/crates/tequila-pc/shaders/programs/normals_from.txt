@@ -1,4 +1,4 @@
-c1f22c69f587862c shaders/rays_normals.hlsl
+ae45d8737443f92b shaders/rays_normals.hlsl
 d55578957576b945 shaders/rays.hlsl
 232c6d9ad05914cc shaders/programs/kept_normals.hlsli
 925b318307feabd8 ../../../shaders/native-replace/08e50a381bf0a55d.compute.hlsl

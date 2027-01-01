@@ -330,6 +330,7 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax, out HitMe
     mesh.transform = m;
     return h;
 }
+#include "kept_triangle.hlsli"
 Hit withGeometry(Hit h, HitMesh mesh, float3 o, float3 d)
 {
     if (!h.kind) return h;
@@ -339,14 +340,11 @@ Hit withGeometry(Hit h, HitMesh mesh, float3 o, float3 d)
     float3x3 m = mesh.transform;
     uint off = mesh.sceneIndex ? instances1.Load(4u * mesh.instanceIndex) : instances.Load(4u * mesh.instanceIndex);
     if (off >= NOBODY) return h;
-    uint count = triangles.Load(off);
-    if (g >= count) return h;
-    uint2 bounds = triangles.Load2(off + 4u * (g + 1u));
-    if (bounds.y <= bounds.x || h.prim >= bounds.y - bounds.x) return h;
-    uint at = off + 4u * (count + 2u) + 36u * (bounds.x + h.prim);
-    float3 a = asfloat(triangles.Load3(at)), b = asfloat(triangles.Load3(at + 12)), c = asfloat(triangles.Load3(at + 24));
+    float3 b, c;
+    bool exact;
+    if (!keptEdges(off, g, h.prim, b, c, exact)) return h;
     gTurned = m;
-    float3 n = cross(mul(m, b - a), mul(m, c - a));
+    float3 n = cross(mul(m, b), mul(m, c));
     float l = length(n);
     if (!(l > 1e-12) || !isfinite(l)) return h;
     n /= l;
@@ -1297,13 +1295,11 @@ float2 blown(uint record, uint prim, float2 bary, float3 p)
 {
     uint off = instances1.Load(4u * gInstance);
     if (off >= NOBODY) return bary;
-    uint count = triangles.Load(off);
-    if (gPart >= count) return bary;
-    uint2 bounds = triangles.Load2(off + 4u * (gPart + 1u));
-    if (bounds.y <= bounds.x || prim >= bounds.y - bounds.x) return bary;
-    uint at = off + 4u * (count + 2u) + 36u * (bounds.x + prim);
-    float3 a = asfloat(triangles.Load3(at)), b = asfloat(triangles.Load3(at + 12)), c = asfloat(triangles.Load3(at + 24));
-    float3 u = mul((float3x3)gPlace, b - a), v = mul((float3x3)gPlace, c - a), n = cross(u, v);
+    // (Of what was there before this light was turned on only the direction is kept: it stands still.)
+    float3 b, c;
+    bool exact;
+    if (!keptEdges(off, gPart, prim, b, c, exact) || !exact) return bary;
+    float3 u = mul((float3x3)gPlace, b), v = mul((float3x3)gPlace, c), n = cross(u, v);
     float3 w = flutter(p + camera(gTick ^ 1u).position, (prim >> 1) * 0x9e3779b1u ^ record ^ gInstance * 0x85ebca77u);
     // Seen from its edge a sheet would slide without end.
     float area = dot(n, n), k = dot(gWay, n);

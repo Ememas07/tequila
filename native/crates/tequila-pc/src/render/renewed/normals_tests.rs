@@ -53,9 +53,9 @@ fn off_changes_no_name() {
     assert_ne!(named_with(base, true), base);
 }
 
-/// VIPT reads corners, and its key turns it on long after the structures are built.
+/// Its key turns it on long after the structures are built.
 #[test]
-fn corners_stay_where_vipt_can_be_turned_on() {
+fn vipt_can_be_turned_on_where_an_nvidia_card_traces_rays() {
     assert!(may_trace_paths(0x10de, true));
     assert!(!may_trace_paths(0x10de, false) && !may_trace_paths(0x1002, true) && !may_trace_paths(0x8086, true) && !may_trace_paths(0, true));
 }
@@ -63,7 +63,23 @@ fn corners_stay_where_vipt_can_be_turned_on() {
 /// Nobody has settled it here: corners, as before.
 #[test]
 fn corners_are_kept_until_it_is_settled() {
-    assert!(!kept() && bytes() == 36);
+    assert!(!kept() && !vipt_waits() && form() == Form::Corners);
+    assert_eq!((Form::Corners.bytes(), Form::Corners.of(3)), (36, 3));
+    assert_eq!((Form::Directions.bytes(), Form::Directions.of(3)), (8, 0x8000_0003));
+}
+
+#[test]
+fn vipt_has_corners_while_it_is_on() {
+    const ALL: [bool; 2] = [false, true];
+    for (reads, on) in ALL.into_iter().flat_map(|a| ALL.map(|b| (a, b))) {
+        assert!(ALL.iter().all(|&paths| way(false, paths, reads, on) == Way::Corners), "somebody else's programs read corners");
+        assert_eq!(way(true, false, reads, on), Way::Directions { vipt_waits: false }, "a card it never runs on");
+    }
+    assert_eq!(ALL.map(|on| way(true, true, true, on)), [Way::AsViptIs; 2]);
+    assert_eq!(ALL.map(|on| way(true, true, false, on)), [Way::Directions { vipt_waits: true }, Way::Corners]);
+    assert_eq!(ALL.map(|on| form_of(Way::AsViptIs, on)), [Form::Directions, Form::Corners]);
+    assert_eq!(ALL.map(|on| form_of(Way::Directions { vipt_waits: true }, on)), [Form::Directions; 2]);
+    assert_eq!(ALL.map(|on| form_of(Way::Corners, on)), [Form::Corners; 2]);
 }
 
 #[test]
@@ -77,7 +93,7 @@ fn every_one_has_its_place_in_the_real_pack() {
     assert!(all_ours(&pack));
 }
 
-/// What a program sees of every triangle: its place (or none) and the direction its corners give, worked out as the six do.
+/// What a program sees of every triangle: its place (or none) and the direction its corners give, worked out as the six do. Behind that what VIPT sees of it.
 const LOOKS: &str = concat!(
     "#define RT_NONE 4294967295u
     RWByteAddressBuffer rt_pool : register(u254, space1);
@@ -85,6 +101,10 @@ const LOOKS: &str = concat!(
     cbuffer C : register(b0) { uint copy; };
     ",
     include_str!("../../../shaders/programs/kept_normals.hlsli"),
+    "
+    #define triangles rt_pool
+    ",
+    include_str!("../../../shaders/vipt/kept_triangle.hlsli"),
     "
     float3 unit(float3 v) { return v * rsqrt(dot(v, v)); }
     [RootSignature(\"RootConstants(num32BitConstants = 1, b0), UAV(u254, space = 1), UAV(u0)\")]
@@ -95,11 +115,17 @@ const LOOKS: &str = concat!(
             float3 a = kept_corner(at, 0);
             d = unit(cross(unit(kept_corner(at, 1) - a), unit(kept_corner(at, 2) - a)));
         }
-        o.Store4(16 * n, uint4(at != RT_NONE, asuint(d)));
+        o.Store4(32 * n, uint4(at != RT_NONE, asuint(d)));
+        float3 b, c;
+        bool exact;
+        bool there = keptEdges(copy, n / 512, n % 512, b, c, exact);
+        float3 both = there ? cross(b, c) : 0;
+        o.Store4(32 * n + 16, uint4(asuint(length(both)), asuint(both / max(length(both), 1e-30))));
     }"
 );
 
-/// Two geometries, turned and moved, are kept in both forms; a program must see the same triangles facing the same way.
+/// Two geometries, turned and moved, are kept in both forms, and the corners as the usual program writes them, too. A program must see the same
+/// triangles facing the same way, and VIPT also as large.
 #[test]
 fn a_program_sees_the_same_directions_in_both_forms() {
     let (Some(gpu), Some(looks)) = (Gpu::get(), compiled("cs_6_6", LOOKS)) else { return };
@@ -132,7 +158,7 @@ fn a_program_sees_the_same_directions_in_both_forms() {
     let rows = [[cos, -sin, 0.0, 5.0, sin, cos, 0.0, -3.0, 0.0, 0.0, 1.0, 2.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 9.0, 0.0, 1.0, 0.0, 0.0]];
 
     const PLACE: u32 = 256;
-    let seen = [include_bytes!("../../../shaders/rays_positions.dxil").as_slice(), WRITES].map(|writes| {
+    let seen = [(include_bytes!("../../../shaders/rays_positions.dxil").as_slice(), Form::Corners), (WRITES, Form::Corners), (WRITES, Form::Directions)].map(|(writes, form)| {
         let pool = rays::own_buffer(&gpu.device, 1 << 16).unwrap();
         let out = rays::own_buffer(&gpu.device, 1 << 16).unwrap();
         gpu.write_buffer(&pool, 0, &[0xcd; 1 << 16]);
@@ -150,7 +176,7 @@ fn a_program_sees_the_same_directions_in_both_forms() {
                 for (g, here) in ALL.into_iter().enumerate() {
                     let mut words = [0u32; 24];
                     words[..12].copy_from_slice(&rows[g].map(f32::to_bits));
-                    words[12..].copy_from_slice(&[here, first, g as u32, 2, 6, 12, 0, 3 * count, 2, 6 * first, PLACE, count]);
+                    words[12..].copy_from_slice(&[here, first, g as u32, form.of(2), 6, 12, 0, 3 * count, 2, 6 * first, PLACE, count]);
                     list.SetComputeRoot32BitConstants(0, 24, words.as_ptr().cast(), 0);
                     list.SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());
                     list.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress() + split);
@@ -172,24 +198,33 @@ fn a_program_sees_the_same_directions_in_both_forms() {
         }
         let kept = gpu.read_buffer(&pool, 0, 1 << 16);
         // Nothing behind the last triangle is touched.
-        let each = if kept[PLACE as usize + 3] & 0x80 != 0 { 8 } else { 36 };
+        assert_eq!(kept[PLACE as usize + 3] & 0x80 != 0, form == Form::Directions);
+        let each = form.bytes() as usize;
         let end = PLACE as usize + 4 * 4 + each * count as usize;
         assert!(kept[end..].iter().all(|&b| b == 0xcd) && kept[..PLACE as usize].iter().all(|&b| b == 0xcd), "{each} bytes a triangle");
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
-        gpu.read_buffer(&out, 0, 16 * 3 * 512).chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>()
+        gpu.read_buffer(&out, 0, 32 * 3 * 512).chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>()
     });
-    let mut most = 0f32;
-    for n in 0..3 * 512usize {
-        let [a, b] = [0, 1].map(|form: usize| &seen[form][4 * n..4 * n + 4]);
-        let there = ALL.get(n / 512).is_some_and(|&here| n % 512 < here as usize);
-        assert_eq!([a[0], b[0]], [u32::from(there); 2], "triangle {n}");
-        if there {
-            let apart = (1..4).map(|i| (f32::from_bits(a[i]) - f32::from_bits(b[i])).powi(2)).sum::<f32>().sqrt();
-            assert!(apart.is_finite(), "triangle {n}");
-            most = most.max(apart);
+    let float = |w: &[u32], i: usize| f32::from_bits(w[i]);
+    let apart = |a: &[u32], b: &[u32], from: usize| (from..from + 3).map(|i| (float(a, i) - float(b, i)).powi(2)).sum::<f32>().sqrt();
+    let usual = &seen[0];
+    for (form, limits) in [(1, [2e-6, 2e-6, 2e-6]), (2, [8e-6, 8e-6, 0.007])] {
+        // How far apart the six programs see directions at the most, and VIPT directions and sizes.
+        let mut most = [0f32; 3];
+        for n in 0..3 * 512usize {
+            let [a, b] = [usual, &seen[form]].map(|all| &all[8 * n..8 * n + 8]);
+            let there = ALL.get(n / 512).is_some_and(|&here| n % 512 < here as usize);
+            assert_eq!([a[0], b[0]], [u32::from(there); 2], "triangle {n}");
+            if !there {
+                assert_eq!([a[4], b[4]], [0; 2], "triangle {n}");
+                continue;
+            }
+            let now = [apart(a, b, 1), apart(a, b, 5), (float(b, 4) / float(a, 4) - 1.0).abs()];
+            assert!(now.iter().all(|f| f.is_finite()), "triangle {n}: {now:?}");
+            most = std::array::from_fn(|i| most[i].max(now[i]));
         }
+        println!("form {form}: at most {most:?} apart");
+        assert!(most.iter().zip(limits).all(|(is, limit)| *is < limit), "form {form}: {most:?}");
     }
-    println!("directions at most {most:e} apart");
-    assert!(most < 2e-6, "{most:e}");
 }

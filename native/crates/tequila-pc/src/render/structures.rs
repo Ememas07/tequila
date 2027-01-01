@@ -1164,7 +1164,8 @@ impl Recorder {
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + crate::render::renewed::normals::bytes() * u64::from(triangles) };
+        let form = crate::render::renewed::normals::form();
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + form.bytes() * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         if is.small {
             all.counts.small_updated.fetch_add(1, Relaxed);
@@ -1239,7 +1240,7 @@ impl Recorder {
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
                 let mut words = [0; 24];
                 words[..12].copy_from_slice(&rows.map(f32::to_bits));
-                words[12..16].copy_from_slice(&[here, first, i as u32, geometries.len() as u32]);
+                words[12..16].copy_from_slice(&[here, first, i as u32, form.of(geometries.len())]);
                 words[16..20].copy_from_slice(&[g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
                 words[20..].copy_from_slice(&[g.number_bytes(), numbers_from, place, triangles]);
                 let words = RunWords::new(words, reuse);
