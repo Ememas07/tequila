@@ -16,6 +16,9 @@
 //! it was slow. So a start on such a card looks at when those files were made ([`super::driver::Amds`]): if none is as old as the last name written down
 //! here, or none is left of those an earlier start saw ([`judge`]), the names are gone through again before play. Anything less sure changes nothing.
 //! `LARP_PC_DRIVER_EPOCH=0` does without that. (After `driver_held.rs` of EngineHook, GPL-3.0-or-later.)
+//!
+//! And Windows may keep nothing at all though its file is there. So behind a preparation the file's length is held against the number of names
+//! ([`Mark::bears_out`]): what it cannot have is not taken for finished, and the next start makes it once more ([`Mark::ungrown`]).
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasherDefault;
@@ -30,8 +33,10 @@ use super::driver::{Amds, Place};
 use super::fast::Sum;
 use super::prepare::Access;
 
-/// (What the first kind named was not always there: [`super::driver::without_its_own`].)
-const TAG: &[u8; 8] = b"HPCDONE2";
+/// (What the first kind named was not always there: [`super::driver::without_its_own`]. Nor was what the second did: [`super::driver::probe_cache`].)
+const TAG: &[u8; 8] = b"HPCDONE3";
+/// What the marks beside the names begin with. (The first kind was said of names of the second.)
+pub(super) const MARKS: &[u8; 8] = b"HPCSTAL2";
 const EACH: usize = size_of::<Name>();
 const BUFFER: usize = 64 << 10;
 type Names = HashSet<Name, BuildHasherDefault<Sum>>;
@@ -139,6 +144,16 @@ fn judge(made: &[SystemTime], marked: SystemTime, now: SystemTime, seen: bool) -
     }
 }
 
+/// With fewer names than this the file's length says nothing: Windows has the last 4 MB in a journal beside it.
+const TELLING: u64 = 4096;
+/// Windows' file has at least so many bytes for each name. (Whole ones had 2.9 to 11 KiB with NVIDIA's driver; one that never grew has 4 to 60 KiB for all.)
+const LEAST: u64 = 256;
+
+/// Whether a file of so many bytes can have the finished code of so many pipelines. None: nobody can say.
+fn can_have(bytes: u64, names: u64) -> Option<bool> {
+    (names >= TELLING).then(|| bytes >= names.saturating_mul(LEAST))
+}
+
 /// So many times in a row the names are gone through again because AMD's files are others. A driver that makes them anew at every start would have it done
 /// before every play.
 const IN_A_ROW: u8 = 2;
@@ -149,6 +164,10 @@ pub(super) struct Mark {
     finished: PathBuf,
     stale: PathBuf,
     repaired: PathBuf,
+    /// Says that Windows' file did not grow while everything was compiled.
+    ungrown: PathBuf,
+    /// The card is NVIDIA's. (What the others' drivers give Windows nobody has measured; AMD's keeps the finished code itself.)
+    nvidias: bool,
     says: Vec<u8>,
     /// Says that a start saw files of AMD's driver, and how many times in a row the names were gone through again because of them.
     seen: PathBuf,
@@ -163,7 +182,10 @@ impl Mark {
             finished: file("finished"),
             stale: file("stale"),
             repaired: file("repaired"),
-            says: [&b"HPCSTAL1"[..], head, &place.made.to_le_bytes()].concat(),
+            ungrown: file("ungrown"),
+            // (Behind eight bytes that say what the files are: [`super::compiled::card`].)
+            nvidias: head[8..12] == super::driver_profile::NVIDIA.to_le_bytes(),
+            says: [&MARKS[..], head, &place.made.to_le_bytes()].concat(),
             seen: file("driver"),
             amds: Amds::here(),
         }
@@ -178,13 +200,43 @@ impl Mark {
         self.stands(&self.stale) || self.lost().is_some()
     }
 
-    /// When the last name was written down, if they are of this card, driver and file.
-    fn marked(&self) -> Option<SystemTime> {
+    /// The file of the names, if they are of this card, driver and file of Windows'.
+    fn named(&self) -> Option<std::fs::Metadata> {
         let mut file = File::open(&self.finished).ok()?;
         let mut begins = vec![0; self.says.len()];
         file.read_exact(&mut begins).ok()?;
-        let ours = begins.strip_prefix(TAG).is_some_and(|of| of == &self.says[TAG.len()..]);
-        file.metadata().and_then(|m| m.modified()).ok().filter(|_| ours)
+        let ours = begins.strip_prefix(TAG).is_some_and(|of| of == &self.says[MARKS.len()..]);
+        file.metadata().ok().filter(|_| ours)
+    }
+
+    /// When the last name was written down.
+    fn marked(&self) -> Option<SystemTime> {
+        self.named()?.modified().ok()
+    }
+
+    /// Whether Windows' file, `bytes` long now, can have what the names say it has. None: nobody can say. (That it is longer than before says less: a
+    /// run that finds everything there adds nothing to it.)
+    pub(super) fn bears_out(&self, bytes: u64) -> Option<bool> {
+        let names = self.named().filter(|_| self.nvidias)?.len().saturating_sub(self.says.len() as u64) / EACH as u64;
+        can_have(bytes, names)
+    }
+
+    /// Windows' file has next to nothing of what was compiled, so the names go. Whether the next start is to make it all once more: that is done once for
+    /// each of Windows' files, or a PC where Windows never keeps anything would compile before every play.
+    pub(super) fn ungrown(&self) -> std::io::Result<bool> {
+        let first = !self.stands(&self.ungrown);
+        if first {
+            std::fs::write(&self.ungrown, &self.says)?;
+        }
+        match std::fs::remove_file(&self.finished) {
+            Err(why) if why.kind() != std::io::ErrorKind::NotFound => Err(why),
+            _ => Ok(first),
+        }
+    }
+
+    /// It has it: should it lose it all one day, that is the first time again.
+    pub(super) fn grown(&self) {
+        let _ = std::fs::remove_file(&self.ungrown);
     }
 
     fn noted(&self) -> Option<u8> {
@@ -351,6 +403,78 @@ mod tests {
             assert!(names.chunks_exact(EACH).enumerate().all(|(i, name)| name == (i as Name).to_le_bytes()));
             std::fs::remove_dir_all(at).unwrap();
         }
+    }
+
+    /// What a card of NVIDIA's has its files begin with.
+    fn nvidias() -> [u8; HEAD] {
+        let mut head = [1; HEAD];
+        head[8..12].copy_from_slice(&crate::render::driver_profile::NVIDIA.to_le_bytes());
+        head
+    }
+
+    #[test]
+    fn only_a_file_that_cannot_have_it_is_taken_for_one_that_did_not_grow() {
+        const MIB: u64 = 1 << 20;
+        // The report's: 92,811 pipelines, and the file as it was made.
+        assert_eq!(can_have(4096, 92_811), Some(false));
+        // Whole ones.
+        assert_eq!([(982_000_000, 92_811), (342 * MIB, 121_211), (1024 * MIB, 111_426)].map(|(bytes, names)| can_have(bytes, names)), [Some(true); 3]);
+        // A few may all be in the journal still.
+        assert_eq!([0, 1, TELLING - 1].map(|names| can_have(4096, names)), [None; 3]);
+        assert_eq!([TELLING * LEAST, TELLING * LEAST - 1].map(|bytes| can_have(bytes, TELLING)), [Some(true), Some(false)]);
+        assert_eq!(can_have(u64::MAX - 1, u64::MAX), Some(false), "no number is too large");
+    }
+
+    #[test]
+    fn names_windows_has_nothing_of_go_and_are_made_once_more() {
+        let at = stale_folder("finished-ungrown");
+        let place = |made| Place { name: "a".into(), made, bytes: 4096 };
+        let mark = |made| Mark::new(&at, &nvidias(), &place(made));
+        let prepares = |made| {
+            let names = Finished::open(&at, &nvidias(), &place(made)).unwrap();
+            (0..TELLING as Name).for_each(|n| names.add(n));
+        };
+        assert_eq!(mark(5).bears_out(4096), None, "nothing was finished yet");
+        prepares(5);
+        assert_eq!([4096, 64 << 20].map(|bytes| mark(5).bears_out(bytes)), [Some(false), Some(true)]);
+        // Names of another of Windows' files, or of another maker's card, are not held against this one.
+        assert_eq!(mark(6).bears_out(4096), None);
+        let other = [1; HEAD];
+        let names = Finished::open(&at, &other, &Place { name: "b".into(), ..place(5) }).unwrap();
+        (0..TELLING as Name).for_each(|n| names.add(n));
+        drop(names);
+        assert_eq!(Mark::new(&at, &other, &Place { name: "b".into(), ..place(5) }).bears_out(4096), None);
+        assert!(mark(5).ungrown().unwrap(), "the first time");
+        assert!(!Finished::open(&at, &nvidias(), &place(5)).unwrap().has(7));
+        prepares(5);
+        assert!(!mark(5).ungrown().unwrap(), "it did not help");
+        // It did after all, or Windows has another file: then it is the first time again.
+        mark(5).grown();
+        assert!(mark(5).ungrown().unwrap() && mark(6).ungrown().unwrap());
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    /// Nothing that was written down before the second device went is trusted, and it is so once.
+    #[test]
+    fn what_earlier_versions_wrote_down_is_begun_anew_once() {
+        let at = stale_folder("finished-versions");
+        let (head, place) = (nvidias(), Place { name: "a".into(), made: 5, bytes: 4096 });
+        let begins = |tag: &[u8]| [tag, &head, &place.made.to_le_bytes()].concat();
+        let open = || Finished::open(&at, &head, &place).unwrap();
+        for tag in [b"HPCDONE1", b"HPCDONE2"] {
+            std::fs::write(at.join("finished-a.bin"), [&begins(tag)[..], &7u128.to_le_bytes()].concat()).unwrap();
+            assert!(Mark::new(&at, &head, &place).marked().is_none());
+            assert!(!open().has(7));
+            open().add(8);
+            assert!(open().has(8), "what is finished from here on stays");
+        }
+        for name in ["stale-a.bin", "repaired-a.bin", "ungrown-a.bin"] {
+            std::fs::write(at.join(name), begins(b"HPCSTAL1")).unwrap();
+        }
+        let mark = Mark::new(&at, &head, &place);
+        assert!(!mark.is_stale() && !mark.settle() && !mark.stands(&mark.repaired) && open().has(8));
+        assert!(mark.ungrown().unwrap(), "nor does an old mark use up the one time");
+        std::fs::remove_dir_all(at).unwrap();
     }
 
     fn stale_folder(name: &str) -> PathBuf {

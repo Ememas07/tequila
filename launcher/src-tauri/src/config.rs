@@ -21,6 +21,21 @@ pub fn third_party_bindings() -> bool {
     !env::var("LARP_BINDINGS_COMPAT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// The Fast-Stream Cache of the native version: off, at most so many GB, or all of the game's textures.
+pub const GDEFLATE_CACHE_OFF: &str = "off";
+pub const GDEFLATE_CACHE_MODES: [&str; 5] = [GDEFLATE_CACHE_OFF, "8gb", "16gb", "32gb", "full"];
+
+/// What `LARP_PC_GDEFLATE_GB` is for a mode: the cap in GB, or `full`. `None`: the cache is off.
+pub fn gdeflate_cache_gb(mode: &str) -> Option<&'static str> {
+    match mode {
+        "8gb" => Some("8"),
+        "16gb" => Some("16"),
+        "32gb" => Some("32"),
+        "full" => Some("full"),
+        _ => None,
+    }
+}
+
 /// What DLSS Frame Generation is told of the camera, in the words `LARP_FG_CAMERA` takes: the game's own, or one that
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
@@ -63,8 +78,19 @@ pub struct Paths {
     pub larp_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub fast_stream_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
+}
+
+/// Active directory for the Native DirectStorage Fast-Stream Cache:
+/// custom `fast_stream_dir` when configured, else `<cache_dir>/gdeflate`.
+pub fn fast_stream_folder(paths: &Paths) -> PathBuf {
+    if !paths.fast_stream_dir.as_os_str().is_empty() {
+        paths.fast_stream_dir.clone()
+    } else {
+        paths.cache_dir.join("gdeflate")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -213,12 +239,22 @@ pub struct LaunchOptions {
     pub ds_speaker_gain_db: Option<i32>,
     pub ds_haptics_log: bool,
     pub dstorage_cache_gb: Option<u64>,
+    /// Native's Fast-Stream Cache, one of [`GDEFLATE_CACHE_MODES`] (`LARP_PC_GDEFLATE_CACHE`, `LARP_PC_GDEFLATE_GB`). Off by default.
+    pub gdeflate_cache_mode: String,
+    /// Native's repairs of the game's scripts while they are loaded (`LARP_PC_SCRIPT_FIXES`, `LARP_PC_SCRIPT_TIME_FIX`). Opt-in.
+    pub script_fixes: bool,
+    /// Native waits for a frame rate limit before the game reads its input (`LARP_PC_PREINPUT_PACE`). Opt-in.
+    pub preinput_pacing: bool,
+    /// Native makes its device through AMD's own library, where the player has put one (`LARP_PC_AMD_AGS`). Opt-in, AMD cards only.
+    pub amd_ags: bool,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
     pub xemfg_standalone: bool,
     /// The `3x` or `4x` of Frame Generation that the launcher holds at 2x while XeMFG is on, for the time after it.
     pub fg_before_xemfg: String,
+    /// Frame Generation as it was when it and OptiScaler's multiplier were last alike (`optiscaler-multiplier.js`).
+    pub fg_with_optiscaler: String,
     /// OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS Multi-Frame Generation (2x–6x) for RTX 20/30 (`optiscaler_xefg.rs`).
     /// Mutually exclusive with MFG-Unlocker and XeMFG standalone. Off by default.
     pub optiscaler_xefg: bool,
@@ -393,10 +429,15 @@ impl Default for LaunchOptions {
             ds_speaker_gain_db: None,
             ds_haptics_log: false,
             dstorage_cache_gb: None,
+            gdeflate_cache_mode: GDEFLATE_CACHE_OFF.into(),
+            script_fixes: false,
+            preinput_pacing: false,
+            amd_ags: false,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
             fg_before_xemfg: String::new(),
+            fg_with_optiscaler: String::new(),
             optiscaler_xefg: false,
             optiscaler_xefg_multiplier: crate::optiscaler_xefg::DEFAULT_MULTIPLIER,
             fg_camera: FG_CAMERA_REAL.into(),
@@ -534,6 +575,7 @@ impl Config {
                 data_dir,
                 bindings,
                 cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                fast_stream_dir: from_env("LARP_PC_GDEFLATE_DIR").unwrap_or_default(),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -815,12 +857,21 @@ impl Config {
             *budget = budget.filter(|&amount| budget_mb_supported(amount));
         }
         launch.dstorage_cache_gb = launch.dstorage_cache_gb.filter(|&amount| dstorage_supported(amount));
+        if !GDEFLATE_CACHE_MODES.contains(&launch.gdeflate_cache_mode.as_str()) {
+            launch.gdeflate_cache_mode = defaults.gdeflate_cache_mode;
+        }
         if !theme_preset_supported(&self.theme.preset) {
             self.theme.preset = Theme::default().preset;
         }
         self.theme.colors.retain(|key, value| theme_color_supported(key, value));
         if !language_supported(&self.language) {
             self.language.clear();
+        }
+        if !discord_client_id_supported(&self.discord.client_id) {
+            self.discord.client_id.clear();
+        }
+        if !discord_config_url_supported(&self.discord.config_url) {
+            self.discord.config_url.clear();
         }
         *self != before
     }
@@ -886,21 +937,21 @@ impl Config {
             options.dstorage_cache_gb.is_none_or(dstorage_supported),
             "DirectStorage cache cap is too large"
         );
+        ensure!(
+            GDEFLATE_CACHE_MODES.contains(&options.gdeflate_cache_mode.as_str()),
+            "Choose a supported size for the Fast-Stream Cache"
+        );
         ensure!(theme_preset_supported(&self.theme.preset), "Unknown theme");
         for (key, value) in &self.theme.colors {
             ensure!(theme_color_supported(key, value), "Invalid theme color {key}");
         }
         ensure!(language_supported(&self.language), "Unknown language");
-        let client_id = self.discord.client_id.trim();
         ensure!(
-            client_id.is_empty()
-                || ((10..=24).contains(&client_id.len())
-                    && client_id.bytes().all(|b| b.is_ascii_digit())),
+            discord_client_id_supported(&self.discord.client_id),
             "Discord Application ID must be digits only (10–24 characters) or blank"
         );
-        let config_url = self.discord.config_url.trim();
         ensure!(
-            config_url.is_empty() || config_url.starts_with("https://"),
+            discord_config_url_supported(&self.discord.config_url),
             "Discord RPC config URL must use https:// or be blank"
         );
         Ok(())
@@ -908,6 +959,16 @@ impl Config {
 }
 
 // The values `Config::validate` takes, and `Config::repair_values` keeps.
+
+fn discord_client_id_supported(id: &str) -> bool {
+    let id = id.trim();
+    id.is_empty() || ((10..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn discord_config_url_supported(url: &str) -> bool {
+    let url = url.trim();
+    url.is_empty() || url.starts_with("https://")
+}
 
 fn engine_supported(engine: &str) -> bool {
     matches!(engine, ENGINE_NATIVE | ENGINE_CLASSIC)
@@ -1150,6 +1211,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "cacheDir" => {
             writable_dir(path)?;
         }
+        "fastStreamDir" => {
+            if !path.as_os_str().is_empty() {
+                writable_dir(path)?;
+            }
+        }
         "shaderReplace" => {
             ensure!(
                 path.as_os_str().is_empty() || absolute(path)?.is_dir(),
@@ -1243,15 +1309,17 @@ pub fn migrate_vk_cache_dir(paths: &mut Paths, base: &Path) -> bool {
 
 pub const VK_PROFILE_DIR: &str = "app.skuza.vodka";
 
-/// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
-/// subrender workers by default, indistinguishable from a choice; with async
-/// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
-/// async compute queue is switched off without a word. Such a profile goes to
-/// Auto (5 with async compute, 8 when the game's own async compute is off).
+/// One-time check of Classic profiles written before 0.3.0. Tequila 0.2.0 saved 8
+/// subrender workers by default, indistinguishable from a choice; in Classic with
+/// async compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
+/// async compute queue is switched off without a word. Such a Classic profile goes
+/// to Auto (5 with async compute, 8 when the game's own async compute is off).
+/// Native lends async compute contexts on discrete GPUs (`engine/beside.rs`), so
+/// Native profiles keep their explicit worker count intact.
 /// Returns whether the count changed. A later explicit choice is kept.
 fn review_workers(launch: &mut LaunchOptions) -> bool {
     launch.workers_reviewed = true;
-    if launch.subrender_workers > 5 && launch.async_compute {
+    if launch.engine != "native" && launch.subrender_workers > 5 && launch.async_compute {
         launch.subrender_workers = 0;
         return true;
     }
@@ -1577,6 +1645,13 @@ mod tests {
             assert!(!review_workers(&mut l.launch));
             assert_eq!(l.launch.subrender_workers, workers);
         }
+        // Native lends async contexts on discrete GPUs, so 8 + async_compute stays intact.
+        let mut native_cfg: Config = serde_json::from_str(
+            r#"{"launch":{"engine":"native","subrenderWorkers":8,"asyncCompute":true}}"#,
+        )
+        .unwrap();
+        assert!(!review_workers(&mut native_cfg.launch));
+        assert_eq!((native_cfg.launch.subrender_workers, native_cfg.launch.workers_reviewed), (8, true));
         // New profiles are reviewed already: a later explicit 8 is the user's choice.
         let mut new: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
         new.launch.workers_reviewed = LaunchOptions::default().workers_reviewed;
@@ -1795,7 +1870,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x"}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}},"language":"de_DE; x","discord":{"clientId":"not-an-id","configUrl":"http://plain.example/rpc.json"}}"##
             ),
         )
         .unwrap();
@@ -1818,9 +1893,10 @@ mod tests {
         assert_eq!(loaded.theme.preset, "sunset");
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
         assert_eq!(loaded.language, "");
+        assert_eq!((loaded.discord.client_id.as_str(), loaded.discord.config_url.as_str()), ("", ""));
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
-        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
+        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete", "not-an-id", "plain.example"] {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
@@ -1994,6 +2070,46 @@ mod tests {
 
         config.discord.config_url = "https://example.com/discord-rpc.json".into();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn enginehook_options_default_off_and_round_trip() {
+        let chosen = |config: &Config| {
+            let launch = &config.launch;
+            (launch.gdeflate_cache_mode.clone(), launch.script_fixes, launch.preinput_pacing, launch.amd_ags)
+        };
+        let off = ("off".to_owned(), false, false, false);
+        assert_eq!(chosen(&Config::default()), off);
+        assert_eq!(chosen(&Config::parse_saved(br#"{"launch":{}}"#).unwrap()), off, "a profile from before has them off");
+
+        for (at, mode) in GDEFLATE_CACHE_MODES.into_iter().enumerate() {
+            let mut config = Config::default();
+            config.launch.gdeflate_cache_mode = mode.into();
+            (config.launch.script_fixes, config.launch.preinput_pacing, config.launch.amd_ags) = (at % 3 == 0, at % 3 == 1, at % 3 == 2);
+            config.validate().unwrap();
+            let json = serde_json::to_string(&config).unwrap();
+            for key in ["gdeflateCacheMode", "scriptFixes", "preinputPacing", "amdAgs"] {
+                assert!(json.contains(&format!("\"{key}\":")), "{key}: {json}");
+            }
+            let mut back = Config::parse_saved(json.as_bytes()).unwrap();
+            assert!(!back.repair_values());
+            assert_eq!(chosen(&back), chosen(&config));
+            assert_eq!(gdeflate_cache_gb(mode).is_none(), mode == GDEFLATE_CACHE_OFF);
+        }
+    }
+
+    #[test]
+    fn an_unknown_fast_stream_cache_size_is_refused_and_repaired_to_off() {
+        for wrong in ["", "64gb", "FULL", "8"] {
+            let mut config = Config::default();
+            config.launch.gdeflate_cache_mode = wrong.into();
+            config.launch.script_fixes = true;
+            assert!(config.validate().is_err(), "{wrong}");
+            assert!(config.repair_values());
+            assert_eq!(config.launch.gdeflate_cache_mode, GDEFLATE_CACHE_OFF);
+            assert!(config.launch.script_fixes, "the others stay");
+            config.validate().unwrap();
+        }
     }
 
     #[test]

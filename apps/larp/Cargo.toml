@@ -12,6 +12,7 @@ name = "tequila"
 path = "src/main.rs"
 
 [dependencies]
+larp-backups.workspace = true
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
@@ -28,6 +29,8 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
+larp-hdr.workspace = true
+larp-rays.workspace = true
 larp-wide.workspace = true
 larp-modman.workspace = true
 larp-recomp.workspace = true

@@ -24,6 +24,7 @@ use super::raw;
 use super::raw_shadows;
 use super::rr;
 use super::sharpen;
+use super::vipt;
 use super::upscaler::{self, Who};
 
 pub(super) type Params = c_void;
@@ -390,6 +391,8 @@ struct Asked {
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// The light of that picture was VIPT's ([`vipt::guides`]).
+    of_paths: bool,
     /// Only a successful, consecutive RR evaluation can supply reflection history.
     reflection: Option<(u64, [u32; 2], rr::View)>,
     /// A film may present many frames without dispatching the upscaler at all.
@@ -578,7 +581,7 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if matches!(who, Who::Fsr | Who::Xess) {
             let device = super::card::get().map(|card| card.device.clone()).ok_or("there is no card".to_owned());
             let made = device.and_then(|device| match who {
-                Who::Fsr => fsr::Context::new(&device, desc).map(Other::Fsr),
+                Who::Fsr => fsr::Context::new(&device, desc, upscaler::fsr_3_1()).map(Other::Fsr),
                 _ => xess::Context::new(&device, asked.flags, asked.most, [field(desc, 0x1C), field(desc, 0x20)]).map(Other::Xess),
             });
             match made {
@@ -1320,13 +1323,21 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     evaluation_result(said, f.accepted, f.rays)
 }
 
-/// What Ray Reconstruction is told on top of that.
-fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+/// What Ray Reconstruction is told on top of that. `paths`: where the light of the picture is VIPT's; `turned`: it was not so of the one before.
+fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, (paths, turned): (Option<&vipt::guides::Told>, bool), evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let map = Map(f.params as *mut Params);
     let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
     names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
     map.resource(c"GBuffer.SpecularMvec", found.specular_motion().map_or(std::ptr::null_mut(), |t| t.as_raw()));
+    if let Some(paths) = paths {
+        paths.names.iter().for_each(|(name, texture)| map.resource(name, texture.as_raw()));
+        // (With how far these rays went and the camera it finds itself how mirrored things move.)
+        map.resource(c"GBuffer.SpecularMvec", std::ptr::null_mut());
+    } else if turned {
+        // (A name keeps what it was given last.)
+        map.resource(vipt::guides::RESPONSE, std::ptr::null_mut());
+    }
     // (It reads them during the call.)
     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
@@ -1579,10 +1590,17 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             rays_guides(&renderer, batch, found, inputs, render, jitter, joint.then_some((&vectors, &mut clean)))
         });
         // A guide allocation can fail before sanitization starts. SR still needs its inputs.
-        (clean.unwrap_or_else(standalone), guides)
+        let clean = clean.unwrap_or_else(standalone);
+        let paths = guides.as_ref().and_then(|g| g.as_ref().ok()).and_then(|g| {
+            let colour = clean[0].as_ref().unwrap_or(&color.resource);
+            let given = vipt::guides::Given { guides: g.surfaces, mask: g.mask, colour, view: found.as_ref().and_then(|f| f.view.as_ref()) };
+            // SAFETY: an open list of ours; the textures are at home in it.
+            unsafe { vipt::guides::tell(&renderer.device, batch, frame, render, &given) }
+        });
+        (clean, guides, paths)
     };
     // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
-    let goes_on = asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
+    let goes_on = vipt::guides::wanted(frame) == asked.of_paths && asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
     let beside = found.as_ref().filter(|_| goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
     overlap::lives(beside.is_some());
     if let Some(((found, f), ngx)) = beside {
@@ -1600,7 +1618,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             r.aside(&used, |list| {
                 let _one = held(&ONE);
                 let batch = Batch::new(list);
-                let (clean, guides) = prepare(&batch);
+                let (clean, guides, paths) = prepare(&batch);
                 inputs = super::generate::copied_with_motion(list, &depth, clean[1].as_ref().unwrap_or(&vectors.resource), said);
                 neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
                 // (Pictures between the frames are made of a copy of the depth too: one does for both.)
@@ -1628,7 +1646,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
                     needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
                 }
-                made = guides.map(|result| result.map(|guides| (clean, guides)));
+                made = guides.map(|result| result.map(|guides| (clean, guides, paths)));
             });
         }
         if let Some(inputs) = inputs.take() {
@@ -1638,7 +1656,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             super::neural::recorded(r.last(), inputs);
         }
         let mut reads = room(&mut asked.reads);
-        let made = made.unwrap_or_else(no_list).and_then(|(clean, guides)| {
+        let made = made.unwrap_or_else(no_list).and_then(|(clean, guides, paths)| {
+            let turned = std::mem::replace(&mut asked.of_paths, paths.is_some()) != paths.is_some();
             // (Of the engine's own textures it reads copies too, once it was seen that the next frame waited for one.)
             let mut seen = |tex: &Arc<super::textures::Tex>, ours: Option<&ID3D12Resource>| {
                 let copy = ours.or_else(|| known.twin(tex.id, overlap::RAYS).filter(|t| !t.late).map(|t| &t.twin)).cloned();
@@ -1647,7 +1666,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     tex.resource.clone()
                 })
             };
-            let color = seen(&color, clean[0].as_ref());
+            let color = seen(&color, paths.as_ref().map(|p| &p.colour).or(clean[0].as_ref()));
             let depth = seen(&depth, depth_copy.as_ref());
             let vectors = seen(&vectors, clean[1].as_ref().or(vectors_copy.as_ref()));
             let exposure = exposure.as_ref().map(|t| seen(t, None));
@@ -1662,13 +1681,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     depth: &depth,
                     vectors: &vectors,
                     exposure: exposure.as_ref(),
-                    mask: guides.mask,
+                    mask: paths.as_ref().map(|p| &p.mask).or(guides.mask),
                     out: between.unwrap_or(&out.resource),
                     render,
                     numbers: &numbers,
-                    reset: false,
+                    reset: turned,
                 };
-                let told = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
+                let told = tell_guides(f, found, &guides, (paths.as_ref(), turned), || tell(ngx, list, f, &told));
                 sharpen::finish(&renderer.device, list, prepared.as_ref(), &out, told.is_ok());
                 done = Some(told);
             };
@@ -1683,6 +1702,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 rr::made();
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
+                vipt::pictured(render, frame, true);
                 asked.reconstructed();
                 done_with(&mut asked.used, used);
                 return Ok(());
@@ -1777,14 +1797,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         turn_pair(list, [Some(&out.resource), between], Is::Home, Is::Written);
         // The plain shader clamps +Inf to 65000. Sanitize before interpolation
         // as well as before NGX, including a fallback if the plain pass fails.
-        let (clean, guides) = prepare(&batch);
+        let (clean, guides, paths) = prepare(&batch);
         let source = clean[0].as_ref().unwrap_or(&color.resource);
         let target = between.unwrap_or(&out.resource);
         // What both of its kinds are told; the answer of the library.
         let mut history_reset = true;
-        let mut make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
+        let mut make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>, colour: &ID3D12Resource| {
             let told = Told {
-                color: source,
+                color: colour,
                 depth: &depth.resource,
                 vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
                 exposure: exposure.as_ref().map(|t| &t.resource),
@@ -1805,7 +1825,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
-                    tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask))
+                    let turned = std::mem::replace(&mut asked.of_paths, paths.is_some()) != paths.is_some();
+                    let (colour, mask) = paths.as_ref().map_or((source, guides.mask), |p| (&p.colour, Some(&p.mask)));
+                    tell_guides(f, found, &guides, (paths.as_ref(), turned), || make(f, asked.last != Some(true) || raw::begins() || turned, mask, colour))
                 })();
                 match made {
                     Ok(()) => {
@@ -1813,6 +1835,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         rr::made();
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());
+                        vipt::pictured(render, frame, true);
                         asked.rebuilt = Some(Rebuilt { texture: out.id, shown: super::frames::now() });
                         asked.reconstructed();
                         return Ok(());
@@ -1885,8 +1908,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 None => None,
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
-            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
+            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask, source);
             asked.last = done.is_ok().then_some(false);
+            vipt::pictured(render, frame, false);
             done
         })();
         sharpen::finish(&renderer.device, list, prepared.as_ref(), &out, made.is_ok());

@@ -45,7 +45,7 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    before_a_crash_ends_it, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes,
 };
 pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};

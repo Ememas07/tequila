@@ -53,6 +53,15 @@ pub(super) fn optiscaler_xefg_active() -> bool {
     var("LARP_OPTISCALER_XEFG").as_deref() == Some("1")
 }
 
+/// How many times the engine's frames the launcher has set OptiScaler to, by what `LARP_OPTISCALER_XEFG_MULT` says. Not what it shows.
+pub(super) fn optiscaler_set_to() -> Option<u32> {
+    times_of(var("LARP_OPTISCALER_XEFG_MULT").as_deref())
+}
+
+fn times_of(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse().ok().filter(|n| (2..=6).contains(n))
+}
+
 fn optiscaler_allows_unlocker(optiscaler_xefg: bool) -> bool {
     !optiscaler_xefg
 }
@@ -461,6 +470,12 @@ mod tests {
     use super::*;
 
     /// Alone in its process, with `LARP_STREAMLINE_DIR` for the folder with NVIDIA's file, and any of the options above.
+    #[test]
+    fn what_optiscaler_is_set_to_is_a_number_of_its_own() {
+        assert_eq!([Some("2"), Some(" 5 "), Some("6")].map(times_of), [Some(2), Some(5), Some(6)]);
+        assert_eq!([None, Some(""), Some("auto"), Some("1"), Some("7"), Some("5x")].map(times_of), [None; 6]);
+    }
+
     #[test]
     #[ignore = "needs a card and a driver that have it, and NVIDIA's files"]
     fn as_many_pictures_as_are_offered_come_at_even_steps() {

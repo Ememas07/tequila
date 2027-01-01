@@ -467,6 +467,20 @@ impl Made {
         self.state().is_some()
     }
 
+    /// [`Self::comes`] for a draw that may be made only once: while the driver is at it, it is not left out because `most` is over. That ends when the
+    /// driver is done, refuses it or is [`Self::stuck`]. (One that nobody has begun by then is given up, as there.)
+    pub(super) fn comes_once(&self, most: Duration) -> bool {
+        self.comes(most) || {
+            while self.is_begun() && !self.is_stuck() && self.failed().is_none() && !self.comes(Duration::from_secs(1)) {}
+            self.state().is_some()
+        }
+    }
+
+    /// The driver is at it now.
+    fn is_begun(&self) -> bool {
+        self.since.load(Ordering::Acquire) != 0
+    }
+
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
         let mut done = lock(&self.done);
@@ -3046,9 +3060,27 @@ pub(crate) mod tests {
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
     // -------------------------------------------------------------------
 
+    const DXC: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
+
+    /// What `dxc -dumpbin` says of a program, without what tells one version of the compiler from another: the hash of the bytes, the
+    /// compiler's own name and the version of the validator. (The SDK keeps its number, and so [`DXC`] its place, when it gets a newer one.)
+    fn listing(code: &[u8]) -> Vec<String> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let file = std::env::temp_dir().join(format!("tequila-listing-{}-{}.dxil", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&file, code).unwrap();
+        let run = std::process::Command::new(DXC).arg("-dumpbin").arg(&file).output().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(run.status.success(), "dxc: {}", String::from_utf8_lossy(&run.stderr));
+        let said = String::from_utf8(run.stdout).unwrap();
+        // (`!llvm.ident = !{!0}` names the line `!0 = ...`.)
+        let named = |of: &str| said.lines().find_map(|l| l.strip_prefix(of)?.strip_prefix(" = !{")?.strip_suffix('}')).map(|n| format!("{n} = "));
+        let versions = ["!llvm.ident", "!dx.valver"].map(|of| named(of).expect("the listing has it"));
+        let told = |l: &&str| !l.starts_with("; shader hash: ") && !versions.iter().any(|v| l.starts_with(v.as_str()));
+        said.lines().filter(told).map(str::to_owned).collect()
+    }
+
     /// A program of the finished programs' registers, compiled here.
     pub(crate) fn compiled(profile: &str, source: &str) -> Option<Vec<u8>> {
-        const DXC: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
         if !Path::new(DXC).exists() {
             eprintln!("skipped: no dxc at {DXC}");
             return None;
@@ -3761,14 +3793,33 @@ pub(crate) mod tests {
         assert!(pipelines.keep(&of(3), false).unwrap());
         assert!(!pipelines.keep(&of(3), false).unwrap());
         assert!(pipelines.finish_writes());
-        let expected = [1, 2].map(|mask| {
+        // All three are on disk while none of the two in the channel is released, and the third one went at once.
+        let kept = [1, 2, 3].map(|mask| {
             let recipe = pipelines.shared.recipe(&of(mask), false).unwrap().1;
             let name = recipe.name_with(&job.pair.first, None);
             pipelines.shared.compiled.as_ref().unwrap().get(name).unwrap()
         });
         resume.send(()).unwrap();
+        let handed: Vec<_> = (0..2).map(|_| observed.recv_timeout(Duration::from_secs(20)).unwrap()).collect();
+        assert_eq!(complaints(&device), Vec::<String>::new());
+        // Whose a blob is says Direct3D, which takes it for its own description alone. Its bytes do not: NVIDIA's driver leaves four
+        // of them as the memory was, with a checksum over them, so that two blobs of one state can differ.
+        let takes = |blob: &[u8]| {
+            [1, 2, 3].map(|mask| {
+                let recipe = pipelines.shared.recipe(&of(mask), false).unwrap().1;
+                recipe.make_of(pipelines.device(), &job.pair.first, None, Some(blob)).is_ok()
+            })
+        };
+        for (i, blob) in kept.iter().enumerate() {
+            assert_eq!(takes(blob), [0, 1, 2].map(|mask| mask == i), "kept, {i}");
+        }
+        for (i, blob) in handed.iter().enumerate() {
+            assert_eq!(takes(blob), [0, 1, 2].map(|mask| mask == i), "handed off, {i}");
+        }
+        // (The refused ones are complaints of the debug layer's, where that is on. What was said before them is checked above.)
+        let _ = complaints(&device);
         drop(pipelines);
-        assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(observed.try_iter().count(), 0, "nothing else was handed off");
         assert_eq!(complaints(&device), Vec::<String>::new());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3835,6 +3886,40 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A draw that may be made only once stays while the driver is at its pipeline, and goes where nobody is, or the driver does not come back.
+    #[test]
+    fn what_is_made_once_outwaits_a_slow_driver_and_no_dead_one() {
+        let ms = Duration::from_millis;
+        let plan = || Arc::new(Plan { slot_entries: Vec::new(), slot_index: Default::default(), system: None, reno4: None, stages: Vec::new(), dwords: 0 });
+        let made = || Made::new(plan(), None, Rectangles::No, None, 0);
+        let took = |of: &Made| {
+            let began = Instant::now();
+            assert!(!of.comes_once(ms(20)));
+            began.elapsed()
+        };
+        assert!(took(&made()) < ms(900), "nobody has begun it");
+        let begun = || {
+            let of = made();
+            of.asked.store(NOW, Ordering::Release);
+            assert!(of.begin(false));
+            of
+        };
+        let slow = begun();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(ms(400));
+                slow.finish(Err("refused".into()));
+            });
+            assert!(!slow.comes(ms(20)) && slow.failed().is_none(), "any other draw is left out by now");
+            assert!(took(&slow) >= ms(200), "it waits for the driver's answer");
+        });
+        assert_eq!(slow.failed(), Some("refused"));
+        let long = STUCK.as_millis() as u64 + 1000;
+        let stuck = begun();
+        stuck.since.store(clock() - long, Ordering::Release);
+        assert!(took(&stuck) < ms(900));
+    }
+
     /// 193 ms at Windows' lock are no work of the driver's.
     #[test]
     fn only_a_threads_own_work_counts() {
@@ -3848,7 +3933,7 @@ pub(crate) mod tests {
             return;
         }
         use super::super::compiled::{Compiled, HEAD, card, tests::folder};
-        use super::super::{driver::Place, finished::Mark};
+        use super::super::{driver::Place, finished::{self, Mark}};
         let (Some(device), Some(pack)) = (device(), small_pack("stale")) else { return };
         let at = folder("stale-kept");
         let _ = std::fs::remove_dir_all(&at);
@@ -3868,7 +3953,7 @@ pub(crate) mod tests {
         assert_eq!(keeps(), [Missing::Whole; 2]);
         assert_eq!(keeps(), [Missing::Nothing; 2], "a healthy cache has nothing to do");
         let mark = Mark::new(&at, &head, &place);
-        std::fs::write(at.join("stale-a.bin"), [&b"HPCSTAL1"[..], &head, &5u64.to_le_bytes()].concat()).unwrap();
+        std::fs::write(at.join("stale-a.bin"), [&finished::MARKS[..], &head, &5u64.to_le_bytes()].concat()).unwrap();
         assert!(mark.settle());
         assert_eq!(keeps(), [Missing::Rest; 2]);
         assert!(!mark.settle());
@@ -4376,7 +4461,9 @@ pub(crate) mod tests {
         assert_eq!(taken.iter().map(ToString::to_string).collect::<Vec<_>>(), ["sv_position0 (row 0, xyzw)"]);
         assert_eq!(QUAD_MASK_BINDINGS.word_count(), 4);
         let Some(again) = compiled("ps_6_0", include_str!("../../shaders/quad_mask.hlsl")) else { return };
-        assert!(again == QUAD_MASK_SHADER, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
+        // (Another version of the compiler gives other bytes for the same instructions.)
+        let same = again == QUAD_MASK_SHADER || listing(&again) == listing(QUAD_MASK_SHADER);
+        assert!(same, "shaders/quad_mask.dxil is not this source's compile: make it again as its header says");
     }
 
     // -------------------------------------------------------------------

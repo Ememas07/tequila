@@ -13,7 +13,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
@@ -413,6 +413,13 @@ fn is_gone(why: &io::Error) -> bool {
 /// How often that was.
 pub(super) static AGAIN: AtomicU64 = AtomicU64::new(0);
 
+/// Whether any `.ttpf` texture pool opened in this session was replaced, overlaid, or extended by a DGTX mod.
+static MODDED_TTPF: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_modded_ttpf() -> bool {
+    MODDED_TTPF.load(Relaxed)
+}
+
 /// A file of the game's, as the engine knows it.
 #[repr(C)]
 pub(super) struct GameFile {
@@ -512,6 +519,7 @@ impl GameFile {
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
             made.bytes = word(8) & 0xFF_FFFF_FFFF;
             if let Some(view) = pool.and_then(|pool| pool.open(file, &words, made.bytes)) {
+                MODDED_TTPF.store(true, Relaxed);
                 // Both read paths now see the same directory and immutable tail.
                 let _ = file.textures.set(view);
                 made.bytes = view.bytes;
@@ -706,6 +714,7 @@ fn opened(path: *const c_char) -> *const GameFile {
         let wide:Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
         File::open(&wide, &p.to_string_lossy()).map_err(|why|tracing::warn!("mod content {path}: {why}")).ok()
     });
+    let replaced = replacement.is_some();
     // (A mod's own copy of a file is read as it is: the patches name places in the stock one.)
     let file = match replacement.map_or_else(|| File::open(&there, &path).map(|file| File { overlay: crate::mods::overlays::of(&path), ..file }), Ok) {
         Ok(file) => file,
@@ -715,6 +724,9 @@ fn opened(path: *const c_char) -> *const GameFile {
             return std::ptr::null();
         }
     };
+    if (replaced || file.overlay.is_some()) && path.to_ascii_lowercase().ends_with(".ttpf") {
+        MODDED_TTPF.store(true, Relaxed);
+    }
     listed(format_args!("{path} has {} bytes", file.bytes));
     match GameFile::new(file) {
         Ok(file) => Box::leak(Box::new(file)),

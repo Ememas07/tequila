@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
-        for auto in [None, Some("auto"), Some(""), Some("bad")] {
+        for auto in [None, Some("auto"), Some(""), Some("0"), Some("bad")] {
             assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
             assert_eq!(workers(auto, true, false, 8, 24), None);
             assert_eq!(workers(auto, false, false, 8, 24), Some(8));
@@ -974,9 +974,14 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     (most > BUILT && logical_frame_threads >= 16).then_some(most)
 }
 
-/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
+fn is_auto_text(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0"
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty, `0` and `auto` are [`default_workers`].
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
-    let Some(text) = asked.filter(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case("auto")) else {
+    let Some(text) = asked.filter(|text| !is_auto_text(text)) else {
         return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
@@ -1009,7 +1014,7 @@ fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, log
         return None;
     }
     let count = (logical / 2).clamp(BUILT + 1, most.min(7));
-    if let Some(text) = asked.filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto")) {
+    if let Some(text) = asked.filter(|v| !is_auto_text(v)) {
         tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {count}");
     }
     Some(count)
@@ -1029,7 +1034,10 @@ fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bo
 }
 
 fn is_count(asked: Option<&str>) -> bool {
-    asked.is_some_and(|text| text.trim().parse::<usize>().is_ok())
+    asked.is_some_and(|text| {
+        let t = text.trim();
+        t != "0" && t.parse::<usize>().is_ok()
+    })
 }
 
 /// Whether somebody asked for a number of recording threads.

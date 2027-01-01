@@ -176,6 +176,8 @@ function collectAllKeys() {
     'controls.ts',
     'main.ts',
     'debug-tab.ts',
+    'external-settings.ts',
+    'settings-layout.js',
     'max-rt-dialog.ts',
     'release-notes-dialog.ts',
     'reset-dialog.ts',

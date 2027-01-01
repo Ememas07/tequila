@@ -705,6 +705,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
     Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
     Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
+    // VIPT by noasden, GPL-3.0-or-later. No variable stands for these.
+    Start { key: "vipt", store: Store::Menu, values: OFF_ON, first: None },
+    Start { key: "vipt_profile", store: Store::Menu, values: &[("normal", "Normal"), ("light", "Light"), ("high", "High"), ("max", "Max")], first: None },
+    Start { key: "vipt_split", store: Store::Menu, values: OFF_ON, first: None },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
     Start {
         key: "ray_reconstruction",
@@ -1098,6 +1102,9 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "audio_speakers",
     "audio_latency",
     "hdr_paper_white",
+    "vipt",
+    "vipt_profile",
+    "vipt_split",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only
@@ -1283,10 +1290,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "cutscene_bars" {
         // (The part keeps nothing but what is drawn now; the menu's file is read at the start.)
         crate::engine::cutscene_bars::show(value == "1");
-        return;
-    }
-    if o.key == "cutscene_gate" {
-        crate::render::generate::rest_in_cutscenes(value == "1");
         return;
     }
     if live_row(o.key) {

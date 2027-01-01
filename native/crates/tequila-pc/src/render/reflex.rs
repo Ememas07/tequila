@@ -10,7 +10,7 @@
 //!
 //! With the mode on the tick is held by us as a rule and not by the driver ([`super::tickhold`]), whose own mode is off then: its sleep has no margin,
 //! and with it on a present stands until the card is nearly done. The markers go on. The driver has the ticks where the screen's refresh holds the
-//! presents, where more pictures are generated to a frame than the card makes by itself (but on an RTX 40 with its gate opened, unless the INT8 proxy
+//! presents and leaves no room beside the pictures ([`super::tickhold::roomy_for`]; `LARP_PC_REFLEX_VSYNC_HOLD=0`: with V-Sync and DLSS's pictures always), where more pictures are generated to a frame than the card makes by itself (but on an RTX 40 with its gate opened, unless the INT8 proxy
 //! makes them: [`paced_as`]), and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
@@ -25,6 +25,9 @@
 //!
 //! Where the driver has them and generates nothing, `LARP_REFLEX_CPU_SLEEP` says whether it holds them while the processor is the limit
 //! ([`super::cpubound`]): `auto` (without it) not, `always`, `never` at any time.
+//!
+//! Ticks that are not ours are held for the limit of the frame rate before all that, and before the input is read ([`super::pace::before_input`]). One it
+//! held does not sleep for the driver too ([`held_once`]).
 //!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
@@ -225,6 +228,18 @@ const fn paced_as(each: u32, ada: bool, proxy: bool, own: bool) -> u32 {
     if own || ada && each > 1 && !proxy { 1 } else { each }
 }
 
+/// With V-Sync on and DLSS's pictures the ticks are ours too while the screen takes more pictures than come, as in Tequila's classic version
+/// (`own_hold_now`). `LARP_PC_REFLEX_VSYNC_HOLD=0`: they are always the driver's then.
+pub(super) fn vsync_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_REFLEX_VSYNC_HOLD"))
+}
+
+/// Whether the refresh holds DLSS's pictures. `vsync`: it is waited for; `hold`: [`vsync_hold`]; `roomy`: it leaves room beside all of them.
+const fn refresh_binds(vsync: bool, hold: bool, roomy: bool) -> bool {
+    vsync && !(hold && roomy)
+}
+
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
 /// presents; `paced`: Streamline needs the driver's sleep.
 fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool, paced: bool) -> bool {
@@ -357,12 +372,12 @@ fn meant() -> (u8, u32) {
     let (counted, useful, given_up, capped) = kept(xemfg, alike, useful, given_up, blind, cap_holds());
     let left = FG_REFUSED.load(Relaxed) || HALVED.load(Relaxed);
     let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, capped, || !xemfg && alike == each && super::generate::unlocked());
-    // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
+    // Streamline does not report refresh headroom for generated pictures: it is told from how fast the frames come, and never from those with fewer pictures.
     let refresh = if each == 0 {
         super::refresh::holds()
     } else {
         // (A `pace` does not count: with 2x generation the hold of our own is as good as without one, and the driver's sleep leaves the card without work.)
-        policy == Holder::Auto && streamline && dlss && !paced && super::refresh::interval() != 0
+        policy == Holder::Auto && streamline && dlss && !paced && refresh_binds(super::refresh::interval() != 0, vsync_hold(), super::tickhold::roomy_for(each))
     };
     let who = if mode == OFF {
         0
@@ -632,14 +647,29 @@ fn driver_sleeps(given: u8, policy: Holder) -> bool {
     given & (OWN | PAUSED) == 0 && policy != Holder::Nobody
 }
 
+/// Whether the limit's clock held this tick (`capped`) and the driver is not asked to hold it once more: the card was ready before the limit was. Where
+/// pictures are generated, or somebody named the driver's sleep, it stays.
+fn held_once(capped: bool, each: u32, policy: Holder, sleeps: Sleeps) -> bool {
+    capped && each == 0 && policy == Holder::Auto && sleeps == Sleeps::Auto
+}
+
+/// Whether somebody else has the ticks for the limit too, so that its clock does not hold them before the input: our hold goes by it itself, the driver
+/// was given a limit (`least`), or Intel's latency library sleeps.
+const fn limited_elsewhere(given: u8, active: bool, least: u32, intel: bool) -> bool {
+    active && (given & OWN != 0 || least != 0) || intel
+}
+
 fn tick_begins() {
-    let Some(to) = api() else { return };
+    let active = api().is_some();
+    let capped = super::pace::before_input(limited_elsewhere(GIVEN.load(Relaxed), active, LEAST.load(Relaxed), super::generate::by_intel()));
+    // (After the wait: the mode may be another one.)
+    let Some(to) = told() else { return };
     let given = GIVEN.load(Relaxed);
     let own = given & OWN != 0;
     // (Before the sleep: Streamline's is that of the frame the tick makes.)
     let frame = number();
     let mut slept = 0;
-    if driver_sleeps(given, holder()) {
+    if driver_sleeps(given, holder()) && !held_once(!capped.is_zero(), super::generate::wanted().unwrap_or(0), holder(), sleeps()) {
         let began = Instant::now();
         let taken = match to {
             // SAFETY: the renderer's device.
@@ -652,7 +682,7 @@ fn tick_begins() {
         COUNTS[2].fetch_max(slept, Relaxed);
         COUNTS[5].fetch_add((!taken).into(), Relaxed);
     }
-    super::tickhold::tick(frame, own, slept);
+    super::tickhold::tick(frame, own, slept + capped.as_micros() as u64);
     TICK.store(frame, Relaxed);
     mark(to, frame, Kind::SimulationStart);
 }
@@ -889,6 +919,42 @@ pub(super) mod tests {
         assert!(!own_hold(Holder::Auto, 1, true, false, true, false), "the hold gave up");
         assert!(!driver_sleeps(BOOST | STREAMLINE | GENERATES, Holder::Nobody));
         assert!(!driver_sleeps(BOOST | PAUSED, Holder::Driver));
+    }
+
+    #[test]
+    fn with_vsync_dlss_ticks_are_ours_while_the_screen_has_room() {
+        // An RTX 50 in 2x, 3x and 4x; any other card's 3x and 4x are the driver's whatever the screen does.
+        let own = |each, by_the_card, vsync, hold, roomy| {
+            let alike = paced_as(each, false, false, by_the_card && each > 1);
+            let paced = driver_paces(alike, true, false, false, || false);
+            own_hold(Holder::Auto, alike, true, !paced && refresh_binds(vsync, hold, roomy), false, paced)
+        };
+        for each in 1..=3 {
+            assert!(own(each, true, true, true, true), "{each}: below the refresh");
+            assert!(!own(each, true, true, true, false), "{each}: near it");
+            // Without V-Sync neither the room nor the switch counts.
+            assert!([(false, false), (false, true), (true, false), (true, true)].into_iter().all(|(hold, roomy)| own(each, true, false, hold, roomy)), "{each}");
+            // `LARP_PC_REFLEX_VSYNC_HOLD=0`: as before, room or not.
+            assert!([false, true].into_iter().all(|roomy| !own(each, true, true, false, roomy)), "{each}");
+            assert_eq!(own(each, false, true, true, true), each == 1);
+            for given in [own(each, true, true, true, true), own(each, true, true, true, false)].map(|own| ON | STREAMLINE | GENERATES | if own { OWN } else { 0 }) {
+                // Streamline keeps its mode on, and one of the two holds the tick, never both.
+                assert_eq!(through_streamline(given), (1, given & OWN != 0));
+                assert_eq!(driver_sleeps(given, Holder::Auto), given & OWN == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tick_is_held_by_one_limiter() {
+        assert!(held_once(true, 0, Holder::Auto, Sleeps::Auto));
+        // The card or the processor is the limit: nothing was waited for, and the driver goes on as it did.
+        assert!(!held_once(false, 0, Holder::Auto, Sleeps::Auto));
+        assert!((1..=3).all(|each| !held_once(true, each, Holder::Auto, Sleeps::Auto)), "generation is paced by it");
+        assert!(!held_once(true, 0, Holder::Driver, Sleeps::Auto) && !held_once(true, 0, Holder::Auto, Sleeps::Always));
+        // Our hold, a limit of the driver's, and Intel's library. What was given before the mode went off does not count.
+        assert!(limited_elsewhere(ON | OWN, true, 0, false) && limited_elsewhere(ON, true, 16_667, false) && limited_elsewhere(OFF, false, 0, true));
+        assert!(!limited_elsewhere(ON, true, 0, false) && !limited_elsewhere(ON | PAUSED, true, 0, false) && !limited_elsewhere(ON | OWN, false, 16_667, false));
     }
 
     #[test]

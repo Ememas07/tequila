@@ -184,6 +184,8 @@ npm test                                           # frontend unit tests
 cargo test --manifest-path src-tauri\Cargo.toml    # Rust backend tests
 ```
 
+A test fails that your change has nothing to do with? See [docs/testing.md](docs/testing.md).
+
 ### Native PC Renderer (`native/`)
 
 ```powershell

@@ -73,6 +73,10 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
+   Then the saves are copied to `save-backups` beside them, if something in them is new (`crates/larp-backups`, shared with the classic version;
+   `LARP_SAVE_BACKUPS=0`).
+   Then Windows' HDR is switched on if the game is to have it (`crates/larp-hdr`, shared with the classic version; `LARP_HDR_AUTO=0`).
+   `system/ending.rs` puts that back.
 5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `tequila.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `tequila.exe` comes first. `LARP_NO_MODS=1`: no folder is read.
 6. The settings, for the next steps ask for them.
 7. While the first thread makes the device, `pc-recording` aims the engine's instructions at larger arrays. The first thread joins it before anything copies instructions. If the worker cannot start, the first thread does both jobs in order.
@@ -795,7 +799,7 @@ have to stay as they are. Everything else in the log says it in its own.
 
 | | |
 |---|---|
-| Unit tests | All: `cargo test --release --locked -p tequila-pc --lib -- --test-threads=1` (some measure time or the processor's work, and fail now and then beside others or on a busy PC). Parts: `cargo test -p tequila-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p tequila-input -p tequila-sound` |
+| Unit tests | All: `cargo test --release --locked -p tequila-pc --lib -- --test-threads=1` (some measure time or the processor's work, and fail now and then beside others or on a busy PC; which, and why: [testing.md](../../docs/testing.md)). Parts: `cargo test -p tequila-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p tequila-input -p tequila-sound` |
 | Visibility and streaming loops | With `TEQUILA_TEST_PROGRAM=<exe>` and default switches, `cargo test -p tequila-pc --lib engine::tick_2628:: -- --test-threads=1 --include-ignored --nocapture` compares results and times the original and patched code on synthetic records. |
 | Input's places against the exe | `TEQUILA_TEST_PROGRAM=<exe>`, `cargo test -p tequila-input program_tests -- --ignored` |
 | Visible list, frame heaps and page overlap | Set `TEQUILA_TEST_PROGRAM` to the retail exe. From `native/`, run `cargo test --locked -p tequila-pc --lib -- engine::visible:: engine::early:: engine::shared_pages:: --test-threads=1 --include-ignored --nocapture`. The image tests run isolated routines on private copies and time the forward overlap scan over 65,000 synthetic page entries. |

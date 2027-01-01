@@ -1,8 +1,78 @@
 # Changelog — Tequila
 
-## v1.1.0-rc1 (2026-12-31)
+## v1.2.0-rc2 (2027-01-01)
 
-The release candidate of Tequila v1.1.0, made by **recompdev** from v1.0.1-rc1. It brings the fork's work since v1.0.1-rc2 together with fixes from other projects. Native renderer changes from `Ememas07#121` and `#124` that are not named here (among them a new way of clearing card memory and larger texture reserves) are not in it. No published version had them.
+**A closed test:** the launcher asks for the test's password at the first Play. Without it, a released version can be chosen again from the same window.
+
+**Shaders are prepared again once (Native),** because the recipe for `render.pack` changed.
+
+### New
+- **Fast-Stream Cache works now (Native, experimental, off by default):** textures are kept on the drive in a form that the graphics card unpacks itself (DirectStorage 1.4.0, which comes with Tequila). Choose 8, 16 or 32 GB or Full (about 190 GB) beside Play, and another SSD for it if you like. The game fills it while you play. It is skipped while texture mods are active. Size and Clear are under Advanced → Memory. By **thefrizzynero**, after **EngineHook**.
+- **Any frame cap from 10 to 1000 (Launcher):** both frame cap settings keep their buttons and have a field for a number of your own beside them.
+- **Streamline (Native, `Ememas07#156`):** when Tequila has turned NVIDIA Streamline off after two starts that ended early, F10 shows it under Frame generation and can turn it on again. By **kole07139**.
+
+### Changed
+- **Shader savings and the fog tuning are on by default (Native):** the passes that suit the graphics card's driver run when the shaders are prepared. `LARP_PACK_SSA_SAVINGS=0` and `LARP_PACK_EH_TUNING=0` go back, and the shaders are then prepared again. By **thefrizzynero**, after **EngineHook**.
+
+### Fixes
+- **Keys on foot are right after the weapon wheel (Native, `Ememas07#155`):** with a controller layout other than the default, Shift, Ctrl, Space and R could do something else for up to 0.6 s after the wheel closed. By **kole07139**.
+- **Frame generation labels (Launcher):** the hint for XeSS names the multiplier buttons from 2x to 6x, and going from 4x back to Normal no longer shows two different numbers. By **thefrizzynero**.
+
+## v1.2.0-rc1 (2026-12-31)
+
+### New Path Tracing — VIPT 0.4.2 (by noasden)
+- **VIPT 0.4.2 replaces legacy Native Path Tracing:** Built directly into Tequila Native (no extra loader, DLL, or `render.pack` change) from **[noasden/VIPT](https://github.com/noasden/VIPT)** (v0.4.2, `ae459e87`, GPL-3.0-or-later with author permission).
+- **Profiles & live controls:** Adds **VIPT Path Tracing**, **VIPT profile** (`Light`, `Normal`, `High`, `Max`), and **VIPT comparison** split-screen rows in F10, F1, Quick Card, and the Launcher Ray Tracing tab (all 13 Native and 15 Launcher languages), with **`End`** live toggle and **`Shift + End`** split comparison. Requires NVIDIA RTX + DLSS + Ray Reconstruction; off by default. Legacy `path_tracing` entries in `settings.ini` remain harmlessly readable and no longer block VIPT (`LARP_LEGACY_PT=1` restores the legacy backend if needed).
+
+### Native 8-Worker + Async Compute Fix
+- **Async Compute active with 6–8 Subrender Workers in Native (#353):** Keeps Async Compute ON for 8-worker profiles on Native discrete non-AMD GPUs (including AMD X3D / Intel hybrid profiles), treats `LARP_SUBRENDER_WORKERS=0` as `auto`, scopes the 5-worker lockout and migration warning strictly to Classic, and updates Launcher CPU Profile notes.
+
+### EngineHook & EngineHook-Revamped 4-Pillar Integration
+*(Credits: **EngineHook**, **SavageCore**, **Volteone**, **Gamerviciado**, and **Darner**, GPL-3.0-or-later — see `ATTRIBUTION.md`.)*
+- **Pillar 1 — Frame Pacing, True Native, Shader Cache & Visuals (#354, #355, #356, #357, #359):**
+  - **Windows shader cache persistence fix + one-shot PSO protection:** Eliminates the `4,096 B` Windows shader cache wipe on subsequent boots (keeping fast 13 ms startup checks after first preparation) and holds one-shot engine draws until their pipeline is ready (`LARP_PC_NO_DROP_ONCE=0`, `LARP_PC_PREPARE_GROWTH=0`, `LARP_PC_PREPARE_PROBE_DEV=1`).
+  - **True Native `Upscaler = Off`:** Locks scene and resolve scales to 1.0 when Upscaler is Off so no hidden internal upscale runs (`LARP_PC_TRUE_NATIVE_OFF=0`).
+  - **Pre-input frame pacing & V-Sync DLSS FG tick hold:** Waits before input is polled under frame limits and accounts for generated frames under V-Sync (`LARP_PC_PREINPUT_PACE`, `LARP_PC_REFLEX_VSYNC_HOLD=0`).
+  - **Tile-mean local lamp shadows & linear BT.2020 HDR10 HUD blending:** Adapts Gamerviciado's EngineHook `5d3fec2` and `857db75` visual fixes (`LARP_PC_LAMP_TILE_MEAN=0`, `LARP_PC_HDR_LINEAR_UI=0`).
+- **Pillar 2 — In-Memory `.ysc` Script Repairs, High-FPS Timers, AMD AGS & Linux/Proton Parity (#358, #360, #361, #363):**
+  - **In-memory `.ysc` script repairs & high-FPS frame-time scaling:** Byte-verified script link-time patches (6 default, 12 opt-in) and 42 verified frame-time timer scaling rows (`LARP_PC_SCRIPT_FIXES`, `LARP_PC_SCRIPT_TIME_FIX`).
+  - **Dynamic AMD AGS runtime:** Dynamically loads `amd_ags_x64.dll` beside the executable on AMD GPUs when opted in (`LARP_PC_AMD_AGS`).
+  - **Linux / Proton / vkd3d-proton & RADV parity:** Guards translated D3D12 descriptor layouts and polls Wine DXGI VRAM budgets off the render thread (`LARP_PC_PROTON_OPT=0`).
+- **Pillar 3 — Structured SSA Shader Decompiler, 11 Verified DXIL Passes & Differential Prover (#362, #364, #365, #366, #367, #369):**
+  - Imports `tequila-ssa-decompiler` as a runtime-targetable workspace crate, adds 11 opt-in DXIL optimization passes (`LARP_PACK_SSA_SAVINGS`, validated across 3,464 live `render.pack` shaders on NVIDIA/AMD/RADV/Intel), adds root-ABI bridge (`eh_abi_bridge`), shader tuning catalog (`eh_tuning_rows`), content-deduped prepare (`LARP_PC_PREPARE_BY_CONTENT=0`, omitting unused packed forms), and offline WARP differential shader prover (`tools/ssa_diff_prover`).
+- **Pillar 4 — Groundwork for a DirectStorage texture cache, Mod Guard & Batch Contexts (#368, #370, #371, #372, #373):**
+  - The store, the DirectStorage 1.4 GPU-decompression loader, the encoder and the mod-aware bypass (Mod Manager V2 / RPF9) of a **Fast-Stream Cache** are in the code, but nothing fills the cache yet, so it has no effect and the launcher does not offer it. Textures are read from the game's files as before. Also adds headroom for 16 retail batch contexts.
+
+### Menus
+- **Graphics and frame generation have menus of their own (Launcher and Native):** the launcher has the graphics settings in new tabs, and frame generation in three modes of which one is on: the game's own, OptiScaler or MFG Unlocker. F10 in Native has a page for frame generation, its rest in cutscenes, Reflex, Anti-Lag 2 and Frame Warp, apart from the upscalers.
+
+### Fixes
+- **Frame counts with OptiScaler (Launcher):** The launcher had two multipliers in OptiScaler mode, Frame Generation and OptiScaler's own, and choosing 3× in one left the other at 2×. Native follows the first and Classic the second, so the choice could be without effect. On GeForce cards the two now move together, also for settings from before. The number is written to `OptiScaler.ini` with OptiScaler's Dynamic MFG on too, and when a runtime is missing at the start. `1` there means 2×, `2` means 3×. 5× and 6× can be chosen with Native too. Without Streamline's files the most there is 4×, and the launcher says so. F10 in Native shows the number OptiScaler really shows, as Streamline counts it, and what was asked for where that is another one.
+- **Native starts under Linux again (`Ememas07#129`):** a check at the start freed the memory of a command list before closing it, which ended the program with vkd3d-proton. Affected were v1.0.1-rc1, v1.0.1-rc2 and v1.1.0-rc1. By **BadmanMassive**.
+- **HUD scale keeps the vehicle card and the large minimap whole (Native, `Ememas07#128`):** with a HUD scale other than 100 %, the card with a vehicle's name, the sign for the next turn and the game's large minimap were cut in two. Each is scaled in one piece now, also where `hud_placement` moves the radar alone. By **kole07139**, after reports by fvzm and ScottyDontNZ.
+- **Test scenes and the benchmark no longer end the game when their camera goes (Native, `recompdev#552`):** a frame's work could still read the camera that was just taken away (crash at `+0x510c644`). It stays for 8 more ticks now. By **napfkuchen1**.
+- **The menu's benchmark measures from cameras that stand still (Native, `recompdev#532`):** it measured whatever the game's own camera showed, which turns by itself, so the results of one place could differ with no setting changed. By **ranyery**.
+
+### Performance
+- **Less waiting between threads for texture views (Native, `Ememas07#110`):** the lists of what each view shows are spread so that threads do not slow each other down, with quicker lookups. `LARP_PC_VIEWS_SHARD_OPT=0` goes back. By **Sebastiannnnnnnnnnnnnnnn**.
+- **Quicker check for changed textures on processors with AVX-512 and VAES (Native, `Ememas07#111`):** others keep the check they had. `LARP_PC_FILES_SUM_VAES=0` goes back. By **Sebastiannnnnnnnnnnnnnnn**.
+
+### Experiments (Native, off by default)
+- **Hair in ray-traced lamp shadows (`recompdev#562`):** `LARP_PC_LAMP_HAIR=1` gives hair a shadow under lamps too. What it costs is not measured. By **Ayu889900**.
+- **More unused textures kept on cards with room (`recompdev#547`):** with `LARP_PC_KEPT_ROOMY=1` a card that gives 10 GiB or more keeps up to 2,560 MiB of them, so that fewer are read from disk again. By **jackgragas**.
+- **How much memory textures leave free on the card (`recompdev#541`):** `LARP_PC_SPILL_FREE_MB` sets it, in MiB. Unset, it stays a tenth of the limit, 512 MiB at the least. By **BadmanMassive**.
+
+### Diagnostics
+- **A more exact update profile (Native, `recompdev#572`):** `LARP_UPDATE_PROFILE` shows the sync's workers, the jobs' own functions and the sound mixer apart. By **MagdalenaBaie**.
+- **The launcher warns before a very slow start (Classic):** the first Play on a new version, or after the shader cache was cleared, says that the shaders may not be prepared and offers Prepare Shaders. Play anyway starts at once, and it is not asked again for that version.
+- **A copy of your saves at every start (Classic and Native):** if something in them is new, they are copied to `save-backups` beside the `saves` folder before the game opens them. The last 10 copies stay. `LARP_SAVE_BACKUPS=0` turns this off. (After **LarpSandwich Native**.)
+- **Windows HDR goes on and off with the game (Classic and Native):** with HDR on in Tequila, Windows' own HDR no longer has to be switched on by hand. It goes off again when the game ends, also after a crash, and stays as it is if it was on before. `LARP_HDR_AUTO=0` turns this off. (After **LarpSandwich Native**, **larp-more-better** and **RankFTW**'s HDR Auto-Toggle.)
+- **Reflections see through leaves and fences, and show finer people and cars (Classic and Native):** only rays from near-perfect mirrors looked for the holes in a leaf or a fence, so on a wet road a mirrored palm was a heap of solid cards. Every ray looks now. With ray tracing on Ultra, people and cars keep their finer models about three and two times as far, and 16 people a frame have one instead of 8. It costs some card time. `LARP_RAY_CUTOUTS=0` and `LARP_RAY_BODIES=0` turn the two off. (After **LarpSandwich Native**.)
+- **Clearer glass under water (Classic and Native):** the light in water was written into only a part of its volume, and the rest kept an older picture, which glass under water showed as stripes. Every part is written now. `LARP_WATER_CELLS=0` turns this off. (After **LarpSandwich Native**.)
+- **Softer rain (Classic and Native):** a raindrop is thinner than a pixel, so it was drawn as a broken line of hard dots. Long, falling drops are at least a pixel and a half wide now, and fainter by as much, so the rain is not heavier. Splashes on the road stay as they were. `LARP_RAIN_WIDTH=0` turns this off.
+- **Lit windows in far towers flicker less (Classic and Native):** slats and curtains finer than a pixel were read once, so they were there in one picture and gone in the next. They are read at four places of the pixel. `LARP_TOWER_WINDOWS=0` turns this off. (After **LarpSandwich Native**.)
+
+## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.
 

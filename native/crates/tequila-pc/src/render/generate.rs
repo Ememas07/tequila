@@ -194,10 +194,13 @@ pub(super) fn give_up(who: Generator, why: String) {
 /// What Streamline showed lately where that is not what it was asked for: the one times 16, and the other, both as many times the engine's frames
 /// (0: it shows what it is asked for, or nobody knows).
 static OTHERWISE: AtomicU32 = AtomicU32::new(0);
+/// What Streamline showed last, whether it is what was asked for or not: as [`OTHERWISE`], and 0 while nothing was counted.
+static COUNTED: AtomicU32 = AtomicU32::new(0);
 
 /// Streamline showed `shown` pictures with `frames` of the engine's, for each of which `asked` were to be made.
 pub(super) fn showed(asked: u32, frames: u32, shown: u32) {
     let Some(now) = otherwise(asked, frames, shown) else { return };
+    COUNTED.store(if now == 0 { (asked + 1) << 4 | (asked + 1) } else { now }, Relaxed);
     if OTHERWISE.swap(now, Relaxed) != now && now != 0 {
         let unlocker = super::unlock::loaded();
         // When the unlocker holds fewer frames than asked, `unlock::held_back()` logs the warning with its settings and log lines once sustained.
@@ -225,17 +228,43 @@ fn holds(unlocker: bool, other: u32) -> &'static str {
     }
 }
 
-/// None are made while a cutscene plays, if the player wants that.
+/// No pictures are generated while a cutscene plays, if the player wants that (`LARP_CUTSCENE_GATE=1`, the setting `cutscene_gate`).
 static NOT_IN_CUTSCENES: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn rest_in_cutscenes(on: bool) {
     NOT_IN_CUTSCENES.store(on, Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn rests_in_cutscenes() -> bool {
+    NOT_IN_CUTSCENES.load(Relaxed)
+}
+
+/// What a player is told where somebody makes the pictures in DLSS's place. OptiScaler puts a number of its own in the place of ours, in Streamline:
+/// what it shows is `counted` there, and before that there is only what the launcher `set` it to. Without Streamline it gets ours. The unlocker has a
+/// number of its own too.
+fn in_place_of_dlss(asked: u32, optiscaler: bool, xemfg: bool, counted: Option<u32>, set: Option<u32>) -> Option<String> {
+    Some(match (optiscaler, counted, set) {
+        (true, Some(shows), _) if shows == asked => format!("Frame generation: {shows}x shown by OptiScaler with Intel XeSS"),
+        (true, Some(shows), _) => format!("Frame generation: {asked}x is asked for, OptiScaler shows {shows}x"),
+        (true, None, Some(set)) => format!("Frame generation: {asked}x asked for; OptiScaler is set to {set}x, not counted yet"),
+        (true, None, None) => format!("Frame generation: {asked}x asked for; OptiScaler makes them with Intel XeSS"),
+        (false, ..) if xemfg => format!("Frame generation: {asked}x asked for; MFG Unlocker makes them with Intel XeSS"),
+        _ => return None,
+    })
+}
+
+/// How many times the engine's frames were counted in Streamline's window, where `asked` times were to be shown.
+fn counted(asked: u32, of: u32) -> Option<u32> {
+    (of != 0 && of >> 4 == asked).then_some(of & 15)
+}
+
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
     let ((asked, who), wanted) = (self::asked(), wanted());
-    let name = who.name();
+    let optiscaler = who == Generator::Dlss && super::unlock::optiscaler_xefg_active();
+    let xemfg = by_xemfg();
+    let name = if optiscaler { "OptiScaler" } else if xemfg { "XeMFG" } else { who.name() };
     // (What is needed of a frame is only there where one of ours makes it as large as the screen.)
     let own = super::upscaler::who() == super::upscaler::Who::Own;
     let instead = || match super::xefg::why_not() {
@@ -250,6 +279,11 @@ pub(crate) fn status() -> String {
         _ if asked == 0 => "Frame generation is off".into(),
         Ok(0) => "Frame generation rests while a cutscene plays".into(),
         Ok(_) if own => "No frame generation: it needs DLSS, FSR or XeSS as the upscaler".into(),
+        Ok(made) if optiscaler || xemfg => {
+            let through = super::streamline::has_window();
+            let (counted, set) = (counted(made + 1, COUNTED.load(Relaxed)), super::unlock::optiscaler_set_to());
+            in_place_of_dlss(made + 1, optiscaler, xemfg, counted.filter(|_| through), set.filter(|_| through)).unwrap_or_default()
+        }
         Ok(made) if made < asked => format!("Frame generation: {}x by {name}, the most it does on this card{}", made + 1, instead()),
         Ok(made) => format!("Frame generation: {}x by {name}{}", made + 1, instead()),
         Err(why) => format!("No frame generation: {name}: {why}"),

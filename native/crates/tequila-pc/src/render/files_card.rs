@@ -28,6 +28,7 @@ use super::decode::{self, family, members, pc_format, typeless};
 use super::eh_repairs;
 use super::fast::Sum;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
+use super::gdeflate_loader::{self as gdeflate, Came, Loader, Ring, Supply};
 use super::limit::{self, Pressure};
 use super::reaper::Reaper;
 use super::slow::{self, On};
@@ -181,6 +182,20 @@ impl Default for Budgets {
     }
 }
 
+// Opt-in: reduce peak texture traffic on bandwidth-limited handhelds. The normal
+// pressure scaler still applies, and explicit per-budget settings take priority.
+fn streaming_budgets(handheld: bool, at_once: Option<&str>, finer: Option<&str>) -> Budgets {
+    let defaults = if handheld {
+        Budgets { at_once: AT_ONCE / 2, finer: FINER_A_FRAME / 2 }
+    } else {
+        Budgets::default()
+    };
+    Budgets {
+        at_once: parse_budget("LARP_PC_FILE_AT_ONCE_MIB", at_once, defaults.at_once),
+        finer: parse_budget("LARP_PC_FILE_FINER_MIB", finer, defaults.finer),
+    }
+}
+
 /// Parses one of [`Budgets`], in whole MiB, into bytes. Unset, empty and anything but a whole number above zero leave
 /// `usual`; a number outside [`BUDGET_MIB`] counts as the nearer end of it.
 fn parse_budget(name: &str, value: Option<&str>, usual: u64) -> u64 {
@@ -249,10 +264,11 @@ impl Options {
             normal_heap: normal_heap(std::env::var("LARP_PC_FILES_CARD_HEAP_MIB").ok().as_deref()),
             heap_trace: std::env::var("LARP_PC_FILES_CARD_HEAP_TRACE").as_deref() == Ok("1"),
             new_budget: parse_new_budget(std::env::var("LARP_PC_FILE_NEW_MS").ok().as_deref()),
-            budgets: Budgets {
-                at_once: parse_budget("LARP_PC_FILE_AT_ONCE_MIB", std::env::var("LARP_PC_FILE_AT_ONCE_MIB").ok().as_deref(), AT_ONCE),
-                finer: parse_budget("LARP_PC_FILE_FINER_MIB", std::env::var("LARP_PC_FILE_FINER_MIB").ok().as_deref(), FINER_A_FRAME),
-            },
+            budgets: streaming_budgets(
+                std::env::var("LARP_PC_HANDHELD").as_deref() == Ok("1"),
+                std::env::var("LARP_PC_FILE_AT_ONCE_MIB").ok().as_deref(),
+                std::env::var("LARP_PC_FILE_FINER_MIB").ok().as_deref(),
+            ),
             #[cfg(test)]
             in_world_override: None,
             #[cfg(test)]
@@ -737,6 +753,8 @@ pub(super) struct Tex {
     upload_failed: AtomicBool,
     /// Zero until creation finishes, then the allocation size plus one (one on failure).
     allocation: AtomicU64,
+    /// Levels that DirectStorage brings, until they are there ([`gdeflate`]).
+    stored: Mutex<Option<Supply>>,
     /// Handles that have shown it. (Some do not any more.)
     pub(super) by: Mutex<Vec<u64>>,
 }
@@ -788,6 +806,7 @@ impl Tex {
             made: Mutex::new(Stand::New),
             upload_failed: AtomicBool::new(false),
             allocation: AtomicU64::new(0),
+            stored: Mutex::default(),
             by: Mutex::default(),
         })
     }
@@ -855,6 +874,13 @@ impl Tex {
             && since.is_none()
             && self.finest <= STEP[1]
             && let Some((resource, place)) = self.card.spare(&shape, &self.me)
+        {
+            return Ok(Some(Made { card: self.card.clone(), resource, place, shape }));
+        }
+        if !only_free
+            && since.is_none()
+            && self.card.ringed.load(Relaxed) > 0
+            && let Some((resource, place)) = self.card.ringed(&shape, &self.me)
         {
             return Ok(Some(Made { card: self.card.clone(), resource, place, shape }));
         }
@@ -1095,6 +1121,11 @@ pub(super) struct Card {
     shelf: Mutex<Shelf<Grave>>,
     /// Bytes of what is on it.
     spared: AtomicU64,
+    /// Where textures may come from beside the game's files: with `LARP_PC_GDEFLATE_CACHE=1` only.
+    gdeflate: OnceLock<Arc<Loader>>,
+    /// Larger textures nobody has any more, kept as the small ones are on the shelf, and their bytes. Only with `gdeflate`.
+    ring: Mutex<Ring<Shape, Grave>>,
+    ringed: AtomicU64,
     heaps: Mutex<Heaps>,
     /// Serialize misses without keeping unrelated placements, frees or budget snapshots behind CreateHeap.
     grow: Mutex<()>,
@@ -1171,6 +1202,9 @@ impl Card {
                 sizes: AllocationSizes::default(),
                 shelf: Mutex::default(),
                 spared: AtomicU64::new(0),
+                gdeflate: OnceLock::new(),
+                ring: Mutex::default(),
+                ringed: AtomicU64::new(0),
                 heaps: Mutex::new(Heaps { trace, ..Default::default() }),
                 grow: Mutex::default(),
                 graves: Mutex::default(),
@@ -1195,8 +1229,32 @@ impl Card {
                 device: device.cast().map_err(err("the device is no ID3D12Device10"))?,
             });
             let _ = THE_FILES.set(Arc::downgrade(&card));
+            if let Some(loader) = gdeflate::open(device) {
+                let _ = card.gdeflate.set(loader);
+            }
             Ok(card)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gdeflate(&self) -> Option<&Arc<Loader>> {
+        self.gdeflate.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_gdeflate(&self, loader: Arc<Loader>) {
+        assert!(self.gdeflate.set(loader).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(super) fn collect(&self) {
+        Worker::collect(self);
+    }
+
+    #[cfg(test)]
+    pub(super) fn ringed_bytes(&self) -> u64 {
+        assert_eq!(self.ringed.load(Relaxed), lock(&self.ring).bytes());
+        self.ringed.load(Relaxed)
     }
 
     fn heap_size(&self, kind: usize) -> u64 {
@@ -1369,6 +1427,21 @@ impl Card {
             self.spared.store(shelf.bytes, Relaxed);
             grave?
         };
+        self.again(grave, of)
+    }
+
+    /// The same of the larger ones.
+    fn ringed(&self, shape: &Shape, of: &Weak<Tex>) -> Option<(ID3D12Resource, Place)> {
+        let grave = {
+            let mut ring = lock(&self.ring);
+            let grave = ring.take(shape);
+            self.ringed.store(ring.bytes(), Relaxed);
+            grave?
+        };
+        self.again(grave, of)
+    }
+
+    fn again(&self, grave: Grave, of: &Weak<Tex>) -> Option<(ID3D12Resource, Place)> {
         let place = grave.place;
         let mut heaps = lock(&self.heaps);
         let Some(Some(h)) = heaps.all[place.kind].get_mut(place.heap).filter(|h| h.as_ref().is_some_and(|h| h.closing.is_none())) else {
@@ -1386,6 +1459,7 @@ impl Card {
     /// Which of these textures nobody has any more are to go now. The small ones stay for the next of their shape while the card has room, and those
     /// that stayed too long, or that are too many, go in their stead.
     fn sorted(&self, graves: Vec<Grave>) -> Vec<Grave> {
+        let graves = self.round(graves);
         let some = self.spared.load(Relaxed) > 0;
         // (The trace of the heaps is to have every texture's own beginning and end.)
         if !self.options.spares || self.options.heap_trace || (graves.is_empty() && !some) {
@@ -1413,18 +1487,52 @@ impl Card {
         gone
     }
 
-    /// Takes some off the shelf.
+    /// The same for the larger ones, with the cache on the disk alone. None stays on a card that has not plenty of room ([`gdeflate::ring_most`]).
+    fn round(&self, graves: Vec<Grave>) -> Vec<Grave> {
+        if self.gdeflate.get().is_none() || self.options.heap_trace || (graves.is_empty() && self.ringed.load(Relaxed) == 0) {
+            return graves;
+        }
+        let most = gdeflate::ring_most(limit::pressure(), self.short.load(Relaxed) || self.urgent(), self.headroom.load(Relaxed));
+        let open: Vec<bool> = if most == 0 || graves.is_empty() {
+            Vec::new()
+        } else {
+            lock(&self.heaps).all[1].iter().map(|h| h.as_ref().is_some_and(|h| h.closing.is_none() && !h.beside)).collect()
+        };
+        let stays = |g: &Grave| g.place.kind == 1 && g.place.bytes <= gdeflate::RING_ONE && open.get(g.place.heap) == Some(&true) && g.alone();
+        let (stay, mut gone): (Vec<_>, Vec<_>) = graves.into_iter().partition(stays);
+        let now = Instant::now();
+        let mut ring = lock(&self.ring);
+        for g in stay {
+            ring.put(g.shape, g.place.bytes, now, g);
+        }
+        ring.trim(most, now, &mut gone);
+        self.ringed.store(ring.bytes(), Relaxed);
+        gone
+    }
+
+    /// Bytes of textures that are kept for the next ones and nobody's until then.
+    fn nobodys(&self) -> u64 {
+        self.spared.load(Relaxed) + self.ringed.load(Relaxed)
+    }
+
+    /// Takes some off the shelf, and of the larger ones.
     fn spares(&self, which: impl Fn(&Grave) -> bool) -> Vec<Grave> {
         let mut gone = Vec::new();
         let mut shelf = lock(&self.shelf);
-        shelf.remove(which, &mut gone);
+        shelf.remove(&which, &mut gone);
         self.spared.store(shelf.bytes, Relaxed);
+        drop(shelf);
+        if self.ringed.load(Relaxed) > 0 {
+            let mut ring = lock(&self.ring);
+            ring.remove(which, &mut gone);
+            self.ringed.store(ring.bytes(), Relaxed);
+        }
         gone
     }
 
     /// Memory was refused to somebody: nothing is kept for later.
     fn give_spares(&self, heaps: &mut Heaps) {
-        if self.spared.load(Relaxed) == 0 {
+        if self.nobodys() == 0 {
             return;
         }
         for Grave { resource, place, .. } in self.spares(|_| true) {
@@ -1435,12 +1543,12 @@ impl Card {
 
     /// What lies in a heap that is to become empty stays for nobody.
     fn leave_closing(&self) {
-        if self.spared.load(Relaxed) == 0 {
+        if self.nobodys() == 0 {
             return;
         }
-        let closing: Vec<bool> = lock(&self.heaps).all[0].iter().map(|h| h.as_ref().is_some_and(|h| h.closing.is_some())).collect();
-        if closing.contains(&true) {
-            let gone = self.spares(|g| closing.get(g.place.heap) == Some(&true));
+        let closing = lock(&self.heaps).all.each_ref().map(|all| all.iter().map(|h| h.as_ref().is_some_and(|h| h.closing.is_some())).collect::<Vec<bool>>());
+        if closing.iter().flatten().any(|&c| c) {
+            let gone = self.spares(|g| closing[g.place.kind].get(g.place.heap) == Some(&true));
             lock(&self.graves).extend(gone);
         }
     }
@@ -1691,7 +1799,7 @@ impl Card {
     /// Bytes of the heaps on the card, and how many of them nobody has. (What is on the shelf is nobody's.)
     pub(super) fn memory(&self) -> (u64, u64) {
         let (all, free) = self.memory_of(false);
-        (all, (free + self.spared.load(Relaxed)).min(all))
+        (all, (free + self.nobodys()).min(all))
     }
 
     /// The same of those beside it.
@@ -1714,7 +1822,7 @@ impl Card {
             if h.beside { (all, free, beside + h.bytes) } else { (all + h.bytes, free + h.bytes - h.used, beside) }
         });
         // (As in `memory`.)
-        (all, (free + self.spared.load(Relaxed)).min(all), beside)
+        (all, (free + self.nobodys()).min(all), beside)
     }
 
     /// What we may have of the card's memory, and what we have.
@@ -1856,6 +1964,9 @@ impl Card {
 
     /// Lays pieces (level, slice) of a read out for `to`. Also which of them could be.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
+        if self.gdeflate.get().is_some() && let Some(supply) = gdeflate::offered() {
+            return self.lay_stored(to, read, pieces, supply);
+        }
         let mut bytes = 0u64;
         let rows: Vec<(u64, Rows)> = pieces
             .iter()
@@ -1878,6 +1989,17 @@ impl Card {
             }
         }
         Some((Upload { chunk, parts, bytes }, done))
+    }
+
+    /// The same for pieces that DirectStorage brings: there are no rows, but the bytes count for the budgets as if there were.
+    fn lay_stored(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)], mut supply: Supply) -> Option<(Upload, Vec<(u32, u32)>)> {
+        let parts: Option<Vec<_>> = pieces.iter().map(|&(level, slice)| Some((level, to.part(level, slice)?, Rows::of(read.image, level - read.shift, PITCH)))).collect();
+        let bytes = supply.takes(parts?.into_iter())?;
+        // (A copy of nothing names a buffer all the same.)
+        let (chunk, _) = self.room(1, false).map_err(|why| self.failed(&why)).ok()?;
+        *lock(&to.stored) = Some(supply);
+        gdeflate::taken();
+        Some((Upload { chunk, parts: Vec::new(), bytes }, pieces.to_vec()))
     }
 
     /// Rows of nothing, for pieces whose bytes never came.
@@ -2225,6 +2347,14 @@ impl Card {
     fn execute(&self, list: &ID3D12GraphicsCommandList7) -> Result<u64, RecordError> {
         let list: ID3D12CommandList = list.cast().map_err(err("a list")).map_err(RecordError::Before)?;
         let mut sent = lock(&self.sent);
+        if let Some(loader) = self.gdeflate.get() && let Some((fence, value)) = loader.close() {
+            // The list, and with it the signal that says it is done, comes after what DirectStorage was asked for up to here. (If the queue will not
+            // wait, this thread does: it is the worker's, and no frame's.)
+            // SAFETY: a live fence, which passes this value whether the requests fail or not.
+            if fence.is_none_or(|fence| unsafe { self.queue.Wait(fence, value) }.is_err()) {
+                loader.wait(value);
+            }
+        }
         // SAFETY: a closed list of our own; whoever sends it keeps what it names until the fence has come so far.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
@@ -2297,11 +2427,12 @@ impl Card {
             (h.all[1].iter().flatten().count(), h.all[0].iter().flatten().count())
         };
         let room = lock(&self.room).all.len();
+        let gdeflate = self.gdeflate.get().map_or_else(String::new, |l| format!("; {}, {} MiB of larger ones kept", l.line(), n(&self.ringed) >> 20));
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free{experiment}); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused, {} lists ahead of finer levels, \
-             {} heaps made again after compaction, {} times too much waited for a later frame, {} small textures taken over from others and {} MiB kept for more",
+             {} heaps made again after compaction, {} times too much waited for a later frame, {} small textures taken over from others and {} MiB kept for more{gdeflate}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -2470,6 +2601,10 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &mut Vec<Job>, fro
                 c.uploaded.fetch_add(u.bytes, Relaxed);
                 copied |= !u.parts.is_empty();
             }
+        }
+        if let Some(loader) = card.gdeflate.get() && !job.cache_hit() {
+            // (A list with nothing in it goes as well: it is what waits for them.)
+            copied |= loader.send(&into.resource, &job.into.stored);
         }
         held.push(into);
     }
@@ -2692,6 +2827,8 @@ pub(super) struct Worker {
     tidied: Option<Instant>,
     trimmed: Option<Instant>,
     last_upload: Option<Instant>,
+    /// Textures that had other bytes until the files' fence came so far, because DirectStorage failed ([`Worker::proven`]).
+    mended: Vec<(u64, Arc<Tex>)>,
     #[cfg(test)]
     fail_recording: Option<bool>,
 }
@@ -2887,7 +3024,15 @@ impl Worker {
                     }
                 }
                 card.failed(&why.why());
+                if let Some(loader) = card.gdeflate.get() {
+                    // (No list waits for what this one asked DirectStorage for, and the textures may go now.)
+                    loader.drain();
+                }
                 self.land(card, u64::MAX, done);
+                if card.gdeflate.get().is_some() {
+                    let sent = *lock(&card.sent) + 1;
+                    jobs.iter().for_each(|j| self.proven(card, j, sent));
+                }
                 jobs.into_iter().for_each(|j| done(Done::finished(j)));
             }
         }
@@ -2934,6 +3079,10 @@ impl Worker {
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
         let mut prepared = Vec::with_capacity(some.len());
         for (t, kind) in some {
+            if card.gdeflate.get().is_some() && lock(&t.stored).is_some() {
+                // It could fail yet, and its copy would be as wrong as it is.
+                continue;
+            }
             let Some(old) = t.there() else { continue };
             let p = old.place;
             let only_free = kind == Move::OnlyFree;
@@ -3002,9 +3151,67 @@ impl Worker {
                 *lock(&t.made) = Stand::There(new);
                 done(Done::Moved(t));
             }
+            if card.gdeflate.get().is_some() {
+                f.jobs.iter().for_each(|j| self.proven(card, j, f.value));
+                self.mended.retain(|(until, _)| *until > f.value);
+            }
             f.jobs.into_iter().for_each(|j| done(Done::finished(j)));
             self.idle.push(f.recorded);
         }
+    }
+
+    /// Before anybody hears that a texture is filled: whether what DirectStorage was to bring is there. If not, the processor unpacks it, and this
+    /// thread waits for the copy. Whoever took levels from such a texture in a list up to then takes them again. `value`: the list's.
+    fn proven(&mut self, card: &Card, job: &Job, value: u64) {
+        let Some(loader) = card.gdeflate.get() else { return };
+        let supply = if job.cache_hit() { None } else { lock(&job.into.stored).take() };
+        let failed = supply.filter(|_| !job.into.upload_failed()).filter(|s| matches!(loader.settled(s), Came::Failed(_) | Came::Early));
+        let stale = job.kept.as_ref().is_some_and(|(old, parts)| {
+            !parts.is_empty() && self.mended.iter().any(|(until, t)| value <= *until && Arc::ptr_eq(t, old))
+        });
+        if failed.is_none() && !stale {
+            return;
+        }
+        if let Err(why) = self.mend(card, job, failed.as_ref()) {
+            card.failed(&format!("of the cache on the disk: {why}"));
+            job.into.fail_upload();
+        }
+        let until = *lock(&card.sent);
+        self.mended.push((until, job.into.clone()));
+    }
+
+    fn mend(&mut self, card: &Card, job: &Job, supply: Option<&Supply>) -> Result<(), String> {
+        let into = job.into.there().ok_or("there is no texture")?;
+        let old = match job.kept.as_ref().filter(|(_, parts)| !parts.is_empty()) {
+            Some((old, parts)) => Some((old.there().ok_or("the one before it failed")?, parts)),
+            None => None,
+        };
+        let mut all = Vec::new();
+        if let (Some(loader), Some(supply)) = (card.gdeflate.get(), supply) {
+            for (p, raw) in loader.unpacked(supply)? {
+                let (chunk, at) = card.room(p.rows.bytes(), false)?;
+                // SAFETY: a stretch of a mapped buffer that is this call's alone, and no shorter than the rows.
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), (chunk.cpu + at as usize) as *mut u8, raw.len().min(p.rows.bytes() as usize)) };
+                all.push((p.part, p.rows.footprint(job.into.desc.Format, at), chunk));
+            }
+        }
+        // SAFETY: the textures and buffers are held until the list has run, which is waited for.
+        let copies = |list: &ID3D12GraphicsCommandList7, _: &mut Pace| unsafe {
+            if let Some((old, parts)) = &old {
+                for &(from, to) in *parts {
+                    list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
+                }
+            }
+            for (part, rows, chunk) in &all {
+                list.CopyTextureRegion(&of_part(&into.resource, *part), 0, 0, 0, &of_rows(&chunk.resource, *rows), None);
+            }
+            true
+        };
+        let (value, recorded) = self.record(card, copies).map_err(RecordError::why)?.ok_or("nothing was sent")?;
+        // SAFETY: our fence; without an event the call returns when it has come so far.
+        unsafe { card.fence.SetEventOnCompletion(value, HANDLE::default()) }.map_err(err("the wait for it"))?;
+        self.idle.push(recorded);
+        Ok(())
     }
 
     fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7, &mut Pace) -> bool) -> Result<Option<(u64, Recorded)>, RecordError> {
@@ -3962,6 +4169,16 @@ mod tests {
         assert_eq!(parse_budget("TEST", Some("256"), AT_ONCE), 256 << 20);
         assert_eq!(parse_budget("TEST", Some("257"), AT_ONCE), most << 20);
         assert_eq!(parse_budget("TEST", Some(&u64::MAX.to_string()), AT_ONCE), most << 20);
+    }
+
+    #[test]
+    fn handheld_upload_budgets_preserve_explicit_overrides() {
+        assert_eq!(streaming_budgets(false, None, None), Budgets::default());
+        let half = Budgets { at_once: 32 << 20, finer: 24 << 20 };
+        assert_eq!(streaming_budgets(true, None, None), half);
+        assert_eq!(streaming_budgets(true, Some("40"), None), Budgets { at_once: 40 << 20, ..half });
+        assert_eq!(streaming_budgets(true, None, Some("8")), Budgets { finer: 8 << 20, ..half });
+        assert_eq!(streaming_budgets(true, Some("0"), Some("")), half);
     }
 
     #[test]

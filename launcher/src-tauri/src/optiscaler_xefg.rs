@@ -58,6 +58,15 @@ pub const fn route_for_vendor(vendor_id: Option<u32>) -> Option<Route> {
     }
 }
 
+impl Route {
+    /// Whether the native engine keeps its own Streamline. On GeForce OptiScaler gives the multiplier to what the engine
+    /// asks of Streamline (`OverrideInterpolationCount`) and to nothing else: a game that asks NGX itself stays at its
+    /// own 2x–4x. On AMD and Intel OptiScaler brings a Streamline of its own.
+    pub const fn engine_streamline(self) -> bool {
+        matches!(self, Self::NvidiaNative)
+    }
+}
+
 /// Whether a multiplier is in the supported 2x–6x range.
 pub const fn valid_multiplier(multiplier: u32) -> bool {
     multiplier >= MIN_MULTIPLIER && multiplier <= MAX_MULTIPLIER
@@ -220,15 +229,11 @@ fn entries(text: &str) -> Vec<(&str, &str, &str)> {
 /// `current` with the entries of `ours` in it: a value that differs is replaced where it stands, an entry that is not
 /// there goes to the end of its section. Other keys, sections, comments, the order and the line ends stay.
 ///
-/// With OptiScaler's Dynamic MFG on (`[DLSSG] OverrideForceDMFG=true`) the player's `[DLSSG] OverrideInterpolationCount`
-/// stays as well: the count is OptiScaler's to choose then, and `auto` is what its menu wants there.
+/// The count is written with OptiScaler's Dynamic MFG on (`[DLSSG] OverrideForceDMFG=true`) as well: OptiScaler does not
+/// look at it while that works, and where the card has no Dynamic MFG an old count would be the one that counts.
 fn merge_ini(current: &str, ours: &str) -> String {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let eol = if current.contains('\n') && !current.contains("\r\n") { "\n" } else { "\r\n" };
-    let dynamic = entries(current)
-        .iter()
-        .rfind(|(at, key, _)| same(at, "DLSSG") && same(key, "OverrideForceDMFG"))
-        .is_some_and(|(_, _, value)| same(value, "true") || *value == "1");
     let wanted = entries(ours);
     let mut there = vec![false; wanted.len()];
     let mut lines: Vec<String> = current.split_inclusive('\n').map(str::to_owned).collect();
@@ -245,8 +250,7 @@ fn merge_ini(current: &str, ours: &str) -> String {
         let Some((key, value)) = entry(line) else { continue };
         let Some(n) = wanted.iter().position(|(section, name, _)| same(section, &at) && same(name, key)) else { continue };
         there[n] = true;
-        let players = dynamic && same(&at, "DLSSG") && same(key, "OverrideInterpolationCount");
-        if players || same(value, wanted[n].2) {
+        if same(value, wanted[n].2) {
             continue;
         }
         let from = line.find('=').expect("an entry has one") + 1;
@@ -325,6 +329,43 @@ fn update_ini(target_dir: &Path, multiplier: u32, route: Route) -> Result<()> {
         atomic_write(&path, &new.chars().map(|c| c as u8).collect::<Vec<_>>())?;
     }
     Ok(())
+}
+
+/// The settings the next start in `dir` will have, and their text: the file in use, or the one that waits for the mode.
+pub fn settings_file(dir: &Path) -> (PathBuf, Option<String>) {
+    let (path, saved) = (dir.join(CONFIG_FILE), dir.join(SAVED_CONFIG));
+    let path = if path.is_file() { path } else { saved };
+    let text = read_ini(&path).unwrap_or_default();
+    (path, text)
+}
+
+/// An entry's value, if it is not left to OptiScaler (`auto`).
+pub fn value(text: &str, at: &str, key: &str) -> Option<String> {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let found = entries(text).into_iter().rfind(|(section, name, _)| same(section, at) && same(name, key))?.2;
+    (!found.is_empty() && !same(found, "auto")).then(|| found.to_owned())
+}
+
+/// Sets one entry of the player's part of the settings. While the mode is off that is the file which waits for it.
+pub fn set_value(dir: &Path, at: &str, key: &str, value: &str) -> Result<()> {
+    let (path, text) = settings_file(dir);
+    let ours = path.ends_with(SAVED_CONFIG)
+        || read_marker(dir)?.is_some_and(|files| files.iter().any(|file| file.eq_ignore_ascii_case(CONFIG_FILE)));
+    ensure!(ours, "{} belongs to an OptiScaler that Tequila did not set up", path.display());
+    let current = text.unwrap_or_default();
+    ensure!(!current.contains('\0'), "{} is not a text", path.display());
+    let new = merge_ini(&current, &format!("[{at}]\r\n{key}={value}\r\n"));
+    if new != current {
+        atomic_write(&path, &new.chars().map(|c| c as u8).collect::<Vec<_>>())?;
+    }
+    Ok(())
+}
+
+/// Brings the settings of an OptiScaler that Tequila set up in `target_dir` before up to date, when the parts to install
+/// it again are not all there: the files from last time load with the game all the same.
+pub fn refresh_ini(target_dir: &Path, multiplier: u32, route: Route) -> Result<()> {
+    let ours = read_marker(target_dir)?.is_some_and(|files| files.iter().any(|file| file.eq_ignore_ascii_case(CONFIG_FILE)));
+    if ours && target_dir.join(PROXY_DLL).is_file() { update_ini(target_dir, multiplier, route) } else { Ok(()) }
 }
 
 fn marker_path(target_dir: &Path) -> PathBuf {
@@ -699,14 +740,14 @@ mod tests {
         let after = ini(&fx);
         assert_eq!(value(&after, "DLSSG", "OverrideForceDMFG"), ["true"]);
         assert_eq!(value(&after, "DLSSG", "FramerateTargetDMFG"), ["60.000000"]);
-        assert_eq!(value(&after, "DLSSG", "OverrideInterpolationCount"), ["auto"]);
-        // Every line of the player's is there, in its order. What the file lacked has come in, once.
+        assert_eq!(value(&after, "DLSSG", "OverrideInterpolationCount"), ["3"]);
+        // Every other line of the player's is there, in its order. What the file lacked has come in, once.
         let mut lines = after.lines();
-        assert!(SAVED_BY_THE_MENU.lines().all(|line| lines.any(|l| l == line)), "{after}");
+        assert!(SAVED_BY_THE_MENU.lines().filter(|line| !line.starts_with("OverrideInterpolationCount")).all(|line| lines.any(|l| l == line)), "{after}");
         assert!(!after.contains('\r'));
         for (at, key, wanted) in entries(&render_ini(4, "..\\dlss", Route::NvidiaNative)) {
             let is = value(&after, at, key);
-            assert!(is.len() == 1 && (is[0].eq_ignore_ascii_case(wanted) || key == "OverrideInterpolationCount" && at == "DLSSG"), "{at} {key}: {is:?}");
+            assert!(is.len() == 1 && is[0].eq_ignore_ascii_case(wanted), "{at} {key}: {is:?}");
         }
         // Nothing is left to write at the start after that: a file set to read-only is no error then.
         let path = fx.target.join(CONFIG_FILE);
@@ -721,16 +762,53 @@ mod tests {
     }
 
     #[test]
-    fn the_multiplier_counts_unless_dynamic_mfg_is_on() {
+    fn the_multiplier_is_written_with_dynamic_mfg_on_or_off() {
         let ours = render_ini(6, ".\\dlss", Route::NvidiaNative);
         let off = SAVED_BY_THE_MENU.replace("OverrideForceDMFG = true", "OverrideForceDMFG = false");
         let after = merge_ini(&off, &ours);
         assert_eq!(value(&after, "DLSSG", "OverrideInterpolationCount"), ["5"]);
         assert!(after.contains("OverrideInterpolationCount = 5\n") && after.contains("FramerateTargetDMFG = 60.000000\n"));
         let after = merge_ini(SAVED_BY_THE_MENU, &ours);
-        assert_eq!(value(&after, "DLSSG", "OverrideInterpolationCount"), ["auto"]);
-        assert_eq!(value(&after, "DLSSG", "InterpolationCount"), ["5"]);
-        assert_eq!(value(&after, "XeFG", "OverrideInterpolationCount"), ["5"]);
+        for at in ["DLSSG", "XeFG"] {
+            assert_eq!([value(&after, at, "InterpolationCount"), value(&after, at, "OverrideInterpolationCount")], [["5"], ["5"]]);
+        }
+        assert_eq!(value(&after, "DLSSG", "OverrideForceDMFG"), ["true"]);
+    }
+
+    /// 2x to 4x over a change without the mode going off, a start with nothing changed, the mode off and on again, and the
+    /// parts gone: every count is the multiplier less one, and the player's own keys stay.
+    #[test]
+    fn every_count_follows_the_multiplier_and_the_players_keys_stay() {
+        let old = "[DLSSG]\nInterpolationCount = 1\nOverrideInterpolationCount = 1\nOverrideForceDMFG = true\n\n[XeFG]\nInterpolationCount = 1\nDebugView = false\n\n[Menu]\nScale = 1.5\n";
+        for waits in [false, true] {
+            let fx = Fixture::new();
+            if waits {
+                fs::write(fx.target.join(SAVED_CONFIG), old).unwrap();
+            } else {
+                install(&fx.target, &fx.sources, 2).unwrap();
+                fs::write(fx.target.join(CONFIG_FILE), old).unwrap();
+            }
+            let holds = |times: u32| {
+                let text = ini(&fx);
+                let count = (times - 1).to_string();
+                for (at, key) in [("DLSSG", "InterpolationCount"), ("DLSSG", "OverrideInterpolationCount"), ("XeFG", "InterpolationCount"), ("XeFG", "OverrideInterpolationCount")] {
+                    assert_eq!(value(&text, at, key), [count.as_str()], "{at} {key} at {times}x: {text}");
+                }
+                assert_eq!(value(&text, "Menu", "Scale"), ["1.5"]);
+                assert_eq!(value(&text, "XeFG", "DebugView"), ["false"]);
+            };
+            for times in [3, 2, 4, 3, 3] {
+                install(&fx.target, &fx.sources, times).unwrap();
+                holds(times);
+            }
+            cleanup(&fx.target).unwrap();
+            refresh_ini(&fx.target, 2, Route::NvidiaNative).unwrap();
+            assert!(!fx.target.join(CONFIG_FILE).exists(), "nothing is written while the mode is off");
+            install(&fx.target, &fx.sources, 4).unwrap();
+            holds(4);
+            refresh_ini(&fx.target, 3, Route::NvidiaNative).unwrap();
+            holds(3);
+        }
     }
 
     #[test]
@@ -818,6 +896,13 @@ mod tests {
     }
 
     #[test]
+    fn the_geforce_route_overrides_the_multiplier_through_the_engines_streamline() {
+        let ini = render_ini(3, "..\\dlss", Route::NvidiaNative);
+        assert!(ini.contains("OverrideInterpolationCount=2\r\n"), "{ini}");
+        assert!(Route::NvidiaNative.engine_streamline(), "the override has no other way in");
+    }
+
+    #[test]
     fn find_sources_requires_all_three_runtimes() {
         let fx = Fixture::new();
         fs::remove_file(fx.sources.xess_dir.join("libxell.dll")).unwrap();
@@ -832,6 +917,7 @@ mod tests {
         assert_eq!(route_for_vendor(Some(0x8086)), Some(Route::CrossVendor));
         assert_eq!(route_for_vendor(None), None);
         assert_eq!(route_for_vendor(Some(0x1234)), None);
+        assert!(!Route::CrossVendor.engine_streamline(), "OptiScaler brings its own");
         assert_eq!(find_sources(&fx.root, &fx.root, Route::CrossVendor), None, "no partial Streamline installs");
 
         let streamline = fx.root.join("streamline");

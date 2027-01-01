@@ -671,6 +671,7 @@ impl Menu {
         });
         rows.push(row(Band::Plain, vec![span(1, tail(&status, usize::from(COLUMNS - 2)), Tone::Later)]));
         rows.push(rule());
+        let browse = format!("Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  {} hide", menu_key_name());
         let hints = if self.capture.is_some() {
             "Press buttons and let go   Esc cancel   Delete clear"
         } else if self.rebind.is_some() {
@@ -678,7 +679,7 @@ impl Menu {
         } else if self.edit.is_some() {
             "Left/Right choose   A/Enter set   B/Esc cancel"
         } else {
-            "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+            &*browse
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
         Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE }

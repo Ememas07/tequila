@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::blocking::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -605,7 +605,80 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
         .collect()
 }
 
+const NETWORK_HINT: &str = "Check your firewall, DNS, VPN, or proxy settings and try again.";
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// A download failure that another attempt may get past.
+#[derive(Debug)]
+struct Transient(String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+/// Runs `attempt` up to three times while it fails with [`Transient`].
+fn with_retry<T>(mut pause: impl FnMut(Duration), mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay in RETRY_DELAYS {
+        match attempt() {
+            Err(error) if error.is::<Transient>() => pause(delay),
+            done => return done,
+        }
+    }
+    attempt().map_err(|error| {
+        if error.is::<Transient>() {
+            anyhow!("{error}. {NETWORK_HINT}")
+        } else {
+            error
+        }
+    })
+}
+
+fn request_error(error: reqwest::Error, name: &str) -> anyhow::Error {
+    let transient = error.is_connect()
+        || error.is_timeout()
+        || error.is_request()
+        || error.is_body()
+        || error.status().is_some_and(|status| status.is_server_error());
+    let error = anyhow::Error::new(error).context(format!("Downloading {name}"));
+    if transient {
+        Transient(format!("{error:#}")).into()
+    } else {
+        error
+    }
+}
+
+/// Turns a failed file operation on `path` into an error that names it.
+pub(crate) fn file_error(path: &Path) -> impl FnOnce(std::io::Error) -> anyhow::Error {
+    move |error| anyhow!(describe_access_denied(path, &error))
+}
+
+pub(crate) fn describe_access_denied(path: &Path, err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "Access denied: {} ({err}). Close the game if it is running, check your antivirus quarantine/exclusions, and verify folder permissions.",
+            path.display()
+        )
+    } else {
+        format!("{}: {err}", path.display())
+    }
+}
+
 fn download(
+    app: &AppHandle,
+    client: &Client,
+    package: &Package,
+    dir: &Path,
+    url: &str,
+    name: &str,
+) -> Result<NamedTempFile> {
+    with_retry(std::thread::sleep, || fetch(app, client, package, dir, url, name))
+}
+
+fn fetch(
     app: &AppHandle,
     client: &Client,
     package: &Package,
@@ -616,28 +689,29 @@ fn download(
     let mut response = client
         .get(url)
         .send()
-        .with_context(|| format!("Downloading {name}"))?
-        .error_for_status()
-        .with_context(|| format!("Downloading {name}"))?;
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| request_error(error, name))?;
     let limit = package.download_limit();
     let total = response.content_length();
     ensure!(
         total.is_none_or(|bytes| bytes <= limit),
         "{name} exceeds the download size limit"
     );
-    let mut file = NamedTempFile::new_in(dir)?;
+    let mut file = NamedTempFile::new_in(dir).map_err(file_error(dir))?;
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
     progress(app, package, name, 0, total);
     loop {
-        let read = response.read(&mut buffer)?;
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| Transient(format!("Downloading {name}: {error}")))?;
         if read == 0 {
             break;
         }
         bytes += read as u64;
         ensure!(bytes <= limit, "{name} exceeds the download size limit");
-        file.write_all(&buffer[..read])?;
+        file.write_all(&buffer[..read]).map_err(file_error(dir))?;
         if last.elapsed() >= Duration::from_millis(100) {
             progress(app, package, name, bytes, total);
             last = Instant::now();
@@ -650,7 +724,7 @@ fn download(
 
 fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
     // Stage on the runtime filesystem so persisting into a subdirectory is atomic.
-    let mut output = NamedTempFile::new_in(parent)?;
+    let mut output = NamedTempFile::new_in(parent).map_err(file_error(parent))?;
     let limit = member.size_limit();
     let bytes = std::io::copy(&mut source.by_ref().take(limit + 1), &mut output)?;
     ensure!(
@@ -737,10 +811,12 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
     for (member, file) in staged {
         let destination = dir.join(member.name);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(file_error(parent))?;
         }
         file.persist(&destination)
-            .with_context(|| format!("Installing {}", destination.display()))?;
+            .map_err(|error| error.error)
+            .map_err(file_error(&destination))
+            .context("Installing a runtime file")?;
     }
     Ok(())
 }
@@ -756,7 +832,7 @@ fn lookup(id: &str) -> Result<&'static Package> {
 // other. Deny directory renames but allow staging and renaming files inside.
 fn prepare_dir(root: &Path, package: &Package) -> Result<(PathBuf, Option<File>)> {
     let dir = root.join(package.folder);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).map_err(file_error(&dir))?;
     #[cfg(windows)]
     if package.is_nr() {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -1133,6 +1209,48 @@ mod tests {
         assert!(state().status == State::Installed && state().mismatched == ["xefg/b.dll"] && state().extras.is_empty());
         fs::write(temp.path().join("t/xefg/b.dll"), "abc").unwrap();
         assert!(state().status == State::Verified && state().extras.is_empty());
+    }
+
+    #[test]
+    fn transient_downloads_are_retried_and_then_explained() {
+        for succeeds_on in [2, 3] {
+            let mut calls = 0;
+            let mut pauses = Vec::new();
+            let done = with_retry(
+                |delay| pauses.push(delay),
+                || {
+                    calls += 1;
+                    if calls < succeeds_on { Err(Transient("reset".into()).into()) } else { Ok(calls) }
+                },
+            );
+            assert_eq!(done.unwrap(), succeeds_on);
+            assert_eq!(pauses, RETRY_DELAYS[..succeeds_on - 1]);
+        }
+        let mut calls = 0;
+        let error = with_retry(|_| {}, || -> Result<()> {
+            calls += 1;
+            Err(Transient("reset".into()).into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert_eq!(error.to_string(), format!("reset. {NETWORK_HINT}"));
+        calls = 0;
+        let error = with_retry(|_| {}, || -> Result<()> {
+            calls += 1;
+            bail!("not found")
+        })
+        .unwrap_err();
+        assert_eq!((calls, error.to_string().as_str()), (1, "not found"));
+    }
+
+    #[test]
+    fn access_denied_names_the_path_and_what_to_do() {
+        let path = Path::new("runtimes").join("library.dll");
+        let message = describe_access_denied(&path, &std::io::Error::from_raw_os_error(5));
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Close the game if it is running, check your antivirus quarantine/exclusions, and verify folder permissions."));
+        let other = describe_access_denied(&path, &std::io::Error::other("disk full"));
+        assert_eq!(other, format!("{}: disk full", path.display()));
     }
 
     #[test]

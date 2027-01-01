@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use super::camera::Pose;
 use super::go::{Height, Stop};
 use super::Step;
 
@@ -21,6 +22,10 @@ const LOW_LATENCY: usize = 5;
 
 /// Places on Darner's route through the city: x, y, which way (degrees; 0 is north). The height is found by falling.
 const STOPS: [(f32, f32, f32); 3] = [(-668.0, 125.0, 180.0), (-666.0, -93.0, 180.0), (-440.3, -431.1, 0.0)];
+/// How high the camera is at each of them, and how far up it looks (degrees). It stands still there, where the player is: the title's own turns by
+/// itself, and with nobody at the controls gives way to cinematic ones, which show more or less of the city from one measure to the next.
+const EYES: [f32; STOPS.len()] = [3.9, 3.5, 3.2];
+const UP: f32 = 2.0;
 /// The data folder's copy, beside the player's.
 const FOLDER: &str = "benchmark";
 const RESULTS: &str = "benchmark.txt";
@@ -158,9 +163,11 @@ impl Bench {
         self.values(picks).map(|(key, value)| Step::Set(key.into(), value.into()))
     }
 
-    fn go(at: usize) -> Step {
+    /// To a stop, and the picture from its camera. (That is until the next `go`, the run's end, or as long as the player has the controls.)
+    fn go(at: usize) -> [Step; 2] {
         let (x, y, heading) = STOPS[at];
-        Step::Go(Stop { name: format!("stop{}", at + 1), x, y, z: Height::Air(Some(20.0)), heading: Some(heading) })
+        let stop = Stop { name: format!("stop{}", at + 1), x, y, z: Height::Air(Some(20.0)), heading: Some(heading) };
+        [Step::Go(stop), Step::Camera(Some(Pose { at: [x, y, EYES[at]], pitch: UP, heading, fov: 50.0 }))]
     }
 
     /// The time of day of every measure. (It goes on, and the light and the streets change with it.)
@@ -173,11 +180,13 @@ impl Bench {
 
     /// The steps up to where it is decided.
     pub(super) fn steps(&self) -> Vec<Step> {
-        let mut steps = vec![Self::NOON, Step::Weather("am_sunny".into())];
+        // (The player stands where the camera is.)
+        let mut steps = vec![Self::NOON, Step::Weather("am_sunny".into()), Step::HidePlayer(true)];
         steps.extend(self.fixed.iter().map(|&(key, value)| Step::Set(key.into(), value.into())));
         for at in 0..STOPS.len() {
             // (The first values are measured first: the place is not to be still coming in then.)
-            steps.extend([Self::go(at), Step::Ready(120_000), Step::Wait(SETTLES)]);
+            steps.extend(Self::go(at));
+            steps.extend([Step::Ready(120_000), Step::Wait(SETTLES)]);
             for (i, &(which, _)) in self.times.iter().enumerate() {
                 steps.push(Self::NOON);
                 steps.extend(self.sets(&self.with(which)));
@@ -270,7 +279,8 @@ impl Bench {
         let picks = self.choose();
         let mut steps: Vec<_> = self.sets(&picks).collect();
         for at in 0..STOPS.len() {
-            steps.extend([Self::go(at), Step::Ready(60_000), Self::NOON]);
+            steps.extend(Self::go(at));
+            steps.extend([Step::Ready(60_000), Self::NOON]);
             steps.extend(Self::measure("check".into(), CHECKS));
         }
         steps.push(Step::Decide);
@@ -505,6 +515,31 @@ mod tests {
                 from = at + 1;
             }
         }
+    }
+
+    #[test]
+    fn every_measure_is_taken_from_the_camera_of_its_stop() {
+        let mut b = bench(0, |_| 30.0);
+        let (first, checks) = (b.steps(), b.decide().unwrap());
+        assert!(first.contains(&Step::HidePlayer(true)), "the player stands in front of the camera");
+        for steps in [first, checks] {
+            let (mut at, mut seen, mut stops) = (None, None, 0);
+            for step in steps {
+                match step {
+                    Step::Go(stop) => (at, seen, stops) = (Some(stop), None, stops + 1),
+                    Step::Camera(from) => seen = from,
+                    Step::Measure(name, _) => {
+                        let (stop, from) = (at.as_ref().unwrap(), seen.unwrap_or_else(|| panic!("measure {name}: from the title's camera")));
+                        assert_eq!((from.at[0], from.at[1], Some(from.heading)), (stop.x, stop.y, stop.heading));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(stops, STOPS.len());
+            assert!(seen.is_some());
+        }
+        // As a scene file says it.
+        assert_eq!(super::super::parse("camera -668.0 125.0 3.9 2 180").unwrap(), [Bench::go(0)[1].clone()]);
     }
 
     #[test]

@@ -218,6 +218,7 @@ fn hiding_folders(anonymizer: &Anonymizer, base: &Path, config: Option<&Config>)
         add(Some(&paths.game_dir), "<GAME>");
         add(Some(&paths.data_dir), "<DATA>");
         add(Some(&paths.cache_dir), "<CACHE>");
+        add(Some(&paths.fast_stream_dir), "<FAST_STREAM>");
         add(Some(&paths.shader_replace), "<SHADERS>");
         add(paths.larp_exe.parent(), "<TEQUILA>");
         add(paths.bindings.parent(), "<BINDINGS>");

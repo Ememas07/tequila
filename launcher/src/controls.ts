@@ -37,6 +37,14 @@ export const pathFields: PathFieldMeta[] = [
     help: 'Compiled shaders and pipeline cache',
   },
   {
+    key: 'fastStreamDir',
+    label: 'Fast-Stream Cache Folder',
+    shortLabel: 'Fast-Stream',
+    optional: true,
+    advanced: true,
+    help: 'Leave blank to use <Cache Folder>/gdeflate, or pick another SSD',
+  },
+  {
     key: 'bindings',
     label: 'Mouse & Keyboard Bindings',
     shortLabel: 'Bindings',
@@ -105,6 +113,10 @@ export const nativeOnlyFields: string[] = [
   'rdna2ShadowFix',
   'fsrFgMotion',
   'waterSparkles',
+  'gdeflateCacheMode',
+  'scriptFixes',
+  'preinputPacing',
+  'amdAgs',
   'fastStartup',
   'memoryGovernor',
   'sharper_textures',
@@ -115,6 +127,7 @@ export const nativeOnlyFields: string[] = [
   // Upscaling / DLSS / FSR / Neural Rendering (Native)
   'dlss_preset',
   'fsr4_int8',
+  'cutscene_gate',
   'nr_passes',
   'nr_color_tone',
   // Ray Tracing & Lighting (Native)
@@ -157,9 +170,9 @@ export const nativeOnlyFields: string[] = [
   'preload_workers',
   'mip_bias',
   'leave_out',
+  'menu_key',
   'nvapi_cvv',
   'hud_scale',
-  'panel_side',
   'overlay_mode',
   'overlay_key',
   'first_person_key',
@@ -182,6 +195,9 @@ export const nativeBadgeKeys: ReadonlySet<string> = new Set([
   'ray_tracing',
   'path_tracing',
   'standalone_rtao',
+  'vipt',
+  'vipt_profile',
+  'vipt_split',
 ])
 
 export const launchFields: LaunchFieldMeta[] = [
@@ -672,6 +688,31 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'GB',
   },
   {
+    key: 'gdeflateCacheMode',
+    label: 'DirectStorage Fast-Stream Cache',
+    description: 'Off by default. Keeps textures on disk in a form the graphics card unpacks by itself, so they can load with less work for the processor. 8, 16 or 32 GB is the most it may use: what was not used for longest goes first. Full has no limit and can take about 190 GB.',
+    control: 'segmented',
+    choices: [['off', 'Off'], ['8gb', '8 GB'], ['16gb', '16 GB'], ['32gb', '32 GB'], ['full', 'Full']],
+  },
+  {
+    key: 'scriptFixes',
+    label: 'In-Memory Script Repairs',
+    description: 'Off by default. Corrects known mistakes in the scripts of missions and minigames, and timers that run wrong at high frame rates, each time the game loads them. No game file is changed.',
+    control: 'toggle',
+  },
+  {
+    key: 'preinputPacing',
+    label: 'Pre-Input Frame Pacing',
+    description: 'Off by default. When a frame rate limit makes the game wait, it waits before your input is read and not after, which can lower the input delay. No effect without a limit.',
+    control: 'toggle',
+  },
+  {
+    key: 'amdAgs',
+    label: 'AMD AGS Runtime',
+    description: '(AMD Radeon) Off by default. Uses AMD\'s own library amd_ags_x64.dll if you put it beside the native program. Tequila does not include it. The first start after a change compiles shaders again.',
+    control: 'toggle',
+  },
+  {
     key: 'mfgUnlocker',
     label: 'Custom MFG-Unlocker DLL',
     description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
@@ -694,6 +735,7 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Display' },
   { id: 'upscaling', label: 'Upscaling' },
+  { id: 'framegen', label: 'Frame generation' },
   { id: 'raytracing', label: 'Ray Tracing' },
   { id: 'hdrfx', label: 'HDR & FX' },
   { id: 'world', label: 'World' },
@@ -820,45 +862,6 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
 ]
 
-/** Player-facing Graphics tab — Display & Window section. */
-export const graphicsTabFields: string[] = [
-  'console',
-  'display_mode',
-  'aspectRatio',
-  'resolution',
-  'aspect_ratio',
-  'supersampling',
-  'stretch',
-  'ultrawide',
-  'allowTearing',
-  'vsync',
-  'frame_rate',
-  'frameCap',
-  'pace',
-  'sync_interval',
-  'scaling_mode',
-  'adapter',
-  'dark_title',
-  'cutscene_bars',
-  'pause_bars',
-]
-
-/** HDR, Exposure & Color section under Graphics. */
-export const hdrColorFields: string[] = [
-  'hdr',
-  'hdr_peak_brightness',
-  'hdr_black_level',
-  'hdr_brightness',
-  'hdr_paper_white',
-  'hdr_brightness_multiplier',
-  'hdr_peak_nits',
-  'dolby_vision',
-  'exposure',
-  'gamma',
-  'color_temperature',
-  'yellow_filter',
-]
-
 // The Aspect ratio choice is adapted from VK (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
 // it only picks a Resolution, which is all that is saved, so it is the same in both engines.
 export const aspectRatios = ['16:9', '16:10', '21:9', '32:10', '32:9', '3:2', '4:3'] as const
@@ -901,6 +904,7 @@ const titleSizes: readonly [number, number][] = [[3840, 2160], [2560, 1440], [19
 /**
  * What Resolution on Auto comes to (`auto_size` and `output_size` in src-tauri/src/hardware.rs); undefined while the screen is unknown.
  * `inFile`: the Resolution chosen in the game's menu, which counts before the screen.
+ * `offered`: the sizes the Resolution option lists. The screen's own is taken where it is one of them.
  */
 export function autoResolution(
   launch: { console: string; ultrawide: boolean; engine?: string; display?: string },
@@ -910,6 +914,7 @@ export function autoResolution(
     monitors?: readonly { index: number; width: number; height: number }[]
   } | null,
   inFile?: string | null,
+  offered: readonly string[] = [],
 ): string | undefined {
   // (Ultrawide takes the screen's size in the place of one of the game's own.)
   if (inFile && !(launch.ultrawide && titleSizes.some(([w, h]) => `${w}x${h}` === inFile))) return inFile
@@ -920,6 +925,8 @@ export function autoResolution(
   if (!width || !height) return undefined
   if (launch.ultrawide) return `${width}x${height}`
   const most = launch.console === 'series-x' ? 3840 : 1920
+  // Never more pixels than the console's picture (16:9).
+  if (offered.includes(`${width}x${height}`) && width * height <= most * most * 9 / 16) return `${width}x${height}`
   const [w, h] = titleSizes.find(size => size[0] <= Math.min(width, most) && size[1] <= height) ?? titleSizes[titleSizes.length - 1]
   return `${w}x${h}`
 }
@@ -938,148 +945,6 @@ export const dualsenseFields: string[] = [
   'dsSpeakerGainDb',
   'dsPs5Feel',
   'dsHapticsLog',
-]
-
-/** Post-processing, screen effects & weather toggles shown under Graphics. */
-export const postfxFields: string[] = [
-  'depth_of_field',
-  'vignette',
-  'aim_vignette',
-  'dark_edges',
-  'screen_overlay',
-  'darkening_strength',
-  'heat_haze',
-  'lens_flare',
-  'motion_blur',
-  'motion_blur_limit',
-  'motion_blur_scale',
-  'taa',
-  'fogFilter',
-  'rain_fix',
-  'weather',
-  'sharpShadows',
-]
-
-/** World detail, population & texture streaming shown under Game & Paths. */
-export const worldFields: string[] = [
-  'draw_scale',
-  'crowd_density',
-  'traffic_density',
-  'texture_detail',
-  'consoleDetail',
-  'sharper_textures',
-  'mip_bias',
-]
-
-/** Camera controls shown under Game & Paths. */
-export const cameraFields: string[] = [
-  'first_person',
-  'first_person_fov',
-  'third_person_fov',
-  'first_person_key',
-  'pad_first_person',
-  'first_person_prompt',
-]
-
-/** F10 menu, F9 performance overlay & HUD controls shown under Game & Paths. */
-export const interfaceOverlayFields: string[] = [
-  'f10_style',
-  'perfOverlay',
-  'overlay_mode',
-  'overlay_key',
-  'panel_side',
-  'panel_scale',
-  'panel_opacity',
-  'perf_alerts',
-  'hidePipelineBanner',
-  'hud_placement',
-  'hud_scale',
-  'camera_notice',
-]
-
-/** Dedicated Upscaling & Frame Gen tab fields. */
-export const upscalingCoreFields: string[] = [
-  'upscaler',
-  'upscaler_mode',
-  'upscaler_sharpening',
-  'upscaler_sharpener',
-  'dlssPreset',
-  'dlss_preset',
-  'fineHair',
-  'dlssInt8',
-  'dlssInt8FgEngine',
-  'fsr4_int8',
-]
-
-export const frameGenFields: string[] = [
-  'frame_generation',
-  'frame_generator',
-  'fgFillGaps',
-  'optiscalerXefg',
-  'optiscalerXefgMultiplier',
-  'useMfgUnlocker',
-  'xemfgStandalone',
-  'fgCamera',
-  'reflex',
-  'frame_warp',
-  'frame_warp_reach',
-]
-
-export const neuralRenderingFields: string[] = [
-  'neural_rendering',
-  'neural_rendering_scale',
-  'nr_preset',
-  'nr_style',
-  'nr_passes',
-  'nr_color_tone',
-  'nr_intensity',
-  'nr_structure',
-  'nr_tone',
-  'nr_skin',
-]
-
-export const upscalingTabFields: string[] = [
-  ...upscalingCoreFields,
-  ...frameGenFields,
-  ...neuralRenderingFields,
-]
-
-/** Dedicated Ray Tracing & Lighting tab fields. */
-export const rayTracingCoreFields: string[] = [
-  'ray_tracing',
-  'ray_reconstruction',
-  'rrPreset',
-  'rrWater',
-  'rr_preset',
-  'beer_rr',
-  'path_tracing',
-  'standalone_rtao',
-  'full_reflections',
-  'steadyLight',
-  'rtFarObjects',
-  'distant_rt_shadows',
-]
-
-export const rayTracingHwFields: string[] = [
-  'hw_rt_host',
-  'hw_rt_positions',
-  'hw_rt_compact',
-]
-
-export const rayTracingFallbackFields: string[] = [
-  'light_estimate',
-  'neutral_probe',
-  'reflection_estimate',
-  'mirror_light',
-  'fog_cap',
-  'water_light',
-  'shadow_lift',
-]
-
-export const rayTracingTabFields: string[] = [
-  ...rayTracingCoreFields,
-  ...rayTracingHwFields,
-  ...rayTracingFallbackFields,
 ]
 
 /** The Sound page, after COROQ 1.5.1 (GPL-3.0-or-later). Only the native engine has it. */
@@ -1108,35 +973,6 @@ export const gameTabLaunchFields: string[] = [
   'allowDevUpdates',
 ]
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
-
-/** Advanced tuning fields moved cleanly out of everyday tabs. */
-export const advancedEngineFields: string[] = [
-  'cpuProfile',
-  'asyncCompute',
-  'lazyPipelines',
-  'subrenderWorkers',
-  'prepareMode',
-  'preload_workers',
-  'record_side',
-  'nvapi_cvv',
-  'leave_out',
-  'mipBias',
-  'streamBudget',
-  'memoryGovernor',
-  'cardBudget',
-  'keptMipsMb',
-  'texturePolicy',
-  'quadPrewarm',
-  'smoothTurns',
-  'rainBarriers',
-  'amdFoliageFix',
-  'rdna2ShadowFix',
-  'fsrFgMotion',
-  'waterSparkles',
-  'dstorageCacheGb',
-]
-
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
@@ -1176,6 +1012,7 @@ export const friendlyDescriptions: Record<string, string> = {
   f10_style: "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.",
   aspect_ratio: 'Native renderer INI aspect ratio for 2560x1440 (e.g. 21:9 gives 3440x1440). Applies on next launch. The Aspect ratio selector above updates Resolution for both engines.',
   supersampling: 'Renders larger than Resolution and downsamples to fit. Up to 3840x2160 (2560x1440 on Series S). Requires Native; applies on next launch.',
+  fsr_version: 'FSR 3.1 instead of the version AMD\'s library picks for this card (FSR 4 where it can). If the library does not have 3.1, Auto is used. Frame Generation keeps its own version.',
   dlss_preset: 'Native INI override for the DLSS Super Resolution model (K/J/M/L). Changes apply immediately.',
   rr_preset: 'Native INI override for the Ray Reconstruction model (D/E/F). Auto uses preset D.',
   mip_bias: 'Native INI texture LOD bias. Below 0 sharpens textures (may shimmer). Stable tracks the upscaler render scale safely. Applies on next launch.',
@@ -1280,6 +1117,20 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
+  vipt: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  vipt_profile: [
+    { value: 'light', label: 'Light' },
+    { value: 'normal', label: 'Normal', matches: ['default', 'normal'] },
+    { value: 'high', label: 'High' },
+    { value: 'max', label: 'Max' },
+  ],
+  vipt_split: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
   sharper_textures: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
@@ -1292,6 +1143,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   beer_rr: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+  ],
+  fsr_version: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: '3.1', label: 'FSR 3.1' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
@@ -1341,9 +1196,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Tequila', matches: ['default', 'tequila'] },
     { value: 'game', label: 'Game' },
   ],
-  panel_side: [
-    { value: 'default', label: 'Left', matches: ['default', 'left'] },
-    { value: 'right', label: 'Right' },
+  panel_corner: [
+    { value: 'default', label: 'Top left', matches: ['default', 'top-left'] },
+    { value: 'top-right', label: 'Top right' },
+    { value: 'bottom-left', label: 'Bottom left' },
+    { value: 'bottom-right', label: 'Bottom right' },
   ],
   hud_placement: [
     { value: 'default', label: 'Centered', matches: ['default', 'centered'] },

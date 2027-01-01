@@ -1164,7 +1164,7 @@ impl Recorder {
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + crate::render::renewed::normals::bytes() * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         if is.small {
             all.counts.small_updated.fetch_add(1, Relaxed);

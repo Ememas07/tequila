@@ -354,6 +354,13 @@ static FRAMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static FRAMES_SECOND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static THREE_TURNS: AtomicBool = AtomicBool::new(false);
 
+/// Tests that say where the frames' data lies, or make an arena, which says it too, take turns.
+#[cfg(test)]
+pub(super) fn frames_data_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The frame heaps the processor reads too have three turns each ([`super::engine::three_turns`]). It is said before the block is there.
 pub(super) fn has_three_turns() {
     THREE_TURNS.store(true, Relaxed);
@@ -1463,6 +1470,7 @@ mod tests {
 
     #[test]
     fn an_end_is_apart_from_who_begins_a_frame_unless_he_could_get_in_its_way() {
+        let _alone = frames_data_alone();
         // (Pages, and the frame heaps behind them.)
         frames_data(0x10_0000, 0x3000, 0x1000, 0x2000);
         let of = |bytes: &[(u64, bool, u64)], asks: bool| {
@@ -1497,6 +1505,7 @@ mod tests {
 
     #[test]
     fn frames_data_span_tracks_arena_across_window_boundary() {
+        let _alone = frames_data_alone();
         has_three_turns();
         frames_data_span(0x10_0000, 0x2000, 0x90_0000, 0x2000, 0x1000, 0x3000);
         assert_eq!(frame_place(0x10_0000), Some(0));

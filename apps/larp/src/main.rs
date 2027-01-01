@@ -15,6 +15,8 @@ mod hooks;
 mod inspect;
 mod jobpool;
 mod long_noise;
+#[cfg(test)]
+mod past_fixes;
 mod mips;
 mod mods;
 mod native;

@@ -18,7 +18,7 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::{config::Config, process, runtimes::file_error};
 
 /// Asked first, and the only one unless the player turned on "Allow dev updates".
 pub const OFFICIAL_REPO: &str = "recompdev/tequila";
@@ -998,7 +998,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             (iter.next().is_none() && update_shader_name(name)).then_some(clean)
         }
         ("scripts" | "licenses" | "docs", Some(_)) => Some(clean),
-        ("native", Some(_)) => crate::native::SHIPPED.contains(&trimmed).then_some(clean),
+        ("native", Some(_)) => (crate::native::SHIPPED.contains(&trimmed)
+            || crate::native::OPTIONAL_SHIPPED.contains(&trimmed))
+        .then_some(clean),
         _ => None,
     }
 }
@@ -1038,11 +1040,14 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .context("Missing destination parent directory")?;
     fs::create_dir_all(parent)
-        .with_context(|| format!("Creating folder {}", parent.display()))?;
+        .map_err(file_error(parent))
+        .context("Creating a folder")?;
     let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
+        .map_err(file_error(parent))
+        .context("Creating a temp file")?;
     temp.write_all(bytes)
-        .with_context(|| format!("Writing {}", dest.display()))?;
+        .map_err(file_error(dest))
+        .context("Writing a file")?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     match temp.persist(dest) {
@@ -1051,16 +1056,14 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
             // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
             let file = err.file;
             if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
-                    format!(
-                        "Could not replace {} — close TEQUILA / the game before updating",
-                        dest.display()
-                    )
-                })?;
+                fs::remove_file(dest)
+                    .map_err(file_error(dest))
+                    .context("Could not replace a file — close TEQUILA / the game before updating")?;
             }
             file.persist(dest)
                 .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
+                .map_err(|e| file_error(dest)(e.error))
+                .context("Replacing a file")
         }
     }
 }
@@ -1110,7 +1113,8 @@ fn plan_rollback(root: &Path, launcher_sha: &str, paths: &[PathBuf]) -> Result<(
     serde_json::to_writer(&mut manifest, &journal)?;
     manifest.sync_all()?;
     drop(manifest);
-    fs::rename(temp.path(), root.join(JOURNAL))?;
+    let journal_dir = root.join(JOURNAL);
+    fs::rename(temp.path(), &journal_dir).map_err(file_error(&journal_dir))?;
     Ok(())
 }
 
@@ -1179,9 +1183,11 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 
     {
         let mut f = File::create(&staged)
-            .with_context(|| format!("Staging {}", staged.display()))?;
+            .map_err(file_error(&staged))
+            .context("Staging the new launcher")?;
         f.write_all(new_bytes)
-            .with_context(|| format!("Writing {}", staged.display()))?;
+            .map_err(file_error(&staged))
+            .context("Writing the new launcher")?;
         f.sync_all()?;
     }
 
@@ -1190,17 +1196,19 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     }
 
     // Windows allows renaming a running executable on the same volume.
-    fs::rename(current_exe, &backup).with_context(|| {
-        format!(
-            "Backing up running launcher in {} before replacement",
-            parent.display()
-        )
-    })?;
+    fs::rename(current_exe, &backup)
+        .map_err(file_error(current_exe))
+        .with_context(|| {
+            format!(
+                "Backing up running launcher in {} before replacement",
+                parent.display()
+            )
+        })?;
 
     if let Err(err) = fs::rename(&staged, current_exe) {
         let _ = fs::rename(&backup, current_exe);
         let _ = fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
+        return Err(file_error(current_exe)(err)).context("Installing the updated launcher");
     }
 
     Ok(())
@@ -1379,7 +1387,8 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         write_atomic_file(&install_dir.join(rel), &bytes)?;
     }
     for rel in &destinations[retained..] {
-        fs::remove_file(install_dir.join(rel))?;
+        let retired = install_dir.join(rel);
+        fs::remove_file(&retired).map_err(file_error(&retired))?;
     }
     File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
     Ok((launcher_bytes, installed_tequila_exe))

@@ -45,23 +45,26 @@ pub(super) const EFFECT_ROWS: usize = 2;
 
 pub(super) const DISPLAY_PAGE: usize = 0;
 pub(super) const UPSCALING_PAGE: usize = 1;
-pub(super) const RAY_TRACING_PAGE: usize = 2;
-pub(super) const HDR_FX_PAGE: usize = 3;
-pub(super) const CAMERA_WORLD_PAGE: usize = 4;
-pub(super) const QUALITY_PAGE: usize = 5;
-pub(super) const TEXTURES_LOD_PAGE: usize = 6;
-pub(super) const AUDIO_PAGE: usize = 7;
-pub(super) const INTERFACE_PAGE: usize = 8;
-pub(super) const CONTROLS_PAGE: usize = 9;
+/// Who makes the extra pictures, how many, and what keeps the delay low with them.
+pub(super) const FRAME_GEN_PAGE: usize = 2;
+pub(super) const RAY_TRACING_PAGE: usize = 3;
+pub(super) const HDR_FX_PAGE: usize = 4;
+pub(super) const CAMERA_WORLD_PAGE: usize = 5;
+pub(super) const QUALITY_PAGE: usize = 6;
+pub(super) const TEXTURES_LOD_PAGE: usize = 7;
+pub(super) const AUDIO_PAGE: usize = 8;
+pub(super) const INTERFACE_PAGE: usize = 9;
+pub(super) const CONTROLS_PAGE: usize = 10;
 /// The installed mods, to be looked at (`mods_page`).
-pub(super) const MODS_PAGE: usize = 10;
-pub(super) const PAGE_COUNT: usize = 11;
+pub(super) const MODS_PAGE: usize = 11;
+pub(super) const PAGE_COUNT: usize = 12;
 
 pub(super) fn page_names() -> [&'static str; PAGE_COUNT] {
     let t = larp_core::i18n::text;
     [
         t("menu.f10.tab.display"),
         t("menu.f10.tab.upscaling"),
+        t("menu.f10.tab.frame_generation"),
         t("menu.f10.tab.ray_tracing"),
         t("menu.f10.tab.hdr_fx"),
         t("menu.f10.tab.camera_world"),
@@ -107,6 +110,7 @@ pub(super) struct Menu {
     limiter_seen: u64,
     raw_seen: &'static str,
     rr_paused: bool,
+    vipt_seen: String,
     exit_pending: bool,
     pub(super) mods: ModsPage,
 }
@@ -122,20 +126,22 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "screenshot_folder" | "preload_workers" | "adapter" => DISPLAY_PAGE,
 
         // 2. Upscaling
-        "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
-        | "fsr4_int8" | "frame_generation" | "frame_generator" | "amd_anti_lag2" | "reflex" | "frame_warp"
-        | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
+        "upscaler" | "upscaler_mode" | "fsr_version" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
+        | "fsr4_int8" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
         | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
-        // 3. Ray Tracing
+        // 3. Frame generation & latency
+        "frame_generator" | "frame_generation" | "cutscene_gate" | "reflex" | "amd_anti_lag2" | "frame_warp" | "frame_warp_reach" => FRAME_GEN_PAGE,
+
+        // 4. Ray Tracing
         "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
-        | "standalone_rtao" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
+        | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
         | "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows"
         | "rt_dynamic_shadows" | "steady_indirect_light" => RAY_TRACING_PAGE,
 
-        // 4. HDR & FX
+        // 5. HDR & FX
         "hdr" | "dolby_vision" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
         | "hdr_paper_white" | "hdr_ui_nits" | "hdr_brightness_multiplier" | "exposure" | "gamma"
         | "hdr_tonemap" | "reno4_peak_nits" | "hdr_game_nits" | "hdr_gamut_target"
@@ -147,12 +153,12 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "darkening_strength" | "heat_haze" | "yellow_filter" | "lens_flare" | "motion_blur"
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
-        // 5. Camera & World
+        // 6. Camera & World
         "first_person" | "first_person_fov" | "third_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
         | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
-        // 6. Quality (untested engine lighting / shadows / reflections / water / volumetrics / etc.)
+        // 7. Quality (untested engine lighting / shadows / reflections / water / volumetrics / etc.)
         "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
         | "global_illumination_quality" | "lighting_quality" | "local_shadow_quality"
         | "mirror_quality" | "particle_quality" | "reflection_quality"
@@ -169,7 +175,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "world_height_shadow_quality" | "map_msaa" | "vrs_enabled" | "timecycle_quality"
         | "lens_flares_screen_res_div_exponent" => QUALITY_PAGE,
 
-        // 7. Textures & LOD (untested streaming, LODs, per-asset limits)
+        // 8. Textures & LOD (untested streaming, LODs, per-asset limits)
         "texture_quality" | "texture_streaming_quality" | "tex_lod_scale_global"
         | "tex_lod_scale_mat_high" | "tex_lod_scale_mat_med" | "tex_lod_scale_mat_low"
         | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_hd"
@@ -182,13 +188,14 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "tree_tessellation_enabled" | "imposter_quality" | "grass_lod" | "lod_scale"
         | "small_cull_threshold" | "damage_models_enabled" | "decoration_resolution_shift" => TEXTURES_LOD_PAGE,
 
-        // 8. Audio
+        // 9. Audio
         "audio_device" | "audio_volume" | "audio_mute_background" | "audio_speakers"
         | "audio_latency" | "audio_cores" | "audio_realtime" | "dsp_gain" => AUDIO_PAGE,
 
-        // 9. Interface
+        // 10. Interface
+        "menu_key" => INTERFACE_PAGE,
         "f10_style" | "overlay_mode" | "overlay_key" | "panel_scale" | "panel_opacity"
-        | "panel_side" | "perf_alerts" | "hud_placement" | "hud_scale" | "screen_overlay" => INTERFACE_PAGE,
+        | "panel_corner" | "perf_alerts" | "hud_placement" | "hud_scale" | "screen_overlay" => INTERFACE_PAGE,
 
         _ => return None,
     })
@@ -207,14 +214,15 @@ const DISPLAY_ORDER: &[&str] = &[
     "screenshot_folder", "preload_workers", "adapter",
 ];
 const UPSCALING_ORDER: &[&str] = &[
-    "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
-    "fsr4_int8", "frame_generation", "frame_generator", "amd_anti_lag2", "reflex", "frame_warp",
-    "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
+    "upscaler", "upscaler_mode", "fsr_version", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
+    "fsr4_int8", "neural_rendering", "neural_rendering_scale", "nr_passes",
     "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
+/// Who makes them, how many, when they rest, then the delay.
+const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutscene_gate", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"];
 const RAY_TRACING_ORDER: &[&str] = &[
-    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "path_tracing",
-    "standalone_rtao", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
+    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr",
+    "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
@@ -243,34 +251,50 @@ const AUDIO_ORDER: &[&str] = &[
     "audio_latency", "audio_cores", "audio_realtime", "dsp_gain",
 ];
 const INTERFACE_ORDER: &[&str] = &[
+    "menu_key",
     "f10_style", "overlay_mode", "overlay_key", "panel_scale", "panel_opacity",
-    "panel_side", "perf_alerts", "hud_placement", "hud_scale", "screen_overlay",
+    "panel_corner", "perf_alerts", "hud_placement", "hud_scale", "screen_overlay",
 ];
+
+/// A row that is pressed, and has no choices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Button {
+    ResetReno4,
+    /// Streamline, where it is left out because of how earlier starts ended; whether the next one has it again.
+    Streamline(bool),
+}
 
 /// The options on a page.
 struct PageRows {
     options: Vec<Shown>,
-    reset: Option<usize>,
+    button: Option<(usize, Button)>,
 }
 
 impl PageRows {
     fn len(&self) -> usize {
-        self.options.len() + usize::from(self.reset.is_some())
+        self.options.len() + usize::from(self.button.is_some())
     }
 
     fn get(&self, n: usize) -> Option<&Shown> {
-        match self.reset {
-            Some(i) if i == n => None,
-            Some(i) if i < n => self.options.get(n - 1),
+        match self.button {
+            Some((i, _)) if i == n => None,
+            Some((i, _)) if i < n => self.options.get(n - 1),
             _ => self.options.get(n),
         }
+    }
+
+    fn button(&self, n: usize) -> Option<Button> {
+        self.button.filter(|&(i, _)| i == n).map(|(_, button)| button)
     }
 }
 
 fn on_page(page: usize) -> PageRows {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    if page == UPSCALING_PAGE && render::antilag::requested().is_none() {
+    if page == FRAME_GEN_PAGE && render::antilag::requested().is_none() {
         all.retain(|o| o.def.target != Target::Ours(Ours::AntiLag2));
+    }
+    if page == RAY_TRACING_PAGE && std::env::var("LARP_LEGACY_PT").ok().as_deref() != Some("1") {
+        all.retain(|o| o.def.key != "path_tracing");
     }
     if page == HDR_FX_PAGE && render::hdr::is_renodx() {
         all.retain(|o| !matches!(o.def.key, "hdr_brightness_multiplier" | "hdr_peak_nits"));
@@ -278,6 +302,7 @@ fn on_page(page: usize) -> PageRows {
     let order: &[&str] = match page {
         DISPLAY_PAGE => DISPLAY_ORDER,
         UPSCALING_PAGE => UPSCALING_ORDER,
+        FRAME_GEN_PAGE => FRAME_GEN_ORDER,
         RAY_TRACING_PAGE => RAY_TRACING_ORDER,
         HDR_FX_PAGE => HDR_FX_ORDER,
         CAMERA_WORLD_PAGE => CAMERA_WORLD_ORDER,
@@ -288,8 +313,11 @@ fn on_page(page: usize) -> PageRows {
     if !order.is_empty() {
         all.sort_by_key(|o| order.iter().position(|&k| k == o.def.key).unwrap_or(usize::MAX));
     }
-    let reset = all.iter().position(|o| o.def.key == "hdr_vignette").map(|i| i + 1);
-    PageRows { options: all, reset }
+    let below = |key: &str| all.iter().position(|o| o.def.key == key).map(|i| i + 1);
+    let reset = below("hdr_vignette").map(|i| (i, Button::ResetReno4));
+    let streamline = || Some((below("frame_generation")?, Button::Streamline(render::streamline::kept_out()?)));
+    let button = reset.or_else(streamline);
+    PageRows { options: all, button }
 }
 
 /// The row behind the options that gives the card's memory back at once.
@@ -324,12 +352,23 @@ fn about_text(def: &Setting) -> &'static str {
 }
 
 fn default_is_off(def: &Setting) -> bool {
-    matches!(def.key, "pad_first_person" | "amd_anti_lag2") || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
+    matches!(def.key, "pad_first_person" | "amd_anti_lag2") || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao | Target::Vipt | Target::ViptSplit)
 }
 
 /// The choice a row's list is opened at.
 fn begins_at(o: &Shown) -> usize {
+    if let Some(near) = between_rates(o) {
+        return index(Some(near));
+    }
     if default_is_off(o.def) { index(o.pick).max(1) } else { index(o.pick) }
+}
+
+/// The step nearest to a frame rate that is none of the menu's: the launcher's field takes any. None: it is one of them, or nothing is chosen.
+fn between_rates(o: &Shown) -> Option<usize> {
+    let rate = o.usual.parse::<f64>().ok().filter(|r| o.def.key == "frame_rate" && o.pick.is_none() && (10.0..=1000.0).contains(r))?;
+    let away = |i: usize| (o.def.choices[i].value - rate).abs();
+    let near = (0..o.def.choices.len()).min_by(|&a, &b| away(a).total_cmp(&away(b)))?;
+    (away(near) >= 1e-4).then_some(near)
 }
 
 /// A key as the menu says it: by its choice's word.
@@ -342,10 +381,23 @@ fn key_name(word: &str) -> String {
     }
 }
 
+/// The key that opens this menu, as the menu says it.
+pub(crate) fn menu_key_name() -> String {
+    let vk = f64::from(crate::panels::menu_key());
+    let choices = larp_game::settings::SETTINGS.iter().find(|s| s.target == Target::MenuKey).map_or(&[][..], |s| s.choices);
+    choices.iter().find(|c| c.value == vk).map_or_else(|| "F10".into(), |c| key_name(c.text))
+}
+
 /// Whether somebody else has the key of this choice, so that the menu passes it over. (After VK v0.9.1's `shortcut_conflict`, GPL-3.0-or-later. The
 /// default is always to be had, so that there is a way back.)
 fn taken(def: &Setting, to: Pick) -> bool {
     let vk = to.map_or(0, |i| def.choices[i].value as u8);
+    if def.target == Target::MenuKey {
+        return vk != 0 && crate::panels::not_for_menu(vk);
+    }
+    if vk != 0 && matches!(def.target, Target::OverlayKey | Target::FirstPersonKey) && crate::panels::is_menu_key(vk.into()) {
+        return true;
+    }
     match def.target {
         _ if vk == 0 => false,
         Target::OverlayKey => crate::screenshot::is_key(vk.into()) || crate::panels::is_first_person_key(vk.into(), 0) || mnk::control_on(vk),
@@ -362,13 +414,13 @@ fn step(def: &Setting, e: usize, by: usize) -> usize {
 
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
-    if matches!(target, Target::OverlayKey | Target::FirstPersonKey) {
+    if o.def.key.ends_with("_key") {
         return pick.map_or_else(|| format!("default ({})", key_name(&o.usual)), |i| key_name(o.def.choices[i].text));
     }
     if target == Target::PathTracing {
         return ["Off", "Lite", "Full"][pick.unwrap_or(0)].into();
     }
-    if target == Target::StandaloneRtao {
+    if matches!(target, Target::StandaloneRtao | Target::Vipt | Target::ViptSplit) {
         return if pick == Some(1) { "On" } else { "Off" }.into();
     }
     if o.def.key == "pad_first_person" {
@@ -388,6 +440,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if o.def.key == "depth_of_field" && o.def.choices[i].text == "cutscenes" => "Cutscenes only".into(),
         // A render scale between the steps, from the launcher's slider.
         None if target == Target::UpscalerScale && o.usual.parse::<f32>().is_ok() => format!("custom ({:.0}%)", o.usual.parse().unwrap_or(1.0_f32) * 100.0),
+        // And a frame rate from the launcher's field.
+        None if between_rates(o).is_some() => format!("custom ({})", o.usual),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
@@ -402,6 +456,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         None if target == Target::NrStyle => "default (Standard)".into(),
         Some(i) if target == Target::NrPreset => larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(o.def.choices[i].text).into(),
         None if target == Target::NrPreset => "default (Auto)".into(),
+        Some(i) if target == Target::ViptProfile => ["Normal", "Light", "High", "Max"][i].into(),
+        None if target == Target::ViptProfile => "default (Normal)".into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -522,6 +578,7 @@ fn status(o: &Shown) -> String {
         Target::Hdr => render::hdr::status(),
         Target::Upscaler => upscaler(o),
         Target::UpscalerScale => settings::drawn_status(),
+        Target::FsrVersion => render::upscaler::fsr_status(),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
@@ -620,8 +677,8 @@ impl Menu {
         }
         let list = on_page(self.page);
         let mut rows: Vec<_> = list.options.iter().map(|o| o.def.key).collect();
-        if let Some(i) = list.reset {
-            rows.insert(i, "reset_reno4");
+        if let Some((i, button)) = list.button {
+            rows.insert(i, if button == Button::ResetReno4 { "reset_reno4" } else { "streamline" });
         }
         if self.page == INTERFACE_PAGE {
             rows.push("exit_game");
@@ -694,7 +751,8 @@ impl Menu {
                 self.show();
             }
         } else if self.limiter_seen != advisor::generation()
-            || (self.page == RAY_TRACING_PAGE && (self.rr_paused != render::raw::rr_paused() || render::raw::armed() && self.raw_seen != render::raw::status()))
+            || (self.page == RAY_TRACING_PAGE
+                && (self.rr_paused != render::raw::rr_paused() || render::raw::armed() && self.raw_seen != render::raw::status() || self.vipt_seen != render::vipt::status()))
         {
             self.show();
         }
@@ -785,14 +843,21 @@ impl Menu {
         if self.page == INTERFACE_PAGE && at == list.len() {
             return self.exit_action(act, crate::system::end);
         }
-        if list.reset == Some(at) && act & CONFIRM != 0 {
-            self.note = Some(match settings::reset_reno4() {
-                Ok(()) => "RenoDX settings reset to defaults".into(),
-                Err(why) => {
-                    tracing::warn!("Couldn't reset RenoDX settings: {why}");
-                    "Couldn't reset RenoDX settings".into()
+        if let Some(button) = list.button(at).filter(|_| act & CONFIRM != 0) {
+            self.note = match button {
+                Button::ResetReno4 => Some(match settings::reset_reno4() {
+                    Ok(()) => "RenoDX settings reset to defaults".into(),
+                    Err(why) => {
+                        tracing::warn!("Couldn't reset RenoDX settings: {why}");
+                        "Couldn't reset RenoDX settings".into()
+                    }
+                }),
+                // (The row says what came of it.)
+                Button::Streamline(_) => {
+                    render::streamline::picked();
+                    None
                 }
-            });
+            };
             return;
         }
         let Some(o) = list.get(at) else {
@@ -908,7 +973,7 @@ impl Menu {
                 self.leave();
                 let n = self.top[self.page] + slot;
                 let list = on_page(self.page);
-                if list.reset == Some(n) {
+                if list.button(n).is_some() {
                     self.cursor[self.page] = n;
                     self.act(CONFIRM);
                     self.show();
@@ -932,7 +997,7 @@ impl Menu {
             }
             MenuHit::Row(n) => {
                 let to = self.top[self.page] + n;
-                if self.page == HDR_FX_PAGE && on_page(self.page).reset == Some(to) {
+                if on_page(self.page).button(to).is_some() {
                     if !right {
                         self.leave();
                         self.cursor[self.page] = to;
@@ -1021,6 +1086,7 @@ impl Menu {
         self.limiter_seen = advisor::generation();
         self.rr_paused = self.page == RAY_TRACING_PAGE && render::raw::rr_paused();
         self.raw_seen = if self.page == RAY_TRACING_PAGE { render::raw::status() } else { "" };
+        self.vipt_seen = if self.page == RAY_TRACING_PAGE { render::vipt::status() } else { String::new() };
         overlay::show(match self.page {
             CONTROLS_PAGE => self.controls_panel(),
             MODS_PAGE => self.mods_panel(),
@@ -1038,6 +1104,7 @@ impl Menu {
         let about = match self.page {
             DISPLAY_PAGE => larp_core::i18n::text("menu.f10.about.display"),
             UPSCALING_PAGE => larp_core::i18n::text("menu.f10.about.upscaling"),
+            FRAME_GEN_PAGE => larp_core::i18n::text("menu.f10.about.frame_generation"),
             RAY_TRACING_PAGE => larp_core::i18n::text("menu.f10.about.ray_tracing"),
             HDR_FX_PAGE => larp_core::i18n::text("menu.f10.about.hdr_fx"),
             CAMERA_WORLD_PAGE => larp_core::i18n::text("menu.f10.about.camera_world"),
@@ -1051,8 +1118,14 @@ impl Menu {
         let mut rows = vec![title_bar(self.page), limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()];
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
-            if list.reset == Some(top + slot) {
-                let spans = vec![span(LABEL_AT, "Reset RenoDX Settings", if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, "Restore defaults", Tone::Later)];
+            if let Some(button) = list.button(top + slot) {
+                let name = |text| span(LABEL_AT, text, if selected { Tone::Heading } else { Tone::Text });
+                let spans = match button {
+                    Button::ResetReno4 => vec![name("Reset RenoDX Settings"), span(VALUE_AT, "Restore defaults", Tone::Later)],
+                    Button::Streamline(again) => {
+                        vec![name("NVIDIA Streamline"), span(VALUE_AT, if again { "on" } else { "off" }, Tone::Value), span(WHEN_AT, "next start", Tone::Later)]
+                    }
+                };
                 rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
                 continue;
             }
@@ -1099,9 +1172,15 @@ impl Menu {
         }
         rows.push(rule());
         let selected = list.get(at);
-        let reset = list.reset == Some(at);
         let flush = flush_row(self.page, list.len()) == Some(at);
-        let about = if flush { "Gives back memory of the graphics card that builds up while playing. You stay where you are, with your car and weapons." } else if reset { "Restore RenoDX defaults and automatic peak brightness. HDR mode and locked settings stay unchanged." } else if exit { larp_core::i18n::text("menu.f10.exit.about") } else { selected.map_or("", |o| about_text(o.def)) };
+        let button = list.button(at);
+        let about = match button {
+            Some(Button::ResetReno4) => "Restore RenoDX defaults and automatic peak brightness. HDR mode and locked settings stay unchanged.",
+            Some(Button::Streamline(_)) => larp_core::i18n::text("menu.f10.sl.about"),
+            None if flush => "Gives back memory of the graphics card that builds up while playing. You stay where you are, with your car and weapons.",
+            None if exit => larp_core::i18n::text("menu.f10.exit.about"),
+            None => selected.map_or("", |o| about_text(o.def)),
+        };
         rows.extend(wrapped(about, ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
             Some(o) if matches!(o.def.target, Target::PathTracing | Target::StandaloneRtao) => {
@@ -1116,6 +1195,15 @@ impl Menu {
                     reason.unwrap_or_else(|| larp_core::i18n::text("menu.f10.pt_next_reset"))
                 };
                 (detail.to_owned(), if reason.is_some() { Tone::Later } else { Tone::Now }, status(o))
+            }
+            Some(o) if matches!(o.def.target, Target::Vipt | Target::ViptProfile | Target::ViptSplit) => {
+                // (What it still needs is said and never turned on here: those options are the player's.)
+                let tone = match (render::vipt::on(), render::vipt::runs()) {
+                    (false, _) => Tone::Dim,
+                    (true, true) => Tone::Now,
+                    (true, false) => Tone::Later,
+                };
+                (render::vipt::status(), tone, status(o))
             }
             Some(o) if o.def.target == Target::RayReconstruction && paused => (
                 larp_core::i18n::text("menu.f10.rr_paused").to_owned(), Tone::Later, render::raw::LOW_VRAM.into()
@@ -1136,7 +1224,11 @@ impl Menu {
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },
             None if flush => ("Press A or Enter. The picture is coarser for some seconds.".into(), Tone::Later, String::new()),
-            None if reset => ("Press A or Enter to reset immediately.".into(), Tone::Later, String::new()),
+            None if button == Some(Button::ResetReno4) => ("Press A or Enter to reset immediately.".into(), Tone::Later, String::new()),
+            None if button == Some(Button::Streamline(false)) => (larp_core::i18n::text("menu.f10.sl.off").to_owned(), Tone::Later, String::new()),
+            None if button.is_some() => {
+                (larp_core::i18n::text("menu.f10.sl.on").to_owned(), Tone::Later, larp_core::i18n::format("menu.f10.this_run", &[&"off"]))
+            }
             None if exit => {
                 let effect = larp_core::i18n::text(if self.exit_pending { "menu.f10.exit.effect_confirm" } else { "menu.f10.exit.effect_prompt" });
                 (effect.to_owned(), Tone::Later, String::new())
@@ -1147,12 +1239,15 @@ impl Menu {
         let status_tone = if self.note.is_none() && selected.is_some_and(|o| o.def.target == Target::BeerRr) { tone } else { Tone::Later };
         rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), status_tone)]));
         rows.push(rule());
+        let key = menu_key_name();
+        let set_and_hide = format!("Left/Right choose   A/Enter set   {key} set and hide   B/Esc cancel");
+        let browse = format!("Up/Down move   Left/Right page   A/Enter change   B/Esc close   {key} hide");
         let hints = match selected {
             _ if self.exit_pending => "A/Enter choose Exit Game   B/Esc cancel",
             Some(o) if self.edit.is_some() && has_track(o.def) => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
             Some(o) if self.edit.is_some() && previews(o.def) => "Left/Right preview   A/Enter keep   B/Esc cancel",
-            _ if self.edit.is_some() => "Left/Right choose   A/Enter set   F10 set and hide   B/Esc cancel",
-            _ => "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide",
+            _ if self.edit.is_some() => &*set_and_hide,
+            _ => &*browse,
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
         Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: self.page }

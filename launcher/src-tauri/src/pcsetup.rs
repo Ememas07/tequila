@@ -199,6 +199,76 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+/// The running programs that read or remap controllers, and whether Steam is one of them.
+pub(crate) fn controller_programs() -> (Vec<&'static str>, bool) {
+    controller_programs_in(&processes())
+}
+
+fn controller_programs_in(procs: &[String]) -> (Vec<&'static str>, bool) {
+    let mut found = running(REMAPPERS, procs);
+    let steam = procs.iter().any(|p| p == "steam.exe");
+    if steam {
+        found.push("Steam");
+    }
+    (found, steam)
+}
+
+/// The XInput slots (0 to 3) with a controller connected.
+#[cfg(windows)]
+pub(crate) fn xinput_slots() -> Vec<u8> {
+    use std::ffi::c_void;
+
+    /// `XINPUT_STATE`: a packet number and 12 bytes of buttons, triggers and sticks.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct XInputState {
+        packet: u32,
+        gamepad: [u16; 6],
+    }
+    type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    for name in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a zero-terminated name; the launcher searches System32 only for it (`dll_search`).
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            continue;
+        }
+        // SAFETY: a module just loaded and a zero-terminated name.
+        let address = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
+        let slots = (!address.is_null()).then(|| {
+            // SAFETY: `XInputGetState` has this signature in both libraries.
+            let get_state: GetState = unsafe { std::mem::transmute(address) };
+            (0..4u8)
+                .filter_map(|slot| {
+                    let mut state = XInputState::default();
+                    // SAFETY: `state` is writable and has the size of `XINPUT_STATE`. 0 is ERROR_SUCCESS.
+                    (unsafe { get_state(u32::from(slot), &mut state) == 0 }).then_some(slot + 1)
+                })
+                .collect()
+        });
+        // SAFETY: loaded above, and `get_state` is no longer used.
+        unsafe { FreeLibrary(module) };
+        if let Some(slots) = slots {
+            return slots;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn xinput_slots() -> Vec<u8> {
+    Vec::new()
+}
+
 fn elevated_powershell_command(script: &str) -> String {
     let inner = crate::process::ps_single_quote(script);
     format!(

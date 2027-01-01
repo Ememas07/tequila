@@ -390,6 +390,7 @@ pub fn run(
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             larp_hle::modules::gameinput::shutdown();
+            larp_hdr::end();
         }
     }
     let _pad_release = PadReleaseGuard;
@@ -462,8 +463,11 @@ pub fn run(
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
     if known_build {
         larp_hle::rtultra::install(image.base());
+        // SAFETY: the mapped title image, for good, and the build those places are of.
+        unsafe { larp_rays::install(image.base()) };
         let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
             larp_hle::rtultra::frame();
+            larp_rays::frame();
             crate::jobpool::say_waits();
             std::thread::sleep(std::time::Duration::from_millis(250));
         });
@@ -619,10 +623,15 @@ fn before_the_device(temp: &Path) {
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // A copy of the saves, before the title has them.
+    larp_backups::make(&larp_hle::runtime::title().saves());
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Before anybody asks for a screen in HDR; every end turns it back.
+    larp_hdr::begin(&larp_hle::runtime::title().settings_file(), larp_gpu::hdr::wanted(), None);
+    larp_loader::before_a_crash_ends_it(larp_hdr::end);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
 }

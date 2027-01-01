@@ -27,6 +27,11 @@ pub const SHIPPED: [&str; 3] = [
     "native/tequila-native.exe",
     "native/D3D12/D3D12Core.dll",
 ];
+/// Optional runtime libraries shipped beside the native engine when bundled (e.g. DirectStorage 1.4.0 for Fast-Stream Cache).
+pub const OPTIONAL_SHIPPED: [&str; 2] = [
+    "native/dstorage.dll",
+    "native/dstoragecore.dll",
+];
 
 const PACK: &str = "render.pack";
 /// What the pack step could not make: names of shaders, nothing of the game itself.

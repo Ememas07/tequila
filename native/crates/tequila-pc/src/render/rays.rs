@@ -779,6 +779,7 @@ impl Rays {
                 } else {
                     CODE[i]
                 };
+                let code = if i == Program::Positions as usize && super::renewed::normals::kept() { super::renewed::normals::WRITES } else { code };
                 pipeline(device, &signature, code)
             };
             let programs = [make(0)?, make(1)?, make(2)?, make(3)?];

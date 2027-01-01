@@ -839,6 +839,13 @@ pub fn open() -> Result<(), String> {
             skipped.extend(STEADY_SHADOW_EDGES);
             skipped.sort_unstable();
         }
+        let off = larp_shader::emit::switched_off();
+        if !off.is_empty() {
+            tracing::info!(programs = off.len(), "LARP_WATER_CELLS=0, LARP_TOWER_WINDOWS=0 or LARP_RAIN_WIDTH=0: these programs run as the title has them");
+            skipped.extend(off);
+            skipped.sort_unstable();
+            skipped.dedup();
+        }
         let dir = folder()?;
         read_with_skip(&dir, bundled_dir(&dir), skipped)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
@@ -2670,6 +2677,23 @@ mod tests {
         for (value, off) in [(None, false), (Some("1"), false), (Some(""), false), (Some("0"), true), (Some("OFF"), true)] {
             assert_eq!(title_shadow_edges(value.map(OsStr::new)), off, "{value:?}");
         }
+    }
+
+    // With `LARP_WATER_CELLS=0` every program of ours that fills the water's volumes stays out.
+    #[test]
+    fn the_water_switch_names_the_sources() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let off = larp_shader::emit::without_rules(true, false);
+        let mut found = 0;
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "hlsl")) {
+            if std::fs::read_to_string(&path).is_ok_and(|text| text.contains("#include \"water_transmission.hlsli\"")) {
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let hash = u64::from_str_radix(name.strip_suffix(".compute.hlsl").unwrap(), 16).unwrap();
+                assert!(off.contains(&hash), "{name}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 2);
     }
 
     #[test]

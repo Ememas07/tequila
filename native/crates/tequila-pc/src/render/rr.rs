@@ -311,9 +311,10 @@ pub(super) fn hold_force() {
     FORCE_HELD.store(true, Relaxed);
 }
 
-/// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`.
+/// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`, or because the light is that of paths ([`super::vipt`]), which nothing
+/// else makes a picture of.
 pub(super) fn force_enabled() -> bool {
-    FORCE.load(Relaxed) || FORCE_HELD.load(Relaxed) || forced_by_environment()
+    super::vipt::on() || FORCE.load(Relaxed) || FORCE_HELD.load(Relaxed) || forced_by_environment()
 }
 
 fn forced_by_environment() -> bool {
@@ -547,9 +548,10 @@ unsafe fn install_glass_rays(base: usize, build: &larp_game::KnownBuild) -> Vec<
 }
 
 /// Switches redirected glass-ray parameters between all-4-rays (when DLSS RR is active) and the engine's own values.
+/// (Those too while VIPT draws what windows mirror: all four rays of every pixel would be for nothing.)
 pub(super) fn sync_glass_rays() {
     if let Some(glass) = GLASS_RAYS.get() {
-        let disable_decimation = on();
+        let disable_decimation = on() && !super::vipt::has_the_panes();
         glass.iter().for_each(|r| r.set(disable_decimation));
     }
 }

@@ -37,6 +37,7 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
     match which {
         Target::PanelScale => overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => overlay::ask_panel_opacity((value.unwrap_or(0.8) * 100.0).round() as u32),
+        Target::PanelCorner => overlay::ask_panel_corner(value.unwrap_or(0.0) as u32),
         Target::PerfAlerts => advisor::set_mode(advisor::Mode::from_setting(value)),
         Target::F10Style => overlay::ask_menu_style(overlay::MenuStyle::from_setting(value)),
         // (The imported menu has figures and a row for them of its own.)
@@ -45,6 +46,7 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
             Some(size) => perf::set_size(size),
             None => perf::reset_size(),
         },
+        Target::MenuKey => super::MENU_KEY.store(value.map_or(super::USUAL_MENU_KEY, |vk| vk as u8), Relaxed),
         Target::OverlayKey => super::OVERLAY_KEY.store(value.map_or(super::USUAL_OVERLAY_KEY, |vk| vk as u8), Relaxed),
         Target::FirstPersonKey => super::FIRST_PERSON_KEY.store(value != Some(0.0), Relaxed),
         _ => {}

@@ -33,6 +33,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **NEAT** (`clemthohere/NEAT-Xbox-compatibility-layer`, v0.2.0, GPL-3.0-or-later): opt-in raw sun and lamp shadows for Ray Reconstruction and the RR guide decode fix.
 - **LarpSandwich Native** (GPL-3.0-or-later): the noise that runs on to 64 pictures (`long_noise.rs`), in the classic and the native version.
 - **larp-weather-fix** (`sov87`, GPL-3.0-or-later, via larp-more-better): the weather cycle fix.
+- **EngineHook** (`SavageCore/EngineHook`, v3.3.0 `a0f91fc` and `dev` `d20f72b`, GPL-3.0-or-later; also in `Volteone/EngineHook-Revamped` v0.1.4): the list, the names and the drivers of its eleven passes that only make a program cheaper (`crates/enginehook-decompiler/src/{savings.rs,improve,write/dxil/lower}`). `crates/larp-pack/src/ssa_passes.rs` has them written anew for the DXIL that `larp-shader` writes, off unless `LARP_PACK_SSA_SAVINGS` asks for them. See EngineHook's `NOTICE` for its lineage (**VIctory**, **larp**, **Leila**).
 - **LarpSandwich Native** (GPL-3.0-or-later), after **crsN**'s Nightlight Fix (GPL-3.0-or-later): street lamps from afar (`street_lamps.rs`), in the classic and the native version.
 - **EngineHook** (GPL-3.0-or-later, lineage VIctory, larp and Leila in its `NOTICE`): the idea of starting the reads of a step together (`enginehook-shader-tuning`, `step_reads`), written anew for the cutout tests of Native's path tracing programs (`native/crates/tequila-pc/shaders/pt/pt_scene.hlsli`, `pt_sun_shadow.hlsl`), which come from **larp-more-better** v0.9.0 (GPL-3.0-or-later).
 - **lmb-sun-shadow-fix** by **Peacerabbit** (`Peacerabbit/lmb-sun-shadow-fix`, v0.8.1-shadowfix-3, GPL-3.0-or-later): opt-in `csm_tuning` sun (CSM) and nighttime local-light shadow sharpness and bubble-radius fixes (`LARP_SHADOW_FIX=1`), in the classic and the native version.
@@ -48,6 +49,9 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 - **Prosecco** v6.5.0 (GPL-3.0-or-later): constrained-VRAM (`< 10 GiB`) 85% physical budget ceiling, distance-band streaming mip pressure, 5-tier `stream6` usage guard, slow-frame mip upload pacing, fullest-fit 1 MiB sub-heap packing, and opt-in adaptive draw distance (`LARP_AUTO_DRAW=1`), adapted for both Classic (`crates/larp-gpu`) and Native (`native/crates/tequila-pc`).
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later): the ideas of reads that start together and of lines that stand where they are used (`early_reads.rs` and `late_lines.rs` of `crates/enginehook-shader-tuning`), applied to Native's vehicle paint (`shaders/native/vehicle_paint.hlsli`, two programs under nine hashes). None of its code or program tables is used.
+- **EngineHook** (`SavageCore/EngineHook`, `a0f91fc`, GPL-3.0-or-later) supplied its shader decompiler, `crates/enginehook-decompiler`, which is ported as `crates/tequila-ssa-decompiler`: the reader of console programs, the clean SSA program and its passes, the DXIL and HLSL writers, the forms each driver needs, and their tests. Tequila adds `src/target.rs`, where the driver and wave width are arguments of a call, and leaves out the command line tool. By EngineHook's `NOTICE` and `docs/provenance.tsv`, the GFX10 instruction tables and decoding (`src/read/gfx10`) and the DXIL file format (`src/write/dxil/format`) are derived from **VIctory** by way of **Leila** (Darner), the line being VIctory, **larp**, Leila, EngineHook; its rules for NVIDIA's compiler come from **VK**, and **LarpCity** found the correction of reciprocals and the rule for rows of constants. The port stays under GPL-3.0-or-later.
+
+- **EngineHook** (`SavageCore/EngineHook` `d20f72b`, GPL-3.0-or-later; lineage **VIctory**, **larp**, **Leila**) and **EngineHook-Revamped** (`Volteone/EngineHook-Revamped` v0.1.4 `8246067`, GPL-3.0-or-later): the layout of the DirectStorage queue for content the card unpacks itself (batches with one status and one fence value each, `crates/enginehook-d3d12/src/storage/`, and the GDeflate codec in `crates/enginehook-cache/src/gdeflate.rs`), and reading the original files for what the converted ones lack (`crates/enginehook-adapter/src/dstorage/tern.rs`). Written anew for Native's file textures in `native/crates/tequila-pc/src/render/gdeflate_loader.rs` (`LARP_PC_GDEFLATE_CACHE=1`, off by default).
 
 ## Libraries & Community Contributions
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later) provided the `step_reads::together` scheduling idea from `crates/enginehook-shader-tuning/src/step_reads.rs`. Tequila groups independent sky and tint reads in the native class-zero fog march (`c7feccae4e01e454`) and keeps the conditional ambient sample. EngineHook's `NOTICE` credits **VIctory**, **larp**, **Leila** (Darner), **ReVIctory**, **VK** and **LarpCity** for upstream work.
@@ -71,9 +75,15 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Devcloud**: tracking down the 0.4.3 ASI mod clash.
 - **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces**: testing the 0.5.0 builds (stutters, crashes, DLSS 5, Support Bundles).
 - **Community testers on Fluxer**: live testing, bug reports, and validation across 6–16 GB+ GPUs.
+- **LarpSandwich Native** by **MochaMishu** (GPL-3.0-or-later): copies of the saves at each start (`crates/larp-backups`, after `system/backups.rs`). Both versions of Tequila have them.
+- **LarpSandwich Native** by **MochaMishu** (GPL-3.0-or-later): Windows' HDR for the time of the game (`crates/larp-hdr`, there after **larp-more-better**'s `hdrauto.rs`, GPL-3.0-or-later, and **RankFTW**'s HDR Auto-Toggle in RHI). Both versions of Tequila have it.
+- **LarpSandwich Native** by **MochaMishu** (GPL-3.0-or-later): the idea of the whole of the water's volume (`shaders/replace/water_transmission.hlsli`), made anew here and in `crates/larp-shader/src/emit/bitcode/edits.rs`. Both versions of Tequila have it.
+- **LarpSandwich Native** by **MochaMishu** (GPL-3.0-or-later): the idea of the whole of the water's volume (`shaders/replace/water_transmission.hlsli`), lit windows read at four places (`shaders/native/tower_window.hlsli`), made anew here and in `crates/larp-shader/src/emit/bitcode/edits.rs`. Both versions of Tequila have it.
+- **LarpSandwich Native** by **MochaMishu** (GPL-3.0-or-later): finer models and holes for reflected rays (`crates/larp-rays`, after `engine/ray_bodies.rs`), and the idea of the whole of the water's volume (`shaders/replace/water_transmission.hlsli`), lit windows read at four places (`shaders/native/tower_window.hlsli`), every reflected ray looking for holes (`shaders/replace/6d7fe7745ab9c6d8.compute.hlsl`), made anew here and in `crates/larp-shader/src/emit/bitcode/edits.rs`. Both versions of Tequila have it.
 
 ## The native version (`native/`, `crates/larp-pack`, `crates/larp-archive`)
 
+- **VIPT** 0.4.2 by **noasden** (<https://github.com/noasden/VIPT>, GPL-3.0-only there; its authors allow GPL-3.0-or-later for what is in this repository): path traced light in place of the game's light probes, reflections, lamps and the sun's shade (`vipt`, `vipt_profile`, `vipt_split`). Its programs are in `native/crates/tequila-pc/shaders/vipt` (its `README.md` says what differs) and compiled by `native/crates/tequila-pc/build_vipt.rs`; `native/crates/tequila-pc/src/render/vipt.rs` and `src/render/vipt/` run them in the native renderer.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later) supplied the interface program and state selection rules, builder call sites and test cases (`enginehook-adapter/src/interface_requests`, `sites/interface-requests.toml`) and the first-use deferral idea (`pipeline_deferred`). Tequila adapted these in `native/crates/tequila-pc/src/engine/pipeline_eh.rs` and `render/pipelines.rs` for its own pipeline catalog and worker queues. EngineHook credits **Leila** (Darner), **larp**, **VIctory** and **ReVIctory** for its lineage, **VK** and **LarpCity** for shader work, and **Shiraz** and **mothercore** for the idea of shipping a pipeline list.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later) supplied the packed BVH format, CPU reader sites and resource placement information (`enginehook-formats/src/packed_bvh.rs`, `enginehook-adapter/src/packed_bvh/`, `sites/packed-bvh.toml` and `sites/streamed-chunks.toml`). Tequila Native preserves the original header pages and releases unused payload pages after relocation in `engine/packed_bvh.rs`. EngineHook's `NOTICE` credits **VIctory**, **larp**, **Leila** (in **Darner**) and **ReVIctory** for its lineage and acknowledges **VK** and **LarpCity** among its contributors. Its `docs/provenance.tsv` lists no separate upstream source for the packed BVH modules.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later) supplied the per-instance mesh call site, batch layout and completion check in `crates/enginehook-adapter/sites/indirect-mesh.toml` and `src/indirect_mesh/batch.rs`. Tequila adapts them in `native/crates/tequila-pc/src/engine/indirect_mesh.rs` to use Native's direct dispatch hook for nonempty, completed CPU batches. EngineHook credits **Leila** (Darner), **larp**, **VIctory**, **ReVIctory** and **VK** in its NOTICE. Its provenance table traces the separate D3D12 indirect mesh tests to Leila.
@@ -227,6 +237,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **VK** v0.9.2 (GPL-3.0-or-later): Ray Reconstruction water surfaces, reflection motion and distance capture (including **hodenbaer** #4029 and the water guide idea from **larp-more-better**), the specular F0 curve (**fromthemoonx** #4684, already present in Native), DLSS Neural Rendering relapse backoff (`2fd4ae3d47`, by **hombagay**) and runtime-only SDK path entries in the warm pipeline manifest (`d00d4e7b46`, by **hombagay**).
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later): the walk that gathers the ray-traced scene's instances in two steps, a look that only reads, with its cache lines asked for ahead, sixteen strands at a time and a helper thread, and a commit in the engine's order, with its tests (`crates/enginehook-rt-gather`, `crates/enginehook-adapter/src/rt_gather` and `sites/rt-gather.toml`), adapted for Native in `native/crates/tequila-pc/src/engine/rt_gather/`. EngineHook found the walk's rules and wrote this part itself; its own `NOTICE` and `docs/provenance.tsv` name no earlier project for it.
 - **EngineHook** (`git.gtahub.st/EngineHook/EngineHook`, `dfd0ad8`, GPL-3.0-or-later; `crates/enginehook-d3d12/src/acceleration/warm.rs`): AMD's driver compiles its ray structure builder while the game loads, from a command list that is recorded and dropped (`native/crates/tequila-pc/src/render/rays_warm.rs`, `LARP_PC_RT_BUILD_WARM`). Its `docs/provenance.tsv` and `NOTICE` name no other source for this part.
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`, GPL-3.0-or-later; the same files are in `Volteone/EngineHook-Revamped`; `crates/enginehook-d3d12/src/ags.rs`, `device_ags.rs`): making AMD's device by way of AMD GPU Services, with the library's layouts, adapted as a library loaded while the program runs in `native/crates/tequila-pc/src/render/amd_ags.rs` (`LARP_PC_AMD_AGS`). Layouts and values are those of `amd_ags.h` of the **AGS SDK** 6.3.1 (Advanced Micro Devices, Inc., MIT); the library itself is not shipped.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later): telling a thread by the title function it runs (`crates/enginehook-adapter/src/thread_roles`), adapted for the opt-in profile of the update tick (`LARP_UPDATE_PROFILE`, `native/crates/tequila-pc/src/engine/update_profile.rs`).
 - **EngineHook** (GPL-3.0-or-later) is the reference for sharing a group's uniform work between its lanes (`ray_jobs`, after an idea of **PengVIn**, GPL-3.0-or-later), used for the list entries of Native's probe radiance update (`8cb27ccf2d50c606.compute.hlsl`). The code is Tequila's own.
 - **EngineHook** (GPL-3.0-or-later) is the reference for moving work behind the only condition that needs it (`late_lines`), used for the specular read of Native's material masks (`f0c91b4d2578f5bf.compute.hlsl`). The code is Tequila's own.
@@ -234,6 +245,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **EngineHook** (`git.gtahub.st/EngineHook/EngineHook`, `dfd0ad8`, GPL-3.0-or-later; `crates/enginehook-d3d12/src/pipeline/make/depth_bias`, `console/list/depth_bias`): one pipeline for all that differ in their depth bias alone, which the command list sets (`native/crates/tequila-pc/src/render/list_bias.rs`, `LARP_PC_EH_EXTRA`). Its `docs/provenance.tsv` names no other source for this part.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; lineage in its NOTICE: VIctory, larp and Leila): the idea of its `early_reads` shader tuning, that reads whose places are known start together in front of the branches, in nine of Native's mesh programs for NVIDIA cards (`shaders/native/rigid_fours.hlsli`, `rigid_layers.hlsli`, `rigid_things.hlsli` and the programs that include them).
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later) provided the idea of issuing independent texture reads together in Native's motion blur and depth-of-field passes (`crates/enginehook-shader-tuning/src/early_reads.rs`). See `EngineHook/NOTICE` for upstream credits. The wave reductions and shared tiles are Tequila's. The local exposure pass adapts Tequila's existing histogram (`b2c61554`).
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`, GPL-3.0-or-later; `crates/enginehook-adapter/src/frame_start`, `crates/enginehook-d3d12/src/present/pacer.rs`): a limit of the frame rate holds a frame at its start, before its input is read, and one place alone holds each frame. **EngineHook-Revamped** (`Volteone/EngineHook-Revamped`, `8246067`, GPL-3.0-or-later; `crates/enginehook-d3d12/src/present/lead.rs`, `reflex.rs`, whose driver calls are from **Darner**): nothing is waited for where the card or the processor is the limit, and the driver's sleep rests where the wait is worked out by the renderer. Both are adapted in `native/crates/tequila-pc/src/render/pace.rs` and `reflex.rs` (`LARP_PC_PREINPUT_PACE`); the reckoning by the waits for a picture's turn is Tequila's own.
 - **PengVIn** and **Darner** (GPL-3.0-or-later) provided the reflection TLAS capture, BLAS and proximity matching, and mirrored hit displacement adapted in Native's `rr_objects.rs`, `rr_objects.hlsl` and `guides.hlsl`.
 - **EngineHook** (GPL-3.0-or-later): the idea of starting reads whose places are known together (`crates/enginehook-shader-tuning/src/early_reads.rs`) is applied to Native's own light estimate without rays (`estimate.hlsl`: `place`, `gather`, `gather_more`) and to Max Ray Tracing's two programs over whole pictures (`raw_energy.hlsl`, `raw_distance.hlsl`). None of its code or program tables is used.
 - **EngineHook** (`dfd0ad8`, GPL-3.0-or-later; lineage in its NOTICE: VIctory, larp and Leila): the ideas of its `ray_jobs` (lanes take one job each instead of all doing the same; by its NOTICE after **PengVIn**) and `late_lines` (what a loop does not need is worked out behind it) shader tunings, applied to the wind of Native's mesh program `shaders/native/903776ba469c8bac.mesh.hlsl`.
@@ -260,6 +272,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Kole**: updated vector geometry for `Caps`, `Tab`, `Ctrl`, and `Alt` PC keyboard prompt glyphs.
   - **Darner** by **TrustNo1**: per-frame pipeline wait budget (`LARP_PIPELINE_WAIT_MS`) and opt-in graphics pipeline residency (`LARP_KEEP_GRAPHICS_PIPELINES`) design adapted for Native.
   - **EngineHook** (`dfd0ad8`, `crates/enginehook-adapter/src/pipeline_deferred` and `crates/enginehook-d3d12/src/pipeline/prepare/deferred.rs`): the finding that a draw the game makes once must never be left out while its pipeline is made (black walls, roads and cars until the game ends), and the rule that it waits, applied to that budget in `native/crates/tequila-pc/src/render/no_drop_once.rs`.
+  - **EngineHook** (`SavageCore/EngineHook`, `dfd0ad8`, GPL-3.0-or-later; the same two files): that such a draw waits until its pipeline is made, not only for a set time, followed in `native/crates/tequila-pc/src/render/{programs,pipelines}.rs` while the driver is at it (`Made::comes_once`, `LARP_PC_NO_DROP_ONCE`).
   - **Upstream `recompdev/tequila` contributors** (#272, #275–#277, #290, #292, #304, #312–#344, #347, #351, #352): **recompdev**, **thefrizzynero**, **dd-drs**, **MagdalenaBaie**, **otormund**, **alejandroxv**, **BadmanMassive**, **Shorty**, **Dugurinho**, **Sebastiannnnnnnnnnnnnnnn**, **sikrohytv125**, **ALei2310**, **napfkuchen1**, **JSa25**, and **Marc Mas**.
   - **zadyma** (`Ememas07/tequila` #32) contributed Native AMD Anti-Lag 2 support, expanded Radeon RT shadow support, the FSR frame generation motion fix and the optional water sparkle workaround.
   - **zadyma** (`Ememas07/tequila` #83): FSR Native AA at the full output size, the AMD foliage switch in Native and the saved Anti-Lag 2 choice.
@@ -285,6 +298,13 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Avngr001** (Darner `5c4ab2d7`, PR #1392, GPL-3.0-or-later), ported by **BadmanMassive** (#450): 500 MiB for a frame's ray-tracing structures at Low (`native/crates/tequila-pc/src/render/rays/room.rs`).
   - **napfkuchen1** (#472, #475, GPL-3.0-or-later): vehicle wheel contacts let go of once (`native/crates/tequila-pc/src/engine/vehcontacts.rs`) and the guard for an unloaded road junction (`junctionguard.rs`).
 
+- **After Tequila v1.1.0-rc1** (GPL-3.0-or-later):
+  - **BadmanMassive** (`Ememas07/tequila` #129): the start check for a list's own depth bias closes its list first (`render/list_bias.rs`).
+  - **kole07139** (`Ememas07/tequila` #128): the radar's corner grows with what lies across its edge (`native/crates/tequila-pc/shaders/screen.hlsl`, `render/screen.rs`).
+  - **Sebastiannnnnnnnnnnnnnnn** (`Ememas07/tequila` #110, #111): padded shards for `keeps` and `shows` (`render/views.rs`) and the AVX-512 and VAES sum of a texture's bytes (`render/files.rs`).
+  - **napfkuchen1** (#552): a scene's camera is destroyed only once no frame reads it (`scene/camera.rs`). **ranyery** (#532): the benchmark's cameras (`scene/bench.rs`).
+  - **MagdalenaBaie** (#572): the update profile's sync, job bodies and mixer (`engine/update_profile.rs`). **Ayu889900** (#562): hair in the lamps' ray tracing scene (`engine/hair.rs`).
+  - **jackgragas** (#547): more unused textures kept on cards with room (`render/files.rs`). **BadmanMassive** (#541): the limit's free part for file textures (`render/limit.rs`).
 - **Tequila v1.1.0** community and upstream contributions (all GPL-3.0-or-later):
   - **albiiced** (`Ememas07/tequila` #95, #96, #97, #100): Mod Manager Replace & install, shared runtime deduplication, orphan adopt/replace, expanded VISE asset mirroring, dual-loader fallback (`mods/`), preserved `SizeOfImage` (`0x0B06D000`) for plugin compatibility (`mods/title_size.rs`), `view_angle` `E8` call-hook chaining (`callhook.rs`), and F9 frosted-glass feature micro-pills (`overlay/minibar.rs`, `tequila_perf.rs`).
   - **WaterFB** (`Ememas07/tequila` #72): the third-person FOV slider, in Tequila since v1.0.1-rc1 (`first_person_fov.rs`, `engine/view_angle.rs`).
@@ -294,6 +314,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Suspect Native** by **DKSuspect** (`github.com/DKSus17/Suspect`, GPL-3.0-or-later): read-only fallback when `pipelines.bin` is locked (`#152`, `render/compiled.rs`), raw view byte-shift alignment for light measurement (`#179`, originally **OreoFR** for **Mandy** `aec3c8f8`, `render/views.rs`, `estimate.rs`, `recorder.rs`), and RTX 50 breaking-glass hang guard (`#151`/`#158`, originally **ka1qux** in `clancy-larp` `905af51`, `render/card.rs`, `guard.rs`).
   - **Darner** by **TrustNo1** (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later): ground-tile, skin-pack, and cloth-on-skin compute-to-copy barriers (`f474a841`, `d7210b75`, found by **thelunt** #1337 after FrameHarbor's `hustler-tattoo-fix`), disabling glass-ray decimation during DLSS Ray Reconstruction (`a89d4bf3`, `larp-game/src/lib.rs`, `render/rr.rs`, `upscaler.rs`), honoring Async Compute Off on 5 recording threads (`89a3bcb0`, `engine/threads.rs`), and streamed-memory impossible-request caller diagnostics (`56681044`, `system/streamed.rs`).
   - **Community feedback & diagnostics**: **AkiraJkr** (Mod Manager externally modified file recovery), **BIGWORM** & **Kole** (RTX 50 Streamline banner, optional DLSS 5 NR runtimes, RC release notes, first-person chord), **KellyJ** (`Triangle/Y + D-Pad Down` first-person chord), **aBlaze**, **Kobo**, **JeffMyNameIsJeff** (Version Rollback discoverability and OptiScaler + DLSS INT8 mutual exclusion), and **SoX** (long-session Native benchmarks).
+  - **EngineHook** (`SavageCore/EngineHook`, `dev` `d20f72b`, GPL-3.0-or-later; by its `NOTICE` it descends from **VIctory**, **larp** and **Leila**, published by **Darner**): the design of its converted texture store (`crates/enginehook-cache/src/{store,store/compact,journal,manifest,log_file}.rs`: a sorted manifest beside the payloads, records that each carry a checksum, payloads flushed before what names them, compaction by moving what is left and committing after the flush), written anew for Native in `native/crates/tequila-pc/src/render/gdeflate_store/`. **EngineHook-Revamped** by **Volteone** (`Volteone/EngineHook-Revamped` v0.1.4, `8246067`, GPL-3.0-or-later): the player's choice of a cap in GiB or everything, and 4 GiB of the drive left free (`crates/enginehook-adapter/src/dstorage/tern.rs`), in the same store.
 
 - **Edward Nygma** (reported in Tequila's bug reports): found, mended and measured that Native kept the list of what the reflections' rays hit in the title's memory (`rings::alone`), which slowed Max Ray Tracing down and made Dolby Atmos over HDMI drop out.
 
@@ -324,6 +345,9 @@ THE SOFTWARE.
 - **EngineHook** (`git.gtahub.st/EngineHook/EngineHook`, `dfd0ad8`, GPL-3.0-or-later): the approach of starting reads together as soon as their places are known, and of keeping it only for programs that were timed with it (`crates/enginehook-shader-tuning/src/early_reads.rs`), followed by hand in the mesh programs `18bbb989c875c8fb`, `5cde73a584c9955a` and `b7a81f5b96f4ca93` (`shaders/native`). By its `NOTICE`, EngineHook descends from **Leila**, **larp** and **VIctory** (GPL-3.0-or-later).
 - **EngineHook** (`dfd0ad8`, `crates/enginehook-shader-tuning/src/early_reads.rs`, GPL-3.0-or-later): the antialiasing resolve's reads at known places started together, `reads-antialias`, adapted in `shaders/native/df11dcd012cd7382.compute.hlsl`.
 - **EngineHook** (`shader-tuning` crate, GPL-3.0-or-later): Native's screen trace (`cb6adcc6da2613ff`) and contact-shadow march (`191ecaed66eea3b1`) read four steps together after its `sun_march`; the light loop (`5cf00dc39042edaf`) and the sun's cascade rows (`191ecaed66eea3b1`) start the reads with known places together after its `early_reads`; the probe gather (`6bb493a39685ddcc`) reads its best ray only where that is used, after its `late_lines`. Written anew in HLSL, with the same output bits.
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`, GPL-3.0-or-later; the same tables ship in **EngineHook-Revamped**, `Volteone/EngineHook-Revamped` v0.1.4, `8246067`): the repairs of the game's own scripts in memory as each is linked, with the call site, the program object's layout, the comparison of every row and both tables (`crates/enginehook-adapter/src/script_fixes`, `sites/script-fixes.toml`, `sites/script-fix-rows.toml`, `crates/enginehook-settings/src/fixes.rs`), adapted in `native/crates/tequila-pc/src/engine/script_fixes/` (`LARP_PC_SCRIPT_FIXES`). EngineHook's `NOTICE` credits **Leila** (Darner), **larp**, **VIctory** and **ReVIctory** for its lineage.
+
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`, GPL-3.0-or-later, `crates/enginehook-d3d12/src/pipeline/variant/masked.rs`): that the form of a pixel program with the quad mask and the one without are different programs where depth is tested in front, kept as the rule by which Native's preparation never takes one for the other (`native/crates/tequila-pc/src/render/prepare_dedup.rs`, `LARP_PC_PREPARE_BY_CONTENT`). No code was taken over. Its `NOTICE` gives its lineage as **VIctory**, **larp** and **Leila** (**Darner**).
 
 ## OpenRage (`or-io`)
 
@@ -344,3 +368,68 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Native resolution
+
+Tequila Native’s `render/true_native.rs` follows **EngineHook** (`SavageCore/EngineHook` at `d20f72b` and `Volteone/EngineHook-Revamped` at `8246067`,
+GPL-3.0-or-later) for the temporal technique’s scene and output scales and the verified `technique_scales` site. It uses Tequila’s existing
+upscaler selection and frame reset derived from **Darner** (GPL-3.0-or-later).
+
+## Native local lamp shadows
+Gamerviciado, [SavageCore/EngineHook](https://github.com/SavageCore/EngineHook), commit `5d3fec2`
+(`crates/enginehook-shader-tuning/src/corrections/lamp_tiles.rs`, GPL-3.0-or-later). The five Native
+v0.7.1 trace overrides in `shaders/native` adapt the single-value shadow tile correction. They round
+the mean already computed for variance and preserve individual atlas samples and history.
+
+## EngineHook HDR10 interface blending
+
+Native adapts **Gamerviciado**'s linear BT.2020 blend for translucent HUD elements and text edges from **SavageCore/EngineHook**
+(`857db753703375378bd61e6da70cdd581afc48c7`, `crates/enginehook-d3d12/shaders/compose.hlsl` and `hdr10.hlsli`, GPL-3.0-or-later)
+in `native/crates/tequila-pc/shaders/screen.hlsl`. The HDR display handling in `native/crates/tequila-pc/src/render/hdr.rs` derives from **Darner**.
+
+## Script timing
+
+**EngineHook** (GPL-3.0-or-later) provided the frame clock, interpreter loads, timing tables and tests adapted in
+`native/crates/tequila-pc/src/engine/script_time/`. The sources are `crates/enginehook-adapter/src/script_fixes/` and
+`sites/script-time*.toml` in [SavageCore/EngineHook](https://github.com/SavageCore/EngineHook) (`d20f72b`), also present in
+[Volteone/EngineHook-Revamped](https://github.com/Volteone/EngineHook-Revamped) (`8246067`). EngineHook credits Leila
+in **Darner**, descended from larp and VIctory.
+
+## EngineHook on Wine and vkd3d-proton
+
+Native's `render/proton_eh.rs` draws on the Wine probe, descriptor limits and budget polling in **EngineHook**
+(`SavageCore/EngineHook` at `d20f72b` and `Volteone/EngineHook-Revamped` at `8246067`, GPL-3.0-or-later).
+EngineHook contributors include Gamerviciado. Its lineage includes Leila from Darner.
+
+## Native shader binding bridge
+
+The binding comparison in `docs/EH_DECOMPILER_ABI_MAP.md` and the register mapping in `crates/larp-pack/src/eh_abi_bridge.rs` draw on **EngineHook** (`SavageCore/EngineHook`, `a0f91fc` and `d20f72b`) and **EngineHook-Revamped** (`Volteone/EngineHook-Revamped`, `8246067`), GPL-3.0-or-later. Credit also goes to **Gamerviciado** and to **Darner** (Leila and the Native pack lineage), GPL-3.0-or-later. The bridge uses Tequila's existing pack writer and renderer conventions.
+
+## EngineHook shader tuning in Native
+The optional fog sampling rule and container cross-reference in `crates/larp-pack/src/eh_tuning_rows.rs` adapt
+`enginehook-shader-tuning` from [SavageCore/EngineHook](https://github.com/SavageCore/EngineHook)
+(`a0f91fc`, dev `d20f72b`) and [Volteone/EngineHook-Revamped](https://github.com/Volteone/EngineHook-Revamped)
+(`8246067`), GPL-3.0-or-later. The catalog includes Gamerviciado's single-value lamp tile rule and Volteone's
+fine hair pair. Tequila retains its own lamp history and its existing fine hair implementation from Darner,
+based on MochaMishu's LarpSandwich Native (GPL-3.0-or-later).
+
+## Offline shader verification
+
+The software-only shader tests in **EngineHook** ([SavageCore/EngineHook](https://github.com/SavageCore/EngineHook),
+`d20f72b`) and **EngineHook Revamped** ([Volteone/EngineHook-Revamped](https://github.com/Volteone/EngineHook-Revamped),
+`8246067`) informed `tools/ssa_diff_prover`. Their `crates/enginehook-decompiler/tests` demonstrate DXIL validation,
+WARP dispatch and draw tests, and output readback. Tequila's implementation compares two compiled programs using
+reflected layouts and deterministic inputs. Credit also goes to Gamerviciado and the Darner contributors for
+related work in this project family. These upstream projects are licensed under GPL-3.0-or-later.
+
+## Native DirectStorage conversion
+
+The optional encoder in `native/crates/tequila-pc/src/render/gdeflate_encode.rs` follows **EngineHook** (`SavageCore/EngineHook` at `d20f72b`, GPL-3.0-or-later) for the DirectStorage codec, copyable texture footprints and resumable archive-piece conversion. **EngineHook Revamped** (`Volteone/EngineHook-Revamped` at `8246067`, GPL-3.0-or-later) informed the distinction between bounded on-demand work and full conversion in `dstorage/tern.rs`. Credit also goes to the EngineHook community, including **Gamerviciado**, and to **Darner** by TrustNo1 and contributors for upstream work (GPL-3.0-or-later).
+
+## Launcher options after EngineHook
+
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`) and **EngineHook-Revamped** (`Volteone/EngineHook-Revamped`, `8246067`), both GPL-3.0-or-later, with **Gamerviciado** and **Darner**: the launcher's switches for the Fast-Stream Cache (its off, 8, 16, 32 GB and full sizes follow EngineHook-Revamped's rolling texture cache), script repairs, frame pacing before input and the AMD AGS library (`launcher/src-tauri/src/process.rs`, `launcher/src/controls.ts`). The launcher's code is Tequila's own; what the switches turn on is credited with its code.
+
+## Native streaming and long sessions
+- **EngineHook** (`SavageCore/EngineHook`, `d20f72b`) and **EngineHook-Revamped** (`Volteone/EngineHook-Revamped`, `8246067`), GPL-3.0-or-later. Native's `engine/long_session_pools.rs` uses the 16 batch contexts and retail lookup identified in `crates/enginehook-adapter/sites/title-capacity.toml`. EngineHook's GDeflate cache informed the cache identity design in `render/gdeflate_mod_guard.rs`. The mod checks use Tequila's own profile and LCP1 overlay resolution.
+- **Darner** (TrustNo1 and contributors, GPL-3.0-or-later), credited by EngineHook-Revamped for the object and job pool limits in `title_capacity/pools.rs`. Native already implements these limits in `engine/object_room.rs` and `engine/job_room.rs`. The memory review also used Revamped's `memory_watch.rs` and its credit to **Engine-Hook-Enhanced** (codyrainy1 and contributors, GPL-3.0-or-later) for returning empty blocks under memory pressure.

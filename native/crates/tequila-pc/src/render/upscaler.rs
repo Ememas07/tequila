@@ -15,7 +15,7 @@ use larp_game::hooks::Hooks;
 /// Who does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Who {
-    /// The engine's own; [`crate::scale`] has it draw as large as is wished.
+    /// The engine's own temporal resolve. Explicit Off draws at output size.
     Own,
     Dlss,
     Fsr,
@@ -57,6 +57,8 @@ pub(super) fn any() -> bool {
 struct Choice {
     who: Who,
     part: u32,
+    /// FSR 3.1 in the place of the version AMD's library picks. Only ever with FSR.
+    three: bool,
 }
 
 /// How much is drawn if nothing is said.
@@ -125,8 +127,10 @@ fn meant(which: u32, there: impl Fn(Who) -> bool) -> Who {
 }
 
 fn asked() -> Choice {
-    let who = super::raw::held_by(meant(ASKED.load(Relaxed), Who::there));
-    Choice { who, part: if who == Who::Own { crate::scale::wished() } else { ASKED_PART.load(Relaxed) } }
+    let which = ASKED.load(Relaxed);
+    let who = super::raw::held_by(meant(which, Who::there));
+    let part = if who == Who::Own { super::true_native::part(which) } else { ASKED_PART.load(Relaxed) };
+    Choice { who, part, three: who == Who::Fsr && super::fsr::asked_3_1() }
 }
 
 /// Who does it if it goes as the player wishes.
@@ -160,7 +164,7 @@ static DRAWN: AtomicU32 = AtomicU32::new(0);
 
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))
+        write!(f, "{}{}, the engine draws {:.3} of the output's width and height", self.who.name(), if self.three { " 3.1" } else { "" }, f32::from_bits(self.part))
     }
 }
 
@@ -182,6 +186,22 @@ pub(crate) fn own_part() -> u32 {
     if taken.who == Who::Own { taken.part } else { crate::scale::wished() }
 }
 
+/// Whether FSR is to be 3.1 now.
+pub(super) fn fsr_3_1() -> bool {
+    taken().three
+}
+
+/// For the menu: which version of FSR works, and whether that is the one that was asked for.
+pub(crate) fn fsr_status() -> String {
+    let Some(now) = (*held(&TAKEN)).filter(|now| now.who == Who::Fsr) else { return String::new() };
+    super::fsr::version().map(|version| said_of_fsr(&version, now.three)).unwrap_or_default()
+}
+
+fn said_of_fsr(version: &str, three: bool) -> String {
+    let not = if three && !version.starts_with("3.1") { " FSR 3.1 is not to be had here." } else { "" };
+    format!("Runs now: FSR {version}.{not}")
+}
+
 /// Who does it now.
 pub(crate) fn who() -> Who {
     taken().who
@@ -189,7 +209,7 @@ pub(crate) fn who() -> Who {
 
 /// Which one in the place of the engine's own it has, and the size it draws in for a picture so large (none: its own, or nobody has asked yet).
 pub(super) fn draws_for([width, height]: [u32; 2]) -> Option<(&'static str, [u32; 2])> {
-    let Choice { who, part } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
+    let Choice { who, part, .. } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
     Some((who.name(), drawn(who, [width, height].map(|n| n as i32), f32::from_bits(part)).map(|n| n as u32)))
 }
 
@@ -261,6 +281,7 @@ extern "system" fn pick() -> u32 {
 const GRID: i32 = 16;
 /// It counts so many of them in a row. Beyond pixel 4096 nothing is lit: at 5120 the right side had no lamps.
 const SQUARES: i32 = 256;
+pub(super) const LIT_LIMIT: i32 = SQUARES * GRID;
 
 /// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, for DLAA and FSR Native AA at full scale,
 /// and only for these outputs; else two thirds.
@@ -284,7 +305,7 @@ fn drawn(who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
 fn drawn_for_console(series_s: bool, who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
     let part = for_console(series_s, who, output, part);
     // One part for both sides, so that the picture keeps its shape.
-    let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
+    let part = part.min(LIT_LIMIT as f32 / output[0].max(output[1]).max(1) as f32);
     // Native AA takes the output as it is, including 1080 lines.
     let unit = if matches!(who, Who::Dlss | Who::Fsr) && part == 1.0 { 1 } else { GRID };
     output.map(|n| ((f64::from(n) * f64::from(part) / f64::from(unit)).round() as i32).min(n / unit).max(1) * unit)
@@ -294,7 +315,7 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
     // SAFETY: the function whose place this took, called as it was.
     let engine: extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 = unsafe { std::mem::transmute(SIZE.load(Acquire)) };
     let said = engine(fsr, width, height, of_width, of_height);
-    let Choice { who, part } = taken();
+    let Choice { who, part, .. } = taken();
     if who == Who::Own {
         return said;
     }
@@ -351,6 +372,8 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         // SAFETY: by contract; the bytes are compared.
         unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))?;
     }
+    // SAFETY: scale::install has run, and no title thread has started.
+    unsafe { super::true_native::install(base) };
     tracing::info!("upscaler: {}", asked());
     // SAFETY: by contract.
     unsafe { super::rr::filters_off(base) };
@@ -433,8 +456,20 @@ mod tests {
     }
 
     #[test]
+    fn the_version_of_fsr_is_a_wish_of_its_own() {
+        let fsr = |three| Choice { who: Who::Fsr, part: PART.to_bits(), three };
+        // (Another choice than the one taken is what a reset is asked for.)
+        assert_ne!(fsr(true), fsr(false));
+        assert!(fsr(true).to_string().starts_with("FSR 3.1, the engine draws 0.667"));
+        assert!(fsr(false).to_string().starts_with("FSR, the engine draws 0.667"));
+        assert_eq!(said_of_fsr("3.1.5", true), "Runs now: FSR 3.1.5.");
+        assert_eq!(said_of_fsr("4.1.0", false), "Runs now: FSR 4.1.0.");
+        assert_eq!(said_of_fsr("4.1.0", true), "Runs now: FSR 4.1.0. FSR 3.1 is not to be had here.");
+    }
+
+    #[test]
     fn a_wish_has_to_stand_for_a_while() {
-        let [one, other] = [1.0f32, 0.5].map(|part| Choice { who: Who::Dlss, part: part.to_bits() });
+        let [one, other] = [1.0f32, 0.5].map(|part| Choice { who: Who::Dlss, part: part.to_bits(), three: false });
         let (mut since, start) = (None, Instant::now());
         let at = |ms| start + Duration::from_millis(ms);
         let steps = [(one, 0), (one, 1199), (other, 1200), (other, 2300), (other, 2400), (one, 2500)];

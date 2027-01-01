@@ -40,7 +40,7 @@ struct Opt {
     running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
-    /// A texture distance or an upscaler's render scale between the menu's steps, until the player picks a step or resets it.
+    /// A texture distance, an upscaler's render scale or a frame rate between the menu's steps, until the player picks a step or resets it.
     between: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
@@ -207,6 +207,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => part(text, 0.75, 2.0),
         },
         Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::PanelCorner => tequila_overlay::overlay::corner_named(text).map(f64::from),
         Target::ColorFilter => part(text, 0.0, 1.0),
         Target::Warmth => part(text, -1.0, 1.0),
         Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
@@ -268,7 +269,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             "small" | "simple" => Some(2.0),
             _ => Some(3.0),
         },
-        Target::OverlayKey | Target::FirstPersonKey => match word.as_str() {
+        _ if of.key.ends_with("_key") => match word.as_str() {
             "0" | "none" => Some(0.0),
             _ => choice(of, text).flatten().map(|i| of.choices[i].value),
         },
@@ -292,6 +293,7 @@ fn variable_for(name: &'static str, set: impl Fn(&str) -> bool) -> &'static str 
     let fallback = match name {
         "LARP_DLSS_RR_PRESET" => "LARP_RR_PRESET",
         "LARP_FOG_FILTER" => "DARNER_FOG_FILTER",
+        "LARP_PANEL_CORNER" => "LARP_HUD_SIDE",
         _ => return name,
     };
     if !set(name) && set(fallback) { fallback } else { name }
@@ -370,8 +372,8 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
             continue;
         }
         let pick = choice(o.def, e.value);
-        if pick.is_none() && let Some((min, max)) = texture_distance(e.key).or_else(|| render_scale(o.def))
-            && let Ok(n) = e.value.parse::<f64>() && (min..=max).contains(&n)
+        if pick.is_none() && let Some((min, max)) = texture_distance(e.key).or_else(|| render_scale(o.def)).or_else(|| frame_rate(o.def))
+            && let Ok(n) = e.value.parse::<f64>() && (min..=max).contains(&n) && (frame_rate(o.def).is_none() || n.fract() == 0.0)
         {
             o.pick = None;
             o.between = Some(n);
@@ -689,6 +691,7 @@ fn tell(o: &Opt) {
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
+        Target::MenuKey => crate::panels::tequila::settings_are(Target::MenuKey, value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
@@ -712,8 +715,15 @@ fn tell(o: &Opt) {
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
+        Target::FsrVersion => crate::render::fsr::ask_3_1(value == Some(3.1)),
         Target::PathTracing => {
-            let mode = crate::render::pt::ProfileMode::from_u8(value.unwrap_or_default() as u8);
+            // VIPT 0.4.2 by noasden replaces legacy Native Path Tracing unless LARP_LEGACY_PT=1.
+            let legacy = std::env::var("LARP_LEGACY_PT").ok().as_deref() == Some("1");
+            let mode = if legacy {
+                crate::render::pt::ProfileMode::from_u8(value.unwrap_or_default() as u8)
+            } else {
+                crate::render::pt::ProfileMode::Off
+            };
             if let Err(why) = crate::render::pt::ask_mode(mode as u8) {
                 tracing::warn!(why, ?mode, "Path Tracing unavailable");
             }
@@ -723,6 +733,9 @@ fn tell(o: &Opt) {
                 tracing::warn!(why, "Standalone RTAO unavailable");
             }
         }
+        Target::Vipt => crate::render::vipt::ask(value == Some(1.0)),
+        Target::ViptProfile => crate::render::vipt::ask_profile(["normal", "light", "high", "max"][value.map_or(0, |v| v as usize).min(3)]),
+        Target::ViptSplit => crate::render::vipt::ask_split(value == Some(1.0)),
         Target::RayReconstruction => {
             crate::render::rr::ask_force(value == Some(2.0));
             crate::render::rr::ask(value.is_some_and(|v| v != 0.0));
@@ -730,11 +743,11 @@ fn tell(o: &Opt) {
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
-        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::F10Style | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PanelCorner | Target::PerfAlerts | Target::F10Style | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
-        // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
+        // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn.
         // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide | Target::FullReflections => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::FullReflections => {}
     }
 }
 
@@ -773,6 +786,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             // (Before the engine is there its code is not known yet: `install` asks again.)
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
+        Ours::CutsceneGate => crate::render::generate::rest_in_cutscenes(value == Some(1.0)),
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
@@ -837,9 +851,10 @@ pub fn upscaler_kept() -> bool {
     state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.target == Target::Upscaler)?.env) == Some(0.0)
 }
 
-/// Whether the figures of how the game runs are on the left side, and how large they are.
-pub(crate) fn panel_left() -> bool {
-    wanted(Target::PanelSide) != Some(1.0)
+/// Whether the figures of how the game runs are on the right side and at the bottom, and how large they are.
+pub(crate) fn panel_corner() -> [bool; 2] {
+    let at = wanted(Target::PanelCorner).unwrap_or(0.0) as u32;
+    [at & 1 != 0, at & 2 != 0]
 }
 
 pub(crate) fn panel_scale() -> f32 {
@@ -920,8 +935,8 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
 
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
-    // (The figures are always on the left, as Tequila has them. And what has one choice is no choice.)
-    matches!(of.target, Target::PanelSide) || of.choices.len() < 2
+    // (What has one choice is no choice.)
+    of.choices.len() < 2
 }
 
 /// Save the whole reset once, then publish it live only after the write succeeds.
@@ -1130,6 +1145,42 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
         .ok()
 }
 
+/// End: VIPT's light on or off until the game ends; the file keeps what the menu says. (That it is on is said when it is seen: `render::vipt::owe`.)
+pub(crate) fn turn_vipt() {
+    use crate::render::vipt;
+    if !vipt::on() {
+        return begin_vipt();
+    }
+    vipt::off_for_now();
+    let said = try_out("vipt", "off");
+    crate::panels::brief(said.as_ref().err().map_or("VIPT off", String::as_str));
+}
+
+fn begin_vipt() {
+    use crate::render::vipt;
+    if let Err(why) = try_out("vipt", "on") {
+        return crate::panels::brief(&format!("VIPT: {why}"));
+    }
+    vipt::owe();
+    if !vipt::ready() {
+        crate::panels::brief("VIPT is starting: a few seconds, the first time a minute or more");
+    }
+}
+
+/// Shift and End: that light beside the game's own, or over the whole picture. While it is off this turns it on, to be compared.
+pub(crate) fn turn_vipt_split() {
+    use crate::render::vipt;
+    let on = vipt::on();
+    let both = !on || !vipt::split();
+    if let Err(why) = try_out("vipt_split", if both { "on" } else { "off" }) {
+        return crate::panels::brief(&format!("VIPT: {why}"));
+    }
+    if !on || !vipt::runs() {
+        return begin_vipt();
+    }
+    crate::panels::brief(if both { vipt::BOTH } else { vipt::WHOLE });
+}
+
 /// Its key: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
@@ -1161,7 +1212,7 @@ impl Hotkey {
 }
 
 /// Looks at the key for neural rendering, once a frame: F3, or what the player made it. The imported menu has F3 for its figures; an open menu, the
-/// overlay, Alt and a control the player put on the key have it first.
+/// overlay, the menu's own key, Alt and a control the player put on the key have it first.
 fn look_at_keys() {
     use tequila_input::mnk::{self, Own};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
@@ -1174,7 +1225,9 @@ fn look_at_keys() {
         let front = unsafe { GetForegroundWindow() } as usize;
         crate::system::window::handle() == Some(front) && !crate::panels::open() && !mnk::capturing_rebind() && !down(VK_MENU)
     };
-    let theirs = |vk: u8| crate::panels::is_overlay_key(vk.into()) || (u16::from(vk) == VK_F3 && crate::panels::f1::has_f3());
+    let theirs = |vk: u8| {
+        crate::panels::is_overlay_key(vk.into()) || crate::panels::is_menu_key(vk.into()) || (u16::from(vk) == VK_F3 && crate::panels::f1::has_f3())
+    };
     if NEURAL.pressed(mnk::own_key(Own::NeuralRendering, |vk| down(vk.into()) && !theirs(vk)), ours) {
         change_neural_rendering();
     }
@@ -1273,6 +1326,11 @@ fn texture_distance(key: &str) -> Option<(f64, f64)> {
 /// The parts of the output's width that the upscaler's mode takes beside its named steps (as its environment variable does).
 fn render_scale(of: &Setting) -> Option<(f64, f64)> {
     (of.target == Target::UpscalerScale).then_some((0.33, 1.0))
+}
+
+/// The whole numbers of frames a second that the cap takes beside the menu's.
+fn frame_rate(of: &Setting) -> Option<(f64, f64)> {
+    (of.key == "frame_rate").then_some((10.0, 1000.0))
 }
 
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
@@ -1639,6 +1697,17 @@ mod tests {
     }
 
     #[test]
+    fn the_fsr_version_is_auto_unless_3_1_is_asked_for() {
+        let def = setting("fsr_version");
+        assert_eq!((def.target.layer_default(), when_of(def)), (Some("auto"), When::Reset));
+        assert!(file::default_text().contains("fsr_version = default"));
+        for (line, value) in [("", None), ("fsr_version = auto", Some(0.0)), ("fsr_version = 3.1", Some(3.1)), ("fsr_version = 9", None)] {
+            assert_eq!(opt(&mut opts(&format!("[picture]\n{line}")), "fsr_version").value(), value, "{line}");
+        }
+        assert_eq!(["auto", " 3.1 ", "Auto", "4"].map(|text| meant(def, text)), [Some(0.0), Some(3.1), Some(0.0), None]);
+    }
+
+    #[test]
     fn tracing_profiles_default_off_and_change_at_reset() {
         use crate::render::pt::{ProfileMode, profile_vars};
         for key in ["path_tracing", "standalone_rtao"] {
@@ -1748,6 +1817,29 @@ mod tests {
         let o = opt(&mut all, "upscaler_mode");
         assert!(o.select(choice(o.def, "balanced").unwrap()));
         assert_eq!(o.value(), Some(0.58));
+    }
+
+    #[test]
+    fn a_frame_rate_between_the_steps_counts_from_the_file() {
+        let read = |text: &str| {
+            let mut all = opts(&format!("[picture]\nframe_rate = {text}\n"));
+            let o = opt(&mut all, "frame_rate");
+            (o.pick.map(|i| o.def.choices[i].text), o.value())
+        };
+        for (text, rate) in [("10", 10.0), ("45", 45.0), ("117", 117.0), ("1000", 1000.0)] {
+            assert_eq!(read(text), (None, Some(rate)), "{text}");
+        }
+        assert_eq!(read("60"), (Some("60"), Some(60.0)));
+        for bad in ["0", "9", "1001", "-45", "45.5", "fast", "NaN", "inf"] {
+            assert_eq!(read(bad), (None, None), "{bad}");
+        }
+        // A step picked in the menu takes its place, and the default too.
+        for (pick, value) in [("60", Some(60.0)), ("default", None)] {
+            let mut all = opts("[picture]\nframe_rate = 117\n");
+            let o = opt(&mut all, "frame_rate");
+            assert!(o.select(choice(o.def, pick).unwrap()));
+            assert_eq!(o.value(), value);
+        }
     }
 
     #[test]
@@ -2023,7 +2115,7 @@ mod tests {
 
     #[test]
     fn the_last_good_value_counts_and_the_environment_before_it() {
-        let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
+        let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = fast\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
         assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
         assert_eq!((opt(&mut all, "vignette").value(), opt(&mut all, "heat_haze").value()), (Some(0.0), None));
         let rate = opt(&mut all, "frame_rate");
@@ -2091,6 +2183,12 @@ mod tests {
             ("panel_scale", "1.2", Some(1.2)),
             ("panel_scale", "60%", None),
             ("panel_opacity", "20%", Some(0.2)),
+            ("panel_corner", " Top-Right ", Some(1.0)),
+            ("panel_corner", "right", Some(1.0)),
+            ("panel_corner", "left", Some(0.0)),
+            ("panel_corner", "bottom-left", Some(2.0)),
+            ("panel_corner", "bottom-right", Some(3.0)),
+            ("panel_corner", "middle", None),
             ("hdr_ui_nits", "1", Some(48.0)),
             ("hdr_ui_nits", "178", Some(178.0)),
             ("hdr_ui_nits", "999", Some(500.0)),
@@ -2104,6 +2202,10 @@ mod tests {
             ("overlay_key", "none", Some(0.0)),
             ("overlay_key", "off", Some(0.0)),
             ("overlay_key", "F10", None),
+            ("menu_key", "F1", Some(112.0)),
+            ("menu_key", "home", Some(36.0)),
+            ("menu_key", "off", None),
+            ("menu_key", "W", None),
             ("first_person_key", "off", Some(0.0)),
             ("hdr_paper_white", "203", Some(203.0)),
             ("hdr_paper_white", "9000", Some(500.0)),
@@ -2659,6 +2761,14 @@ mod tests {
         assert_eq!(variable_for(native, |_| false), native);
         assert_eq!(variable_for(native, |key| key == darner), darner);
         assert_eq!(variable_for(native, |_| true), native);
+    }
+
+    #[test]
+    fn the_old_variable_of_the_overlays_side_still_counts() {
+        let corner = setting("panel_corner").env.unwrap();
+        assert_eq!(variable_for(corner, |name| name == "LARP_HUD_SIDE"), "LARP_HUD_SIDE");
+        assert_eq!(variable_for(corner, |_| true), corner);
+        assert_eq!(variable_for(corner, |_| false), corner);
     }
 
     #[test]

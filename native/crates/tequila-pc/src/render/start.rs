@@ -209,6 +209,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .with_profiles(&places.programs));
     let mapped = Instant::now();
     super::theirs::says(&pack);
+    super::renewed::normals::settle(&pack);
     super::hdr::use_pack(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;

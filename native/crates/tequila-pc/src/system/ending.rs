@@ -164,6 +164,9 @@ fn in_good_order() {
 }
 
 fn last_things() {
+    if !within(REST, crate::render::flush_gdeflate_cache) {
+        tracing::warn!("Fast-Stream Cache: not flushed in time before exit");
+    }
     if !saves::settle(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }
@@ -172,6 +175,8 @@ fn last_things() {
     {
         tracing::warn!("the gamepads did not stop in time, and the game ends");
     }
+    // Windows' HDR goes off again if the start switched it on.
+    larp_hdr::end();
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)

@@ -246,7 +246,7 @@ impl Menu {
         };
         rows.push(row(Band::Plain, vec![span(1, status, status_tone)]));
         rows.push(rule());
-        let hints = "Up/Down move   Left/Right page   A/Enter filter/refresh   B/Esc close";
+        let hints = format!("Up/Down move  Left/Right page  A/Enter filter/refresh  Esc close  {} hide", menu_key_name());
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
         Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: MODS_PAGE }
     }

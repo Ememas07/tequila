@@ -2531,8 +2531,19 @@ impl Space {
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: own, tiles: 1 }));
             }
         }
+        // What lies past a window's end is shown in the second half of that window too, as `back_with` does it: a view that begins before the
+        // border reads on there.
+        let window = address / STEP;
+        let mut before = Runs::default();
+        for g in (from..to).filter(|g| g / PER != window) {
+            before.add(window, 0, (g - window * PER) as u32, b.places[&g]);
+        }
+        runs.extend(before.0);
         self.map(&mut b, runs)?;
         for (tile, g) in (from..to).enumerate() {
+            if g / PER != window {
+                self.set_also_before(g, true);
+            }
             b.held.entry(g).or_default().users += 1;
             let offset = tile as u64 * GRANULE;
             self.set_granule(g, Tile::new(cpu + offset as usize, upload && offset < on_card, tile == 0));
@@ -3911,18 +3922,20 @@ mod tests {
     #[test]
     fn a_card_of_6_gb_does_not_go_over_what_windows_gives_it_however_calm() {
         let (card, gives) = (6141 * MIB, 5152 * MIB);
-        // As it counts, and as Windows says it.
-        for room in [5632 * MIB, gives] {
-            for under in [None, Some(0), Some(384 * MIB)] {
-                let (it, _) = calm(card, room, 600 * MIB, under);
-                let mut local = 0;
-                while it.fits(local) {
-                    local += HEAP;
+        limit::on_six(|| {
+            // As it counts, and as Windows says it.
+            for room in [5632 * MIB, gives] {
+                for under in [None, Some(0), Some(384 * MIB)] {
+                    let (it, _) = calm(card, room, 600 * MIB, under);
+                    let mut local = 0;
+                    while it.fits(local) {
+                        local += HEAP;
+                    }
+                    assert!(room - 600 * MIB + local <= gives, "{room} {under:?}");
+                    assert!(it.margin(room) >= 512 * MIB);
                 }
-                assert!(room - 600 * MIB + local <= gives, "{room} {under:?}");
-                assert!(it.margin(room) >= 512 * MIB);
             }
-        }
+        });
     }
 
     #[test]
@@ -4449,6 +4462,7 @@ mod tests {
     #[test]
     fn the_arena_is_the_cards_memory_in_one_piece() {
         let Some(gpu) = Gpu::get() else { return };
+        let _alone = crate::render::overlap::frames_data_alone();
         let space = Space::new(&gpu.device).expect("the space");
         // The engine's own: 216 pages of 128 KiB.
         let (address, len) = (0x2ff3_0000u64, 216u64 << 17);
@@ -4512,6 +4526,34 @@ mod tests {
             assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0 && !direct);
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(if local { read } else { 0 })));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_view_reads_on_past_the_border_of_a_window_in_the_arena() {
+        let Some(gpu) = Gpu::get() else { return };
+        let _alone = crate::render::overlap::frames_data_alone();
+        let (len, read) = (216u64 << 17, 100u64 << 17);
+        // The border in the part of the card's memory, and in the part that is read back.
+        for border in [30u64 << 17, 150 << 17] {
+            let space = Space::new(&gpu.device).expect("the space");
+            let address = 5 * STEP - border;
+            let cpu = space.arena(address, len, 40 << 17, read).expect("the arena");
+            assert!(space.backed(address, len), "a view of all of it shows nothing");
+            let bytes = bytes_of(78, 400_000);
+            let at = border - 200_000;
+            let own = cpu + at as usize;
+            // SAFETY: inside the arena's mapping, and nobody else writes there.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, bytes.len());
+                space.written_back(own, bytes.len());
+            }
+            let (window, place) = space.place(address).expect("a window");
+            assert!(gpu.read_buffer(window, place + at, bytes.len() as u64) == bytes, "a view from the beginning read something else");
+            // By its own address each side is as before.
+            let (window, place) = space.place(5 * STEP).expect("a window");
+            assert!(gpu.read_buffer(window, place, 200_000) == bytes[200_000..], "the card read something else past the border");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

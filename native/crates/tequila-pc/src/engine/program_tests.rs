@@ -199,3 +199,58 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         }
     }
 }
+
+/// The numbers `larp-rays` knows are the engine's own, as its function for the ray-tracing structures' level writes them and as the rows of the
+/// light's levels have them; and ours take their place at the highest level.
+#[test]
+#[ignore = "needs the game's program"]
+fn the_engine_has_the_numbers_for_rays_that_are_known() {
+    const SETS: usize = 0x5C1_37B0;
+    const STRUCTURE: usize = 0x840_A500;
+    const ROWS: usize = 0x6B4_D760;
+    let laid = lay_out();
+    let get = |rva: usize| {
+        // SAFETY: a variable of the program's, which lies there for good.
+        unsafe { ((laid.base + rva) as *const u32).read_unaligned() }
+    };
+    // SAFETY: as above.
+    unsafe {
+        ((laid.base + 0x852_7DC8) as *mut usize).write_unaligned(laid.base + STRUCTURE);
+        ((laid.base + 0x840_A4F4) as *mut u32).write_unaligned(1);
+    }
+    // (Whether the console is the smaller one, and how large the picture is: a function that gives nothing back.)
+    // SAFETY: the program's memory can be written and run.
+    unsafe {
+        ((laid.base + 0x515_4180) as *mut [u8; 3]).write_unaligned([0x30, 0xC0, 0xC3]);
+        ((laid.base + 0x5C1_3DE0) as *mut u8).write_unaligned(0xC3);
+    }
+    let sets = |level: u32| {
+        let mut data = vec![0u8; 0x1_4000];
+        data[8] = 1;
+        let list = vec![data.as_ptr() as usize; 256];
+        let own: usize;
+        // SAFETY: the engine's function for a level, which needs its argument, the program's variables and a thread's data, all of them there; the
+        // thread's own list is put back.
+        unsafe {
+            let sets: extern "system" fn(u32) = std::mem::transmute(laid.base + SETS);
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) own, options(nostack));
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) list.as_ptr(), options(nostack));
+            sets(level);
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) own, options(nostack));
+        }
+    };
+    let people = || [0x70, 0xC0, 0xC4, 0xC8, 0xCC, 0x90].map(|n| get(STRUCTURE + 0x140 + n));
+    let holes = |row: usize| [0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8].map(|n| get(ROWS + 0x100 * row + n));
+    // SAFETY: the program lies there for good.
+    unsafe { larp_rays::install(laid.base) };
+    let far = |m: f32| m.to_bits();
+    sets(2);
+    let lower = people();
+    larp_rays::frame();
+    assert_eq!(people(), lower, "a lower level stays the engine's");
+    sets(3);
+    assert_eq!(people(), [8, far(4.0), far(8.0), far(12.0), far(16.0), far(6.0)]);
+    assert_eq!([1, 2, 3].map(holes), [[0x83, 0x82, 0x84, 8, 6, 8]; 3], "ours, from the first time on");
+    larp_rays::frame();
+    assert_eq!(people(), [16, far(12.0), far(24.0), far(36.0), far(48.0), far(12.0)]);
+}

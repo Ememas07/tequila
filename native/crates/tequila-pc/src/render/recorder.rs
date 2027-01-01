@@ -57,6 +57,7 @@ use super::targets::Targets;
 use super::textures::{COMPUTE, Shape, Tex, Textures};
 use super::waits::{self, Wait};
 use super::{trail, work};
+use super::vipt;
 use super::views::{Blocks, DrawViews, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, copy_spans, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -691,6 +692,7 @@ impl Renderer {
     pub(crate) fn frame(&self) {
         super::card::look();
         super::pressure::frame();
+        vipt::frame(self);
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
@@ -748,7 +750,7 @@ impl Renderer {
             n(&c.entered),
             n(&c.handed),
             n(&c.trimmed_34fb)
-        ) + &self.shelf.line()
+        ) + &self.shelf.line() + &vipt::line()
     }
 }
 
@@ -1233,6 +1235,7 @@ pub(crate) struct Recorder {
     lamps: lamp_history::Dispatch,
     /// How the chains of shadows go ([`raw_shadows`]).
     shadows: raw_shadows::Chains,
+    vipt: paths::Segment,
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
     batch: structures::Batch,
@@ -1241,6 +1244,12 @@ pub(crate) struct Recorder {
     apart: Vec<Vec<structures::Build>>,
     /// The copies programs read in place of textures, and which state of them this is ([`overlap::known_since`]).
     known: (u64, Arc<overlap::Known>),
+    /// `Order::Note` writes deferred while our D3D12 list stays open (`LARP_PC_NO_NOTE_SPLIT`),
+    /// drained strictly after `Order::Run(L)` inside `close()`.
+    pending_notes: Vec<(u64, u32)>,
+    /// `+0x50403a0` rotated the engine list token while our D3D12 list stayed open
+    /// (`LARP_PC_NO_MARKER_SPLIT`). Refreshed at the top of both `begin()` and `close()`.
+    split_pending: bool,
 }
 
 /// Reads a `T` of the context.
@@ -1332,6 +1341,8 @@ pub(super) use structures::ScratchSweep;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
+#[path = "vipt/record.rs"]
+mod paths;
 #[path = "prove.rs"]
 mod proof;
 
@@ -1431,11 +1442,14 @@ impl Recorder {
             first_word: None,
             lamps: Default::default(),
             shadows: Default::default(),
+            vipt: paths::Segment::default(),
             bench: None,
             batch: Default::default(),
             spare: Default::default(),
             apart: Vec::new(),
             known: Default::default(),
+            pending_notes: Vec::new(),
+            split_pending: false,
         })
     }
 
@@ -1508,6 +1522,69 @@ impl Recorder {
         commands(&self.open, None).cloned()
     }
 
+    /// Refreshes `self.token` from `[self.block + block::LIST]` after a skipped `+0x50403a0` pass-marker
+    /// split. Invoked at the top of both `begin()` and `close()` so job-tail splits with zero
+    /// subsequent draws still attach `Order::Run(L)` and `pending_notes` to the fresh engine list token.
+    #[inline]
+    unsafe fn refresh_split_token(&mut self) {
+        if self.split_pending {
+            self.split_pending = false;
+            // SAFETY: this thread owns the context and its engine command-list block.
+            let cur = unsafe { get::<usize>(self.block + block::LIST) };
+            if cur != 0 {
+                self.token = cur;
+            }
+        }
+    }
+
+    /// Whether an open graphics list can safely remain open across a `+0x50403a0` pass-marker split.
+    /// Rejects compute queues, listing mode, pending async BLAS builds, and overlap copy-only lists.
+    pub(crate) fn can_skip_marker_split(&mut self) -> bool {
+        if self.compute_queue || listing::on() || !self.apart.is_empty() || self.open.is_none() {
+            return false;
+        }
+        if overlap::live() && self.is_all(false) {
+            return false;
+        }
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe {
+            self.refresh_split_token();
+            get::<usize>(self.block + block::LIST) == self.token
+        }
+    }
+
+    /// Records that `+0x50403a0` closed the previous engine token and allocated a fresh one while our D3D12 list
+    /// remained open.
+    pub(crate) fn note_engine_split(&mut self) {
+        self.split_pending = true;
+    }
+
+    /// Buffers an `Order::Note` while our D3D12 list stays open on `token`, or forwards it directly
+    /// to `List::at(token)` when no matching list is open.
+    pub(crate) fn writes_note(&mut self, token: usize, address: u64, value: u32) {
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe { self.refresh_split_token() };
+        if self.open.is_some() && token == self.token {
+            self.pending_notes.push((address, value));
+        } else if let Some(list) = unsafe { super::objects::List::at(token) } {
+            list.put(super::submit::Order::Note { address, value });
+        }
+    }
+
+    /// Emits deferred `Order::Note`s onto `self.token` strictly after `Order::Run(L)`.
+    fn drain_pending_notes(&mut self) {
+        if self.pending_notes.is_empty() {
+            return;
+        }
+        // SAFETY: `self.token` is the engine list token owned by this recorder.
+        let list = unsafe { super::objects::List::at(self.token) };
+        for (address, value) in self.pending_notes.drain(..) {
+            if let Some(list) = list {
+                list.put(super::submit::Order::Note { address, value });
+            }
+        }
+    }
+
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
     ///
     /// # Safety
@@ -1516,6 +1593,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn begin(&mut self) -> bool {
         // SAFETY: this thread owns the context and its list token.
+        unsafe { self.refresh_split_token() };
         if self.open.is_some() && unsafe { get::<usize>(self.block + block::LIST) } == self.token {
             return true;
         }
@@ -1540,6 +1618,7 @@ impl Recorder {
                 take(self.block);
             }
             self.token = get::<usize>(list);
+            self.split_pending = false;
         }
         if self.token == 0 {
             r.why("no list of the engine's to run ours in front of");
@@ -1643,6 +1722,10 @@ impl Recorder {
     }
 
     fn close(&mut self, split: bool) {
+        // Refresh a skipped `+0x50403a0` engine token before emitting `Order::Run(L)` or draining notes
+        // so job-tail splits with zero following draws never push onto the closed predecessor token.
+        // SAFETY: this thread owns the context and its engine command-list block.
+        unsafe { self.refresh_split_token() };
         let r = self.shared();
         // (The list is asked for before this one is over: without one the builds go into this one.)
         let mut apart = None;
@@ -1653,7 +1736,10 @@ impl Recorder {
                 unsafe { self.traces() };
             }
         }
-        let Some(mut open) = self.open.take() else { return };
+        let Some(mut open) = self.open.take() else {
+            self.drain_pending_notes();
+            return;
+        };
         self.end_queries(&open.list);
         // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
@@ -1700,6 +1786,7 @@ impl Recorder {
                 r.lists.waste(open);
                 self.apart.clear();
                 apart.into_iter().chain(late).for_each(|open| r.lists.waste(open));
+                self.drain_pending_notes();
                 return;
             }
             self.tally.lists += 1;
@@ -1728,6 +1815,7 @@ impl Recorder {
             let _ = unsafe { open.list.Close() };
             r.lists.waste(open);
         }
+        self.drain_pending_notes();
         self.tell();
     }
 
@@ -1954,6 +2042,7 @@ impl Recorder {
         self.program = None;
         self.object = 0;
         self.shadows.anew();
+        self.vipt = paths::Segment::default();
     }
 
     /// The bits raised for a draw or dispatch, after the passes that want to be called were; and those before that.
@@ -2209,6 +2298,9 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
+            if vipt::open() {
+                self.vipt_lamps(work);
+            }
             if !self.arguments(list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
@@ -2440,6 +2532,16 @@ impl Recorder {
             if clock::running().is_some() || crash::on() {
                 self.mark_dispatch(object);
             }
+            let ours = if vipt::open() { self.vipt_before(pipe) } else { paths::Behind::Nothing };
+            if ours == paths::Behind::LeftOut {
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "LEFT OUT (its light is VIPT's)", None, None, None);
+                // (It says where the camera is all the same.)
+                if rr::on() {
+                    self.tell_of_rays(pipe);
+                }
+                return;
+            }
             let hash = self.hashes()[0];
             if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
                 // Both stages are legal on a compute queue. Queue this before either
@@ -2560,8 +2662,12 @@ impl Recorder {
                     self.follow(&cmd, pipe, &made.plan, role);
                 }
             }
-            if raw::goes() {
+            if raw::goes() && !self.vipt_mirrors() {
                 self.follow_raw(pipe, indirect);
+            }
+            // (Last: ours go over what is there, and over what was done to it.)
+            if ours != paths::Behind::Nothing {
+                self.vipt_behind(pipe, ours);
             }
             self.smooth(pipe);
         }
@@ -3326,6 +3432,41 @@ impl Recorder {
                 super::hdr::layer_bound(hash, &words);
             }
         }
+        // SAFETY: the caller's; the tables are up to date.
+        unsafe { self.bind(list, pipe, n, &roots, plan, quad) };
+        // Descriptor runs always need their upload waits. Don't construct a
+        // BoundClean snapshot on a draw that will unconditionally reject it.
+        if cache && (!self.v2 || plan.stages.iter().all(|s| s.srvs.is_empty() && s.uavs.is_empty())) {
+            self.sets[n].bound_clean = BoundClean::capture(self, plan, roots, quad);
+        }
+        true
+    }
+
+    /// A root signature and everything `plan` names, for a pipeline that is set by the caller and stands beside one of the engine's: what is bound for that
+    /// one goes for ours. `plan` stays where it is for good, and names no structures. `false`: the engine has no layout.
+    unsafe fn arguments_of(&mut self, pipe: Pipe, signature: &ID3D12RootSignature, plan: &Plan) -> bool {
+        let n = usize::from(pipe != Pipe::Graphics);
+        // SAFETY: the caller's.
+        let Some(roots) = (unsafe { pipe.roots(self.ctx) }) else { return false };
+        self.sets[n].bound_clean = None;
+        for i in 0..roots.tables.len() {
+            // SAFETY: the caller's.
+            unsafe { self.table(pipe, n, i, &roots) };
+        }
+        self.release_for_write(None);
+        let Some(list) = commands(&self.open, None) else { return false };
+        // SAFETY: a signature that lives as long as the lists that use it; a list of ours.
+        unsafe {
+            if n == 0 { state_call!(list, SetGraphicsRootSignature(signature)) } else { state_call!(list, SetComputeRootSignature(signature)) }
+        }
+        self.sets[n].anew(signature.as_raw() as usize);
+        // SAFETY: the caller's; the tables are up to date.
+        unsafe { self.bind(None, pipe, n, &roots, plan, 0) };
+        true
+    }
+
+    /// Sets what a plan names, on the signature that is set.
+    unsafe fn bind(&mut self, list: Commands<'_>, pipe: Pipe, n: usize, roots: &Roots, plan: &Plan, quad: u32) {
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
@@ -3343,18 +3484,12 @@ impl Recorder {
         // For just the leading table, Roots::table_at usually takes one
         // comparison. Save building a 64-slot index for that case.
         let index = self.r.fast_lookup && (!self.v2 || roots.tables[1..].iter().any(|t| t.0 != 0));
-        let slot_table = SlotTable::new(&roots, index);
+        let slot_table = SlotTable::new(roots, index);
         for stage in &plan.stages {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &slot_table, plan, stage, quad) };
         }
         self.views_base = None;
-        // Descriptor runs always need their upload waits. Don't construct a
-        // BoundClean snapshot on a draw that will unconditionally reject it.
-        if cache && (!self.v2 || plan.stages.iter().all(|s| s.srvs.is_empty() && s.uavs.is_empty())) {
-            self.sets[n].bound_clean = BoundClean::capture(self, plan, roots, quad);
-        }
-        true
     }
 
     /// Sets the depth bias of the engine's pipeline behind one of ours that has none of its own ([`list_bias`]). `false`: that cannot be, and a shadow

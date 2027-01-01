@@ -213,7 +213,7 @@ impl World for Natives<'_> {
         camera::show(self, pose)
     }
     fn title_cameras(&self) {
-        camera::end();
+        camera::end(self);
     }
 }
 

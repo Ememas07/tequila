@@ -113,7 +113,7 @@ enum Step {
 }
 
 /// The keys a scene can press, by name.
-const KEYS: [(&str, u8); 15] = [
+const KEYS: [(&str, u8); 16] = [
     ("up", 0x26),
     ("down", 0x28),
     ("left", 0x25),
@@ -123,6 +123,7 @@ const KEYS: [(&str, u8); 15] = [
     ("tab", 0x09),
     ("pageup", 0x21),
     ("pagedown", 0x22),
+    ("end", 0x23),
     ("delete", 0x2e),
     ("f1", 0x70),
     ("f2", 0x71),

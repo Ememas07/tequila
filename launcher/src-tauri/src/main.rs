@@ -9,6 +9,7 @@ mod cpu_profile;
 mod debug_vars;
 mod devmode;
 mod discord_rpc;
+mod external;
 mod flicker_test;
 mod foreground;
 mod game_state;
@@ -44,6 +45,7 @@ mod settings;
 mod shader_cache;
 mod share;
 mod support;
+mod test_lock;
 mod trophies;
 mod updater;
 mod xemfg;
@@ -303,9 +305,9 @@ fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: 
 }
 
 #[tauri::command(async)]
-fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf, launch_too: bool) -> Reply<Option<Values>> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir, launch_too)))
 }
 
 #[tauri::command(async)]
@@ -363,6 +365,17 @@ fn start_process(
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
     reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false), None))
+}
+
+/// Whether this is a closed test whose password has not been entered yet.
+#[tauri::command]
+fn test_locked(state: State<'_, Launcher>) -> bool {
+    test_lock::locked(&state.base)
+}
+
+#[tauri::command(async)]
+fn unlock_test(state: State<'_, Launcher>, password: String) -> Reply<bool> {
+    reply(test_lock::unlock(&state.base, &password))
 }
 
 /// Off the main thread: the player's data is copied first.
@@ -691,8 +704,14 @@ fn dev_updates_are_allowed_only_where_the_player_turned_them_on() {
     }
 }
 
+/// A build for testing alone (`TEQUILA_TEST_BUILD` set while it is made) never replaces itself or anything else.
+fn ensure_updates() -> Reply<()> {
+    if option_env!("TEQUILA_TEST_BUILD").is_some() { Err("This test build does not update.".into()) } else { Ok(()) }
+}
+
 #[tauri::command]
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || reply(updater::check(allow_dev_updates(&state))))
         .await
@@ -705,6 +724,7 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
 ) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply((|| {
@@ -746,6 +766,7 @@ async fn install_release(
     checksums_url: String,
     from_menu: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply((|| {
@@ -857,6 +878,24 @@ fn game_running(state: State<'_, Launcher>) -> bool {
 #[tauri::command(async)]
 fn mfg_status(config: Config) -> process::MfgStatus {
     process::mfg_status(&config)
+}
+
+/// What OptiScaler and MFG-Unlocker have in their own files, for the frame generation page.
+#[tauri::command(async)]
+fn external_settings(state: State<'_, Launcher>, config: Config) -> external::External {
+    let _lock = state.settings_io.lock().unwrap();
+    external::load(&config)
+}
+
+#[tauri::command(async)]
+fn save_external_setting(state: State<'_, Launcher>, config: Config, id: String, value: String) -> Reply<external::External> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        // (The tools write their files too while a game runs, and would take this back.)
+        let busy = state.runner.kind().is_some() || game_state::sample(None, None).is_some();
+        ensure!(!busy, "Close the game first: while it runs, change this in the tool's own menu.");
+        external::save(&config, &id, &value)
+    })())
 }
 
 /// Deletes what the native version made from the game's files. Returns the bytes freed.
@@ -990,6 +1029,68 @@ async fn restore_save_backup(state: State<'_, Launcher>, data_dir: PathBuf, name
 #[tauri::command]
 async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
     save_operation(state, SaveAccess::Inspect, move |_| saves::open_saves_folder(&data_dir)).await
+}
+
+/// The folder `chosen` stands for, as the game reads `screenshot_folder`, and whether it is the default one.
+fn screenshots_dir(chosen: &str, data_dir: &Path, profile: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+    let profile = || profile.context("The user folder could not be located");
+    Ok(match chosen.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "tequila" => (data_dir.join(saves::TITLE).join("screenshots"), true),
+        "pictures" => (profile()?.join("Pictures").join("Tequila"), false),
+        "captures" => (profile()?.join("Videos").join("Captures"), false),
+        _ => {
+            let path = PathBuf::from(chosen.trim());
+            ensure!(path.is_absolute(), "The screenshots folder must be a full path");
+            (path, false)
+        }
+    })
+}
+
+/// Rejects files and links; makes the folder only when it is the default one.
+fn check_screenshots_dir(path: &Path, default: bool) -> Result<()> {
+    if default {
+        fs::create_dir_all(path).map_err(runtimes::file_error(path))?;
+    }
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("The screenshots folder does not exist yet: {}", path.display()))?;
+    ensure!(meta.is_dir(), "The screenshots folder is a file or a link: {}", path.display());
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn open_screenshots_folder(state: State<'_, Launcher>, dir: Option<String>) -> Reply<()> {
+    reply((|| {
+        let config = {
+            let _lock = state.settings_io.lock().unwrap();
+            Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base))
+        };
+        let data_dir = config::data_dir(&config.paths.data_dir)?;
+        let chosen = match dir.filter(|dir| !dir.trim().is_empty()) {
+            Some(dir) => dir,
+            None => settings::load(&data_dir)?.remove("screenshot_folder").unwrap_or_default(),
+        };
+        let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let (path, default) = screenshots_dir(&chosen, &data_dir, profile)?;
+        check_screenshots_dir(&path, default)?;
+        saves::open_in_explorer(&path).context("Opening the screenshots folder")
+    })())
+}
+
+#[derive(Serialize)]
+struct ControllerStatus {
+    xinput_slots: Vec<u8>,
+    remap_apps: Vec<String>,
+    steam_running: bool,
+}
+
+#[tauri::command(async)]
+fn controller_status() -> Reply<ControllerStatus> {
+    let (apps, steam_running) = pcsetup::controller_programs();
+    Ok(ControllerStatus {
+        xinput_slots: pcsetup::xinput_slots(),
+        remap_apps: apps.into_iter().map(str::to_owned).collect(),
+        steam_running,
+    })
 }
 
 #[tauri::command]
@@ -1410,6 +1511,8 @@ fn main() {
             read_debug_vars,
             save_config,
             sync_pad_menu,
+            test_locked,
+            unlock_test,
             sync_steady_light,
             load_settings,
             chosen_resolution,
@@ -1457,6 +1560,8 @@ fn main() {
             clear_shader_cache,
             game_running,
             mfg_status,
+            external_settings,
+            save_external_setting,
             find_saves,
             import_saves,
             discover_external_saves,
@@ -1464,6 +1569,8 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            open_screenshots_folder,
+            controller_status,
             inspect_tequila_install,
             import_from_tequila,
             inspect_vk_profile,
@@ -1509,4 +1616,28 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");
+}
+
+#[cfg(test)]
+mod screenshots_tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_folder_follows_the_setting_and_rejects_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let profile = Some(data.join("profile"));
+        let (path, default) = screenshots_dir("tequila", data, profile.clone()).unwrap();
+        assert_eq!((path.clone(), default), (data.join(saves::TITLE).join("screenshots"), true));
+        check_screenshots_dir(&path, default).unwrap();
+        assert!(path.is_dir());
+        let (pictures, default) = screenshots_dir("pictures", data, profile.clone()).unwrap();
+        assert_eq!(pictures, data.join("profile").join("Pictures").join("Tequila"));
+        assert!(check_screenshots_dir(&pictures, default).is_err());
+        assert!(!pictures.exists());
+        assert!(screenshots_dir("relative\\folder", data, profile).is_err());
+        let file = data.join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(check_screenshots_dir(&file, false).is_err());
+    }
 }

@@ -326,6 +326,7 @@ fn tick(hook: &Hook, thread: usize, frame: u32) {
         current.write(thread);
         id.write(thread_id);
         LAST_FRAME.store(frame, Ordering::Relaxed);
+        super::camera::clear_away();
         super::tick(frame, ped != 0, &Natives(hook));
     }
 }

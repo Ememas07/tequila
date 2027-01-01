@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::card;
+use super::{card, limit};
 
 const MIB: u64 = 1 << 20;
 
@@ -372,7 +372,10 @@ pub(crate) fn frame() {
         } else {
             card::memory_used().filter(|&[_, room]| room != 0)
         }
-    };
+    }
+    // (What is asked for in one piece is still free: were it left out here, every request would look like a card without a free byte, and the
+    // textures right before the player would go blurry for it. Those nobody shows make that room.)
+    .map(|[used, room]| [used, room + limit::asked()]);
     if let Some([used, room]) = memory {
         let (effective, _) = target_for(room, dedicated);
         let (t, c) = step_tier(TIER.load(Relaxed), TIER_COOL.load(Relaxed), usage_tier(used, effective));

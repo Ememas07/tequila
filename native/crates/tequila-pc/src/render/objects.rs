@@ -283,8 +283,53 @@ extern "system" fn writes_word(this: &List, address: u64, value: u64, _caches: u
     this.put(Order::Write { address, value });
 }
 
+thread_local! {
+    static CAPTURE_NOTES: std::cell::RefCell<Option<Vec<(usize, u64, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Captures `Order::Note` writes emitted synchronously on this thread by `O_LABEL_WORD` / `O_ASYNC_LABEL_WORD`
+/// so `Recorder` can emit them strictly after `Order::Run(L)` when `L` closes (`LARP_PC_NO_NOTE_SPLIT`).
+pub(super) struct NoteCapture(Option<Vec<(usize, u64, u32)>>);
+
+impl NoteCapture {
+    pub(super) fn begin() -> Self {
+        let prev = CAPTURE_NOTES.with_borrow_mut(|slot| slot.replace(Vec::new()));
+        Self(prev)
+    }
+
+    pub(super) fn finish(mut self) -> Vec<(usize, u64, u32)> {
+        let prev = self.0.take();
+        let notes = CAPTURE_NOTES.with_borrow_mut(|slot| std::mem::replace(slot, prev).unwrap_or_default());
+        std::mem::forget(self);
+        notes
+    }
+}
+
+impl Drop for NoteCapture {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        let leaked = CAPTURE_NOTES.with_borrow_mut(|slot| std::mem::replace(slot, prev).unwrap_or_default());
+        for (token, address, value) in leaked {
+            // SAFETY: `token` came directly from `writes_note(this: &List, ..)` on this thread.
+            if let Some(list) = unsafe { List::at(token) } {
+                list.put(Order::Note { address, value });
+            }
+        }
+    }
+}
+
 extern "system" fn writes_note(this: &List, address: u64, value: u32) {
-    this.put(Order::Note { address, value });
+    let captured = CAPTURE_NOTES.with_borrow_mut(|slot| {
+        if let Some(buf) = slot.as_mut() {
+            buf.push((std::ptr::from_ref(this) as usize, address, value));
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        this.put(Order::Note { address, value });
+    }
 }
 
 /// The comparison of a counter: goes on when the word is at least as much.

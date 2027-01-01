@@ -238,7 +238,11 @@ fn set_up() -> Result<Option<usize>, String> {
     panels::load(at.data.join("settings.ini"));
     trainer::rows::load(&at.data.join("settings.ini"));
     crashes(&at, base);
+    // (Before anybody asks for a screen in HDR; the end turns it back.)
+    larp_hdr::begin(&at.data.join("settings.ini"), render::hdr::wanted(), system::first_screens_name());
     let game = game(&at)?;
+    // (Before the engine has them; those of the player's profile.)
+    larp_backups::make(&game.saves);
     session::begins(&game, &at.data);
     engine::fast_startup::before_device(&is, base, image.info());
     let host = tequila_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
@@ -326,6 +330,8 @@ fn set_up() -> Result<Option<usize>, String> {
     // Load NativeQuit after every plugin so exit_game sees it only when active.
     // SAFETY: the title image is mapped and nothing of it has run yet.
     unsafe { engine::install_exit_game(base) };
+    // Fast-Stream Cache opens after gdeflate_mod_guard::start() has indexed all profiles, overlays, and late plugins.
+    render::start_gdeflate_cache(&at.cache.cache_dir);
     // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
     if achievements::pause::asked() || achievements::pause::exit_wanted() {
         let size = image.info().size_of_image as usize;
