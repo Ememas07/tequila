@@ -334,7 +334,8 @@ for want of memory.
 picture for each: how far and where a ray went, what it is for, its colour. The sets are alike, none is used while another is, and none outlives the
 frame. So they lie in the same memory: 37 MiB less at 1968x1104, and 75 once water was in sight. Which textures they are, the programs that write them
 say. Until then each has its own; that goes when no frame on its way can show it (nobody used it for six frames, or the world is not shown), so it can
-take until the next menu or loading screen. They stay textures of their own in all books but one: whoever compares what two lists touch takes them for one.
+take until the next menu or loading screen. They stay textures of their own in all books but two: whoever compares what two lists touch takes them for one, and when shaders are to write one, the
+list being recorded takes the others home first (two passes can share a list, and the engine does not say that the first is over).
 The log says it of each (`work texture tex... lies where tex... does`). The marks of what is solid stay out of it: mirrors read them behind the glass.
 `LARP_PC_SHARED_RAYS=0` gives each its own memory, as before.
 

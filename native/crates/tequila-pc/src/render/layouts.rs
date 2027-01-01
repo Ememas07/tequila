@@ -888,6 +888,7 @@ impl Tracker {
             let Some(state) = self.states.get_mut(&tex.id) else { return };
             state
         } else {
+            self.makes_way(tex);
             let in_place = self.in_place;
             let state = self.states.entry(tex.id).or_insert_with(|| State::new(tex, in_place));
             debug_assert!(state.twins.as_ref().zip(twins.as_ref()).is_none_or(|(a, b)| Arc::ptr_eq(a, b)), "they went while somebody held them");
@@ -916,6 +917,20 @@ impl Tracker {
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
             self.settled = false;
+        }
+    }
+
+    /// Shaders are to write a texture whose memory another has as well (`textures/shared.rs`): that one is over. The engine need not have said so, and a
+    /// list would put it back into the layout for writing. If it is in that layout now, the two changes meet in [`Pending::push`]: the layout stays, and
+    /// what comes waits for all that was written.
+    fn makes_way(&mut self, tex: &Tex) {
+        if !super::textures::shared::is_one(tex.id) {
+            return;
+        }
+        for state in self.states.values_mut().filter(|s| s.tex.id != tex.id && s.tex.resource == tex.resource) {
+            state.want.fill(Layout::Home);
+            let whole = Range::whole(&state.tex);
+            Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, whole, |_, _| Layout::Home);
         }
     }
 
@@ -1640,6 +1655,48 @@ mod tests {
         move |l, value| unsafe {
             l.SetDescriptorHeaps(&[Some(visible.clone())]);
             l.ClearUnorderedAccessViewUint(visible.GetGPUDescriptorHandleForHeapStart(), cpu.GetCPUDescriptorHandleForHeapStart(), &uav.resource, &[value; 4], &[]);
+        }
+    }
+
+    /// One list writes a texture, and then another in the same memory, of which the engine says no word in between.
+    #[test]
+    fn two_textures_in_one_memory_take_turns_in_a_list() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let first = texture(&textures, 1, 1, 42, UNORDERED);
+        let second = super::super::textures::shared::beside(&textures, &first);
+        assert!(first.resource == second.resource && first.id != second.id);
+        let whole = Range::whole(&first);
+        let (clear, clear_second) = (uav_clear(&gpu, &first), uav_clear(&gpu, &second));
+        let bytes = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64 * 256, D3D12_RESOURCE_FLAG_NONE);
+        for optimize in [false, true] {
+            let mut t = Tracker { elide: optimize, dense: optimize, scope_home: optimize, defer_uavs: optimize, ..Default::default() };
+            (t.pending.optimize, t.pending.v2) = (optimize, optimize);
+            gpu.run(|l| {
+                t.enter(true);
+                t.state(&first, whole, true, true);
+                t.emit_said(l);
+                clear(l, 0x1111_1111);
+                t.state(&second, whole, true, true);
+                assert_eq!([&first, &second].map(|x| t.layout(x, 0)), [Layout::Home, Layout::Written]);
+                assert!(t.pending.changes.is_empty() && !t.waits.none(), "the layout stays, and the second waits for the first");
+                t.emit_said(l);
+                clear_second(l, 0x2222_2222);
+                t.state(&second, whole, false, true);
+                t.leave();
+                t.emit_said(l);
+            });
+            // The segment's next list does not bring the first back.
+            gpu.run(|l| {
+                t.enter(true);
+                assert_eq!([&first, &second].map(|x| t.layout(x, 0)), [Layout::Home; 2]);
+                t.leave();
+                t.emit_said(l);
+            });
+            gpu.copy_rows(&second.resource, &bytes, DXGI_FORMAT_R32_UINT, [64; 2], 256, false);
+            assert_eq!(gpu.read_buffer(&bytes, 0, 64 * 256), vec![0x22; 64 * 256]);
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
     }
 

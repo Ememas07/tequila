@@ -7,7 +7,9 @@
 //! Which object is which the programs say ([`Recorder::tell_of_shared`]): the one that lays the rays out writes most of a set, always at the same places
 //! of its table. The sets behind the first are then given back as idle targets are, once no picture on its way can show it ([`unite`]), and when the
 //! engine next writes one it gets the memory of the first ([`instead`]). Each keeps a [`Tex`] of its own: its number, its views and its layouts, which are
-//! all at home between lists. Only who compares what two lists touch has to know that they are one ([`as_one`]).
+//! all at home between lists. Two have to know that they are one: who compares what two lists touch ([`as_one`]), and the tracker, for one list may have
+//! two passes in it (`Tracker::makes_way`). The first thing done to a set is a write, whose barrier waits for all reads and writes before it, so nothing
+//! of a pass can fall before the end of the last.
 //!
 //! `LARP_PC_SHARED_RAYS=0`: each has its own, as before.
 
@@ -161,14 +163,20 @@ pub(super) fn instead(textures: &Textures, object: usize, laid: u32, shape: &Sha
     let (kind, _) = BOOK.place(object)?;
     let of = BOOK.of(kind).into_iter().filter(|&o| o != object && o != 0);
     let first = of.filter_map(|o| textures.work(o)).find(|t| t.fits(shape) && t.laid == laid)?;
-    let id = textures.next.fetch_add(1, Relaxed);
-    super::super::listing::made(id, shape.width, shape.height, first.format);
-    tell_one(id, one(first.id));
+    let t = lies_in(textures, &first);
     tracing::info!(
-        "PC renderer: work texture tex{id} ({}x{} format {}) lies where tex{} does, {} KiB less",
-        shape.width, shape.height, first.format, first.id, textures.size(&first.title, first.format, first.flags) >> 10
+        "PC renderer: work texture tex{} ({}x{} format {}) lies where tex{} does, {} KiB less",
+        t.id, shape.width, shape.height, first.format, first.id, textures.size(&first.title, first.format, first.flags) >> 10
     );
-    Some(Tex {
+    Some(t)
+}
+
+/// Another texture in the memory of `first`.
+fn lies_in(textures: &Textures, first: &Tex) -> Tex {
+    let id = textures.next.fetch_add(1, Relaxed);
+    super::super::listing::made(id, first.title.width, first.title.height, first.format);
+    tell_one(id, one(first.id));
+    Tex {
         resource: first.resource.clone(),
         near: first.near,
         id,
@@ -182,7 +190,7 @@ pub(super) fn instead(textures: &Textures, object: usize, laid: u32, shape: &Sha
         // (The memory counts once.)
         own_bytes: 0,
         in_place: None,
-        laid,
+        laid: first.laid,
         address: 0,
         in_alias_pool: false,
         presented: AtomicBool::new(false),
@@ -190,7 +198,15 @@ pub(super) fn instead(textures: &Textures, object: usize, laid: u32, shape: &Sha
         used: AtomicU64::new(0),
         play_used: AtomicU64::new(textures.play_frame.load(Relaxed)),
         let_go: AtomicBool::new(false),
-    })
+    }
+}
+
+/// For tests of who has to do with two in one memory.
+#[cfg(test)]
+pub(in super::super) fn beside(textures: &Textures, first: &Tex) -> Arc<Tex> {
+    // (Numbers no other test has: what [`ONES`] says is for all.)
+    textures.next.store(0x6000_0000, Relaxed);
+    Arc::new(lies_in(textures, first))
 }
 
 /// Numbers of textures that lie where another does (above), and that one's (below). The last of them: numbers are never used twice, and there are no
@@ -208,6 +224,12 @@ fn tell_one(id: u32, first: u32) {
 pub(in super::super) fn one(id: u32) -> u32 {
     let told = ONES.len().min(TOLD.load(Relaxed) as usize);
     ONES[..told].iter().map(|o| o.load(Relaxed)).find(|o| (o >> 32) as u32 == id).map_or(id, |o| o as u32)
+}
+
+/// Whether another texture lies, or lay, in the memory of this one.
+pub(in super::super) fn is_one(id: u32) -> bool {
+    let told = ONES.len().min(TOLD.load(Relaxed) as usize);
+    ONES[..told].iter().map(|o| o.load(Relaxed)).any(|o| (o >> 32) as u32 == id || o as u32 == id)
 }
 
 /// What a list touched, for whoever compares it with another's.

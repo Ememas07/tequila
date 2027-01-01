@@ -1916,6 +1916,7 @@ impl Recorder {
         let mut touch = Box::<Touch>::default();
         reads.iter().for_each(|&t| touch.reads(t, By::View(overlap::RAYS)));
         touch.writes.extend(writes);
+        super::textures::shared::as_one(&mut touch);
         touch.copied = copied;
         open.touch = Some(touch);
         work::begins(&open);
