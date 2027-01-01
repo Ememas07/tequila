@@ -317,13 +317,19 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 In each frame with ray tracing one job (kind 78, `+0x93cd30`) goes through every entity of the scene for the rays (`+0x3261fd0`) and adds the instances: 6
 to 8 ms of one processor in a city. `engine/rt_gather/` is that walk in two steps. A block of 64 records is looked at first, which only reads, and
 then committed in the list's order on the job's own thread, through the engine's own functions. One thread of ours looks at blocks ahead. What it has not
-finished when the job gets there the job looks at itself, so it never waits for a block. The instances, their order and their bits are the engine's.
+finished when the job gets there the job looks at itself, so it never waits for a block. The instances, their order and their bits are the engine's,
+but for one thing. Things of the same model with moving parts (gates, doors) are strands of one entity, and the engine keeps one bit (the sign of
+`+0x360`) for all of them: posed, or as the model was made. Each strand writes it as it is added (`+0x4f13a50`), in an order that changes from frame to
+frame, and the last one stands. An open gate with a shut one of its model down the road so threw a shut gate's shadow in about every second frame. Where
+only some of an entity's strands have a pose (`+0x310` differs from `+0x338`), each is asked for itself here (`parts::poses`).
 
 | `LARP_RT_GATHER` | |
 |---|---|
 | unset | With the second thread, where the game's threads have twelve processors or more. With fewer the engine's walk stays: on one thread this one is no faster. |
 | `alone` | Without the second thread, to measure. |
-| `0` | The engine's own walk. |
+| `0` | The engine's own walk, also for gates and doors. |
+
+`LARP_RT_POSES=0` keeps this walk and asks the entity's one bit, as the engine does.
 
 All of the engine's code that is written again is compared before the walk goes in (`REPLACED`). A change of somebody else's inside it would be lost, so the
 engine's walk stays then, and the log names the place. One such change is known and followed: the load at `+0x32649b9`, by which trees keep their meshes

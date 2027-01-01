@@ -12,6 +12,8 @@
 //! What another thread changes meanwhile is read again at the record's own turn, as the engine reads it there (`entry::Held`, `tail::rows_now`), and
 //! what the engine answers by the thread's kind is only asked on the job's thread (`title::Elsewhere`).
 //!
+//! One thing is not the engine's: of several gates or doors in one entity each is posed or not for itself (`parts::poses`; `LARP_RT_POSES=0`: not).
+//!
 //! It goes in at the walk's entry, so `pt_plants`, which has the one call of it, calls this. All code of the engine that is written again here is
 //! compared first ([`REPLACED`]): where another change is in it, the engine's walk stays, as that change would be lost. One such change is known and
 //! followed: the least factor of a tree's distance ([`LEAST_LOAD`]).
@@ -72,6 +74,10 @@ use title::Title;
 use world::World;
 
 const SWITCH: &str = "LARP_RT_GATHER";
+/// `0`: whether strands are posed is asked of their entity's one bit, as the engine does (`parts::poses`).
+const POSES: &str = "LARP_RT_POSES";
+/// Set as the walk goes in; off where it is compared with the engine's.
+static OWN_POSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The walk, `(scene)`, and its first instructions: `push r15; push r14; push r13`.
 const WALK: usize = 0x326_1FD0;
@@ -285,6 +291,7 @@ impl Places {
             cell_back: m.f32(at(self.cell_back)),
             height_step: m.f32(at(self.height_step)),
             piece_switch: m.u8(at(self.piece_switch)),
+            own_poses: OWN_POSES.load(std::sync::atomic::Ordering::Relaxed),
             heights: at(self.heights),
             heights_count: at(self.heights_count),
             body_axis: m.v4(at(self.body_axis)),
@@ -409,12 +416,15 @@ pub(super) fn install(base: usize) {
         return;
     }
     helpers::take(choice == Choice::Helped);
+    let own = !matches!(std::env::var(POSES).as_deref().map(str::trim), Ok("0" | "off" | "false" | "no"));
+    OWN_POSES.store(own, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: the program of this build at `base`, of which nothing runs yet.
     match unsafe { put(base) } {
         Ok(()) => tracing::info!(
-            "ray tracing: the scene's instances are gathered here, {} ({}; {SWITCH}=0: by the engine)",
+            "ray tracing: the scene's instances are gathered here, {} ({}; {SWITCH}=0: by the engine), gates and doors posed {}",
             if choice == Choice::Helped { "with a second thread" } else { "on one thread" },
-            lanes::form().0
+            lanes::form().0,
+            if own { "each for itself" } else { "as their entity says" }
         ),
         Err(why) => tracing::warn!("ray tracing: the engine gathers the scene's instances itself: {why}"),
     }
