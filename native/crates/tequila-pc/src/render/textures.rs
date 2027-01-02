@@ -2251,7 +2251,7 @@ impl Textures {
         let layout = super::map_resolution::current().filter(|l| l.accepts(shape, words[11], self.frame.load(Relaxed), &self.map_colour_frame));
         let physical = layout.map_or(shape, |l| l.physical(shape));
         let began = Instant::now();
-        let made = match shared::instead(self, object, words[11], &shape) {
+        let made = match if layout.is_none() { shared::instead(self, object, words[11], &shape) } else { None } {
             Some(t) => Ok(t),
             None => self.make_with_clear(object, physical, self.initial_clear(object, shape.flags)),
         };

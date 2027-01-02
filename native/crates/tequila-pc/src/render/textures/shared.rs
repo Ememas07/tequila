@@ -14,13 +14,13 @@
 //! `LARP_PC_SHARED_RAYS=0`: each has its own, as before.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::super::engine::Pipe;
 use super::super::overlap::Touch;
 use super::super::records::Says;
 use super::super::recorder::Recorder;
-use super::{FRAMES, Shape, Tex, Textures};
+use super::{FRAMES, Shape, Tex, Textures, alias};
 
 /// The programs that lay the rays out: for what is solid, for water, for glass. (Those without traced rays beside them were not looked at.)
 const LAYS_OUT: [u64; PASSES] = [0xfd83_93c7_f4e0_e3da, 0x1127_6d0c_8bbe_180a, 0xd2b1_69b8_2f67_ec5b];
@@ -116,9 +116,9 @@ pub(super) fn forget(object: usize) {
     BOOK.forget(object);
 }
 
-/// Nobody but shaders has to do with it.
+/// Nobody but shaders has to do with it, and it does not take turns with others already (`alias.rs`).
 fn is_work(t: &Tex) -> bool {
-    t.in_place.is_none() && t.beside.is_none() && !t.depth() && !t.presented.load(Relaxed)
+    t.in_place.is_none() && t.beside.is_none() && t.map_layout.is_none() && t.shares.is_none() && !t.depth() && !t.presented.load(Relaxed)
 }
 
 impl Textures {
@@ -198,6 +198,11 @@ fn lies_in(textures: &Textures, first: &Tex) -> Tex {
         used: AtomicU64::new(0),
         play_used: AtomicU64::new(textures.play_frame.load(Relaxed)),
         let_go: AtomicBool::new(false),
+        map_layout: None,
+        watch: alias::Watch::default(),
+        shares: None,
+        lies_at: OnceLock::new(),
+        pages: Mutex::default(),
     }
 }
 
