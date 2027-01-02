@@ -17,7 +17,7 @@
 //! folders it is given, and NGX looks for its models in no others from then on: it gets those of [`super::nvidia_files`] too, behind its own.
 //!
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
-//! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
+//! * `LARP_SL_ON_DEMAND=0`: the window's buffers are always Streamline's, not only while DLSS's pictures are asked for ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
 //! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
@@ -27,6 +27,7 @@
 //! * `LARP_PC_FG_FILL_GAPS=1`: a late frame leaves no gap on the screen, also at a camera cut ([`super::gaps`]).
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
+//! `LARP_SL_ON_DEMAND` on by default: from Tequila-Faster (GPL-3.0-or-later, https://git.gtahub.st/duck912/tequila-faster).
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -363,7 +364,8 @@ const EARLY_PICTURES: u32 = 2;
 /// Counted on disk before a step and struck out after it went well, so that a step the process does not survive is known the next time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 struct Tries {
-    /// From loading it to its first [`ENOUGH`] presents.
+    /// From loading it to its first [`ENOUGH`] presents. With [`on_demand`]: while it is loaded, and then from when it is first to make the window's
+    /// buffers ([`loaded_without_window`], [`about_to_take_window`]).
     starts: u32,
     /// From its first generated picture on, as many again.
     pictures: u32,
@@ -397,6 +399,20 @@ pub(crate) fn ended_in_good_order() {
 /// `there`: Streamline was in this start. A start without it says nothing of its pictures, and that they ended one before stays known.
 fn ended(there: bool) {
     tries(|t| *t = if there { Tries::default() } else { Tries { starts: 0, ..*t } });
+}
+
+/// With [`on_demand`] a start may never give it the window, and only presents through that strike a start out ([`presented`]). So what [`load`] counted is
+/// taken back once it has loaded: else two games that end badly for any other reason would keep it out.
+fn loaded_without_window() {
+    tries(|t| t.starts = t.starts.saturating_sub(1));
+}
+
+/// And counted again as it is first to make the window's buffers. Once in a start, as [`presented`] strikes it out once.
+fn about_to_take_window() {
+    static COUNTED: AtomicBool = AtomicBool::new(false);
+    if !COUNTED.swap(true, Relaxed) {
+        tries(|t| t.starts = t.starts.saturating_add(1));
+    }
 }
 
 /// The player picks it anew in the menu: it gets another try.
@@ -622,10 +638,14 @@ pub(super) fn init(device: &ID3D12Device) {
             KEPT_OUT.store(stays_out(backend.as_deref(), false).is_none(), Relaxed);
             return Err(why.into());
         }
-        load(device).inspect_err(|_| tries(|t| t.starts = 0))
+        let loaded = load(device).inspect_err(|_| tries(|t| t.starts = 0));
+        if loaded.is_ok() && on_demand() {
+            loaded_without_window();
+        }
+        loaded
     });
     match found {
-        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND)"),
+        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND=0: always)"),
         Ok(_) => tracing::info!("Streamline: ready; DLSS's generated pictures, Reflex and the window go through it"),
         Err(why) => tracing::info!("Streamline: not set up ({why}); DLSS's generated pictures are made through NGX, and Reflex is the driver's own"),
     }
@@ -639,11 +659,13 @@ pub(super) fn leave(why: &str) {
     }
 }
 
-/// `LARP_SL_ON_DEMAND=1`. With nothing generated each picture still goes into a texture of Streamline's first and from there, in a queue of its own that
-/// ours is held in step with, to the screen (DLSS-G's guide, 18, has the window's buffers made anew at each change for that).
+/// The window is Streamline's only while DLSS's pictures are asked for ([`takes_window`]). With nothing generated each picture would still go into a texture
+/// of Streamline's first and from there, in a queue of its own that ours is held in step with, to the screen (DLSS-G's guide, 18, has the window's buffers
+/// made anew at each change for that). And while it has the window, the end of a frame cannot run beside the next one ([`super::overlap::watches`]).
+/// `LARP_SL_ON_DEMAND=0`: it always has it.
 fn on_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::screen::on("LARP_SL_ON_DEMAND"))
+    *ON.get_or_init(|| says("LARP_SL_ON_DEMAND"))
 }
 
 /// Whether the window's buffers are to be its own. `asked`: DLSS's pictures are asked for. `ours`: AMD's are, which we show ourselves: through its
@@ -1051,6 +1073,9 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 /// What makes the window's buffers, in Streamline's hands: those it makes are Streamline's. None: it refuses.
 pub(super) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
     let api = api()?;
+    if on_demand() {
+        about_to_take_window();
+    }
     // (Whatever comes back has this reference.)
     let mut raw = factory.clone().into_raw();
     // SAFETY: a live factory with a reference of its own.
@@ -1739,6 +1764,10 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         remembers_in(&folder);
         let kept = || Tries::read(&std::fs::read_to_string(folder.join("streamline-tries.txt")).unwrap());
+        // Loaded without the window (on demand): this start's count is taken back, and no more.
+        tries(|t| (t.starts, t.pictures) = (2, 1));
+        loaded_without_window();
+        assert_eq!(kept(), Tries { starts: 1, pictures: 1 });
         tries(|t| (t.starts, t.pictures) = (1, 2));
         assert!(kept().too_many());
         // A start without it, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
