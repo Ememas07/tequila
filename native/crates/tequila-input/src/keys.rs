@@ -229,7 +229,19 @@ fn is_games(vk: u8) -> bool {
 
 /// What is down now, for the game.
 pub(crate) fn down() -> Keys {
-    asked().down(|vk| is_games(vk) && crate::host_keys::async_key_state(vk.into()) < 0)
+    // SAFETY: a plain query. Asked each time, as the player may change the setting while the game runs.
+    let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+    asked().down(|vk| is_games(vk) && crate::host_keys::async_key_state(physical_button(vk, swapped).into()) < 0)
+}
+
+/// `GetAsyncKeyState` names the mouse's two main buttons by where they are, the window's messages by what they do: which key to ask it about
+/// for `vk` of the messages. As VODKA's `logical_buttons()` does (pull request 1994, GPL-3.0-or-later).
+const fn physical_button(vk: u8, swapped: bool) -> u8 {
+    match vk {
+        0x01 if swapped => 0x02,
+        0x02 if swapped => 0x01,
+        _ => vk,
+    }
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
@@ -583,6 +595,13 @@ mod tests {
         }
         std::fs::remove_file(ini).unwrap();
         assert_eq!([0x72, 0x76].map(is_games), [false; 2], "the usual file has none on them");
+    }
+
+    #[test]
+    fn swapped_buttons_are_asked_about_where_they_are() {
+        let all = [0x01, 0x02, 0x04, 0x05, 0x06, b'W'];
+        assert_eq!(all.map(|vk| physical_button(vk, false)), all);
+        assert_eq!(all.map(|vk| physical_button(vk, true)), [0x02, 0x01, 0x04, 0x05, 0x06, b'W']);
     }
 
     #[test]
