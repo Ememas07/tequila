@@ -1,6 +1,8 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What the writer makes of small programs, read from the listing of the
 //! module. `tests/valid.rs` asks the validator.
 
+mod aligned;
 #[path = "../../../tests/common/host.rs"]
 pub(crate) mod host;
 

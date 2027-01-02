@@ -599,6 +599,9 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        if nvidia {
+            driver_profile::clear_driver_fg_multiplier(said.VendorId, &device);
+        }
         let polling = match proton_eh::probe(&device) {
             Ok(polling) => polling,
             Err(why) => {
@@ -611,6 +614,7 @@ pub(super) fn make() -> Result<(), String> {
         tracing::info!("PC renderer: {name} (LUID {id:016x}) uses {}", upload.description());
         cvv::select(upload, &device);
         hear(&device);
+        super::shading_rate::probe(&device);
         super::ledger::start(&device);
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
@@ -626,6 +630,7 @@ pub(super) fn make() -> Result<(), String> {
         super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, LUID {id:016x}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
+        crate::journal::driver(&version.join("."));
         let radeon = Radeon::of(said.VendorId, said.DeviceId);
         if *BLACKWELL.get_or_init(|| said.VendorId == driver_profile::NVIDIA && is_blackwell_name(&name)) {
             tracing::info!("PC renderer: RTX 50 detected; breaking-glass pass skipped: {} (LARP_BROKEN_GLASS)", super::guard::glass_stays_whole());

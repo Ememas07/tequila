@@ -1191,7 +1191,8 @@ impl Pipelines {
         let over = (count - most + most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there
+        // Evict idle graphics states before compute states because compute waits block up to 60 s.
+        let mut idle: Vec<(bool, u32, usize)> = there
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -1199,16 +1200,16 @@ impl Pipelines {
                 // Speculative preloads are appended after drawn.bin/often.bin; evict the
                 // highest-index unused entries first so startup-named gameplay PSOs stay resident.
                 let key = if last == 0 { usize::MAX - i } else { i };
-                (last, key)
+                (m.is_compute(), last, key)
             })
-            .filter(|&(last, key)| {
+            .filter(|&(_, last, key)| {
                 let i = if last == 0 { usize::MAX - key } else { key };
                 last <= until && (last == 0 || !self.drawn) && !(self.keep_graphics && !there[i].is_compute()) && !(compute_stays && there[i].is_compute())
             })
             .collect();
         let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over)
             .iter()
-            .filter_map(|&(last, key)| {
+            .filter_map(|&(_, last, key)| {
                 let i = if last == 0 { usize::MAX - key } else { key };
                 Some((i, there[i].take(until)?))
             })
@@ -1255,7 +1256,7 @@ impl Pipelines {
 }
 
 /// Keep the original index as the tie-breaker. Only the removal indices need sorting.
-fn oldest(idle: &mut [(u32, usize)], over: usize) -> &[(u32, usize)] {
+fn oldest<T: Ord>(idle: &mut [T], over: usize) -> &[T] {
     if over < idle.len() { idle.select_nth_unstable(over).0 } else { idle }
 }
 
@@ -1647,6 +1648,9 @@ impl Shared {
         let make = || recipe.make(self, &mut hit);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
+        if crate::journal::is_on() && !ahead && began.elapsed() >= LONG {
+            crate::journal::program_waited(&recipe.programs, result.as_ref().ok().map(|made| made.1), began.elapsed(), at_work.share());
+        }
         if !ahead && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
             let from = match &result {
                 Ok((_, true)) => "from disk",
@@ -1656,7 +1660,7 @@ impl Shared {
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
         // Only what a draw waited for: many threads at the driver at once are slower for other reasons.
-        let work = (!ahead && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
+        let work = (!ahead && matches!(result, Ok((_, true)))).then(|| (hit.name, worked(micros, at_work.share())));
         match &result {
             Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
@@ -1682,8 +1686,8 @@ impl Shared {
             lock(&self.there).push(made.clone());
         }
         // (Behind the draw's back: this may write a file.)
-        if let Some(work) = work {
-            super::finished::loaded(work);
+        if let Some((name, work)) = work {
+            super::finished::loaded(name, work);
         }
     }
 }
@@ -1697,6 +1701,8 @@ fn worked(micros: u64, share: f64) -> Duration {
 /// Count phases only for accepted blobs. A refused blob and the ensuing compile still count as a miss.
 #[derive(Default)]
 struct Hit {
+    /// What the blob is kept as.
+    name: super::compiled::Name,
     read: u64,
     driver: u64,
     bytes: u64,
@@ -1772,6 +1778,9 @@ pub(super) type PairKey = ([Option<u64>; 4], u8, bool);
 pub(super) fn pair_key(of: &Pipeline, quad: bool) -> PairKey {
     ([of.compute, of.mesh, of.vertex, of.pixel], of.form, quad)
 }
+
+#[path = "../journal/taps/pipelines.rs"]
+mod tap;
 
 struct Resolved {
     programs: Programs,
@@ -2157,6 +2166,7 @@ impl Recipe {
             let timed = || shared.options.timing.then(Instant::now);
             let read = timed();
             if let Some(blob) = compiled.get(name) {
+                hit.name = name;
                 if let Some(start) = read {
                     hit.read = start.elapsed().as_micros() as u64;
                     hit.bytes = blob.len() as u64;

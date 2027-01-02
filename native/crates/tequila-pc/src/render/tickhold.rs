@@ -1210,7 +1210,11 @@ const FOLLOWED: usize = 4 * FLIGHTS;
 
 /// The graphics queue was just given something, at `at`: its number (0: nobody follows it, for low latency is off).
 pub(super) fn sent(queue: &ID3D12CommandQueue, at: Instant) -> u64 {
-    if super::reflex::now() == 0 { 0 } else { numbered(queue, at) }
+    if super::reflex::now() == 0 {
+        super::input_wait::sent(queue, at);
+        return 0;
+    }
+    numbered(queue, at)
 }
 
 /// The number of what the graphics queue was given last (0: as for [`sent`]).

@@ -5,13 +5,20 @@
 //!
 //! `LARP_BENCHMARK=<goal>` runs it instead of a scene, and only with a data folder that is a copy: [`ready`] makes that and says how the game has to be
 //! started. The settings are tried out, none is written. What came of it is in `benchmark.txt` there, as lines for `settings.ini` ([`results`]).
+//!
+//! `tune <frames a second> <0 or 1>` in the place of a goal is F10's "Tune my PC" ([`tune`]): a short search from what the player has. That mode, and
+//! the watch over a run that hangs, are from Xiaohu v4.3.0 (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later).
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use super::camera::Pose;
 use super::go::{Height, Stop};
 use super::Step;
+
+pub(crate) mod tune;
 
 /// By their place in the menu's list.
 pub(crate) const GOALS: [&str; 7] = ["Stable 30", "Best FPS", "Balanced", "Max quality", "Native", "Low latency", "Stable 60"];
@@ -35,6 +42,13 @@ const COPY: &str = "this is a copy.txt";
 const SETTLES: u128 = 6_000;
 const MEASURES: u128 = 10_000;
 const CHECKS: u128 = 20_000;
+
+/// What "Tune my PC" is asked for, if it is that: the frames a second, and whether the player's own choices may be lowered too.
+fn tuned(asked: &str) -> Option<(u32, bool)> {
+    let mut words = asked.trim().strip_prefix("tune ")?.split_whitespace();
+    let fps = words.next()?.parse::<u32>().ok().filter(|fps| (tune::FEWEST..=tune::MOST).contains(fps))?;
+    Some((fps, words.next() == Some("1")))
+}
 
 type Value = &'static [(&'static str, &'static str)];
 
@@ -121,6 +135,8 @@ pub(super) struct Bench {
     checks: Vec<f32>,
     picks: Option<Vec<usize>>,
     file: PathBuf,
+    /// "Tune my PC": it says what is measured, and none of the above is.
+    tune: Option<tune::Tune>,
 }
 
 impl Bench {
@@ -143,7 +159,20 @@ impl Bench {
         fixed.retain(|(key, _)| can(key));
         let others = tuned.iter().enumerate().flat_map(|(i, t)| (1..t.values.len()).map(move |v| (i, v)));
         let times = std::iter::once((0, 0)).chain(others).map(|which| (which, Vec::new())).collect();
-        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file }
+        Bench { goal, tuned, fixed, times, checks: Vec::new(), picks: None, file, tune: None }
+    }
+
+    /// "Tune my PC": with the frames as fast as they may come too, and none of them generated.
+    fn of_tune(tune: tune::Tune, file: PathBuf, can: impl Fn(&str) -> bool) -> Bench {
+        Bench { tuned: Vec::new(), times: Vec::new(), tune: Some(tune), ..Bench::new(MOST_FPS, file, can) }
+    }
+
+    /// The player reads how far "Tune my PC" is.
+    fn tells(tune: &tune::Tune) {
+        PROGRESS.fetch_add(1, Relaxed);
+        if let Some(told) = tune.told() {
+            crate::panels::tequila::tune_goes_on(told);
+        }
     }
 
     /// All first values but for one.
@@ -183,6 +212,10 @@ impl Bench {
         // (The player stands where the camera is.)
         let mut steps = vec![Self::NOON, Step::Weather("am_sunny".into()), Step::HidePlayer(true)];
         steps.extend(self.fixed.iter().map(|&(key, value)| Step::Set(key.into(), value.into())));
+        if let Some(tune) = &self.tune {
+            steps.extend(tune.steps());
+            return steps;
+        }
         for at in 0..STOPS.len() {
             // (The first values are measured first: the place is not to be still coming in then.)
             steps.extend(Self::go(at));
@@ -199,6 +232,14 @@ impl Bench {
 
     /// The frames of one measure.
     pub(super) fn takes(&mut self, name: &str, times: Vec<f32>) {
+        if let Some(tune) = &mut self.tune {
+            tune.takes(name, &times, crate::render::card_memory_used());
+            // (After the other measures it is decided first what comes next.)
+            if matches!(name, "a" | "b") {
+                Self::tells(tune);
+            }
+            return;
+        }
         match name.parse::<usize>().ok().and_then(|i| self.times.get_mut(i)) {
             Some((_, all)) => all.extend(times),
             None => self.checks.extend(times),
@@ -270,6 +311,14 @@ impl Bench {
 
     /// Everything was measured: what is to be checked, or, once it was, what came of it. An error: too little was measured.
     pub(super) fn decide(&mut self) -> Result<Vec<Step>, String> {
+        if let Some(tune) = &mut self.tune {
+            if crate::render::upscaler::who() == crate::render::upscaler::Who::Own {
+                tune.has_no_upscaler();
+            }
+            let more = tune.decide(&self.file)?;
+            Self::tells(tune);
+            return Ok(more);
+        }
         if self.picks.is_some() {
             return self.write().map(|()| Vec::new());
         }
@@ -334,13 +383,18 @@ pub(super) fn asked(data: &Path) -> Option<Result<Bench, String>> {
     let _ = DATA.set(data.to_owned());
     let goal = std::env::var("LARP_BENCHMARK").ok().filter(|text| !text.trim().is_empty())?;
     Some((|| {
+        let tune = tuned(&goal);
+        let goal = if tune.is_some() { MOST_FPS.to_string() } else { goal };
         let goal = goal.trim().parse::<usize>().ok().filter(|&goal| goal < GOALS.len()).ok_or_else(|| format!("LARP_BENCHMARK={goal}: want 0 to {}", GOALS.len() - 1))?;
         // (The player is put elsewhere, and the title may save.)
         if !data.join(COPY).is_file() {
             return Err(format!("{} is no copy made for the benchmark", data.display()));
         }
         let there = crate::settings::shown();
-        Ok(Bench::new(goal, data.join(RESULTS), |key| there.iter().any(|o| o.def.key == key && o.fixed.is_none())))
+        let can = |key: &str| there.iter().any(|o| o.def.key == key && o.fixed.is_none());
+        let Some((fps, hand)) = tune else { return Ok(Bench::new(goal, data.join(RESULTS), can)) };
+        watch();
+        Ok(Bench::of_tune(tune::Tune::new(fps, hand, tune::own), data.join(RESULTS), can))
     })())
 }
 
@@ -388,11 +442,49 @@ pub fn ready(goal: usize) -> Result<Vec<(&'static str, String)>, String> {
     if goal >= GOALS.len() {
         return Err("there is no such goal".into());
     }
+    ready_to(goal.to_string())
+}
+
+/// The same for "Tune my PC": `fps` frames a second are looked for; `hand`: what the player chose may be lowered too.
+pub(crate) fn ready_for_tune(fps: u32, hand: bool) -> Result<Vec<(&'static str, String)>, String> {
+    let run = format!("tune {fps} {}", u8::from(hand));
+    if tuned(&run).is_none() {
+        return Err("there is no such goal".into());
+    }
+    let with = ready_to(run)?;
+    let (from, to) = shared().zip(copied()).ok_or("the game has no data folder yet")?;
+    by_itself(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(with)
+}
+
+/// What the run is to have for itself: it gets past the title's first page with nobody there, and nothing but the PC holds its frames back. (Of two
+/// lines for one setting the later counts.)
+const BY_ITSELF: &str = "\n[tune]\nskip_start = on\npace = off\npause_idle = off\n";
+
+/// Gives the copy the small files beside the player's settings, as they are, and [`BY_ITSELF`].
+fn by_itself(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let name = entry.file_name();
+        let ini = Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("ini"));
+        if ini && name != "settings.ini" && entry.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
+            std::fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    let settings = to.join("settings.ini");
+    let text = match std::fs::read_to_string(&settings) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    std::fs::write(settings, text + BY_ITSELF)
+}
+
+fn ready_to(run: String) -> Result<Vec<(&'static str, String)>, String> {
     let own = DATA.get().ok_or("the game has no data folder yet")?;
     let root = copy(own, &shared().ok_or("the game has no data folder yet")?)?;
     let text = |path: OsString| path.into_string().map_err(|path| format!("{} has letters that cannot be handed on", path.display()));
     let back = text(std::env::var_os("LARP_DATA_DIR").unwrap_or_default())?;
-    Ok(vec![("LARP_DATA_DIR", text(root.into())?), (BACK, back), (RUN, goal.to_string()), ("LARP_SCENE_END", "quit".into())])
+    Ok(vec![("LARP_DATA_DIR", text(root.into())?), (BACK, back), (RUN, run), ("LARP_SCENE_END", "quit".into())])
 }
 
 const RUN: &str = "LARP_BENCHMARK";
@@ -400,6 +492,81 @@ const RUN: &str = "LARP_BENCHMARK";
 const BACK: &str = "LARP_BENCHMARK_BACK";
 /// The results of a run the player ended.
 pub(crate) const CANCELLED: &str = "# cancelled\n";
+/// ... and of one that could not go on, and why.
+const STOPPED: &str = "# stopped: ";
+
+/// Why a run has no results.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Cut {
+    Cancelled,
+    Stopped(String),
+}
+
+/// What the results say of a run that did not get to its end.
+pub(crate) fn cut(results: &str) -> Option<Cut> {
+    if results == CANCELLED {
+        return Some(Cut::Cancelled);
+    }
+    results.strip_prefix(STOPPED).map(|why| Cut::Stopped(why.trim().to_owned()))
+}
+
+/// How long the world may take, and what there is between two rounds of "Tune my PC". (No wait of its steps is longer than two minutes.)
+const STUCK: Duration = Duration::from_secs(300);
+/// Goes up with everything that was measured or decided. (That the world is there counts as one more.)
+static PROGRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// Looks whether the run goes on.
+struct Watch {
+    seen: usize,
+    since: Instant,
+}
+
+impl Watch {
+    /// The results of a run that has not gone on for too long.
+    fn look(&mut self, progress: usize, now: Instant) -> Option<String> {
+        if progress != self.seen {
+            *self = Watch { seen: progress, since: now };
+        }
+        let stuck = now.saturating_duration_since(self.since) >= STUCK;
+        let what = if progress == 0 { "the world did not come" } else { "it did not go on" };
+        stuck.then(|| format!("{STOPPED}{what} for {} minutes\n", STUCK.as_secs() / 60))
+    }
+}
+
+/// Ends a run that hangs. From a thread of its own: before the world is there no script of the game's runs, and the scene hears of nothing.
+fn watch() {
+    let look = || {
+        let mut watch = Watch { seen: 0, since: Instant::now() };
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some(why) = watch.look(PROGRESS.load(Relaxed) + usize::from(crate::render::frames::world_drawn()), Instant::now()) {
+                return end(&why);
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("pc-tune-watch".into()).spawn(look) {
+        tracing::warn!("benchmark: nobody ends it if it hangs: {e}");
+    }
+}
+
+/// Writes down how a run ended, in its copy only. What is there already stays: it was over before.
+fn conclude(data: &Path, text: &str) -> std::io::Result<()> {
+    let file = data.join(RESULTS);
+    if !data.join(COPY).is_file() || file.is_file() {
+        return Ok(());
+    }
+    std::fs::write(file, text)
+}
+
+fn end(results: &str) {
+    tracing::warn!("benchmark: it ends early: {}", results.trim());
+    if let Some(data) = DATA.get()
+        && let Err(e) = conclude(data, results)
+    {
+        tracing::warn!("benchmark: {e}");
+    }
+    goes_back();
+}
 
 fn shared() -> Option<PathBuf> {
     crate::player::profiles::data_folder().or_else(|| DATA.get().cloned())
@@ -424,12 +591,7 @@ pub(super) fn goes_back() {
 
 /// The player ends the run.
 pub(crate) fn cancel() {
-    if let Some(data) = DATA.get() {
-        if let Err(e) = std::fs::write(data.join(RESULTS), CANCELLED) {
-            tracing::warn!("benchmark: {e}");
-        }
-    }
-    goes_back();
+    end(CANCELLED);
 }
 
 /// What the last run found: a text whose lines with a `#` tell of it, and whose others are lines of `settings.ini`.
@@ -440,6 +602,80 @@ pub fn results() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tune_my_pc_is_a_run_of_its_own() {
+        let asked = ["tune 60 0", " tune 144 1 ", "tune 60", "tune 10 0", "tune 241 0", "tune", "6", "tune x 1"];
+        assert_eq!(asked.map(tuned), [Some((60, false)), Some((144, true)), Some((60, false)), None, None, None, None, None]);
+        let fresh = |_: &str| Some(tune::Own { value: Some(1.0), back: "default".into(), by_hand: false, held: false });
+        let bench = Bench::of_tune(tune::Tune::new(60, false, fresh), PathBuf::new(), |_| true);
+        let steps = bench.steps();
+        // As every run: noon, fair weather, the highest limit and no generated frames; then one place, seen from its camera.
+        assert!(steps.contains(&Step::Set("frame_rate".into(), "240".into())) && steps.contains(&Step::Set("frame_generation".into(), "off".into())));
+        assert!(steps.contains(&Step::HidePlayer(true)) && steps.contains(&Bench::go(0)[1]));
+        assert_eq!(steps.iter().filter(|step| matches!(step, Step::Go(_))).count(), 1);
+        assert_eq!(steps.last(), Some(&Step::Decide));
+        // No step of it is longer than the watch waits, and each round begins with nothing left to make.
+        for (i, step) in steps.iter().enumerate() {
+            if let Step::Ready(ms) | Step::Wait(ms) | Step::Measure(_, ms) = step {
+                assert!(ms * 2 < STUCK.as_millis());
+            }
+            assert!(!matches!(step, Step::Measure(..)) || matches!(steps[i - 1], Step::Ready(_)));
+        }
+    }
+
+    #[test]
+    fn a_run_that_hangs_is_ended_and_says_why() {
+        let began = Instant::now();
+        let at = |s| began + Duration::from_secs(s);
+        let mut watch = Watch { seen: 0, since: began };
+        assert_eq!(watch.look(0, at(299)), None);
+        assert_eq!(cut(&watch.look(0, at(300)).unwrap()), Some(Cut::Stopped("the world did not come for 5 minutes".into())));
+        // Whatever goes on has the whole time again.
+        assert_eq!((watch.look(1, at(300)), watch.look(1, at(599))), (None, None));
+        assert_eq!(cut(&watch.look(1, at(600)).unwrap()), Some(Cut::Stopped("it did not go on for 5 minutes".into())));
+    }
+
+    #[test]
+    fn the_end_is_written_once_and_only_into_a_copy() {
+        let data = std::env::temp_dir().join(format!("tequila-bench-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        conclude(&data, CANCELLED).unwrap();
+        assert!(!data.join(RESULTS).exists(), "a folder of the player's");
+        std::fs::write(data.join(COPY), "").unwrap();
+        conclude(&data, "# tune 60\n").unwrap();
+        // (Esc while the game goes back already.)
+        conclude(&data, CANCELLED).unwrap();
+        assert_eq!(std::fs::read_to_string(data.join(RESULTS)).unwrap(), "# tune 60\n");
+        assert_eq!((cut(CANCELLED), cut("# tune 60\n"), cut("# Stable 30: reached\n")), (Some(Cut::Cancelled), None, None));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_copy_runs_by_itself_and_the_players_files_stay() {
+        let _one = crate::settings::alone();
+        let root = std::env::temp_dir().join(format!("tequila-bench-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("own"), root.join("copy"));
+        std::fs::create_dir_all(from.join("folder.ini")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let theirs = "[picture]\npace = auto\ncrowd_density = 65%";
+        for folder in [&from, &to] {
+            std::fs::write(folder.join("settings.ini"), theirs).unwrap();
+        }
+        std::fs::write(from.join("menu_style.ini"), "a = 1\n").unwrap();
+        std::fs::write(from.join("save.bin"), "x").unwrap();
+        by_itself(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(from.join("settings.ini")).unwrap(), theirs);
+        assert!(to.join("menu_style.ini").is_file() && !to.join("save.bin").exists() && !to.join("folder.ini").exists());
+        // As the game reads it: what the run needs counts, and the rest is the player's.
+        crate::settings::load(to.join("settings.ini"));
+        let of = |key: &str| crate::settings::value_of(key);
+        assert_eq!((of("pace"), of("skip_start"), of("pause_idle"), of("crowd_density")), (Some(0.0), Some(1.0), Some(0.0), Some(0.65)));
+        crate::settings::load(from.join("none.ini"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Two hundred frames for each value: `ms(which)`.
     fn bench(goal: usize, ms: impl Fn((usize, usize)) -> f32) -> Bench {

@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What the DXIL computes: every program here runs on the software adapter and
 //! on the processor, as DXIL and as the clean program it was written from, and
 //! leaves the same memory. Never on the card.
@@ -30,8 +31,11 @@ mod warp;
 #[path = "common/waves.rs"]
 mod waves;
 
+use build::{Build, bytes, entry, whole};
 use compute::{from_half, to_half};
-use tequila_ssa_decompiler::clean::{Bound, Class, Clean, Compare, Input, Op, Scalar, Shape, Ty, What};
+use tequila_ssa_decompiler::clean::{
+    Address, Atomic, Bound, Class, Clean, Compare, Input, Offset, Op, Scalar, Shape, Ty, What,
+};
 use tequila_ssa_decompiler::write::dxil::{Options, Waves, Writer};
 use tequila_ssa_decompiler::write::pc_forms::Forms;
 use ops::Case;
@@ -457,5 +461,33 @@ fn an_array_of_the_program_reads_as_it_is_written() {
         let [got, wanted] = both(&p, &host::OPTIONS, [1; 3], &memory);
         assert!(wanted.buffers[1].iter().any(|&w| w != 0));
         assert_eq!(got.buffers[1], wanted.buffers[1], "{rows} of {words}");
+    }
+}
+
+/// Atomics on elements of one word, the buffer once raw and once one of texels.
+/// The second has another start for a raw access than for one on texels, so that
+/// a raw one there shows.
+#[test]
+fn an_atomic_takes_the_view_its_descriptor_is() {
+    const THREADS: u32 = 16;
+    let mut b = Build::new([THREADS, 1, 1]);
+    let words = b.resource(Class::Write, Shape::Structured { stride: 4 }, entry(1));
+    let out = b.resource(Class::Write, Shape::Bytes, Bound::Root { slot: 0 });
+    let thread = b.input(Input::GroupIndex, Ty::U32);
+    let [two, nine, shared] = [2, 9, THREADS].map(|k| b.u32(k));
+    let at = |index| Address::Element { index, byte: Offset { value: None, fixed: 0 } };
+    let to = b.make(Op::ShiftLeft, Ty::U32, &[thread, two]);
+    let old = b.atomic(whole(words), at(thread), Atomic::Add, thread, None);
+    b.store(whole(out), bytes(to, 0), old);
+    let old = b.atomic(whole(words), at(thread), Atomic::CompareSwap, nine, Some(two));
+    b.store(whole(out), bytes(to, 4 * THREADS), old);
+    b.atomic(whole(words), at(shared), Atomic::UnsignedMax, thread, None);
+    let p = b.finish();
+    let first: Vec<u32> = (0..THREADS + 4).map(|n| if n == THREADS { 0 } else { n % 3 }).collect();
+    for texels in [vec![], vec![0]] {
+        let memory = Memory { buffers: vec![first.clone(), vec![7; 2 * THREADS as usize]], whole: texels, ..Memory::default() };
+        let [got, wanted] = both(&p, &host::OPTIONS, [1; 3], &memory);
+        assert_eq!(got, wanted);
+        assert_eq!(got.buffers[0][THREADS as usize], THREADS - 1);
     }
 }

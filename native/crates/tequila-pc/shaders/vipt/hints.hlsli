@@ -239,6 +239,14 @@ void hints(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         // the last frames are far from it: then the light did change, and it follows.
         float l = lum(back), held = clamp(l, soon.x / CUT_STRAY, soon.x * CUT_STRAY);
         if (held != l) { back *= l > 0.0 ? held / l : 0.0; of_ = min(of_, 2.0 * soon.y); }
+        // (After Cobalt 1.0.5.) One bright ray in a dark place, from a headlight a street away, lifted that short mean
+        // by itself, and all the box with it: a round spot on the road, there for some frames and gone. What comes back
+        // may grow by a small part of what usually comes, frame by frame: light that stays is there within a second.
+        if (FIX(FIX_CALM))
+        {
+            float before = cutWays(kept.w) > CUT_LEAST ? lum(asfloat(kept.xyz)) * step_ : 0.0, most = before + 0.02 * (before + worth_ / max(told_.w, 1e-3)), much = lum(back);
+            if (much > most) back *= most / much;
+        }
         // Over as many frames as it takes, the rays and those that got to the sky alike.
         uint sky = world.Load(OFF_HINT + hint * 16u + 12u), was = sky >> 24, ago = world.Load(OFF_HINT_SKY + hint * 4u);
         came += ago & ~HINT_OPENED;

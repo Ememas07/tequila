@@ -18,7 +18,7 @@ pub(super) struct Sites {
     pub update: usize,
     pub step: usize,
     pub next: [usize; 2],
-    pub spare: [(usize, usize); 2],
+    pub spare: [(usize, usize); 3],
 }
 
 pub(super) fn parse(text: &str, build: &str) -> Option<Sites> {
@@ -93,6 +93,7 @@ pub(super) fn parse(text: &str, build: &str) -> Option<Sites> {
     ];
     let three = site("spare_of_3", "code", Some(264))?;
     let six = site("spare_of_6", "code", Some(411))?;
+    let field = site("spare_for_field", "code", Some(108))?;
     if !input.0.trim().is_empty()
         || table.checked_add(530 * 8)? > image::BYTES
         || step.checked_add(4)? > image::BYTES
@@ -107,7 +108,11 @@ pub(super) fn parse(text: &str, build: &str) -> Option<Sites> {
         return None;
     }
     probes.push((update, UPDATE_ENTRY.to_vec()));
-    let spare = [(table + 264 * 8, three), (table + 411 * 8, six)];
+    let spare = [
+        (table + 264 * 8, three),
+        (table + 411 * 8, six),
+        (table + 108 * 8, field),
+    ];
     Some(Sites {
         probes,
         call,

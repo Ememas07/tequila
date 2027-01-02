@@ -17,12 +17,21 @@ use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 use pack_dedup::How;
 
 mod ballots;
+/// What single programs of the game need on a PC (`LARP_PACK_CORRECTIONS`), and two options.
+pub mod corrections;
+// (By the name the shared pieces of its tests have for it.)
+#[cfg(test)]
+use corrections::compute;
 mod eh_tuning_rows;
 mod strands;
 pub mod bindings;
 pub mod eh_abi_bridge;
 mod handed;
+/// Those of the corrections that the translation takes, in the console's own code.
+mod repairs;
 mod ours;
+/// What divides the address of the raw loads of ours (`LARP_PACK_DXIL_ALIGN`).
+pub mod raw_align;
 /// The passes that only make a program cheaper (`LARP_PACK_SSA_SAVINGS`).
 pub mod ssa_passes;
 pub mod pack_dedup;
@@ -281,6 +290,8 @@ fn recipe_as(card: Card, how: How) -> String {
     }
     recipe.push_str(&turned_off(&emit::switched_off()));
     eh_tuning_rows::recipe(&mut recipe);
+    repairs::recipe(&mut recipe);
+    raw_align::recipe(&mut recipe, card);
     // (Last: a pack from before there were stretches ends here.)
     recipe.push_str(&stretches());
     recipe
@@ -320,9 +331,12 @@ pub fn set_card(card: Card) {
     emit::set_host_blackwell(card.blackwell);
     emit::set_host_rdna2(card.rdna2);
     emit::set_host_wine(card.wine);
+    // The native renderer makes its table of strides with the heap, or does not start.
+    emit::set_lane_picks_checked(card.wine);
     // (By the numbers of one of them.)
     emit::set_host_rx_9000(if card.rx_9000 { 0x1002 } else { 0 }, if card.rx_9000 { 0x7550 } else { 0 });
     ssa_passes::choose(card);
+    raw_align::choose(card);
 }
 
 fn native(container: &[u8]) -> Result<NativeProgram, String> {
@@ -377,6 +391,18 @@ fn chosen(container: &[u8], quad: bool) -> Result<(HostShader, bool), String> {
 /// The program of `container` as the renderer wants it, a pixel program also with the quad mask, and before them their other forms. A mesh
 /// program that hands on more than a PC's may hands on the position alone; [`joined`] makes its others. ([`set_card`] first.)
 pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, Missing>> {
+    // (Whole or not at all: where a form of the repaired program cannot be made, all of them are the game's.)
+    if let Some(repaired) = repairs::repaired(hash, container) {
+        let made = program_as_it_is(hash, &repaired, tight);
+        if made.iter().all(Result::is_ok) {
+            return made;
+        }
+        eprintln!("{hash:016x}: its repair does not translate, it stays as the game has it");
+    }
+    program_as_it_is(hash, container, tight)
+}
+
+fn program_as_it_is(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, Missing>> {
     let native = match guarded(|| native(container)) {
         Ok(native) => native,
         Err(why) => return vec![Err(Missing { hash, stage: None, why })],
@@ -410,7 +436,7 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     if tight.no_rays && stage == Stage::Compute && let Some(own) = ours::without_rays(hash) {
         let make = || {
             let host = replaced(&own, container, &native)?;
-            Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: true, form: USUAL, note: None })
+            Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: raw_align::aligned(hash, host.dxil), ours: true, form: USUAL, note: None })
         };
         return vec![make().map_err(missing)];
     }
@@ -460,6 +486,7 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     }
     // (Behind all that compares with a translation or goes on from one.)
     out.iter_mut().flatten().filter(|m| !m.ours).for_each(|m| m.code = ssa_passes::saved(std::mem::take(&mut m.code)));
+    out.iter_mut().flatten().filter(|m| m.ours).for_each(|m| m.code = raw_align::aligned(hash, std::mem::take(&mut m.code)));
     // (The usual form last: [`Pack::kept`] takes it for the sign that all of the program is there.)
     out.sort_by_key(|m| m.as_ref().is_ok_and(|m| m.form == USUAL));
     out
@@ -595,7 +622,8 @@ struct Half<'a> {
 impl Half<'_> {
     fn made(&self) -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {
-            let container = self.of.container;
+            let repaired = repairs::repaired(self.hash, self.of.container);
+            let container = repaired.as_deref().unwrap_or(self.of.container);
             let usual = self.of.binds.iter().find(|b| b.0 == self.stage).ok_or("its usual form is missing")?;
             let native = guarded(|| native(container))?;
             let link = |heap: bool| -> Result<HostShader, String> {
@@ -605,7 +633,7 @@ impl Half<'_> {
                 })
             };
             // (Bound as the usual form is, whichever way that was: see `chosen`.)
-            let same = |host: &HostShader| bindings::written_for(host, &native, Some(hash(container))).is_ok_and(|b| b == usual.1);
+            let same = |host: &HostShader| bindings::written_for(host, &native, Some(self.hash)).is_ok_and(|b| b == usual.1);
             let host = match link(false)? {
                 host if same(&host) => host,
                 _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
@@ -698,7 +726,7 @@ struct Pack {
 impl Pack {
     fn open(work: &Path, card: Card) -> std::io::Result<Self> {
         let open = |path: &Path| File::options().read(true).write(true).create(true).truncate(false).open(path);
-        let savings = ssa_passes::Savings::of_environment(ssa_passes::Driver::of(card)).suffix();
+        let savings = ssa_passes::Savings::of_environment(ssa_passes::Driver::of(card)).suffix() + &raw_align::suffix(card);
         let path = work.join(format!("programs-{card}{savings}"));
         let (mut file, mut journal) = (open(&path)?, open(&work.join(format!("list-{card}{savings}")))?);
         let mut rows = Vec::new();
@@ -1024,6 +1052,9 @@ fn make_as<C: AsRef<[u8]> + Sync>(
     if let Some(saved) = ssa_passes::take_total() {
         eprintln!("{}: {saved}", ssa_passes::SWITCH);
     }
+    if let Some(aligned) = raw_align::take_total() {
+        eprintln!("{}: {aligned}", raw_align::SWITCH);
+    }
     Ok(went)
 }
 
@@ -1052,7 +1083,8 @@ mod tests {
     /// then only the packed forms are left out as a rule: 649 of the game's programs were made before and after, and all else was the same to the byte; so was
     /// the pack with `LARP_MESH_PACK=1`.) Whoever changes a file of [`MAKER`]
     /// compares again (`make-pack --against`), then either writes the new word here or makes [`MADE_AS`] the new files. Where the packs do change for all
-    /// cards, as they did for the calibration buffer, [`CALIBRATION`] is what makes them again, and the new word goes here.
+    /// cards, as they did for the calibration buffer, [`CALIBRATION`] is what makes them again, and the new word goes here. ([`repairs`] came since: only
+    /// the programs it has a line in the recipe for come out otherwise, and each of them is made again by that line.)
     #[test]
     fn the_maker_makes_what_it_made() {
         let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1062,7 +1094,7 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "37549e24385768dd";
+        const LOOKED_AT: &str = "f646f8bbbc28a0bf";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
@@ -1101,6 +1133,8 @@ mod tests {
             let hair = strands::HASHES.iter().filter(|_| strands::enabled()).map(|hash| format!("\n{hash:016x} {version:016x}")).collect::<String>();
             let mut recipe = format!("all {}{ours}{hair}", all.finalize().to_hex());
             eh_tuning_rows::recipe(&mut recipe);
+            repairs::recipe(&mut recipe);
+            raw_align::recipe(&mut recipe, card);
             *blake3::hash(format!("{recipe}{}", stretches()).as_bytes()).as_bytes()
         };
         for (word, same) in [
@@ -1263,7 +1297,7 @@ mod tests {
         let (path, end) = (pack.path.clone(), pack.at);
         drop(pack);
         // Half a row more, as a stop in the middle leaves it; and nothing of it is lost.
-        let suffix = ssa_passes::Savings::of_environment(ssa_passes::Driver::of(CARD)).suffix();
+        let suffix = ssa_passes::Savings::of_environment(ssa_passes::Driver::of(CARD)).suffix() + &raw_align::suffix(CARD);
         std::fs::File::options().append(true).open(at.0.join(format!("list-{CARD}{suffix}"))).unwrap().write_all(&[1; 20]).unwrap();
         let mut pack = Pack::open(&at.0, CARD).unwrap();
         assert_eq!((pack.at, pack.list.len()), (end, 5));

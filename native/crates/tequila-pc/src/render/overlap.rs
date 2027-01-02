@@ -108,9 +108,9 @@ pub(super) fn says() -> bool {
 }
 
 /// Whether the player's settings are such that it is worth it: Ray Reconstruction, and beside the next frame no more than pictures DLSS generates. (They
-/// are made on a queue of their own, behind the end.)
+/// are made on a queue of their own, behind the end. ANR has its own way with queues: what it makes stays on the engine's.)
 pub(super) fn wanted() -> bool {
-    super::rr::on() && configured() && !super::sides::before("overlap")
+    super::upscaler::may_be_dlss() && super::rr::on() && configured() && !super::sides::before("overlap")
 }
 
 /// The settings alone. The screen needs this to choose its queue, so it must not depend on that queue already being ready.
@@ -1194,31 +1194,24 @@ fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, la
 /// A texture like the other, at home.
 fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
     let device: ID3D12Device10 = device.cast().map_err(err("a device with layouts"))?;
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    // SAFETY: a plain query, a description made of its answer, and a plain creation.
-    unsafe {
-        let d = other.resource.GetDesc();
-        let desc = D3D12_RESOURCE_DESC1 {
-            Dimension: d.Dimension,
-            Alignment: 0,
-            Width: d.Width,
-            Height: d.Height,
-            DepthOrArraySize: d.DepthOrArraySize,
-            MipLevels: d.MipLevels,
-            Format: d.Format,
-            SampleDesc: d.SampleDesc,
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: d.Flags,
-            ..Default::default()
-        };
-        let casts: Vec<_> = other.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
-        let casts = (!casts.is_empty()).then_some(&casts[..]);
-        let mut made: Option<ID3D12Resource> = None;
-        device
-            .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, casts, &mut made)
-            .map_err(err("a copy of a texture"))?;
-        made.ok_or_else(|| "no copy of a texture".into())
-    }
+    // SAFETY: a plain query.
+    let d = unsafe { other.resource.GetDesc() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: d.Dimension,
+        Alignment: 0,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize,
+        MipLevels: d.MipLevels,
+        Format: d.Format,
+        SampleDesc: d.SampleDesc,
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: d.Flags,
+        ..Default::default()
+    };
+    let casts: Vec<_> = other.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+    let made = super::placed_rt::create(&device, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, &casts).map_err(err("a copy of a texture"))?;
+    made.ok_or_else(|| "no copy of a texture".into())
 }
 
 /// Copies what is read of a texture into its twin; both are at home.

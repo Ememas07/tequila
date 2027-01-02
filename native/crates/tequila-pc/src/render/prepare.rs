@@ -573,7 +573,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
                 mark.into_iter().for_each(finished::watch);
                 return (Came::Whole, true);
             }
-            tracing::info!("PC renderer: the last run found that the driver shader cache had dropped precompiled entries: all are checked before play, and what is missing is rebuilt");
+            tracing::info!("PC renderer: the last run found that the driver shader cache had dropped precompiled entries: what is missing is rebuilt before play");
         }
         ReadyState::WithoutWindowsCache => return (Came::Whole, false),
         ReadyState::Missing => {}

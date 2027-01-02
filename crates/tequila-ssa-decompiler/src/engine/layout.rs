@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! Where the game host binds what a program reads.
 //!
 //! | what | where |
@@ -47,6 +48,8 @@ pub const ELEMENT_MASK: u32 = (1 << START_SHIFT) - 1;
 /// In a view word: the bytes in front of the console's first one.
 pub const START_SHIFT: u32 = 26;
 pub const START_MASK: u32 = 15;
+/// In a view word: the bit of a view of texels that are whole numbers.
+pub const TEXELS_SHIFT: u32 = 31;
 /// The view word of a slot that holds a scene, and of no other.
 pub const SCENE: u32 = 0xC000_0000;
 /// Slots of the sampler heap: the title's, and behind them the programs' own.
@@ -82,10 +85,15 @@ impl Layout<'_> {
             .then_some(StartWords { words: VIEW_WORDS, shift: START_SHIFT, mask: START_MASK });
         let element = (r.shape == Shape::Structured { stride: 0 })
             .then_some(StartWords { words: VIEW_WORDS, shift: 0, mask: ELEMENT_MASK });
+        // A buffer the title made as one of `R32_UINT` texels stays one on the host,
+        // where one of elements is raw: D3D12 has no atomic on the first through a
+        // raw view, and the console's code for both is the same.
+        let words = r.class == Class::Write && r.shape == Shape::Structured { stride: 4 };
+        let texels = (words && table.is_some()).then_some(StartWords { words: VIEW_WORDS, shift: TEXELS_SHIFT, mask: 1 });
         let scene = (r.shape == Shape::Scene).then_some(SceneWord { words: VIEW_WORDS, word: SCENE });
-        let held = if start.is_some() || scene.is_some() || element.is_some() { VIEW_WORD_SLOTS - 1 } else { u32::MAX };
+        let held = if start.is_some() || scene.is_some() || element.is_some() || texels.is_some() { VIEW_WORD_SLOTS - 1 } else { u32::MAX };
         let last = held.min(self.card.last_view.unwrap_or(u32::MAX));
-        Place::Slot(Slot { table, entry, last, start, scene, element })
+        Place::Slot(Slot { table, entry, last, start, scene, element, texels })
     }
 
     fn own_sampler(&self, r: &Resource, sampler: crate::clean::Sampler) -> Result<Place, &'static str> {
@@ -99,7 +107,7 @@ impl Layout<'_> {
         if !own.contains(&asked) {
             own.push(asked);
         }
-        Ok(Place::Slot(Slot { table: None, entry: slot, last: slot, start: None, scene: None, element: None }))
+        Ok(Place::Slot(Slot { table: None, entry: slot, last: slot, start: None, scene: None, element: None, texels: None }))
     }
 }
 
@@ -112,12 +120,17 @@ fn plain(r: &Resource) -> bool {
 /// A slot of the sampler heap. A number the program computes goes no further
 /// than the heap does.
 fn sampler(table: Option<Table>, entry: u32) -> Place {
-    Place::Slot(Slot { table, entry, last: SAMPLERS - 1, start: None, scene: None, element: None })
+    Place::Slot(Slot { table, entry, last: SAMPLERS - 1, start: None, scene: None, element: None, texels: None })
 }
 
 impl Host for Layout<'_> {
     fn root_constants(&self, slot: u8) -> Register {
         Register { space: ROOT_CONSTANT_SPACE, index: slot.into() }
+    }
+
+    /// D3D12 has a raw view start on 16 bytes, and so the host makes them all.
+    fn views_start_on(&self) -> u32 {
+        if self.card.exact_starts() { 4 } else { 16 }
     }
 
     fn hit_points(&self) -> Option<HitPoints> {

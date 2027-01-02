@@ -28,6 +28,8 @@ use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+#[path = "rr_glow.rs"]
+pub(super) mod glow;
 #[path = "rr_reflections.rs"]
 mod reflections;
 #[path = "rr_objects.rs"]
@@ -204,8 +206,18 @@ pub(super) fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
+/// Whether whoever makes the engine's picture has it for this card.
 pub(super) fn is_offered() -> bool {
+    if super::upscaler::by_anr() { super::anr::rays() } else { offered_by_nvidia() }
+}
+
+pub(super) fn offered_by_nvidia() -> bool {
     THERE.load(Relaxed)
+}
+
+/// [`enabled`], before the engine has asked who makes its picture: if ANR is to do it.
+pub(super) fn enabled_by_anr() -> bool {
+    usable(asked(), super::anr::rays(), BACKOFF.permanent(), super::light::rays)
 }
 
 /// Whether to prepare it at startup. A temporary budget pause is reversible.
@@ -224,11 +236,11 @@ pub(super) fn no_room_active() -> bool {
     NO_ROOM.load(Relaxed)
 }
 
-/// Whether it is to make the pictures: never while another than DLSS makes them, whatever the player said of it. (Then the engine's surfaces are
+/// Whether it is to make the pictures: never while another than DLSS (or ANR, which has one too) makes them, whatever the player said of it. (Then the engine's surfaces are
 /// not kept for it, nothing runs beside the next frame for it, and its shadows and reflections stay the engine's.)
 #[inline]
 pub(super) fn on() -> bool {
-    super::upscaler::may_be_dlss() && enabled() && !no_room_active() && !backing_off()
+    (super::upscaler::may_be_dlss() || super::upscaler::by_anr()) && enabled() && !no_room_active() && !backing_off()
 }
 
 /// The card has too little memory for it just now.
@@ -309,6 +321,11 @@ pub(crate) fn ask_force(on: bool) {
 
 pub(super) fn hold_force() {
     FORCE_HELD.store(true, Relaxed);
+}
+
+/// It is told of the water (`LARP_RR_WATER`).
+pub(super) fn knows_water() -> bool {
+    reflections::water()
 }
 
 /// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`, or because the light is that of paths ([`super::vipt`]), which nothing
@@ -637,6 +654,27 @@ impl View {
         all
     }
 
+    /// The camera of the next frame, if it goes on as from `before` to this one.
+    fn next(&self, before: &View) -> View {
+        // (Both turn only: the way back is the matrix on its side.)
+        let turned: Matrix = std::array::from_fn(|i| std::array::from_fn(|j| {
+            (0..4).flat_map(|k| (0..4).map(move |l| (k, l))).map(|(k, l)| self.turned[i][k] * before.turned[l][k] * self.turned[l][j]).sum()
+        }));
+        let back = std::array::from_fn(|i| std::array::from_fn(|j| turned[j][i]));
+        View { turned, back, eye: std::array::from_fn(|i| 2.0 * self.eye[i] - before.eye[i]), ..*self }
+    }
+
+    /// Whether it looks from the same place the same way as another, and makes a picture alike.
+    fn same(&self, other: &View) -> bool {
+        self.eye == other.eye && self.turned == other.turned && self.alike(other)
+    }
+
+    /// Whether it makes a picture as another does, from less than a hundred metres away: that of a shadow or a mirror does not.
+    fn alike(&self, other: &View) -> bool {
+        let lens = |v: &View| [v.projection[0][0], v.projection[1][1]];
+        lens(self).iter().zip(lens(other)).all(|(a, b)| (a / b - 1.0).abs() < 0.05) && (0..3).map(|i| (self.eye[i] - other.eye[i]).powi(2)).sum::<f32>() < 1e4
+    }
+
     /// Whether a picture drawn with it is moved by so many pixels.
     pub(super) fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
         (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
@@ -923,6 +961,7 @@ pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
 }
 
 fn without(why: &str) {
+    crate::journal::without_rays(why);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
     if said.len() < 20 && !said.iter().any(|s| s == why) {
@@ -933,6 +972,7 @@ fn without(why: &str) {
 
 /// It made a picture.
 pub(super) fn made() {
+    crate::journal::by_rays();
     if BACKOFF.reset(None) {
         tracing::info!("Ray Reconstruction: active again");
         super::dlss::log_state("rr_resumed");
@@ -1073,7 +1113,7 @@ fn poll(short: bool) {
     }
     let Some(lists) = LISTS.get() else { return };
     let retire = *RETIRE.get_or_init(|| dlss_inputs::says("LARP_PC_RR_GUIDE_RETIRE"));
-    let pressure = detach_guides(super::dlss::has_dlss(), on(), short, dlss_inputs::vram_trim());
+    let pressure = detach_guides(super::dlss::may_reconstruct(), on(), short, dlss_inputs::vram_trim());
     // Submission::through covers open, delayed and submitted pairs on every queue.
     // Device removal can signal all fence values without completing any work.
     let through = |when| lists.through(when) && super::card::get().is_some_and(|card| {
@@ -1083,7 +1123,8 @@ fn poll(short: bool) {
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
     objects::poll(retire, pressure, through);
-    reflections::poll(retire, pressure, through);
+    reflections::poll(retire, pressure, &through);
+    glow::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -1231,9 +1272,13 @@ pub(super) fn guides_in<'a>(
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    if raw.is_none() {
-        found.snapshots.bind(&mut reads, &mut words);
+    let rays = raw.is_some();
+    found.snapshots.bind(&mut reads, &mut words, rays);
+    let tries = super::raw::tries();
+    if rays && !tries.guides {
+        words[15] &= !(reflections::WATER | reflections::WATER_RAYS);
     }
+    let moves = super::raw::specmv() || tries.motion;
     let clean = {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
@@ -1252,10 +1297,17 @@ pub(super) fn guides_in<'a>(
     let raw_done = done.is_some();
     dlss_inputs::guide_barriers(batch.list, guides, clean, false, raw_done);
     done.transpose()?;
-    if raw_done && super::raw::specmv() {
+    if rays && words[15] & reflections::WATER != 0 {
+        reflections::record_water_hit(device, batch, words, &reads, writes[3], found.nothing).ok_or("the water's distances have no pass")?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("Max Ray Tracing: Ray Reconstruction is told of the water, and not of the ground below it"));
+    }
+    if raw_done && moves {
         words[15] |= reflections::SCENE_RAYS;
     }
-    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+    // (With raw rays the model finds the movement of what is mirrored by the distances. The water's alone would give all else the ground's.)
+    if (!super::raw::goes() || moves)
+        && let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
     }
     let [a, b, c, d, mask] = guides;

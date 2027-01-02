@@ -179,7 +179,7 @@ function collectAllKeys() {
     'external-settings.ts',
     'settings-layout.js',
     'max-rt-dialog.ts',
-    'release-notes-dialog.ts',
+    'release-notes-page.ts',
     'reset-dialog.ts',
     'settings-search.ts',
     'marketplace/marketplace.ts',

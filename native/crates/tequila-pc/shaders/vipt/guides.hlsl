@@ -6,7 +6,7 @@
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
-    uint flags; // 1 hit distance, 2 mask, 4 roughness of its own, 8 quick, 16 drown, 32 look, 64 camera; 8..15 quick, 24..31 relief
+    uint flags; // 1 hit distance, 2 mask, 4 roughness of its own, 8 quick, 16 drown, 32 look, 64 camera, 128 respect split, 65536 people; 8..15 quick, 24..31 relief
     uint pad;
     float3 right;
     float scale_x;
@@ -150,6 +150,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     // The picture the light was made for is this one.
     bool same = paths.Load(16) == width && paths.Load(20) == height;
+    // On the engine's side putGleam and putLight left its light alone. Keep its
+    // guides too, including the hit distance and the bias of bright pixels.
+    if (same && (flags & 128u) != 0u && id.x < splitEdge(width, asfloat(paths.Load(108)))) {
+        albedo_out[id.xy] = albedo_in[id.xy];
+        specular_out[id.xy] = specular_in[id.xy];
+        normals_out[id.xy] = normals_in[id.xy];
+        if ((flags & 4u) != 0u) rough_out[id.xy] = rough_in[id.xy].r;
+        hit_out[id.xy] = (flags & 1u) != 0u ? hit_in[id.xy] : 0.0;
+        mask_out[id.xy] = (flags & 2u) != 0u ? mask_in[id.xy] : 0.0;
+        if ((flags & 8u) != 0u) quick_out[id.xy] = 0.0;
+        if ((flags & 16u) != 0u) color_out[id.xy] = float4(clean(color_in[id.xy].rgb), 1.0);
+        return;
+    }
     if ((flags & 8u) != 0u) quick_out[id.xy] = (float)((flags >> 8) & 255u) / 255.0;
     float3 albedo = albedo_in[id.xy].rgb, specular = specular_in[id.xy].rgb;
     float4 texel = normals_in[id.xy];
@@ -183,17 +196,22 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else if (same) {
             // Car paint and wet things: what mirrors is the varnish or the water on them, smoother than the
             // surface the title's normals are of.
-            uint2 over = paths.Load2(FACE_AT + (id.y * width + id.x) * 16u + 8u);
-            uint stuff = paths.Load(STUFF_AT + (id.y * width + id.x) * 4u);
+            uint index = id.y * width + id.x;
+            // "place" traces no second layer on people. Use the same classification
+            // that "together" wrote for "skin", even on wet skin and velvet clothing.
+            bool person = (flags & 65536u) != 0u && f16tof32(paths.Load(OFF_LIGHT + index * 8u + 4u) >> 16) > 0.5;
+            uint2 over = paths.Load2(FACE_AT + index * 16u + 8u);
+            bool coat = !person && (over.y >> 31) != 0u;
+            uint stuff = paths.Load(STUFF_AT + index * 4u);
             bool velvet = (stuff & 0x400000u) != 0u && ((stuff >> 23) & 7u) == (paths.Load(0) & 7u);
-            if ((over.y >> 31) != 0u && velvet) {
+            if (coat && velvet) {
                 // Velvet has no varnish: taken for one, its fibres were smoothed away.
                 float fuzz = (float)((over.y >> 24) & 127u) / 127.0;
                 float3 tint = ((stuff >> 16) & 63u) == 32u ? float3(stuff & 31u, (stuff >> 5) & 63u, (stuff >> 11) & 31u) / float3(31.0, 63.0, 31.0) : float3(0.1, 0.1, 0.1);
                 float3 sheen = tint * sheen_of(n_dot_v, fuzz);
                 specular = specular * (1.0 - max(sheen.r, max(sheen.g, sheen.b))) + sheen * relief(id.xy);
                 roughness = max(roughness, fuzz);
-            } else if ((over.y >> 31) != 0u) {
+            } else if (coat) {
                 float3 top = normalize(oct24(float3((over.x >> 8) & 255u, (over.x >> 16) & 255u, over.x >> 24) / 255.0));
                 float smoother = (float)((over.y >> 24) & 127u) / 127.0;
                 float3 sheen = EnvBRDFApprox2(float3(0.04, 0.04, 0.04), smoother * smoother, n_dot_v);
@@ -206,8 +224,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             // As rough as the path tracer's own mirrors are there (path.hlsl, mirrorSpread).
             float sharp = (float)(paths.Load(112) >> 26) * 0.02;
             roughness = sqrt(roughness * roughness * lerp(1.0, lerp(roughness, 1.0, smoothstep(0.12, 0.3, roughness)), sharp));
-            // What is known of the relief is none of the noise.
-            albedo *= relief(id.xy);
+            // For people OFF_LIGHT omits the lamps and precedes the skin filter.
+            // Its relief cannot describe the light putLight took from OFF_THRU.
+            if (!person) albedo *= relief(id.xy);
         }
     }
     albedo_out[id.xy] = float4(albedo, 1.0);

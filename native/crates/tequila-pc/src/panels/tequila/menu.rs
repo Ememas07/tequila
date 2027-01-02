@@ -1,4 +1,4 @@
-//! Tequila's settings menu (F10): the four pages it has in the other way to run the game, and one for what only this way has.
+//! Tequila's settings menu (F10): the four pages it has in the other way to run the game, and those for what only this way has.
 //!
 //! The rows, their order and words, what the keys, a pad and the mouse do, and how the panel is put together are those of
 //! `crates/larp-hle/src/settings/menu.rs` (adapted there from VODKA v0.8.0 and larp-more-better v0.7.0, GPL-3.0-or-later). What a choice does goes
@@ -12,6 +12,7 @@ use tequila_overlay::overlay::{self, Band, MenuHit, Panel, Row, Span, Tone, advi
 
 use super::controls;
 use super::mods_page::ModsPage;
+use super::tune_page::TunePage;
 use crate::panels::f1;
 use crate::render;
 use crate::settings::{self, Shown};
@@ -52,12 +53,14 @@ pub(super) const HDR_FX_PAGE: usize = 4;
 pub(super) const CAMERA_WORLD_PAGE: usize = 5;
 pub(super) const QUALITY_PAGE: usize = 6;
 pub(super) const TEXTURES_LOD_PAGE: usize = 7;
-pub(super) const AUDIO_PAGE: usize = 8;
-pub(super) const INTERFACE_PAGE: usize = 9;
-pub(super) const CONTROLS_PAGE: usize = 10;
+/// "Tune my PC": finds the settings for a frame rate (`tune_page`).
+pub(super) const TUNE_PAGE: usize = 8;
+pub(super) const AUDIO_PAGE: usize = 9;
+pub(super) const INTERFACE_PAGE: usize = 10;
+pub(super) const CONTROLS_PAGE: usize = 11;
 /// The installed mods, to be looked at (`mods_page`).
-pub(super) const MODS_PAGE: usize = 11;
-pub(super) const PAGE_COUNT: usize = 12;
+pub(super) const MODS_PAGE: usize = 12;
+pub(super) const PAGE_COUNT: usize = 13;
 
 pub(super) fn page_names() -> [&'static str; PAGE_COUNT] {
     let t = larp_core::i18n::text;
@@ -70,6 +73,7 @@ pub(super) fn page_names() -> [&'static str; PAGE_COUNT] {
         t("menu.f10.tab.camera_world"),
         t("menu.f10.tab.quality"),
         t("menu.f10.tab.textures_lod"),
+        t("menu.f10.tune.tab"),
         t("menu.f10.tab.audio"),
         t("menu.f10.tab.interface"),
         t("menu.f10.tab.controls"),
@@ -102,7 +106,7 @@ pub(super) struct Menu {
     dragging: bool,
     pub(super) rebind: Option<controls::Rebind>,
     pub(super) capture: Option<controls::Capture>,
-    held: u32,
+    pub(super) held: u32,
     repeat: Option<(u32, Instant)>,
     swallow: Option<(u32, Instant)>,
     /// A line for the next panel.
@@ -113,6 +117,7 @@ pub(super) struct Menu {
     vipt_seen: String,
     exit_pending: bool,
     pub(super) mods: ModsPage,
+    pub(super) tune: TunePage,
 }
 
 /// Explicit category assignment for every setting key. Returns `None` only
@@ -123,7 +128,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" | "supersampling"
         | "aspect_ratio" | "stretch" | "pace" | "pause_bars" | "cutscene_bars" | "pause_idle"
         | "skip_intro" | "skip_start" | "dark_title" | "keep_awake" | "record_side"
-        | "screenshot_folder" | "preload_workers" | "adapter" => DISPLAY_PAGE,
+        | "screenshot_folder" | "photo_mode" | "preload_workers" | "adapter" => DISPLAY_PAGE,
 
         // 2. Upscaling
         "upscaler" | "upscaler_mode" | "fsr_version" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
@@ -134,7 +139,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "frame_generator" | "frame_generation" | "cutscene_gate" | "reflex" | "amd_anti_lag2" | "frame_warp" | "frame_warp_reach" => FRAME_GEN_PAGE,
 
         // 4. Ray Tracing
-        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
+        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "path_tracing"
         | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
@@ -211,7 +216,7 @@ const DISPLAY_ORDER: &[&str] = &[
     "display_mode", "frame_rate", "sync_interval", "scaling_mode", "supersampling",
     "aspect_ratio", "stretch", "pace", "pause_bars", "cutscene_bars", "pause_idle",
     "skip_intro", "skip_start", "dark_title", "keep_awake", "record_side",
-    "screenshot_folder", "preload_workers", "adapter",
+    "screenshot_folder", "photo_mode", "preload_workers", "adapter",
 ];
 const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "fsr_version", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
@@ -221,7 +226,7 @@ const UPSCALING_ORDER: &[&str] = &[
 /// Who makes them, how many, when they rest, then the delay.
 const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutscene_gate", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"];
 const RAY_TRACING_ORDER: &[&str] = &[
-    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr",
+    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness",
     "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
@@ -320,6 +325,11 @@ fn on_page(page: usize) -> PageRows {
     PageRows { options: all, button }
 }
 
+/// The row behind the options that gives the card's memory back at once.
+fn flush_row(page: usize, options: usize) -> Option<usize> {
+    (page == TEXTURES_LOD_PAGE).then_some(options)
+}
+
 fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
@@ -328,7 +338,7 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-fn label(def: &Setting) -> &'static str {
+pub(super) fn label(def: &Setting) -> &'static str {
     let key = format!("setting.{}.label", def.key);
     if let Some(translated) = larp_core::i18n::lookup(&key) {
         return translated;
@@ -383,9 +393,17 @@ pub(crate) fn menu_key_name() -> String {
     choices.iter().find(|c| c.value == vk).map_or_else(|| "F10".into(), |c| key_name(c.text))
 }
 
-/// Whether somebody else has the key of this choice, so that the menu passes it over. (After VK v0.9.1's `shortcut_conflict`, GPL-3.0-or-later. The
+/// Whether so many pictures to a frame (5x and 6x) are only for ANR, and for DLSS on a card that makes them by itself.
+fn past_4x(def: &Setting, to: Pick) -> bool {
+    to.is_some_and(|i| def.choices[i].value > 3.0)
+}
+
+/// Whether somebody else has the key of this choice (or the generator does not make so many pictures), so that the menu passes it over. (After VK v0.9.1's `shortcut_conflict`, GPL-3.0-or-later. The
 /// default is always to be had, so that there is a way back.)
 fn taken(def: &Setting, to: Pick) -> bool {
+    if def.target == Target::FrameGeneration {
+        return past_4x(def, to) && !to.is_some_and(|i| render::generate::makes_past_4x(def.choices[i].value as u32));
+    }
     let vk = to.map_or(0, |i| def.choices[i].value as u8);
     if def.target == Target::MenuKey {
         return vk != 0 && crate::panels::not_for_menu(vk);
@@ -407,7 +425,7 @@ fn step(def: &Setting, e: usize, by: usize) -> usize {
     (1..=n).map(|i| (e + i * by) % n).find(|&to| !taken(def, pick(to))).unwrap_or(e)
 }
 
-fn text(o: &Shown, pick: Pick) -> String {
+pub(super) fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
     if o.def.key.ends_with("_key") {
         return pick.map_or_else(|| format!("default ({})", key_name(&o.usual)), |i| key_name(o.def.choices[i].text));
@@ -431,6 +449,14 @@ fn text(o: &Shown, pick: Pick) -> String {
         let part = pick.map_or(o.usual.as_str(), |i| o.def.choices[i].text);
         return larp_game::settings::nr_scale_name(part).map_or_else(|| part.into(), |name| format!("{part} {name}"));
     }
+    // (What was chosen, and what is shown where the generator makes fewer.)
+    if target == Target::FrameGeneration
+        && pick == o.pick
+        && let Some(i) = pick
+        && let Some(less) = render::generate::fewer_than(o.def.choices[i].value as u32)
+    {
+        return format!("{} ({less})", o.def.choices[i].text);
+    }
     match pick {
         Some(i) if o.def.key == "depth_of_field" && o.def.choices[i].text == "cutscenes" => "Cutscenes only".into(),
         // A render scale between the steps, from the launcher's slider.
@@ -438,10 +464,11 @@ fn text(o: &Shown, pick: Pick) -> String {
         // And a frame rate from the launcher's field.
         None if between_rates(o).is_some() => format!("custom ({})", o.usual),
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice | Ours::WaterBrightness)) => o.usual.clone(),
         None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
         Some(i) if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
+        Some(i) if is_anr(o.def, i) => if render::upscaler::anr_may_come() { "ANR (Experimental)" } else { "ANR (not installed)" }.into(),
         Some(i) if target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
         Some(i) if target == Target::Reno4(12) => ["Auto", "DCI-P3", "BT.2020"][i].into(),
         None if target == Target::Reno4(0) => "Vanilla".into(),
@@ -460,8 +487,26 @@ fn text(o: &Shown, pick: Pick) -> String {
     }
 }
 
+/// Whether this choice is Apex Neural Rendering.
+fn is_anr(def: &Setting, choice: usize) -> bool {
+    matches!(def.target, Target::Upscaler | Target::FrameGenerator) && def.choices[choice].text == "anr"
+}
+
+/// Why an option does nothing while ANR is the upscaler: it is dimmed then, and stays as it is.
+fn not_with_anr(o: &Shown, anr: bool) -> Option<&'static str> {
+    if !anr {
+        return None;
+    }
+    match o.def.target {
+        Target::DlssPreset | Target::RrPreset => Some("ANR has one model of its own. This counts again with DLSS."),
+        // (One that is on can still be switched off.)
+        Target::PathTracing if o.pick.is_none_or(|i| o.def.choices[i].value == 0.0) => Some("Path Tracing works with DLSS only for now. Choose DLSS as the upscaler first."),
+        _ => None,
+    }
+}
+
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume | Ours::WaterBrightness))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -479,7 +524,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
     if edit == 0 && o.def.target == Target::Reno4(1) {
         return index(o.def.choices.iter().position(|c| c.text == "1000"));
     }
-    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume | Ours::WaterBrightness)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -487,7 +532,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
 
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
-    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures) || (def.key == "vignette" && def.when == When::Now)
+    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures | Target::Ours(Ours::WaterSteady | Ours::WaterSharpness)) || (def.key == "vignette" && def.when == When::Now)
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -578,6 +623,7 @@ fn status(o: &Shown) -> String {
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
+        Target::Ours(what @ (Ours::WaterSteady | Ours::WaterBrightness | Ours::WaterSharpness)) => render::raw::water_status(what != Ours::WaterSteady).into(),
         _ => String::new(),
     }
 }
@@ -590,7 +636,11 @@ fn upscaler(o: &Shown) -> String {
         Who::Dlss => "DLSS",
         Who::Fsr => "FSR",
         Who::Xess => "XeSS",
+        Who::Anr => "ANR",
     };
+    if render::upscaler::wants_anr() && is != "ANR" {
+        return format!("Runs now: {is}. {}", render::upscaler::anr_stands());
+    }
     let wants = o.pick.map(|i| o.def.choices[i].text);
     let same = wants.is_none_or(|w| w.eq_ignore_ascii_case(is) || (w == "off" && is == "the game's own"));
     if same { format!("Runs now: {is}.") } else { format!("Runs now: {is}. Another one counts from the next reset, if this PC has it.") }
@@ -670,6 +720,9 @@ impl Menu {
         if self.page == MODS_PAGE {
             return vec![""; 2 + self.mods.snapshot.as_ref().map_or(0, |s| s.mods.len())];
         }
+        if self.page == TUNE_PAGE {
+            return vec![""; self.tune_rows()];
+        }
         let list = on_page(self.page);
         let mut rows: Vec<_> = list.options.iter().map(|o| o.def.key).collect();
         if let Some((i, button)) = list.button {
@@ -678,11 +731,17 @@ impl Menu {
         if self.page == INTERFACE_PAGE {
             rows.push("exit_game");
         }
+        if flush_row(self.page, list.len()).is_some() {
+            rows.push("free_vram");
+        }
         rows
     }
 
     /// A poll of the input: `held` are the actions, `keys` the keys that are down. Whether the menu has the input, not the game.
     pub(super) fn poll(&mut self, held: u32, keys: &[u8]) -> bool {
+        if let Some(captured) = self.tunes(held) {
+            return captured;
+        }
         let pressed = held & !std::mem::replace(&mut self.held, held);
         // (F10 closes it also while it waits for a key.)
         if pressed & TOGGLE != 0 {
@@ -757,6 +816,7 @@ impl Menu {
         mnk::set_capturing_rebind(false);
         // (The next look at the mods reads the disk anew.)
         self.mods.snapshot = None;
+        self.tune.closes();
         tequila_input::set_capturing_chord(false);
         self.capture = None;
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
@@ -819,12 +879,20 @@ impl Menu {
         if self.page == MODS_PAGE {
             return self.act_on_mods(act);
         }
+        if self.page == TUNE_PAGE {
+            return self.act_on_tune(act);
+        }
         let list = on_page(self.page);
         self.note = None;
-        let all = list.len() + usize::from(self.page == INTERFACE_PAGE);
+        let all = list.len() + usize::from(self.page == INTERFACE_PAGE || self.page == TEXTURES_LOD_PAGE);
         let at = self.cursor[self.page].min(all.saturating_sub(1));
         if self.edit.is_none() && self.moves(act, all) {
             self.exit_pending = false;
+            return;
+        }
+        if flush_row(self.page, list.len()) == Some(at) && act & CONFIRM != 0 {
+            let begins = render::flush::ask();
+            self.note = Some(if begins { "Freeing VRAM: takes about ten seconds" } else { "Already freeing VRAM: wait a few seconds" }.into());
             return;
         }
         if self.page == INTERFACE_PAGE && at == list.len() {
@@ -857,9 +925,10 @@ impl Menu {
             return self.adjust(o, e, act);
         }
         if act & CONFIRM != 0 {
-            match &o.fixed {
-                Some((_, by)) => self.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[by])),
-                None => self.edit = Some(begins_at(o)),
+            match (&o.fixed, not_with_anr(o, render::upscaler::wants_anr())) {
+                (Some((_, by)), _) => self.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[by])),
+                (None, Some(why)) => self.note = Some(why.into()),
+                (None, None) => self.edit = Some(begins_at(o)),
             }
         } else if act & BACK != 0 {
             self.close(BACK);
@@ -910,7 +979,7 @@ impl Menu {
         }
     }
 
-    fn leave(&mut self) {
+    pub(super) fn leave(&mut self) {
         self.put_back();
         self.dragging = false;
         self.exit_pending = false;
@@ -993,8 +1062,19 @@ impl Menu {
                     }
                     return;
                 }
+                if flush_row(self.page, on_page(self.page).len()) == Some(to) {
+                    self.leave();
+                    self.cursor[self.page] = to;
+                    if !right {
+                        self.act(CONFIRM);
+                    }
+                    self.show();
+                    return;
+                }
                 if self.page == MODS_PAGE {
                     self.click_on_mods(to, right);
+                } else if self.page == TUNE_PAGE {
+                    self.click_on_tune(to, right);
                 } else if to != self.cursor[self.page] {
                     self.leave();
                     (self.note, self.cursor[self.page]) = (None, to);
@@ -1068,17 +1148,19 @@ impl Menu {
         overlay::show(match self.page {
             CONTROLS_PAGE => self.controls_panel(),
             MODS_PAGE => self.mods_panel(),
+            TUNE_PAGE => self.tune_panel(),
             _ => self.panel(self.raw_seen),
         });
     }
 
     pub(super) fn panel(&mut self, raw_status: &str) -> Panel {
         let list = on_page(self.page);
-        let all = list.len() + usize::from(self.page == INTERFACE_PAGE);
+        let all = list.len() + usize::from(self.page == INTERFACE_PAGE || self.page == TEXTURES_LOD_PAGE);
         let at = self.cursor[self.page].min(all.saturating_sub(1));
         let exit = self.page == INTERFACE_PAGE && at == list.len();
         let paused = self.rr_paused || raw_status == render::raw::LOW_VRAM;
         let top = self.top[self.page].min(at);
+        let anr = render::upscaler::wants_anr();
         let about = match self.page {
             DISPLAY_PAGE => larp_core::i18n::text("menu.f10.about.display"),
             UPSCALING_PAGE => larp_core::i18n::text("menu.f10.about.upscaling"),
@@ -1113,6 +1195,11 @@ impl Menu {
                 rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
                 continue;
             }
+            if flush_row(self.page, list.len()) == Some(top + slot) {
+                let spans = vec![span(LABEL_AT, "Free VRAM now", if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, "Press A or Enter", Tone::Later)];
+                rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+                continue;
+            }
             let Some(o) = list.get(top + slot) else {
                 rows.push(row(Band::Plain, Vec::new()));
                 continue;
@@ -1129,6 +1216,8 @@ impl Menu {
             } else if let Some((value, _)) = &o.fixed {
                 spans.push(span(VALUE_AT, value.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+            } else if not_with_anr(o, anr).is_some() {
+                spans = vec![span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Dim }), span(VALUE_AT, text(o, o.pick), Tone::Dim), span(WHEN_AT, "not with ANR", Tone::Dim)];
             } else {
                 let rt = (o.def.target == Target::BeerRr).then(|| MaxRt::of(o, raw_status));
                 let (when, tone) = rt.map_or_else(|| when_text(when_of(o.def)), MaxRt::badge);
@@ -1146,14 +1235,17 @@ impl Menu {
         rows.push(rule());
         let selected = list.get(at);
         let button = list.button(at);
+        let flush = flush_row(self.page, list.len()) == Some(at);
         let about = match button {
             Some(Button::ResetReno4) => "Restore RenoDX defaults and automatic peak brightness. HDR mode and locked settings stay unchanged.",
             Some(Button::Streamline(_)) => larp_core::i18n::text("menu.f10.sl.about"),
+            None if flush => "Gives back memory of the graphics card that builds up while playing. You stay where you are, with your car and weapons.",
             None if exit => larp_core::i18n::text("menu.f10.exit.about"),
             None => selected.map_or("", |o| about_text(o.def)),
         };
         rows.extend(wrapped(about, ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
+            Some(o) if o.fixed.is_none() && not_with_anr(o, anr).is_some() => (not_with_anr(o, anr).unwrap_or_default().to_owned(), Tone::Dim, String::new()),
             Some(o) if matches!(o.def.target, Target::PathTracing | Target::StandaloneRtao) => {
                 let reason = if o.def.target == Target::PathTracing {
                     render::pt::suspended().map(|(_, why)| why)
@@ -1194,6 +1286,7 @@ impl Menu {
                 }
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },
+            None if flush => ("Press A or Enter. The picture is coarser for some seconds.".into(), Tone::Later, String::new()),
             None if button == Some(Button::ResetReno4) => ("Press A or Enter to reset immediately.".into(), Tone::Later, String::new()),
             None if button == Some(Button::Streamline(false)) => (larp_core::i18n::text("menu.f10.sl.off").to_owned(), Tone::Later, String::new()),
             None if button.is_some() => {
@@ -1242,4 +1335,42 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
         span(WHEN_AT + 10, "now", Tone::Now),
     ];
     row(Band::Slider { selected, start: START, end: END, mark }, spans)
+}
+
+#[cfg(test)]
+mod anr_tests {
+    use super::*;
+
+    fn shown(key: &str, word: Option<&str>) -> Shown {
+        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let pick = word.map(|w| def.choices.iter().position(|c| c.text == w).unwrap());
+        Shown { def, pick, running: pick, usual: String::new(), fixed: None }
+    }
+
+    #[test]
+    fn what_does_nothing_beside_anr_is_dimmed_with_a_reason() {
+        for (key, word) in [("dlss_preset", None), ("rr_preset", None), ("path_tracing", None), ("path_tracing", Some("off"))] {
+            assert!(not_with_anr(&shown(key, word), true).is_some(), "{key}");
+            assert!(not_with_anr(&shown(key, word), false).is_none(), "{key}: nothing changes for the others");
+        }
+        // (One that is on can be switched off.)
+        assert!(not_with_anr(&shown("path_tracing", Some("full")), true).is_none());
+        for key in ["upscaler", "upscaler_mode", "upscaler_sharpening", "upscaler_sharpener", "ray_reconstruction", "beer_rr", "frame_generation", "frame_generator"] {
+            assert!(not_with_anr(&shown(key, None), true).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn five_and_six_times_are_not_for_everybody_and_anr_is_marked_as_experimental() {
+        let frames = shown("frame_generation", None);
+        let words: Vec<_> = (0..frames.def.choices.len()).filter(|&i| past_4x(frames.def, Some(i))).map(|i| frames.def.choices[i].text).collect();
+        assert_eq!(words, ["5x", "6x"]);
+        assert!(!past_4x(frames.def, None));
+        // (No card has said anything in a test.)
+        assert!((0..frames.def.choices.len()).all(|i| taken(frames.def, Some(i)) == past_4x(frames.def, Some(i))));
+        for key in ["upscaler", "frame_generator"] {
+            let row = shown(key, Some("anr"));
+            assert!(["ANR (Experimental)", "ANR (not installed)"].contains(&text(&row, row.pick).as_str()), "{key}");
+        }
+    }
 }

@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What the lanes of a wave ask each other, put together of its two halves.
 
 use super::make::{HALVES, Make, On};
@@ -153,7 +154,7 @@ impl Make<'_> {
     }
 }
 
-fn fold(how: Scan) -> Op {
+pub(super) fn fold(how: Scan) -> Op {
     match how {
         Scan::FloatAdd => Op::FloatAdd,
         Scan::FloatMin => Op::FloatMin,
@@ -170,7 +171,7 @@ fn fold(how: Scan) -> Op {
 }
 
 /// The bits of the number that changes nothing of a fold.
-fn nothing(how: Scan, of: Scalar) -> u32 {
+pub(super) fn nothing(how: Scan, of: Scalar) -> u32 {
     let short = of.bits() == 16;
     let by_size = |word: u32, half: u32| if short { half } else { word };
     match how {

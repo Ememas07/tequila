@@ -1352,6 +1352,10 @@ fn cutscenes_set_up() -> bool {
         if !there(CUTSCENE_STATES, 32) {
             return None;
         }
+        // (The function begins with our jump once it can be asked at any time; its code was compared before.)
+        if let Some(at) = crate::engine::cutscene_question::states_at() {
+            return Some(at);
+        }
         // SAFETY: inside the mapped image.
         let code = unsafe { std::slice::from_raw_parts((base + CUTSCENE_STATES) as *const u8, 32) };
         let at = cutscene_states_at(code, CUTSCENE_STATES).filter(|&at| at % 8 == 0 && there(at, 8));

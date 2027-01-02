@@ -20,6 +20,9 @@ use super::space::{GRANULE, ShadowBacking, Space, Wants, Written};
 use crate::system::{memory, pieces};
 use crate::title::get;
 
+#[path = "../journal/taps/buffers.rs"]
+pub(crate) mod tap;
+
 /// A buffer object of the engine's as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
@@ -69,6 +72,8 @@ struct Record {
     address: u64,
     len: u64,
     shown: bool,
+    /// What the engine says of it ([`Seen::what`]), for the journal. (In room that lay empty: the record is no larger for it.)
+    what: u32,
 }
 
 impl Record {
@@ -1633,6 +1638,7 @@ impl Buffers {
             }
             return;
         }
+        tap::made(object, &s);
         // SAFETY: the caller's.
         let alone = unsafe { rings::alone(get(object + 8), get(object + 0xc), s.bind) };
         let piece = if self.pieces { piece_end(s.address) } else { None };
@@ -1640,7 +1646,7 @@ impl Buffers {
             match self.space.show(s.address, s.len, Wants::Buffer) {
                 Ok(true) => {
                     self.counts.shown.fetch_add(1, Relaxed);
-                    self.book(object).insert(object, Record { address: s.address, len: s.len, shown: true });
+                    self.book(object).insert(object, Record { address: s.address, len: s.len, shown: true, what: s.what() });
                     true
                 }
                 Ok(false) => {
@@ -1658,7 +1664,7 @@ impl Buffers {
         if !shown {
             match timed(self.profile.as_ref().map(|p| &p.hold_ns), || self.space.hold(s.address, s.len)) {
                 Ok(moved) => {
-                    self.book(object).insert(object, Record { address: s.address, len: s.len, shown: false });
+                    self.book(object).insert(object, Record { address: s.address, len: s.len, shown: false, what: s.what() });
                     let known = piece.is_some_and(|end| s.address + s.len <= end);
                     if memory::in_pool(s.address) {
                         self.counts.pooled.fetch_add(1, Relaxed);
@@ -1895,7 +1901,8 @@ impl Buffers {
     /// Never wait for a readback or take Space's backing lock under a book lock.
     fn retire(&self, object: usize, old: Option<Record>) -> bool {
         rings::gone(object);
-        let Some(Record { address, len, shown }) = old else { return false };
+        old.iter().for_each(|record| tap::gone(object, record));
+        let Some(Record { address, len, shown, .. }) = old else { return false };
         self.invalidate(address, len);
         if shown {
             self.space.no_longer(address, len);
@@ -2064,7 +2071,7 @@ mod tests {
         for sharded in [false, true] {
             let books = Registry::new(sharded);
             for (object, address, shown) in [(1, 99, true), (2, 100, false), (3, 100, true), (4, 199, false), (5, 200, false)] {
-                books.book(object).lock().unwrap().insert(object, Record { address, len: 64, shown });
+                books.book(object).lock().unwrap().insert(object, Record { address, len: 64, shown, what: 0 });
             }
             let mut gone = books.drain(100, 100);
             gone.sort_by_key(|&(o, _)| o);
@@ -2080,13 +2087,13 @@ mod tests {
     #[test]
     fn an_address_without_its_buffer_is_forgotten() {
         let mut books = Books::default();
-        books.insert(1, Record { address: 100, len: 64, shown: false });
-        books.insert(3, Record { address: 500, len: 64, shown: false });
+        books.insert(1, Record { address: 100, len: 64, shown: false, what: 0 });
+        books.insert(3, Record { address: 500, len: 64, shown: false, what: 0 });
         // Object 2 is gone, and object 3 lies elsewhere.
         books.by_address.extend([(90, 2), (110, 3)]);
         let mut gone = Vec::new();
         books.drain(80, 100, &mut gone);
-        assert_eq!(gone, [(1, Record { address: 100, len: 64, shown: false })]);
+        assert_eq!(gone, [(1, Record { address: 100, len: 64, shown: false, what: 0 })]);
         assert_eq!((books.held, &books.by_address), (1, &BTreeSet::from([(500, 3)])));
         books.drain(500, 1, &mut gone);
         assert_eq!((gone.len(), gone[1].0, books.held), (2, 3, 0));
@@ -2109,7 +2116,7 @@ mod tests {
         let object = 0x10100;
         let a = (1 << 20) - 1;
         let b = a + (16384 << 20);
-        let insert = |id, address, shown| books.book(id).lock().unwrap().insert(id, Record { address, len: PAGE as u64, shown });
+        let insert = |id, address, shown| books.book(id).lock().unwrap().insert(id, Record { address, len: PAGE as u64, shown, what: 0 });
         insert(object, a, false);
         insert(object + 1, b, true);
         assert_eq!(books.held(object, None), Some((a, PAGE as u64)));
@@ -2150,7 +2157,7 @@ mod tests {
                         let mine = (thread..N).step_by(8);
                         for i in mine.clone() {
                             let object = (i + 1) * 256;
-                            let record = Record { address: 0x10000 + i as u64 * 16, len: 16, shown: i % 3 == 0 };
+                            let record = Record { address: 0x10000 + i as u64 * 16, len: 16, shown: i % 3 == 0, what: 0 };
                             books.book(object).lock().unwrap().insert(object, record);
                         }
                         ready.wait();
@@ -2443,7 +2450,7 @@ mod tests {
         for b in &books {
             for i in 1..=4096 {
                 let id = i * 256;
-                b.book(id).lock().unwrap().insert(id, Record { address: id as u64, len: 256, shown: false });
+                b.book(id).lock().unwrap().insert(id, Record { address: id as u64, len: 256, shown: false, what: 0 });
             }
         }
         for stream in [false, true] {
@@ -3908,7 +3915,8 @@ mod tests {
 
     #[test]
     fn handset_rejects_padding_and_non_geometry_bindings() {
-        let record = Record { address: 0x10000, len: 32, shown: false };
+        assert_eq!(size_of::<Record>(), 24);
+        let record = Record { address: 0x10000, len: 32, shown: false, what: 0 };
         let layout = |bind: u64| (bind << 48) | (4 << 32) | 5;
         for bind in [1, 2, 8, 9] {
             assert!(record.handset_range(layout(bind), 20));

@@ -1,13 +1,26 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What of a program is one for the whole wave, or the whole group, and which
 //! loops and lines two halves of a wave may run by themselves.
 
 use super::crosses;
 use super::lines::is_meeting;
-use crate::clean::{Body, Clean, Lanes, Level, Loop, Op, Stmt, Value, What, each_line};
+use super::order::kind;
+use crate::clean::{Access, Body, Class, Clean, Input, Lanes, Level, Loop, Op, Stage, Stmt, Value, What, each_line};
+
+/// Which lanes have the same of what a [`Plan`] calls one.
+#[derive(Clone, Default)]
+struct Of {
+    /// It is the lanes of one wave, or of a group that is one: what the wave
+    /// answers is the same for all of them. Where not, each wave is told its own.
+    wave: bool,
+    /// One half of a wave may be far ahead of the other.
+    halves: bool,
+    /// Questions each half is asked by itself, and may answer otherwise.
+    apart: Vec<bool>,
+}
 
 pub(in super::super) struct Plan {
-    /// It is the whole group that has the same: what a wave is told is its own.
-    of_group: bool,
+    of: Of,
     /// Values both halves have the same of: computed once.
     pub one: Vec<bool>,
     pub one_join: Vec<bool>,
@@ -23,15 +36,34 @@ type Round = Vec<(Loop, bool)>;
 
 impl Plan {
     pub fn new(p: &Clean) -> Self {
-        Self::of(p, false)
+        Self::of(p, Of { wave: true, ..Of::default() })
     }
 
     /// The same of all lanes of a group, which may be several waves.
     pub fn of_group(p: &Clean) -> Self {
-        Self::of(p, true)
+        Self::of(p, Of::default())
     }
 
-    fn of(p: &Clean, of_group: bool) -> Self {
+    /// [`Self::of_group`] of a program that runs as it stands in waves of half
+    /// the console's lanes. It holds where no line shows that they do
+    /// ([`super::order::Order::counts`]).
+    pub fn of_halves(p: &Clean) -> Self {
+        Self::of(p, Of { halves: true, ..Of::default() })
+    }
+
+    /// The same where the halves meet to answer the wave's questions together,
+    /// all but those in `apart`. `one_wave`: the group is one wave of the console.
+    pub fn of_meeting(p: &Clean, one_wave: bool, apart: Vec<bool>) -> Self {
+        Self::of(p, Of { wave: one_wave, halves: true, apart })
+    }
+
+    /// The plan of a program that has more values, joins and loops now.
+    pub fn stretch(&mut self, p: &Clean) {
+        self.one.resize(p.values.len(), false);
+        self.one_join.resize(p.joins.len(), false);
+    }
+
+    fn of(p: &Clean, of: Of) -> Self {
         let mut names = 0;
         each_line(p, p.main, &mut |s| {
             if let Stmt::Loop { name, .. } = s {
@@ -40,7 +72,7 @@ impl Plan {
         });
         // One until something shows it is not.
         let mut plan = Plan {
-            of_group,
+            of,
             one: vec![true; p.values.len()],
             one_join: vec![true; p.joins.len()],
             wide: vec![false; names],
@@ -76,14 +108,19 @@ impl Plan {
         let d = p.def(v);
         match d.op {
             Op::Constant(_) | Op::Undefined => true,
+            _ if self.of.apart.get(v.0 as usize) == Some(&true) => false,
             // Every wave has a lane to ask.
-            Op::AnyLane | Op::FirstLane | Op::LaneAt if self.of_group => one(d.args[0]),
-            op if self.of_group && op.lanes().is_some() => false,
+            Op::AnyLane | Op::FirstLane if !self.of.wave => one(d.args[0]),
+            // The one asked for may not run here, and be of the other half.
+            Op::LaneAt if !self.of.wave && !self.of.halves => one(d.args[0]),
+            op if !self.of.wave && op.lanes().is_some() => false,
+            _ if self.of.halves && of_the_group(p, v) => true,
             Op::Input(i) => !super::of_thread(i),
             Op::Join(j) => self.one_join[j.0 as usize],
             Op::Access(a) => {
                 let a = p.access(a);
-                !a.acts() && !from_quad(a.sampling().map(|how| how.level)) && !matches!(a.what, What::Lod { .. }) && all()
+                let still = !self.of.halves || stays(p, a);
+                still && !a.acts() && !from_quad(a.sampling().map(|how| how.level)) && !matches!(a.what, What::Lod { .. }) && all()
             }
             Op::CountLanes | Op::Ballot(_) | Op::AnyLane | Op::FirstLane | Op::Reduce(_) => true,
             Op::LaneRuns => one(d.args[0]),
@@ -159,6 +196,42 @@ impl Plan {
         });
         fits
     }
+}
+
+/// Whether the thread's number says no more here than the group's does.
+fn of_the_group(p: &Clean, v: Value) -> bool {
+    let Stage::Compute { threads } = p.stage else { return false };
+    // How many low bits of the number count threads, where it is a number of one.
+    let inside = |v: Value| match p.def(v).op {
+        Op::Input(Input::DispatchThread(c)) => {
+            let n = threads[usize::from(c)];
+            n.is_power_of_two().then_some(n.trailing_zeros())
+        }
+        Op::Input(Input::ThreadInGroup(c)) if threads[usize::from(c)] == 1 => Some(0),
+        _ => None,
+    };
+    let d = p.def(v);
+    let constant = |v: Value| if let Op::Constant(k) = p.def(v).op { Some(k) } else { None };
+    match d.op {
+        Op::Input(_) => inside(v) == Some(0),
+        Op::ShiftRight => inside(d.args[0]).is_some_and(|bits| constant(d.args[1]).is_some_and(|by| by & 31 >= bits)),
+        _ => false,
+    }
+}
+
+/// Whether what `a` reads is the same when one wave comes by long after the
+/// other: no line of the program writes what may be the same memory. What the
+/// access itself names may be written where the group is one wave of the
+/// console, as `Order` then counts a write behind a read too.
+fn stays(p: &Clean, a: &Access) -> bool {
+    let one_wave = p.stage.threads().is_some_and(|t| t.iter().product::<u32>() <= 64);
+    let Some(on) = a.on else { return one_wave };
+    if p.resources[on.resource.0 as usize].class != Class::Write || matches!(a.what, What::Size { .. }) {
+        return true;
+    }
+    p.accesses.iter().filter(|w| w.writes()).filter_map(|w| w.on).all(|w| {
+        kind(p, w.resource) != kind(p, on.resource) || w.resource == on.resource && one_wave
+    })
 }
 
 /// `s` and every line inside it.

@@ -236,8 +236,8 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
     Vec::new()
 }
 
-/// The screen the game starts on: the one Native is told to use (`LARP_DISPLAY`, [`MonitorInfo::index`]), else the
-/// primary one. Classic has no choice of screen, and for a number no screen has, Native takes the primary one too.
+/// The screen the game starts on: the one it is told to use (`LARP_DISPLAY`, [`MonitorInfo::index`]), else the
+/// primary one. For a number no screen has, the game takes the primary one too.
 pub(crate) fn launch_display(
     opt: &crate::LaunchOptions,
     primary: Option<(u32, u32)>,
@@ -246,7 +246,6 @@ pub(crate) fn launch_display(
     opt.display
         .parse::<usize>()
         .ok()
-        .filter(|_| opt.engine == crate::config::ENGINE_NATIVE)
         .and_then(|index| monitors.iter().find(|m| m.index == index))
         .map(|m| (m.width, m.height))
         .or(primary)
@@ -552,17 +551,11 @@ fn auto_goes_by_the_screen_native_is_told_to_start_on() {
     let monitor = |index, width, height| MonitorInfo { index, name: String::new(), width, height, primary: index == 1 };
     let monitors = [monitor(1, 1920, 1080), monitor(2, 2560, 1440)];
     let primary = Some((1920, 1080));
-    let launch = |engine: &str, display: &str| crate::LaunchOptions {
-        engine: engine.into(),
-        display: display.into(),
-        ..Default::default()
-    };
-    let native = crate::config::ENGINE_NATIVE;
-    assert_eq!(launch_display(&launch(native, "2"), primary, &monitors), Some((2560, 1440)));
-    // No choice, a screen that is not there, or Classic, which has no choice: the primary one.
-    assert_eq!(launch_display(&launch(native, crate::settings::DEFAULT), primary, &monitors), primary);
-    assert_eq!(launch_display(&launch(native, "3"), primary, &monitors), primary);
-    assert_eq!(launch_display(&launch("classic", "2"), primary, &monitors), primary);
+    let launch = |display: &str| crate::LaunchOptions { display: display.into(), ..Default::default() };
+    assert_eq!(launch_display(&launch("2"), primary, &monitors), Some((2560, 1440)));
+    // No choice, or a screen that is not there: the primary one.
+    assert_eq!(launch_display(&launch(crate::settings::DEFAULT), primary, &monitors), primary);
+    assert_eq!(launch_display(&launch("3"), primary, &monitors), primary);
 }
 
 // The same as `Auto names the Resolution chosen in the game` in launcher/tests/resolution-aspect.test.mjs.

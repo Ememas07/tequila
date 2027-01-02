@@ -71,8 +71,21 @@ struct Edit {
     range: Range<usize>,
     from: Vec<u8>,
     to: Vec<u8>,
-    slot: Option<u8>,
+    source: Option<Source>,
 }
+
+/// Where a changed instruction takes its value from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Slot(u8),
+    /// A number the script keeps in an object, fitted as it is read.
+    Field,
+}
+
+/// The title's load of four bytes from an object, and ours in its place. Our
+/// operand is the title's, with its lowest bit set if the number is a step.
+const TITLE_FIELD: [u8; 2] = [0x4c, 0xfe];
+const OUR_FIELD: [u8; 2] = [0xbc, 0xc9];
 
 pub(super) struct Row {
     pub fix: Fix,
@@ -85,7 +98,27 @@ pub(super) struct Row {
 
 impl Row {
     pub fn slots(&self) -> impl Iterator<Item = u8> + '_ {
-        self.edits.iter().filter_map(|e| e.slot)
+        self.edits.iter().filter_map(|e| match e.source? {
+            Source::Slot(number) => Some(number),
+            Source::Field => None,
+        })
+    }
+
+    /// The instructions of the title and ours in their places.
+    #[cfg(test)]
+    pub fn instructions(&self) -> impl Iterator<Item = (&[u8], &[u8], Option<u8>)> {
+        self.edits.iter().map(|e| {
+            let slot = match e.source {
+                Some(Source::Slot(number)) => Some(number),
+                _ => None,
+            };
+            (e.from.as_slice(), e.to.as_slice(), slot)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn start(&self) -> usize {
+        self.function.start
     }
 
     fn fits(&self, code: &[u8]) -> bool {
@@ -122,20 +155,35 @@ fn row(input: &mut Table<'_>) -> Option<Row> {
         let from = input.bytes("from")?;
         input.take(",")?;
         let to = input.bytes("to")?;
-        let slot = if input.take(",").is_some() {
-            Some(input.number("slot")?.try_into().ok()?)
-        } else {
+        let mut step = false;
+        let source = if input.take(",").is_none() {
             None
+        } else if let Some(number) = input.number("slot") {
+            Some(Source::Slot(number.try_into().ok()?))
+        } else {
+            step = match input.string("field")? {
+                "share" => false,
+                "step" => true,
+                _ => return None,
+            };
+            Some(Source::Field)
         };
         input.take("}")?;
         let range = at..at.checked_add(to.len())?;
         let load = matches!(to.as_slice(), [0xe8, 0x5e, _] | [0xef, 0x4d, _, _, _, _]);
+        let field = to.len() == 3 && to.starts_with(&OUR_FIELD);
+        let fits = match source {
+            Some(Source::Slot(_)) => load,
+            Some(Source::Field) => {
+                field && from.starts_with(&TITLE_FIELD) && (from.last() != to.last()) == step
+            }
+            None => !load && !field && fix != Fix::Timing,
+        };
         if range.start < start
             || range.end > function.end
             || from.len() != to.len()
             || from == to
-            || load != slot.is_some()
-            || (slot.is_none() && fix == Fix::Timing)
+            || !fits
         {
             return None;
         }
@@ -143,7 +191,7 @@ fn row(input: &mut Table<'_>) -> Option<Row> {
             range,
             from,
             to,
-            slot,
+            source,
         });
         if input.take(",").is_none() {
             break;
@@ -172,6 +220,7 @@ pub(super) fn parse(text: &str) -> Option<(Vec<Row>, Vec<Slot>)> {
             "step" => Rule::Step,
             "share" => Rule::Share,
             "power" => Rule::Power,
+            "span" => Rule::Span,
             _ => return None,
         };
         let constant = input.scalar("constant")?.parse().ok()?;
@@ -200,7 +249,7 @@ pub(super) fn parse(text: &str) -> Option<(Vec<Row>, Vec<Slot>)> {
     for r in &rows {
         for e in &r.edits {
             ranges.push((r.script, e.range.start, e.range.end));
-            if let Some(n) = e.slot {
+            if let Some(Source::Slot(n)) = e.source {
                 pairs.push((n, *e.to.get(2)?));
             }
         }

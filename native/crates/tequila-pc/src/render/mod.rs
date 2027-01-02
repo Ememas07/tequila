@@ -9,7 +9,7 @@
 //!   of that data. [`pipelines`]: all of it for a description, and the pipeline state from a thread of its own ([`values`] and [`joined`]: which
 //!   programs fit each other; [`formats`]: the engine's formats as the card has them). [`programs`]: the engine's pipeline objects.
 //! * [`card`]: which card, and its device. [`space`]: the title's memory on the card, [`buffers`]: what the engine puts into it. [`textures`], [`targets`], [`views`]: what is
-//!   drawn into and read from. [`files`]: the textures of the game's files. [`rays`]: the structures rays are traced through.
+//!   drawn into and read from; [`alias`]: which of it nothing is left of, and what can share memory. [`files`]: the textures of the game's files. [`rays`]: the structures rays are traced through.
 //! * [`amd_ags`]: the device by way of AMD's own library, where there is one.
 //! * [`device`]: what the engine takes for the console's device; [`objects`], [`resources`], [`samplers`]: what that gives it; [`sizes`], [`pace`],
 //!   [`met`]: what it answers and hears.
@@ -22,7 +22,11 @@
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
 mod ab;
+mod anr;
+mod anrfg;
+mod anr_light;
 mod ahead;
+mod alias;
 mod amd_ags;
 mod asked;
 pub mod bindings;
@@ -30,6 +34,7 @@ mod broken;
 mod budget_news;
 pub(crate) mod buffers;
 pub(crate) mod busy;
+mod cables;
 mod cached;
 pub(crate) mod canvas;
 mod capture;
@@ -56,6 +61,7 @@ pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;
 mod eh_repairs;
+pub(crate) mod flush;
 mod guard;
 mod nvidia_files;
 mod device;
@@ -75,6 +81,12 @@ mod ends;
 pub(crate) mod engine;
 pub(crate) mod facts;
 mod fast;
+pub(crate) mod fast_codec;
+#[cfg(test)]
+mod fast_codec_bench;
+mod fast_unpack;
+#[cfg(test)]
+mod fast_unpack_tests;
 mod field;
 pub(crate) mod figures;
 mod filling;
@@ -84,6 +96,7 @@ mod gdeflate_bridge;
 mod gdeflate_store;
 pub(crate) mod gdeflate_loader;
 pub mod gdeflate_encode;
+pub mod gdeflate_prebuild;
 pub mod generate;
 mod given_back;
 pub(crate) mod files;
@@ -112,10 +125,11 @@ pub(crate) mod laid;
 mod kin;
 pub(crate) mod light;
 mod layouts;
+pub(crate) mod ledger;
 mod list_bias;
-mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+mod lz4;
 mod long_noise;
 pub(crate) mod mapper;
 #[path = "mod_reaper.rs"]
@@ -127,17 +141,24 @@ mod objects;
 mod overlap;
 mod on256;
 pub(crate) mod idle;
+mod input_wait;
 mod pace;
 mod parts;
 mod passes;
 pub mod pictures;
 mod present;
 mod listing;
+pub(crate) mod lives;
+#[path = "../journal/taps/lists.rs"]
+pub(crate) mod lists;
 mod looks;
+pub(crate) mod map_resolution;
 mod screen;
+mod shading_rate;
 pub(crate) mod sharpen;
 mod sheet;
 mod shelf;
+mod placed_rt;
 pub(crate) mod places;
 mod preload;
 mod prepare;
@@ -147,6 +168,7 @@ pub(crate) mod refresh;
 pub(crate) mod programs;
 mod proton_eh;
 pub(crate) mod raw;
+mod raw_seen;
 mod raw_shadows;
 mod raw_title;
 pub(crate) mod rays;
@@ -186,6 +208,7 @@ pub(crate) mod streamline {
 pub(crate) mod submit;
 pub(crate) mod targets;
 mod tex_fast_eh;
+pub(crate) mod tex_frame_budget;
 #[path = "textures.rs"]
 mod textures_impl;
 pub(crate) mod textures {
@@ -204,14 +227,14 @@ mod trail;
 mod trial;
 mod true_native;
 mod turns;
-mod unlock;
+pub(crate) mod unlock;
 pub(crate) mod views;
 pub(crate) mod vipt;
 mod vblanks;
 mod vram_tune_eh;
 mod waits;
 pub(crate) mod warp;
-mod work;
+pub(crate) mod work;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
@@ -235,6 +258,13 @@ pub fn card() -> Result<(), String> {
 /// Opens the optional DirectStorage Fast-Stream Cache store & background encoder after all mods are known.
 pub(crate) fn start_gdeflate_cache(cache_root: &std::path::Path) {
     gdeflate_bridge::start(cache_root);
+}
+
+/// The textures whose [`handles::Content`] has this path hash are those of this file (the engine's object of it).
+pub(crate) fn note_texture_pool(path: u32, file: usize) {
+    if gdeflate_loader::on() {
+        gdeflate_bridge::note_pool(path, file);
+    }
 }
 
 /// Stops background GDeflate encoding and flushes the Fast-Stream Cache store cleanly before process exit.
@@ -292,6 +322,11 @@ pub fn contact_sheet(path: &std::path::Path) {
     sheet::ask(path);
 }
 
+/// The game ends: what the run missed of Windows' shader cache goes to disk.
+pub(crate) fn write_missed_pipelines() {
+    finished::ends();
+}
+
 /// The run ends with a crash at `place` (a library and a place in it).
 pub(crate) fn crashed(place: &str) {
     neural::crashed(place);
@@ -317,6 +352,16 @@ pub(crate) fn compiles() -> bool {
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.
 pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
+}
+
+/// Whether somebody goes by the pages the engine lays its render targets over ([`alias`]).
+pub(crate) fn wants_pool_pages() -> bool {
+    textures::wants_pages()
+}
+
+/// The frame of the textures' books ([`alias::now`]).
+pub(crate) fn frame_now() -> u32 {
+    alias::now()
 }
 
 /// How many bytes of memory the card has (0: there is no card yet).

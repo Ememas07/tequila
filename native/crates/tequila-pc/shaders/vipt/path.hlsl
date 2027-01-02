@@ -657,6 +657,7 @@ float3 inside(uint i, Pixel s, float3 r, float3 l, out float3 soft)
     soft = 1.0;
     if (w.x == 0u) return 1.0;
     uint a = OFF_LAMP + i * LAMP_SIZE, type = lampC(i).y, slot = min(w.x, 606782u);
+    if (NO_VIEW(slot)) return 1.0; // (no picture of its own: nothing is cut away)
     float3 axis = lampB(i).xyz, side = asfloat(world.Load3(a + 80u)), across = cross(axis, side);
     float size = max(lampR(i).x, 1e-3), sizes = float((w.y >> 8) & 15u), more = float((lampMore(i) >> 16) & 255u) / 255.0;
     float3 v = lampA(i).xyz - s.p, off = dot(v, r) * r - v, t, u;
@@ -696,6 +697,7 @@ groupshared uint gsList[256], gsListed, gsZlo, gsZhi;
 // chosen by it.
 float weigh(uint i, Pixel s, float3 r, bool two, Pixel c, float3 rc)
 {
+    if (lampBarred(i)) return 0.0;
     // (First whether it reaches this place: nothing more is read of one that does not.)
     // Of a tube the highlight does not go by how much its nearest place is faced: it can shine on
     // what looks away from that. (Not one that lies all behind the surface.)
@@ -772,6 +774,12 @@ bool recallPath(Pixel s, out float3 way, out float far, out float3 face, out flo
         if (many == 0u || abs(z - c) > 0.02 + 0.03 * c) continue;
         uint a = (v.w >> 16) & 31u, b = (v.w >> 21) & 31u;
         if (dot(unpackNormal((a << 11) | 1024u | (((b << 11) | 1024u) << 16)), s.n) < 0.85) continue;
+        float2 uv = (float2(q) + 0.5) / float2(gFull);
+        float3 from = (old.x * (uv.x * 2.0 - 1.0) + old.y * (1.0 - 2.0 * uv.y) + old.z) * z + moved;
+        // As far away and facing about the same is 17 cm of depth at 5 m: the wall a hand behind a shoe, a coat on a rail or a
+        // lamp's shade took their way and their light as the camera uncovered it, and shade trailed behind them until the
+        // view stood still. So in the face's own plane too, as the ways lent by those beside are asked ("shared", stages.hlsl).
+        if (FIX(FIX_RECALL) && abs(dot(from - s.p, s.n)) > 0.01 + 0.006 * s.z) continue;
         age = float(k > 1u ? min(many, 2u) : many);
         stands = f16tof32(v.z >> 16);
         if (!(stands > 0.0)) { stands = 0.0; return true; }
@@ -780,8 +788,7 @@ bool recallPath(Pixel s, out float3 way, out float far, out float3 face, out flo
         came = unpack9(v.y) / old.exposure;
         if (far > 5000.0) return true; // the sky: as far from everywhere
         // From this place to where that way ended.
-        float2 uv = (float2(q) + 0.5) / float2(gFull);
-        float3 from = (old.x * (uv.x * 2.0 - 1.0) + old.y * (1.0 - 2.0 * uv.y) + old.z) * z + moved, to = from + way * far - s.p;
+        float3 to = from + way * far - s.p;
         face = endFace(world.Load(endAt(which, side)));
         float r2 = dot(to, to), ratio = bent(way, far, to, r2, face);
         if (!(ratio > 0.0) || (k != 1u && far < 4.0 * distance(from, s.p))) { stands = 0.0; age = 0.0; continue; }
@@ -794,13 +801,27 @@ bool recallPath(Pixel s, out float3 way, out float far, out float3 face, out flo
 
 // ------------------------------------------------------------ every pixel's
 groupshared bool gsLeaf[9]; // whether this tile or one beside it has leaves
+groupshared bool gsPlant[9]; // the same by what its matter says, for the shade among plants
 groupshared uint gsMirrored, gsPeople; // what people of the tile mirror, all together; how many
 void leaves(uint2 group, uint lane)
 {
     if (lane >= 9u) return;
     int2 tile = int2(group) + int2(lane % 3u, lane / 3u) - 1, tiles = int2((gFull + 7u) / 8u);
-    gsLeaf[lane] = all(tile >= 0) && all(tile < tiles) && gTick - world.Load(OFF_LEAF + uint(tile.y * tiles.x + tile.x) * 4u) < 4u;
+    bool there = all(tile >= 0) && all(tile < tiles);
+    uint at = OFF_LEAF + uint(tile.y * tiles.x + tile.x) * 4u, told = there ? world.Load(at) : 0u, low = told & 0xffffu, high = told >> 16;
+    bool leaf = leafFresh(low, gTick), plant = leafFresh(high, gTick);
+    gsLeaf[lane] = leaf;
+    gsPlant[lane] = FIX(FIX_PLANTS) ? plant : leaf;
+    // (What is old is taken out, by the tile itself: see "leafStamp".)
+    uint keep = (leaf ? low : 0u) | (plant ? high : 0u) << 16;
+    if (lane == 4u && keep != told) world.Store(at, keep);
 }
+// A tile is told to have leaves if one pixel of it lets light through, and its neighbours with it: all of their pixels were
+// lit as a leaf is, from both sides and without the shade of what is small. A wall beside a curtain, a lamp's shade or clothes
+// on a rail: as the camera turned, the tiles they lay in changed, and their shade with them. The title's stencil says it of
+// each pixel ("gbufferFull"; not of one with a second layer, that has no leaf under it).
+bool stencilled(uint4 g) { return !(g.w >> 31) && (g.z & 256u) != 0u; }
+bool ownLeaf(uint4 g) { return !FIX(FIX_OWN) || stencilled(g); }
 // Where the light of a pixel lies between the two passes if no way is kept.
 uint looseAt(uint index) { return REFERENCE ? heldAt(index, 0u) : pathAt(index, gTick & 1u); }
 struct Place
@@ -878,13 +899,15 @@ Place place(uint2 id, uint index, uint4 g, float z, bool asked)
     s.from = startOf(outer, s.p, s.g, s.back, z);
     o.leaf = false; o.sort = false;
     [unroll] for (uint i = 0; i < 9u; i++) o.leaf = o.leaf || gsLeaf[i];
-    o.leaf = o.leaf && !s.person;
+    o.leaf = o.leaf && !s.person && ownLeaf(g);
+    gIndoor = FIX(FIX_INDOOR) && stencilled(g);
     // How much this place is among plants, evenly from tile to tile.
     float2 inTile = (float2(id & 7u) + 0.5) / 8.0 - 0.5;
     int2 step_ = int2(inTile.x < 0.0 ? -1 : 1, inTile.y < 0.0 ? -1 : 1);
     inTile = abs(inTile);
-    s.green = s.person ? 0.0 : lerp(lerp(gsLeaf[4], gsLeaf[uint(4 + step_.x)], inTile.x),
-        lerp(gsLeaf[uint(4 + 3 * step_.y)], gsLeaf[uint(4 + 3 * step_.y + step_.x)], inTile.x), inTile.y);
+    // (Its matter tells a leaf by the colour, and indoors a dark bag, clothes and brown wood have that too: none of it there.)
+    s.green = s.person || (FIX(FIX_PLANTS) && stencilled(g)) ? 0.0 : lerp(lerp(gsPlant[4], gsPlant[uint(4 + step_.x)], inTile.x),
+        lerp(gsPlant[uint(4 + 3 * step_.y)], gsPlant[uint(4 + 3 * step_.y + step_.x)], inTile.x), inTile.y);
     // Car paint and wet things: "s" is what lies under, "c" what is on it, which
     // the title takes for the first mirror.
     o.coat = (g.w >> 31) != 0u && (mode & 4u) && !s.person;

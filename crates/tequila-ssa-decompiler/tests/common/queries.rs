@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! A program that traces a ray for each thread and writes down what it hit.
 
 use crate::build::{Build, bytes, entry, whole};
@@ -96,6 +97,61 @@ pub fn program(chosen: bool, limit: Option<u32>, points: bool) -> Clean {
         },
         |_| {},
     );
+    b.finish()
+}
+
+/// What [`asked_ahead`] puts in place of number `n` where nothing was hit.
+pub fn first(n: u32) -> u32 {
+    0xABC0_0000 + n
+}
+
+/// As a walk of the console leaves it: each number of the hit is asked for with
+/// no question in front, and one of the program's own takes its place where
+/// there is no hit. The answer is laid out as [`program`]'s, but without the
+/// candidates, and the length of the ray is written as it is.
+pub fn asked_ahead(chosen: bool) -> Clean {
+    let mut b = Build::new([8, 1, 1]);
+    let scene = b.resource(Class::Read, Shape::Scene, if chosen { Bound::Heap } else { entry(4) });
+    let rays = b.resource(Class::Read, Shape::Bytes, Bound::Root { slot: 2 });
+    let out = b.resource(Class::Write, Shape::Bytes, Bound::Root { slot: 3 });
+    let thread = b.input(Input::DispatchThread(0), Ty::U32);
+    let (zero, one, size, step) = (b.u32(0), b.u32(1), b.u32(4 * RAY), b.u32(4 * ANSWER));
+    let from = b.make(Op::IntMul, Ty::U32, &[thread, size]);
+    let to = b.make(Op::IntMul, Ty::U32, &[thread, step]);
+    let ray = std::array::from_fn(|n| b.load(whole(rays), bytes(from, 4 * n as u32), Ty::F32));
+    let mask = b.load(whole(rays), bytes(from, 32), Ty::U32);
+    let slot = b.load(whole(rays), bytes(from, 36), Ty::U32);
+    let on = Binding { resource: scene, index: chosen.then_some(slot), per_lane: chosen };
+    // Every triangle is a solid one.
+    let what = What::Trace(Trace { query: Q, flags: 0x201, more: None, mask, ray, limit: None });
+    let trace = b.access(Some(on), Address::Whole, what, Ty::U32);
+    b.line(Stmt::Do(trace));
+    b.turns(|b, name| {
+        let more = b.make(Op::Proceed(Q), Ty::BOOL, &[]);
+        b.choose(more, |_| {}, |b| b.line(Stmt::Break(name)));
+    });
+    let numbers: Vec<Value> = hits()
+        .into_iter()
+        .map(|hit| {
+            let v = b.make(Op::Hit { query: Q, which: Which::Committed, hit }, Ty::one(hit.scalar()), &[]);
+            match hit.scalar() {
+                Scalar::Bool => b.make(Op::Select, Ty::U32, &[v, one, zero]),
+                Scalar::F32 => b.make(Op::Bits, Ty::U32, &[v]),
+                _ => v,
+            }
+        })
+        .collect();
+    let any = b.make(Op::Hit { query: Q, which: Which::Committed, hit: Hit::Any }, Ty::BOOL, &[]);
+    let hit = b.make(Op::Select, Ty::U32, &[any, one, zero]);
+    b.store(whole(out), bytes(to, 0), hit);
+    for (n, number) in (4..).zip(numbers) {
+        let mut v = number;
+        if n > 4 {
+            let own = b.u32(first(n));
+            v = b.make(Op::Select, Ty::U32, &[any, number, own]);
+        }
+        b.store(whole(out), bytes(to, 4 * n), v);
+    }
     b.finish()
 }
 

@@ -1,12 +1,13 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! One rule for each kind of memory access.
 
 use super::textures::has_texels;
 use super::value::component;
 use super::view::View;
 use super::{Emit, NOTHING, Parts};
-use crate::clean::{Access, Address, Bound, Class, Def, Offset, ResourceId, Scalar, Shape, Value, What};
+use crate::clean::{Access, Address, Bound, Class, Def, Offset, ResourceId, Scalar, Shape, Ty, Value, What};
 use crate::range::{low_zeros, top};
-use crate::write::dxil::format::{Attr, Bin, Cast, Module, Pred, V};
+use crate::write::dxil::format::{Attr, Bin, Cast, Module, Pred, Term, V};
 use crate::write::dxil::{Refused, no_rule};
 
 /// The furthest field of an element whose size the descriptor says: behind the
@@ -16,6 +17,10 @@ const MOST_IN_ELEMENT: u32 = 0xFF00;
 /// The most that the start of such an element and the place in it are held to:
 /// their sum with a field behind it stays in 32 bits, and past every buffer.
 const LAST_OF_ELEMENT: u32 = !0xFFFF / 2;
+
+/// The bytes of the widest access of a raw buffer, which it is never of use to
+/// be told more than.
+const MOST_DIVIDES: u32 = 16;
 
 impl Emit<'_> {
     pub fn access(&mut self, d: &Def, a: &Access) -> Result<Parts, Refused> {
@@ -58,32 +63,73 @@ impl Emit<'_> {
                 Ok(match r.class {
                     Class::Constants => self.constants(view.handle, at, d.ty.width, d.ty.scalar == Scalar::F32),
                     _ => {
+                        let on = self.divides(view, index, at, d.ty);
                         let at = self.place(view, index, at, unit, d)?;
-                        let answer = self.o.raw_load(view.handle, at, d.ty);
+                        let answer = self.o.raw_load(view.handle, at, d.ty, on);
                         self.fields(answer, 0..u32::from(d.ty.width))
                     }
                 })
             }
             What::Store { mask, data } if r.class == Class::Write && whole(mask, ty.width) => {
                 let view = self.view(on, d, a)?;
+                let on = self.divides(view, index, at, ty);
                 let at = self.place(view, index, at, unit, d)?;
                 let mut parts = [NOTHING; 4];
                 let parts = &mut parts[..usize::from(ty.width)];
                 for (n, part) in parts.iter_mut().enumerate() {
                     *part = self.part(data, n);
                 }
-                self.o.raw_store(view.handle, at, parts, ty.scalar);
+                self.o.raw_store(view.handle, at, parts, ty.scalar, on);
                 Ok([NOTHING; 4])
             }
             What::Atomic { op, data, against } if r.class == Class::Write && ty.width == 1 && ty.scalar.is_int() => {
                 let view = self.view(on, d, a)?;
-                let at = self.place(view, index, at, unit, d)?;
+                let (offset, at) = (at, self.place(view, index, at, unit, d)?);
                 let data = self.part(data, 0);
                 let against = against.map(|v| self.part(v, 0));
-                Ok([self.o.buffer_atomic(view.handle, at, op, data, against), NOTHING, NOTHING, NOTHING])
+                let raw = |e: &mut Self| e.o.buffer_atomic(view.handle, at, op, data, against);
+                let old = match view.texels {
+                    Some((is, texels)) => {
+                        let none = self.o.m.undef(self.o.t.i32);
+                        let texel = self.texel_at(offset);
+                        self.either(is, |e| e.o.view_atomic(texels, [texel, none, none], op, data, against), raw)
+                    }
+                    None => raw(self),
+                };
+                Ok([old, NOTHING, NOTHING, NOTHING])
             }
             _ => no_rule(format!("a buffer access {:?}", a.what), d.place),
         }
+    }
+
+    /// The word at a byte of a buffer of words, as the number of its texel.
+    fn texel_at(&mut self, at: Offset) -> V {
+        let value = at.value.map(|v| self.part(v, 0));
+        let m = &mut *self.o.m;
+        let fixed = m.i32(at.fixed);
+        let byte = match value {
+            Some(value) if at.fixed != 0 => m.bin(Bin::Add, value, fixed),
+            value => value.unwrap_or(fixed),
+        };
+        let two = m.i32(2);
+        m.bin(Bin::LShr, byte, two)
+    }
+
+    /// One number from the way that is taken.
+    fn either(&mut self, when: V, yes: impl FnOnce(&mut Self) -> V, no: impl FnOnce(&mut Self) -> V) -> V {
+        let [then, other, after] = [(); 3].map(|()| self.o.m.new_block());
+        self.o.m.end(Term::CondBr(when, then, other));
+        self.o.m.begin(then);
+        let from_yes = yes(self);
+        self.o.m.end(Term::Br(after));
+        self.o.m.begin(other);
+        let from_no = no(self);
+        self.o.m.end(Term::Br(after));
+        self.o.m.begin(after);
+        let ty = self.o.m.type_of(from_yes);
+        let phi = self.o.m.phi(ty);
+        self.o.m.set_phi(phi, &[(from_yes, then), (from_no, other)]);
+        phi
     }
 
     /// The bytes the console's view has. Those in front of its first one are the
@@ -203,6 +249,20 @@ impl Emit<'_> {
             Some(moving) => moving,
             None => by,
         }
+    }
+
+    /// What divides the address of an access, as far as it is proved and of use:
+    /// its component at least, and no more than four words. DXIL takes it for a
+    /// promise of the whole address, the start of the view with it.
+    fn divides(&self, view: View, index: Option<Value>, at: Offset, ty: Ty) -> u32 {
+        let unit = ty.scalar.bits() / 8;
+        // The place of an element is a sum the descriptor has a part in.
+        if !self.says.aligned || ty.width == 1 || index.is_some() {
+            return unit;
+        }
+        let moving = at.value.map_or(u32::MAX, |v| low_zeros(self.p, v));
+        let zeros = view.on.trailing_zeros().min(moving).min(at.fixed.trailing_zeros());
+        unit.max(1 << zeros.min(MOST_DIVIDES.trailing_zeros()))
     }
 
     /// The byte of a buffer that an access is at. Of an element whose size the

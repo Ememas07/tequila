@@ -55,7 +55,16 @@ void matter(uint3 id : SV_DispatchThreadID)
         // has all of these colours side by side.)
         float3 own = sorts.Load(int3(id.xy, 0)).xyz;
         float blue = own.z / max(max(own.x, own.y), 1e-4), brown = own.y / max(own.x, 1e-4);
-        v |= 1u + uint(14.0 * min(saturate((0.75 - blue) * 5.0), saturate(max((brown - 0.48) * 6.0, (0.2 - own.x) * 12.0))) + 0.5);
+        uint sure = 1u + uint(14.0 * min(saturate((0.75 - blue) * 5.0), saturate(max((brown - 0.48) * 6.0, (0.2 - own.x) * 12.0))) + 0.5);
+        v |= sure;
+        // What is among plants was told by the title's stencil alone. That is set indoors on what has nothing of a leaf,
+        // varnished wood beside a lamp's shade, and not on a bush outdoors: what is surely a leaf tells its tile here.
+        // (The tick is the last frame's still.)
+        if (sure >= 8u)
+        {
+            uint tile = OFF_LEAF + ((id.y >> 3) * ((f.x + 7u) >> 3) + (id.x >> 3)) * 4u;
+            world.Store(tile, (world.Load(tile) & 0xffffu) | leafStamp(world.Load(0)) << 16);
+        }
     }
     if (woven)
     {

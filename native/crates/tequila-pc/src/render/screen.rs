@@ -241,6 +241,12 @@ impl Screen {
     /// As [`Self::show`].
     pub(crate) unsafe fn show_behind(&self, count: u32, first: *const Plane, lists: Option<&Submission>) {
         let asked = Instant::now();
+        let behind = lock(&self.0).waits_for_the_card();
+        if let Some((fence, n)) = behind {
+            // (Without the window's lock: the last frame's pictures are shown meanwhile. Without an event the call itself waits, and a card that is gone ends it.)
+            // SAFETY: a fence of ours.
+            let _ = unsafe { fence.SetEventOnCompletion(n, Default::default()) };
+        }
         let mut s = lock(&self.0);
         let began = Instant::now();
         slow::spent(On::Window, began - asked);
@@ -441,8 +447,8 @@ impl State {
             Ok((tex, format))
         };
         let (picture, format) = texture(&planes[under])?;
-        // (More than one over the picture never comes.)
-        let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        // (More than one over the picture never comes. None is laid there for the trainer, and while the free camera is out: `scene/hud.rs`.)
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden() && !crate::scene::hud::hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
         // (Also when nobody is to see it.)
         let apart = planes.len() > 1;
         let size = [picture.title.width as u32, picture.title.height];
@@ -483,6 +489,9 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
+            // Switching FG off and back on can move presents to a different queue.
+            // These fences belong to the old queue, which has already drained.
+            self.generated.forget_completed_reads();
             if let Some(chain) = self.chain.take() {
                 let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
                 chain.retire();
@@ -505,6 +514,12 @@ impl State {
                     tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
                 }
                 let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
+                if hands != Hands::Windows {
+                    crate::settings::trial_begin(crate::settings::trials::Group::FrameGen);
+                    if let Some(card) = super::card::get() {
+                        super::driver_profile::recheck_driver_fg_multiplier_now(card.vendor, &card.device, generate::asked().0 > 0);
+                    }
+                }
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
@@ -529,6 +544,12 @@ impl State {
             chain.change(&self.device, size, shown, &mut self.pass, &mut self.sheets)?;
         }
         if let Some(through) = chain.streamline.as_mut().filter(|t| t.is_news(dlss)) {
+            if dlss {
+                crate::settings::trial_begin(crate::settings::trials::Group::FrameGen);
+                if let Some(card) = super::card::get() {
+                    super::driver_profile::recheck_driver_fg_multiplier_now(card.vendor, &card.device, generate::asked().0 > 0);
+                }
+            }
             let _its = lock(&turn);
             through.asked(dlss);
         }
@@ -711,6 +732,7 @@ impl State {
             through.asks(told.as_mut());
         }
         super::antilag::rendered();
+        super::input_wait::shown();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
             Some(told) => {
@@ -737,10 +759,23 @@ impl State {
             more = through.presented(told, done.is_ok());
         }
         done?;
+        presented(more > 0);
         frames::given_with(more);
         super::rr::sync_glass_rays();
         self.shown += 1;
         Ok(true)
+    }
+}
+
+/// Records one real present for startup trial rollback and periodically re-checks NVIDIA's FG multiplier override.
+pub(super) fn presented(fg_ran: bool) {
+    static LAST_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let eval = super::dlss::evaluated();
+    let upscaler_ran = LAST_EVAL.swap(eval, std::sync::atomic::Ordering::Relaxed) != eval;
+    crate::settings::trial_tick_present(crate::settings::trials::Group::Upscaler, upscaler_ran);
+    crate::settings::trial_tick_present(crate::settings::trials::Group::FrameGen, fg_ran);
+    if let Some(card) = super::card::get() {
+        super::driver_profile::maybe_recheck_driver_fg_multiplier(card.vendor, &card.device, fg_ran || generate::asked().0 > 0);
     }
 }
 

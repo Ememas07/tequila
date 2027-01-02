@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What a written ray query answers: a small scene on the software adapter,
 //! against the triangles met on paper. Never on the card.
 #![cfg(windows)]
@@ -136,6 +137,50 @@ fn a_query_answers_what_the_ray_hits() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The numbers of a hit are those of the triangle where the program asks for
+/// them in front of its question for a hit; where nothing was hit the program's
+/// own come through. The ray's length is its end then, of a slot that holds no
+/// scene too.
+#[test]
+fn numbers_asked_for_ahead_are_those_of_the_hit_or_the_programs_own() {
+    let (_alone, warp, _scene) = with_scene();
+    let rays = rays();
+    for chosen in [false, true] {
+        let p = queries::asked_ahead(chosen);
+        let shader = Writer::default().write(&p, &warp::HOST, &host::OPTIONS).unwrap();
+        let input = rays.iter().flat_map(Ray::words).collect();
+        let empty = vec![0; rays.len().next_multiple_of(8) * ANSWER as usize];
+        let mut memory = Memory { buffers: vec![vec![], input, empty], ..Memory::default() };
+        warp.run(&p, &shader, [(rays.len() as u32).div_ceil(8), 1, 1], &mut memory);
+        let (mut hits, mut misses, mut unasked) = (0, 0, 0);
+        for (n, (ray, got)) in rays.iter().zip(memory.buffers[2].chunks(ANSWER as usize)).enumerate() {
+            let wide = |a: [f32; 3]| a.map(f64::from);
+            let limits = [f64::from(ray.least.max(0.0)), f64::from(ray.most)];
+            let scene = !chosen || ray.slot == 0;
+            let hit = if ray.good() && scene { scene::nearest(wide(ray.from), wide(ray.along), limits, ray.mask, |_| true) } else { None };
+            let said = format!("{chosen} ray {n}: {hit:?}, {got:x?}");
+            assert_eq!(got[0], u32::from(hit.is_some()), "{said}");
+            let Some(h) = hit else {
+                misses += 1;
+                unasked += u32::from(!scene);
+                assert!((5..).zip(&got[5..37]).all(|(n, &v)| v == queries::first(n)), "{said}");
+                assert!(!ray.good() || got[4] == ray.most.to_bits(), "{said}");
+                continue;
+            };
+            hits += 1;
+            let i = &INSTANCES[h.instance];
+            let near = |word: u32, x: f64| (f64::from(f32::from_bits(word)) - x).abs() <= 1e-4 * x.abs().max(1.0);
+            assert!(near(got[4], h.time) && near(got[5], h.u) && near(got[6], h.v), "{said}");
+            assert_eq!(got[7..13], [u32::from(h.front), i.id, h.instance as u32, i.contribution, h.geometry, h.primitive], "{said}");
+            for (row, moved) in i.moved.iter().enumerate() {
+                assert!(near(got[13 + 5 * row], i.scale) && near(got[16 + 4 * row], *moved), "{said}");
+                assert!(near(got[25 + 5 * row], 1.0 / i.scale) && near(got[28 + 4 * row], -moved / i.scale), "{said}");
+            }
+        }
+        assert!(hits > 8 && misses > 8 && (unasked > 0) == chosen, "{hits} hits, {misses} misses, {unasked} with no scene");
+    }
 }
 
 /// Two queries that are one object in the DXIL: the second ray finds nothing

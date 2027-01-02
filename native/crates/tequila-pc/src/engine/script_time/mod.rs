@@ -59,6 +59,92 @@ extern "system" fn load_of_6() {
     )
 }
 
+/// How many console updates the present frame stands for, as `f32` bits. What
+/// [`load_of_field`] reads is fitted to it.
+static UPDATES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Marks the operand of [`load_of_field`] whose number is a step. Numbers lie
+/// at multiples of four, so the title never sets it.
+const IS_STEP: u32 = 1;
+
+/// An instruction of 3 bytes, in place of the title's load of an `f32` from the
+/// object on the stack's top: the number takes the object's place, fitted to
+/// the frame. For constants a script keeps in an object, where no load of a
+/// constant can be changed.
+///
+/// It goes through a call, so every volatile register the interpreter may
+/// still need is put back. A script does this a few times a frame.
+#[unsafe(naked)]
+extern "system" fn load_of_field() {
+    core::arch::naked_asm!(
+        "movzx eax, byte ptr [rsp + 0x30]",
+        "push rbp",
+        "mov rbp, rsp",
+        "sub rsp, 0xb0",
+        "and rsp, -16",
+        "mov [rsp + 0x20], rdx",
+        "mov [rsp + 0x28], r8",
+        "mov [rsp + 0x30], r9",
+        "mov [rsp + 0x38], r10",
+        "mov [rsp + 0x40], r11",
+        "movaps [rsp + 0x50], xmm0",
+        "movaps [rsp + 0x60], xmm1",
+        "movaps [rsp + 0x70], xmm2",
+        "movaps [rsp + 0x80], xmm3",
+        "movaps [rsp + 0x90], xmm4",
+        "movaps [rsp + 0xa0], xmm5",
+        "mov rcx, [r13]",
+        "mov edx, eax",
+        "call {fit}",
+        "movaps xmm5, [rsp + 0xa0]",
+        "movaps xmm4, [rsp + 0x90]",
+        "movaps xmm3, [rsp + 0x80]",
+        "movaps xmm2, [rsp + 0x70]",
+        "movaps xmm1, [rsp + 0x60]",
+        "movaps xmm0, [rsp + 0x50]",
+        "mov r11, [rsp + 0x40]",
+        "mov r10, [rsp + 0x38]",
+        "mov r9, [rsp + 0x30]",
+        "mov r8, [rsp + 0x28]",
+        "mov rdx, [rsp + 0x20]",
+        "mov rsp, rbp",
+        "pop rbp",
+        "jmp qword ptr [rip + {next}]",
+        fit = sym read_field,
+        next = sym NEXT_OF_3,
+    )
+}
+
+/// # Safety
+/// `end` is the end of the interpreter's stack, and an object that reaches past
+/// `operand` is on its top.
+unsafe extern "system" fn read_field(end: *mut u64, operand: u32) {
+    // SAFETY: by contract. The title's own load reads the same place, behind
+    // the object's head of 8 bytes, and writes the same half of the entry.
+    unsafe {
+        let top = end.sub(1);
+        let object = top.read() as *const u8;
+        let number = object
+            .add(8 + (operand & !IS_STEP) as usize)
+            .cast::<f32>()
+            .read_unaligned();
+        top.cast::<f32>()
+            .write(fitted(number, operand & IS_STEP != 0));
+    }
+}
+
+/// What `number` stands for in this frame. Outside of 0 to 1 it is no share.
+fn fitted(number: f32, step: bool) -> f32 {
+    let updates = f64::from(f32::from_bits(UPDATES.load(Ordering::Relaxed)));
+    if updates == 1.0 || !(step || (number > 0.0 && number < 1.0)) {
+        number
+    } else if step {
+        (f64::from(number) * updates) as f32
+    } else {
+        clock::share(f64::from(number), updates) as f32
+    }
+}
+
 /// The value of every slot in use.
 fn fill(slots: &[Slot], clock: &Clock) {
     for slot in slots {
@@ -146,6 +232,7 @@ unsafe extern "system" fn update(flag: u64) -> u64 {
     let mut clock = running.clock.lock().unwrap_or_else(PoisonError::into_inner);
     if clock.add(step) {
         fill(&running.slots, &clock);
+        UPDATES.store((clock.updates() as f32).to_bits(), Ordering::Relaxed);
     }
     drop(clock);
     // SAFETY: forward the original argument and result, once, even on pause.
@@ -235,13 +322,14 @@ pub(super) unsafe fn install(build: &str, base: usize) -> Result<(), String> {
     let handlers = [
         load_of_3 as *const () as usize,
         load_of_6 as *const () as usize,
+        load_of_field as *const () as usize,
     ];
     // SAFETY: all windows, both relocated pointers and the continuation bytes
     // were compared before any write. Enable script edits last.
     let installed = unsafe {
         transaction(&changes, |index, addr, old| match index {
-            0 | 1 => larp_loader::patch(addr, old, &handlers[index].to_le_bytes()),
-            2 => larp_loader::call_site(addr, &sites.call.1, update as *const () as usize),
+            0..=2 => larp_loader::patch(addr, old, &handlers[index].to_le_bytes()),
+            3 => larp_loader::call_site(addr, &sites.call.1, update as *const () as usize),
             _ => larp_loader::detour(addr, old, &[], construct as *const () as usize, &ORIGINAL),
         })
     }?;

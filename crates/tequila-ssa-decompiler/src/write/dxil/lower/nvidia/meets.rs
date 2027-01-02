@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! A meeting of the group that not every lane comes to.
 //!
 //! The console does not wait for a wave that has ended, and a wave whose lanes
@@ -16,14 +17,16 @@ use super::super::pairs::plan::Plan;
 use crate::clean::{Body, Clean, Def, Join, Loop, Op, Scalar, Stage, Stmt, Ty, Value, each_line};
 use crate::hash::Map as HashMap;
 
-/// An error names what has no such form.
-pub(in super::super) fn run(p: &mut Clean, options: &Options) -> Result<(), &'static str> {
+/// `known`: what the whole group has the same of, where the pass that put the
+/// meetings there knows more of it than the lines show. An error names what has
+/// no such form.
+pub(in super::super) fn run(p: &mut Clean, options: &Options, known: Option<Plan>) -> Result<(), &'static str> {
     let Stage::Compute { threads } = p.stage else { return Ok(()) };
     if !options.faults.meets_all || !meets(p, p.main) {
         return Ok(());
     }
     let one_wave = threads.iter().product::<u32>() <= options.waves.least.into();
-    let plan = if one_wave { Plan::new(p) } else { Plan::of_group(p) };
+    let plan = known.unwrap_or_else(|| if one_wave { Plan::new(p) } else { Plan::of_group(p) });
     if all_come(p, &plan, p.main, true, &mut false) {
         return Ok(());
     }

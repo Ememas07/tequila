@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! Every lane of the group at every meeting, by a judge that counts them.
 
 use super::*;
@@ -96,14 +97,14 @@ fn every_lane_comes_to_every_meeting() {
     for way in [Way::End, Way::Branch, Way::Both] {
         let before = program(way);
         let mut after = before.clone();
-        run(&mut after, &CARD).unwrap();
+        run(&mut after, &CARD, None).unwrap();
         check::check(&after).unwrap();
         assert!(all_come(&after, &Plan::of_group(&after), after.main, true, &mut false), "{way:?}");
         // In the main body, where nothing stands round it.
         let main = after.body(after.main).iter().filter(|&&s| is_meeting(&after, s)).count();
         assert_eq!(main, if way == Way::Both { 4 } else { 3 });
         assert_eq!(left(&after), left(&before), "{way:?}");
-        run(&mut before.clone(), &OPTIONS).unwrap();
+        run(&mut before.clone(), &OPTIONS, None).unwrap();
     }
 }
 
@@ -126,7 +127,7 @@ fn a_program_whose_lanes_all_come_stays() {
     });
     let p = b.finish();
     let mut after = p.clone();
-    run(&mut after, &CARD).unwrap();
+    run(&mut after, &CARD, None).unwrap();
     assert_eq!(p, after);
 }
 
@@ -143,5 +144,5 @@ fn a_loop_that_lanes_leave_one_by_one_has_no_such_form() {
         let k = b.make(Op::IntAdd, Ty::U32, &[k, one]);
         b.line(Stmt::Set(turns, k));
     });
-    assert!(run(&mut b.finish(), &CARD).is_err());
+    assert!(run(&mut b.finish(), &CARD, None).is_err());
 }

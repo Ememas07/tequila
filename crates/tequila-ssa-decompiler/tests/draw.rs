@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! Pixel, vertex and mesh programs as DXIL on the software adapter: they link
 //! into a pipeline and draw what the clean programs draw on the processor.
 //! Never on the card.

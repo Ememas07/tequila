@@ -172,6 +172,14 @@ impl Warp {
                         self.typed_view(&heap, entry(slot.entry), r.class, format, count as u32, &buffer);
                         continue;
                     }
+                    if memory.whole.contains(&n) {
+                        // One the title made as a buffer of texels. That it starts
+                        // further on is said to a raw access alone.
+                        let slot = entry(slot.entry);
+                        self.typed_view(&heap, slot, r.class, DXGI_FORMAT_R32_UINT, words.len() as u32, &buffer);
+                        slots[slot as usize] = 1 << 31 | 8 << 26 | 4;
+                        continue;
+                    }
                     self.view(&heap, entry(slot.entry), class, &buffer);
                 }
             }

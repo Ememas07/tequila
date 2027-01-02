@@ -16,6 +16,30 @@
 // 65536 pixels
 #define MAGIC 0x50543237u
 
+// Lighting and the guides for it change sides at the same whole tile.
+uint splitEdge(uint width, float split) { return uint(split * float(width)) & ~7u; }
+
+// What this renderer puts right on top of VIPT 0.4.2, a bit each ("fix" in settings.rs of
+// src/render/vipt, LARP_VIPT_QUALITY). Without its bit each place is as VIPT has it.
+#define FIX_ROUND 0x1u // the corners' normals are unpacked once
+#define FIX_VIEWS 0x2u // what names no view of the title's is not read
+#define FIX_SEED 0x4u // a cell that grew begins with the mean of the smaller ones
+#define FIX_CLOSE 0x8u // of many lamps in a tile the eight that the eye passes closest
+#define FIX_TILES 0x10u // what a tile knew of the lamps is of the place it showed
+#define FIX_CALM 0x20u // what was cut of bright rays comes back slowly
+#define FIX_SAME 0x40u // the way a tile's light comes from is kept for the same surface alone
+#define FIX_CLOTH 0x80u // lamps that come in flat over what people wear
+#define FIX_OWN 0x100u // what holds for leaves and curtains holds for their own pixels alone
+#define FIX_PLANTS 0x200u // the shade among plants by the matter, and none indoors
+#define FIX_RECALL 0x400u // the last frame's way only from the same face
+#define FIX_BALL 0x800u // what is close to a lamp gets its light as from a ball
+#define FIX_SENDS 0x1000u // through a leaf as much of a lamp as the title sends on
+#define FIX_INDOOR 0x2000u // lamps of the outdoors alone light nothing indoors
+#define FIX_NEAR 0x4000u // rays to a lamp end where the title's own do
+#define FIX_BACK 0x8000u // what is turned away from the sun keeps the title's shade
+#define FIX_SHEER 0x10000u // and so does what is thin, whichever way it is turned
+#define FIX_CRISP 0x20000u // the shade of leaves close by is the rays' own
+
 // The respray preview sets the transmission bit on vehicle paint too.
 // Stencil 0x4a is a vehicle (low three bits == 2) with bits 6 and 3 set.
 // GI bits 4..5 select the primary lobe (2 = clear coat), bit 3 its second layer.
@@ -25,9 +49,10 @@ bool transmitsLight(uint stencil, uint gi)
     bool previewCoat = (stencil & 0x4fu) == 0x4au && (gi & 0x38u) == 0x28u;
     return (stencil & 8u) != 0u && !previewCoat;
 }
-// How many pixels the picture may have: one of three (SIZES in full_pt.rs, which
-// takes the shaders that fit).
-#if defined(LARGE)
+// SIZES in render/vipt/world.rs. A pixel index takes 23 bits, a ray index 24.
+#if defined(UHD)
+#define PIXELS 8294400u
+#elif defined(LARGE)
 #define PIXELS 4980736u
 #elif defined(WIDE)
 #define PIXELS 3145728u
@@ -64,7 +89,8 @@ bool transmitsLight(uint stencil, uint gi)
 // 8 bytes: what it mirrors, how far that is.
 #define OFF_GLOW (OFF_LIGHT + PIXELS * 8u)
 // Light on the far side of what lets it through (leaves), 4 bytes packed,
-// 0xffffffff where the title's stays; the tick each 8 x 8 tile last had some.
+// 0xffffffff where the title's stays; for each 8 x 8 tile when it last had some: below
+// by the title's stencil, in the upper 16 bits by what its matter says ("leafStamp").
 #define OFF_THRU (OFF_GLOW + PIXELS * 8u)
 // The sun: how much of it gets there, what hides it (8 bits each); above, how
 // far before the pixel its rays start to be outside of the simpler bodies of
@@ -72,6 +98,10 @@ bool transmitsLight(uint stencil, uint gi)
 // has the surface, 0x4000 on somebody, 0x8000 known.
 #define OFF_SUN (OFF_THRU + PIXELS * 4u)
 #define OFF_LEAF (OFF_SUN + PIXELS * 4u)
+// A tick in 16 bits, never 0: that is "never". Whoever reads the tiles takes out what has
+// become old, or it would be true again after 65536 frames ("leaves", path.hlsl).
+uint leafStamp(uint tick) { uint t = tick & 0xffffu; return t ? t : 0xffffu; }
+bool leafFresh(uint stamp, uint tick) { return stamp != 0u && ((tick - stamp) & 0xffffu) < 4u; }
 // The lamps taken out of the title's own lighting this frame: place, mark.
 #define OFF_GONE (OFF_LEAF + PIXELS / 16u)
 // The title's cloud shadow, 256 x 256 x 8 bytes.
@@ -93,6 +123,7 @@ uint lampMark(uint w12, uint w16, uint w24, uint w28, uint w44)
 // roughens (8 bits), how far its cone starts behind it (8 bits); from 16 the
 // planes, from the lamp's place.
 #define LAMP_PLAIN 4096u // in the first word: the lamp throws no shadow in the title
+#define LAMP_OUTDOORS 8192u // and: by the title's own mark it lights nothing indoors
 #define OFF_CLIP (OFF_FINE + FINE_N * FINE_N * 8u)
 // The light in the haze: a header of 64 bytes (tick, which half is the newest,
 // strength), then twice FOG_X x FOG_Y x FOG_Z cells of 8 bytes, seen from the

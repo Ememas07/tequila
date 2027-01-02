@@ -109,3 +109,18 @@ flags = ["whole-instructions", "reviewed"]
 [site.fields]
 form = "code"
 code = 411
+
+[[site]]
+seam = "policy/script-time"
+name = "spare_for_field"
+rva = 0x3de52e2
+bytes = "498b45000fb748f8"
+blake3 = "6517eb44e35cbc662300f512f211533de81820636160604254a776d6101235c3"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+code = 108

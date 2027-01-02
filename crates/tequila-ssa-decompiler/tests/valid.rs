@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! From a clean program to a container the D3D12 runtime takes.
 #![cfg(windows)]
 

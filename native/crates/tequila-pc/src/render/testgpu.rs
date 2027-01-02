@@ -62,6 +62,17 @@ pub(crate) fn texture_2d(device: &ID3D12Device, width: u64, height: u32, mips: u
     r.expect("a 2D texture")
 }
 
+/// `TEQUILA_TEST_CARD`: the card with this in its name, where a PC has several; else Windows' own choice.
+fn named() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let name = std::env::var("TEQUILA_TEST_CARD").ok()?.to_lowercase();
+    // SAFETY: plain queries.
+    unsafe {
+        let all: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..).map_while(|i| all.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|d| String::from_utf16_lossy(&d.Description).to_lowercase().contains(&name)))
+    }
+}
+
 impl Gpu {
     /// `None` without a card (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
@@ -76,8 +87,13 @@ impl Gpu {
                 }
             }
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            match named() {
+                Some(card) => D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_1, &mut device),
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device),
+            }
+            .ok()?;
             let device = device?;
+            crate::d3d::tests::keep(&device);
             super::cvv::tried(&device);
             // (So that all that the tests record has it: `TEQUILA_TRAIL=1`.)
             if std::env::var("TEQUILA_TRAIL").is_ok_and(|v| v == "1") {

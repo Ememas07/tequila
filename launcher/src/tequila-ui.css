@@ -597,6 +597,31 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   color: var(--fg);
 }
 
+.top-notes-btn {
+  position: relative;
+}
+
+.top-nav .top-nav-right .top-notes-btn[aria-current="page"] {
+  box-shadow: inset 0 0 0 1.5px var(--accent-ink);
+  color: var(--fg);
+}
+
+/* There are notes that were not seen yet (the button's title says so, too) */
+.notes-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent-ink);
+  box-shadow: 0 0 0 2px var(--fill-solid);
+}
+
+.notes-dot[hidden] {
+  display: none;
+}
+
 .top-report-btn:disabled {
   opacity: 0.65;
   cursor: progress;
@@ -944,17 +969,21 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
 .top-nav[data-dense="4"] .top-tab {
   flex: 0 1 auto;
   min-width: 0;
-  min-width: calc-size(max-content, min(size, 94px));
+  min-width: calc-size(max-content, min(size, 84px));
   padding: 0 6px;
-}
-
-.top-nav[data-dense="4"]:has(.top-notes-btn:not([hidden])) .top-tab {
-  min-width: 0;
 }
 
 /* The banner on the first page says it in words */
 .top-nav[data-dense="4"] .top-ver-btn .rail-update-label {
   display: none;
+}
+
+.top-nav[data-dense="4"] :is(.top-report-btn, .top-notes-btn, .top-fluxer-btn, .top-bmc-btn) {
+  padding-inline: 9px;
+}
+
+.top-nav[data-dense="4"] .top-nav-right > button + button {
+  margin-left: -4px;
 }
 
 .top-nav[data-dense="4"] .win-btn {
@@ -1547,10 +1576,8 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
 }
 
 /* State badges: a dot or a glyph, a word, one tone per meaning */
-.engine-state,
 .mfg-status,
 .exp-badge,
-.native-badge,
 .teq-engine-badge,
 .readiness-pill,
 .runtime-tag,
@@ -1578,12 +1605,6 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   white-space: nowrap;
 }
 
-.quick-hint.engine-state {
-  color: var(--tone);
-  font: 650 12px/1.35 var(--font-sans);
-}
-
-.engine-state::before,
 .mfg-status::before {
   content: "";
   flex: none;
@@ -1603,7 +1624,6 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   height: 13px;
 }
 
-[data-engine="native"] .engine-state,
 .verify-badge[data-status="Downloading"] {
   --tone: var(--accent-ink);
   --tone-fill: var(--accent-soft);
@@ -1659,16 +1679,10 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   white-space: normal;
 }
 
-.exp-badge,
-.native-badge {
+.exp-badge {
   min-height: 20px;
   padding: 1px 8px;
   font-size: 11.5px;
-}
-
-.native-badge {
-  --tone: var(--accent-ink);
-  --tone-fill: var(--accent-soft);
 }
 
 .btn .exp-badge {
@@ -2096,13 +2110,8 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   margin-left: 5px;
 }
 
-.live-runtime {
-  flex-basis: 100%;
-}
-
 .live-stat-val small,
-.live-stat-label,
-.live-runtime {
+.live-stat-label {
   color: var(--text-2);
   font: 500 var(--fs-s)/1.4 var(--font-sans);
   letter-spacing: 0;
@@ -2510,6 +2519,15 @@ button.fact-item:hover {
   font: 450 var(--fs-s)/1.45 var(--font-sans);
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+
+.runtime-steps {
+  max-width: 84ch;
+  margin: 6px 0;
+  padding-left: 20px;
+  list-style: decimal;
+  color: var(--text-2);
+  font: 450 var(--fs-s)/1.45 var(--font-sans);
 }
 
 .runtime-files-note,
@@ -3572,6 +3590,14 @@ button.fact-item:hover {
   user-select: text;
 }
 
+.notice-body ol {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+}
+
 .notice-close {
   display: grid;
   flex: none;
@@ -4541,12 +4567,23 @@ button.fact-item:hover {
   letter-spacing: 0;
 }
 
-.log-row[data-source="stderr"] :is(.log-src, .log-msg) {
+.log-row[data-source="stderr"]:not([data-level="info"]) :is(.log-src, .log-msg),
+.log-row[data-level="warn"] :is(.log-src, .log-msg) {
   color: var(--warn-ink);
 }
 
 .log-row[data-source="launcher"] .log-msg {
   color: var(--text-2);
+}
+
+/* After the rules for the sources: an error stands out wherever it was written. */
+.log-row[data-source][data-level="error"] {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.log-row[data-source][data-level="error"] :is(.log-src, .log-msg) {
+  color: var(--danger-ink);
 }
 
 .console-empty {
@@ -4597,6 +4634,36 @@ button.fact-item:hover {
   color: var(--text-2);
 }
 
+.ask-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0 0 12px;
+}
+
+.ask-facts dt {
+  color: var(--text-2);
+}
+
+.ask-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ask-dialog .ask-warn {
+  color: var(--warn);
+}
+
+.ask-points {
+  margin: 0 0 18px;
+  padding-left: 20px;
+  color: var(--text-2);
+}
+
+.ask-points li + li {
+  margin-top: 6px;
+}
+
 .ask-never {
   display: flex;
   align-items: center;
@@ -4629,134 +4696,6 @@ button.fact-item:hover {
   gap: 8px;
 }
 
-/* Read-only release notes modal (release-notes-dialog.ts) */
-.release-notes-dialog {
-  width: min(680px, calc(100vw - 48px));
-  max-height: min(640px, calc(100vh - 48px));
-  padding: 0;
-  overflow: hidden;
-}
-
-.release-notes-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-
-.release-notes-head,
-.release-notes-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 24px;
-}
-
-.release-notes-head {
-  padding-top: 18px;
-  border-bottom: 1px solid var(--line);
-}
-
-.release-notes-head h2 {
-  margin: 0;
-}
-
-.release-notes-ver {
-  padding: 3px 9px;
-  border-radius: 99px;
-  background: var(--well-hi);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
-  color: var(--text-2);
-  font: 700 12px/1.3 var(--font-mono);
-}
-
-.release-notes-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: 16px 24px;
-  overflow-y: auto;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.release-notes-body :is(h3, h4) {
-  color: var(--fg);
-  font: 700 15px/1.4 var(--font-sans);
-  margin: 0 0 10px;
-}
-
-.release-notes-body h3:not(:first-child) {
-  margin-top: 20px;
-}
-
-.release-notes-body h4 {
-  font-size: 13.5px;
-  margin: 18px 0 8px;
-}
-
-.release-notes-body :is(p, ul, ol) {
-  margin: 0 0 10px;
-  color: var(--text-2);
-  font: 400 13.5px/1.55 var(--font-sans);
-}
-
-.release-notes-body :is(ul, ol) {
-  padding-left: 20px;
-}
-
-.release-notes-body li {
-  margin-bottom: 6px;
-}
-
-.release-notes-body strong {
-  color: var(--fg);
-  font-weight: 600;
-}
-
-.release-notes-body code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--well-hi);
-  color: var(--fg);
-  font: 500 12px/1.4 var(--font-mono);
-}
-
-.release-notes-body pre {
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--track);
-}
-
-.release-notes-body pre code {
-  padding: 0;
-  background: none;
-  line-height: 1.5;
-}
-
-.release-notes-body hr {
-  margin: 14px 0;
-  border: 0;
-  border-top: 1px solid var(--line);
-}
-
-.release-notes-link {
-  color: var(--accent-ink);
-}
-
-.release-notes-truncated,
-.release-notes-empty {
-  margin-top: 14px;
-  color: var(--text-3);
-  font-style: italic;
-}
-
-.release-notes-foot {
-  gap: 16px;
-  border-top: 1px solid var(--line);
-}
-
 .runtimes-optional {
   border-top: 1px solid var(--line);
 }
@@ -4778,17 +4717,6 @@ button.fact-item:hover {
 
 .runtimes-optional[open] > summary {
   border-bottom: 1px solid var(--line);
-}
-
-.release-notes-url {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-2);
-  font: 500 12px/1.4 var(--font-mono);
-  user-select: text;
 }
 
 /* ---------------------------------------------------------------------------

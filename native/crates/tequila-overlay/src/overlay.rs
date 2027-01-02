@@ -963,6 +963,9 @@ fn prepare_corner_tequila(snapshot: &tequila_perf::PerfSnapshot, output: CornerO
     let theme = theme::glass_theme();
     let CornerOutput { width, height, panel_percent } = output;
     let mut snapshot = snapshot.clone();
+    if crate::of(|now| now.anti_lag2) {
+        snapshot.reflex_label = Some("AL2".to_owned());
+    }
     if let Some(vram) = &mut snapshot.vram {
         pools(vram, theme.metric);
     }

@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! The passes that only make a program cheaper: each can be left out, and the
 //! program computes the same. All others are corrections or forms D3D12 needs,
 //! and always run.
@@ -22,6 +23,9 @@ pub enum Saving {
     Repeats,
     Marks,
     SharedRays,
+    Aligned,
+    Apart,
+    Meetings,
 }
 
 /// With which drivers the product has a pass on.
@@ -30,6 +34,10 @@ pub enum On {
     Every,
     /// Mesa's for AMD cards alone.
     Radv,
+    /// NVIDIA's own alone.
+    Nvidia,
+    /// With none, until the settings file asks for it.
+    Nobody,
 }
 
 impl On {
@@ -37,6 +45,8 @@ impl On {
         match self {
             On::Every => true,
             On::Radv => matches!(driver, Driver::Radv),
+            On::Nvidia => matches!(driver, Driver::Nvidia),
+            On::Nobody => false,
         }
     }
 }
@@ -54,7 +64,7 @@ const fn row(saving: Saving, name: &'static str, on: On, what: &'static str) -> 
 }
 
 /// In the order of [`Saving`].
-pub const ROWS: [Row; 11] = [
+pub const ROWS: [Row; 14] = [
     row(Saving::Again, "again", On::Every, "a question asked again behind its answer is asked once"),
     row(Saving::Arms, "arms", On::Every, "a read of both arms of a question is made once, in front of it"),
     row(Saving::Twins, "twins", On::Every, "what two arms end with alike stands once behind them"),
@@ -67,6 +77,10 @@ pub const ROWS: [Row; 11] = [
     row(Saving::Marks, "marks", On::Every, "a mask that the way to a descriptor loses anyway goes"),
     // A gain for Mesa's driver only. AMD's for Windows makes the same of both forms.
     row(Saving::SharedRays, "shared-rays", On::Radv, "ray queries never in use together are one object"),
+    row(Saving::Aligned, "aligned", On::Nvidia, "reads and writes of several words say what divides their address"),
+    row(Saving::Apart, "apart", On::Nvidia, "a wave of 64 whose halves do the same on their own runs as two of 32"),
+    // Not measured on a card yet.
+    row(Saving::Meetings, "meetings", On::Nobody, "the halves of a wave of 64 are waves of 32 that meet to answer each other"),
 ];
 
 /// Which of them run.
@@ -140,11 +154,17 @@ mod tests {
     }
 
     #[test]
-    fn queries_are_shared_on_radv_alone_and_all_else_everywhere() {
-        assert_eq!(Savings::of(Driver::Radv), Savings::ALL);
-        let others = Savings::ALL.with("shared-rays", false).unwrap();
-        for driver in [Driver::Amd, Driver::Nvidia, Driver::Intel, Driver::Other] {
-            assert_eq!(Savings::of(driver), others, "{driver:?}");
+    fn what_helps_one_driver_is_on_with_that_one_alone() {
+        for driver in [Driver::Amd, Driver::Radv, Driver::Nvidia, Driver::Intel, Driver::Other] {
+            for r in &ROWS {
+                let on = match r.name {
+                    "shared-rays" => driver == Driver::Radv,
+                    "aligned" | "apart" => driver == Driver::Nvidia,
+                    "meetings" => false,
+                    _ => true,
+                };
+                assert_eq!(Savings::of(driver).has(r.saving), on, "{} with {driver:?}", r.name);
+            }
         }
     }
 }
