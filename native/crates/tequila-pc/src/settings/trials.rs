@@ -3,6 +3,8 @@
 //!
 //! A mark goes after [`PROVEN_PRESENTS`] presents with its feature at work. It is lifted for a while after [`IDLE_PRESENTS`] presents without it
 //! (menus, loading), so that an end there is not blamed on it, and set again when the feature is back. A clean end of the game takes it away.
+//! For the upscaler, at work means that the one chosen made the picture: while ANR gets ready (or is refused) another's pictures in its place do not
+//! count, so they cannot prove `upscaler=anr` (`render::dlss::evaluated`).
 //!
 //! [`TrialsState`] is the whole of the rules and touches no file and no environment; [`Trials`] keeps it on disk.
 
@@ -588,6 +590,8 @@ impl Trials {
     pub(crate) fn clean_exit(&mut self) {
         self.state.clean_exit();
         self.keep();
+        // (ANR's mark against crashes is of the same kind: a game that ends as it should did not end in the library.)
+        tequila_anr::clean_exit();
     }
 
     pub(crate) fn forget_failure(&mut self, group: Group) {
@@ -789,6 +793,19 @@ mod tests {
             assert_eq!(s.tick_present(UP, true), Tick::Unchanged);
         }
         assert_eq!(s.tick_present(UP, true), Tick::Proven);
+    }
+
+    /// While ANR gets ready another makes the pictures, and the presents tell of no work of ANR's.
+    #[test]
+    fn what_stands_in_for_anr_does_not_prove_it() {
+        let mut s = TrialsState::default();
+        let anr = upscaler("anr");
+        assert_eq!(begin(&mut s, &anr), Attempt::Marked);
+        assert_eq!(presents(&mut s, false, 10 * PROVEN_PRESENTS), [Tick::Lifted]);
+        // ANR takes over with a reset of the engine's, which sets the mark again before its first picture.
+        assert_eq!(begin(&mut s, &anr), Attempt::Marked);
+        assert_eq!(fallbacks(&restart(&s).1), [Fallback::Default]);
+        assert_eq!(presents(&mut s, true, PROVEN_PRESENTS), [Tick::Proven]);
     }
 
     #[test]

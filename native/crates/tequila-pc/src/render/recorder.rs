@@ -706,6 +706,7 @@ impl Renderer {
         super::card::look();
         super::pressure::frame();
         vipt::frame(self);
+        self.views.waits_anew();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }

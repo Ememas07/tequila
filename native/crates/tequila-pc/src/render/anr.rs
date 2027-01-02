@@ -12,9 +12,13 @@
 //! **A list of its own.** The library watches the card's lists, and moves what a list does after its work into one of its own. So its work is the last
 //! of a list of ours: what it reads is made ready in the list before, and what is done to its picture goes into the one behind.
 //!
+//! **Faults of the card's driver.** While it begins or makes a feature a mark lies in its folder, named for the card and driver
+//! ([`tequila_anr::watch`]). A run that finds it there leaves ANR out: the last one ended in the library. And a size the card has no memory for is not
+//! switched to ([`has_room`]): another upscaler does it until the engine draws another.
+//!
 //! What the engine says is read by [`super::dlss`], which calls [`picture`].
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +26,7 @@ use std::time::{Duration, Instant};
 use tequila_anr::{Feature, Kind, Level, Library};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
 use windows::core::Interface;
 
 use super::dlss::{self, held};
@@ -93,6 +98,16 @@ pub(super) fn begin() {
     let work = move || {
         let began = Instant::now();
         let folder = folder().unwrap_or_default();
+        // (Before anything of the library's is called.)
+        if let Some(mark) = mark_of_card(&card.device)
+            && let Err(mark) = tequila_anr::watch(folder.join(mark))
+        {
+            let why = format!("the last run with this card and driver ended inside it, which was likely the driver's fault (delete {} to try again)", mark.display());
+            tracing::warn!("ANR: left out: {why}. Another upscaler takes its place");
+            super::generate::offered_by_anr(Err(why.clone()));
+            gives_up(why);
+            return;
+        }
         tracing::info!("ANR (experimental): begins, from {}", folder.display());
         // SAFETY: the card's device stays until the program ends.
         match unsafe { Library::begin(&folder, card.device.as_raw(), tell) } {
@@ -126,9 +141,29 @@ pub(super) fn begin() {
 
 fn fails(why: String) {
     tracing::error!("ANR: not to be had in this run: {why}. Another upscaler takes its place");
+    gives_up(why);
+}
+
+fn gives_up(why: String) {
     let _ = WHY.set(why);
     UP.store(false, Release);
     STAGE.store(FAILED, Release);
+}
+
+/// The name of the mark against crashes for this card and its driver: with another of either the library is tried again.
+fn mark_of_card(device: &ID3D12Device) -> Option<String> {
+    // SAFETY: plain creations and questions.
+    let (said, driver) = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+        (adapter.GetDesc1().ok()?, adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()?)
+    };
+    Some(mark_name(said.VendorId, said.DeviceId, driver as u64))
+}
+
+fn mark_name(vendor: u32, device: u32, driver: u64) -> String {
+    let version: Vec<String> = (0..4).rev().map(|part| (driver >> (16 * part) & 0xffff).to_string()).collect();
+    format!("tequila-crash-guard-{vendor:04x}-{device:04x}-{}.txt", version.join("."))
 }
 
 /// Once it has begun; none while it does, or if it failed.
@@ -138,6 +173,10 @@ pub(super) fn library() -> Option<Arc<Library>> {
 
 /// Whether it can make the engine's picture now. Asked for each frame while it is chosen, which is what gets it ready.
 pub(super) fn there() -> bool {
+    // (Not at sizes the card has no memory for: another does it until the engine has others.)
+    if no_room() {
+        return false;
+    }
     if UP.load(Acquire) {
         return true;
     }
@@ -184,6 +223,7 @@ pub(super) fn stands() -> String {
     match STAGE.load(Acquire) {
         ASLEEP => "ANR (experimental) is not in the folder anr. The launcher's Runtimes page says how to get it.".into(),
         BEGINS => "ANR (experimental) gets ready. The first time can take minutes.".into(),
+        BEGUN if no_room() => "ANR (experimental) has not the card's memory for this resolution: another upscaler does it. Draw less for ANR.".into(),
         BEGUN if UP.load(Acquire) => "ANR (experimental) is ready.".into(),
         BEGUN => "ANR (experimental) is ready soon: it takes over by itself.".into(),
         _ => format!("ANR failed, until the next start: {}", WHY.get().map_or("the log says why", String::as_str)),
@@ -269,8 +309,74 @@ static READY: Mutex<Vec<(bool, Made)>> = Mutex::new(Vec::new());
 /// The engine begins with an upscaler, be it this one or another.
 pub(super) fn describes(marks: u32, render: [u32; 2], output: [u32; 2]) {
     if !render.contains(&0) && !output.contains(&0) {
-        *held(&SHAPE) = Some(Shape { marks, render, output });
+        let was = held(&SHAPE).replace(Shape { marks, render, output });
+        // (Other sizes than before: the card's memory is looked at anew.)
+        if was.is_none_or(|was| was.render != render || was.output != output) {
+            *held(&NO_ROOM) = None;
+        }
     }
+}
+
+// ---- Room on the card ----------------------------------------------------------------------------------------------------------------------
+
+/// What PPX's model took on top in one picture drawn at 3840x2160. That ran a 16 GB card over (18 of 14.4 GB): a fault of its memory management,
+/// and the device hung.
+const SPIKE_BYTES: u64 = 4403 << 20;
+const SPIKE_PIXELS: u64 = 3840 * 2160;
+/// More pixels drawn than this, or as many and all of the screen, and the card's memory is looked at first. (It is what "quality" draws for 3840x2160.)
+const LARGE: u64 = 2560 * 1440;
+/// The most pixels drawn for a picture it made, since it last took over: so large it fits.
+static FITTED: AtomicU64 = AtomicU64::new(0);
+/// The engine's drawn and shown size when ANR was refused for want of room.
+static NO_ROOM: Mutex<Option<[[u32; 2]; 2]>> = Mutex::new(None);
+
+fn pixels([width, height]: [u32; 2]) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+/// What has to be free on the card before it is made for these sizes; none: that is not looked at. By the pixels drawn, from the one size it was seen.
+fn room_wanted(render: [u32; 2], output: [u32; 2], fitted: u64) -> Option<u64> {
+    let drawn = pixels(render);
+    // (All of the screen from 2560x1440 on, or more than "quality" draws for 3840x2160.)
+    let large = drawn > LARGE || drawn == LARGE && render == output;
+    (large && drawn > fitted).then(|| SPIKE_BYTES * drawn / SPIKE_PIXELS)
+}
+
+/// The engine's sizes, by which a refusal is kept. (What is drawn for a picture may be less than what the engine said it draws at the most.)
+fn engines_sizes() -> Option<[[u32; 2]; 2]> {
+    (*held(&SHAPE)).map(|shape| [shape.render, shape.output])
+}
+
+/// Whether it was refused at the sizes the engine has now.
+fn no_room() -> bool {
+    let sizes = engines_sizes();
+    sizes.is_some() && *held(&NO_ROOM) == sizes
+}
+
+/// Whether the card has the memory for it at this size. If not, it is not there until the engine has other sizes, and that is said once.
+fn has_room(shape: Shape) -> bool {
+    if no_room() {
+        return false;
+    }
+    let Shape { render, output, .. } = shape;
+    let Some(wanted) = room_wanted(render, output, FITTED.load(Relaxed)) else { return true };
+    // (Nobody knows how much there is: it goes on.)
+    let Some([used, budget]) = card::memory_used().filter(|&[_, budget]| budget != 0) else { return true };
+    let free = budget.saturating_sub(used);
+    if free >= wanted {
+        return true;
+    }
+    tracing::warn!(
+        "ANR: not switched to {render:?} drawn for {output:?}: that can take {} MiB at once, and {} MiB are free ({} of {} MiB used). Another upscaler \
+         does it; draw less or lower the texture quality for ANR",
+        wanted >> 20,
+        free >> 20,
+        used >> 20,
+        budget >> 20
+    );
+    let sizes = engines_sizes();
+    *held(&NO_ROOM) = sizes;
+    false
 }
 
 /// Our own programs around the library's work, before a picture needs them.
@@ -294,6 +400,9 @@ fn warm(library: Arc<Library>, shape: Shape) {
             if since.elapsed() >= 2 * late(rr::asked() && rays()) {
                 fails("what makes its pictures did not come".into());
             }
+            return;
+        }
+        if !has_room(shape) {
             return;
         }
         *warms = Some(Instant::now());
@@ -327,6 +436,8 @@ fn warm(library: Arc<Library>, shape: Shape) {
 pub(super) fn rests() {
     if UP.swap(false, AcqRel) {
         *held(&WARMS) = None;
+        // (What took the memory meanwhile is not known: a large size is looked at again.)
+        FITTED.store(0, Relaxed);
         let ready = std::mem::take(&mut *held(&READY));
         ready.into_iter().for_each(|(_, made)| leave(Some(made)));
     }
@@ -369,6 +480,9 @@ impl Side {
             return;
         }
         let Some(library) = library() else { return };
+        if !has_room(shape) {
+            return;
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let work = move || {
             // (If the engine let go of its upscaler meanwhile nobody takes it.)
@@ -496,7 +610,6 @@ impl Context {
     }
 
     /// The library made the last picture.
-    #[cfg(test)]
     pub(super) fn is_at_work(&self) -> bool {
         self.last.is_some()
     }
@@ -714,6 +827,7 @@ pub(super) unsafe fn picture(context: &mut Context, r: &mut Recorder, renderer: 
     }
     if does != Does::Plainly {
         context.refused = 0;
+        FITTED.fetch_max(pixels(render), Relaxed);
         first(does);
     }
     LAST_WAS_RAYS.store(does == Does::Rays, Relaxed);
@@ -838,3 +952,26 @@ impl One<'_> {
 #[cfg(test)]
 #[path = "anr_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod safety_tests {
+    use super::{mark_name, room_wanted};
+
+    #[test]
+    fn only_a_large_size_that_has_not_fitted_wants_room() {
+        let [quality, native, screen] = [[2560, 1440], [3840, 2160], [2560, 1440]];
+        assert_eq!(room_wanted(native, native, 0), Some(4403 << 20));
+        assert_eq!(room_wanted([1920, 1080], [3840, 2160], 0), None);
+        assert_eq!(room_wanted(quality, native, 0), None);
+        assert!(room_wanted(screen, screen, 0).is_some());
+        assert_eq!(room_wanted([1920, 1080], [1920, 1080], 0), None);
+        // One no larger than a size it made pictures at is no switch to a larger one.
+        assert_eq!(room_wanted(native, native, 3840 * 2160), None);
+        assert!(room_wanted(native, native, 2560 * 1440).is_some());
+    }
+
+    #[test]
+    fn the_mark_is_named_for_the_card_and_its_driver() {
+        assert_eq!(mark_name(0x1002, 0x7550, 32 << 48 | 21 << 16 | 1008), "tequila-crash-guard-1002-7550-32.0.21.1008.txt");
+    }
+}

@@ -11,12 +11,13 @@
 //! - It watches the card's queues and lists. What a list does after a picture was recorded into it goes into a list of the library's. So a picture is
 //!   best the last work of its list.
 //! - What it says goes to the caller's log ([`Level`]), at most [`MOST_LINES`] lines, so that a fault in each frame does not fill the disk.
+//! - A fault of the card's driver while it begins or makes a feature can end the whole program. A mark on disk tells the next run of it ([`watch`]).
 mod abi;
 
 use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub use abi::{AUTO_EXPOSURE, DEPTH_INVERTED, HDR, ROUGHNESS_AS_PAINTED, VECTORS_AS_DRAWN, VECTORS_JITTERED};
 
@@ -88,7 +89,106 @@ impl Drop for Library {
     }
 }
 
-static TELL: std::sync::OnceLock<Tell> = std::sync::OnceLock::new();
+static TELL: OnceLock<Tell> = OnceLock::new();
+
+/// What stands in the mark, for who finds it.
+const MARK_SAYS: &str = "Apex Neural Rendering (anr.dll) was getting ready when this file was written. It goes when that is through or the game ends as \
+it should. If it is still here, the game ended while ANR was at it (a fault of the graphics card's driver, likely), and ANR is left out on this card \
+with this driver. Delete the file to try ANR again.\n";
+
+/// The mark on disk against crashes in the library ([`watch`]).
+struct Guard {
+    mark: PathBuf,
+    state: Mutex<AtWork>,
+}
+
+#[derive(Default)]
+struct AtWork {
+    now: u32,
+    /// A feature was made in this run: the driver can, and a "no" later is no sign of a crash.
+    made: bool,
+    /// The mark on disk is of this run.
+    written: bool,
+}
+
+impl Guard {
+    fn new(mark: PathBuf) -> Guard {
+        Guard { mark, state: Mutex::new(AtWork::default()) }
+    }
+
+    /// Runs `work` with the mark on disk; `feature`: it makes one. The mark goes when nothing else is at work and the library did not make a feature
+    /// here, or this or an earlier one was made. Else it stays, and only a clean end ([`clean_exit`]) takes it: a run that ends soon after
+    /// such a "no" was likely ended by what said it.
+    fn over<T>(&self, feature: bool, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.starts();
+        let done = work();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.now -= 1;
+        state.made |= feature && done.is_ok();
+        if state.now == 0 && (state.made || !feature) {
+            self.goes(&mut state);
+        }
+        done
+    }
+
+    fn starts(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.now += 1;
+        // (To the disk at once: what it guards against may take the whole PC along.)
+        let written = std::fs::File::create(&self.mark).and_then(|mut file| {
+            std::io::Write::write_all(&mut file, MARK_SAYS.as_bytes())?;
+            file.sync_all()
+        });
+        match written {
+            Ok(()) => state.written = true,
+            Err(why) => {
+                if let Some(tell) = TELL.get() {
+                    tell(Level::Warning, &format!("no mark against a crash could be written ({}: {why})", self.mark.display()));
+                }
+            }
+        }
+    }
+
+    fn goes(&self, state: &mut AtWork) {
+        if state.written && std::fs::remove_file(&self.mark).is_ok() {
+            state.written = false;
+        }
+    }
+
+    fn clean_exit(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.goes(&mut state);
+    }
+}
+
+static GUARD: OnceLock<Guard> = OnceLock::new();
+
+/// From here on the file `mark` is there while the library begins or makes a feature, so that a program that ends in there leaves it. The caller puts
+/// the card and its driver into the name. Once in a run, before [`Library::begin`].
+///
+/// An error: the file is there already, from such a run, and the library is better left alone.
+pub fn watch(mark: PathBuf) -> Result<(), PathBuf> {
+    if mark.exists() {
+        return Err(mark);
+    }
+    let _ = GUARD.set(Guard::new(mark));
+    Ok(())
+}
+
+/// The program ends as it should, whatever the library is at: the mark of this run goes.
+pub fn clean_exit() {
+    if let Some(guard) = GUARD.get() {
+        guard.clean_exit();
+    }
+}
+
+/// [`Guard::over`], where one watches.
+fn guarded<T>(feature: bool, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match GUARD.get() {
+        Some(guard) => guard.over(feature, work),
+        None => work(),
+    }
+}
 
 /// How many lines were written down, and how many errors.
 struct Lines([AtomicU32; 2]);
@@ -134,14 +234,23 @@ impl Library {
     /// # Safety
     /// `device` is a live `ID3D12Device`, and stays for as long as this and its features do.
     pub unsafe fn begin(folder: &Path, device: *mut c_void, tell: Tell) -> Result<Arc<Library>, String> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
         let _ = TELL.set(tell);
         let file = folder.join(LIBRARY);
         if !file.is_file() {
             return Err(format!("there is no {}", file.display()));
         }
+        // SAFETY: the caller's.
+        guarded(false, || unsafe { Self::load(&file, device) })
+    }
+
+    /// What [`Self::begin`] does with the library's `file`.
+    ///
+    /// # Safety
+    /// As [`Self::begin`].
+    unsafe fn load(file: &Path, device: *mut c_void) -> Result<Arc<Library>, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
         let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a text with an end; the library stays loaded, also after it was ended: its hooks may outlive it.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -229,11 +338,15 @@ impl Library {
             frames: abi::CreateFrames { format, transfer: 0, nits: 80.0, most: most.max(1), no_cuts: 0, cut_degrees: 45.0, check_hudless: 0, model: 0 },
         };
         let mut handle = std::ptr::null_mut();
-        // SAFETY: begun by the library; a description that lives for the call, a place for the answer.
-        self.check(unsafe { self.table.create.ok_or("it makes nothing")?(self.context, &asked, &mut handle) })?;
-        if handle.is_null() {
-            return Err("it made nothing and did not say why".into());
-        }
+        let create = self.table.create.ok_or("it makes nothing")?;
+        guarded(true, || {
+            // SAFETY: begun by the library; a description that lives for the call, a place for the answer.
+            self.check(unsafe { create(self.context, &asked, &mut handle) })?;
+            if handle.is_null() {
+                return Err("it made nothing and did not say why".into());
+            }
+            Ok(())
+        })?;
         Ok(Feature { library: self.clone(), handle, kind })
     }
 }
@@ -486,6 +599,33 @@ mod tests {
         // SAFETY: nothing is loaded, so the device is not looked at.
         let why = unsafe { Library::begin(&folder, std::ptr::null_mut(), |_, _| ()) }.err().unwrap();
         assert!(why.starts_with("there is no ") && why.ends_with(LIBRARY), "{why}");
+    }
+
+    #[test]
+    fn the_mark_against_crashes_is_there_while_it_works_and_stays_after_a_no() {
+        let mark = std::env::temp_dir().join(format!("tequila-anr-mark-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let guard = Guard::new(mark.clone());
+        let no = || Err::<(), String>("-13".into());
+        // Beginning: whatever it answers, the program is still here.
+        let begun = guard.over(false, || {
+            assert!(mark.is_file());
+            no()
+        });
+        assert!(begun.is_err() && !mark.exists());
+        // No feature, before any was made: it stays, for a run that ends now. A clean end takes it.
+        assert!(guard.over(true, no).is_err() && mark.is_file());
+        guard.clean_exit();
+        assert!(!mark.exists());
+        assert!(guard.over(true, || Ok(())).is_ok() && !mark.exists());
+        // The driver can: a "no" now is no sign of a crash.
+        assert!(guard.over(true, no).is_err() && !mark.exists());
+        // One that another run left is not ours to take, and says to leave the library alone.
+        std::fs::write(&mark, "left").unwrap();
+        Guard::new(mark.clone()).clean_exit();
+        assert!(mark.is_file());
+        assert_eq!(watch(mark.clone()), Err(mark.clone()));
+        std::fs::remove_file(&mark).unwrap();
     }
 
     #[test]

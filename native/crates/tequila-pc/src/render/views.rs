@@ -96,8 +96,8 @@ fn fallback_sampler(slot: u32, clamp: bool) -> D3D12_SAMPLER_DESC {
 
 /// Frames after which no list reads a view that was written over, or a place that was given back.
 pub(super) const FRAMES: u64 = 6;
-/// The same for a block of the ring. (The engine lets the card fall two frames behind at most: it has its ready tables twice.)
-const RING_FRAMES: usize = 4;
+/// The same for a block of the ring. (Matches `ends.rs`: a frame is counted after lists begun three counted frames earlier finish.)
+const RING_FRAMES: usize = 3;
 /// Frames in which every persistent slot is looked at once ([`Views::look_through`]).
 const ROUND: u32 = 32;
 /// How long after a buffer's views the engine has said that it made the buffer.
@@ -234,10 +234,26 @@ impl Blocks {
     }
     pub(crate) fn take(&self) -> u64 {
         let n = self.next.fetch_add(1, Relaxed);
-        if n - self.done.load(Relaxed) >= self.count {
-            self.over.fetch_add(1, Relaxed);
+        let taken = n - self.done.load(Relaxed);
+        if taken >= self.count {
+            // (Nobody can be made to wait for one here: whoever ends the frames may be among those who take. The one taken longest ago is used again.)
+            let over = self.over.fetch_add(1, Relaxed) + 1;
+            if over.is_power_of_two() {
+                self.overflowed(over, taken);
+            }
         }
         n % self.count
+    }
+
+    #[cold]
+    fn overflowed(&self, over: u64, taken: u64) {
+        tracing::warn!(
+            blocks = self.count,
+            taken,
+            over,
+            "PC renderer: a ring of blocks is full, and a block that a list may still read was handed out again (pictures may be wrong). Blocks are \
+             free again {RING_FRAMES} frames that count after they were taken"
+        );
     }
     pub(crate) fn frame(&self) {
         let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
@@ -407,6 +423,15 @@ const BRING: Duration = Duration::from_millis(50);
 /// And how long for one the title writes again and again (a film's picture, its own small map of depths): the slot shows the one before, which
 /// is a frame old, and the next frame has it.
 const BRING_AGAIN: Duration = Duration::from_millis(8);
+/// The same for one the title writes itself, where the slot shows an older picture of it already.
+const BRING_SHOWN: Duration = Duration::from_millis(2);
+/// How long the waits of one frame may take together before a slot that shows an older picture of its texture goes on with it at once
+/// (`LARP_PC_TEX_WAIT_BUDGET_MS`). A slot that shows nothing of it yet is waited for all the same: work done only once would read nothing.
+const WAITS_A_FRAME: Duration = Duration::from_millis(8);
+
+fn waits_a_frame(said: Option<&str>) -> Duration {
+    said.and_then(|v| v.trim().parse().ok()).map_or(WAITS_A_FRAME, Duration::from_millis)
+}
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
 /// the title writes itself, or has written [`COUNTED`] times since the slot shows it. Above these the slot counts what came to it.
@@ -503,6 +528,8 @@ pub(crate) struct Counts {
     without: AtomicU64,
     bringing: AtomicU64,
     bringing_most: AtomicU64,
+    /// Not waited for, as the frame's waits were spent.
+    spared: AtomicU64,
     samplers: AtomicU64,
     /// Records past the title's slots, and the highest number seen.
     beyond: AtomicU64,
@@ -786,6 +813,11 @@ pub(crate) struct Views {
     whose: Box<[AtomicU64]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
+    /// Whether a slot shows a picture of [`Self::whose`] already, if an older one. Written with [`Places::making`] of the slot.
+    older: Box<[AtomicBool]>,
+    /// What a frame has for waits ([`waits_a_frame`]), and how much of it is spent, in microseconds.
+    wait_budget: Duration,
+    waited: AtomicU64,
     /// Exact membership of the persistent slots in keeps. Writers hold making(slot)
     /// and publish changes under the shard lock. Buffer-to-buffer writes only read it.
     kept: Option<Box<[AtomicBool]>>,
@@ -1178,6 +1210,9 @@ impl Views {
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
+            older: (0..TITLE).map(|_| AtomicBool::new(false)).collect(),
+            wait_budget: waits_a_frame(std::env::var("LARP_PC_TEX_WAIT_BUDGET_MS").ok().as_deref()),
+            waited: AtomicU64::new(0),
             keeps: ShardMap::new(views_shard_opt()),
             fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
@@ -1933,6 +1968,7 @@ impl Views {
     fn advance_turn(&self, slot: u32) -> u32 {
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
         self.waits[slot as usize].store(0, Release);
+        self.older[slot as usize].store(false, Release);
         turn
     }
 
@@ -3058,8 +3094,12 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        // (What came is counted anew: another texture, as a rule.)
-        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
+        // (For another texture, what came is counted anew, and the slot shows nothing of it yet. A view of the same one written anew, say for other
+        // levels, keeps that it is written again and again.)
+        if self.whose[slot as usize].load(Relaxed) != handle {
+            self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
+            self.older[slot as usize].store(false, Release);
+        }
         self.whose[slot as usize].store(handle, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
@@ -3108,6 +3148,7 @@ impl Views {
                 None => self.null(slot, 4),
             }
         }
+        self.older[slot as usize].store(what.is_some(), Release);
         let before = if what.is_none() && self.unkept(slot) {
             None
         } else {
@@ -3130,6 +3171,9 @@ impl Views {
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
     /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not. One the title keeps writing is no such work: it is waited
     /// for no longer than [`BRING_AGAIN`].
+    ///
+    /// A slot that shows an older picture of the texture can go on with it: its wait takes no more than what the frame has left for waits
+    /// ([`WAITS_A_FRAME`]), and for a texture the title writes itself, no more than [`BRING_SHOWN`].
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
@@ -3137,21 +3181,37 @@ impl Views {
         if now & WORTH == 0 {
             return self.finish_fade(slot);
         }
-        let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
+        let handle = self.whose[slot as usize].load(Acquire);
+        let usual = if now & OFTEN != 0 { BRING_AGAIN } else { BRING };
+        // (`cut`: the frame's budget leaves less than the slot would be waited for.)
+        let (limit, cut) = if self.older[slot as usize].load(Acquire) {
+            let left = self.wait_budget.saturating_sub(Duration::from_micros(self.waited.load(Relaxed)));
+            if left.is_zero() {
+                self.counts.spared.fetch_add(1, Relaxed);
+                return self.finish_fade(slot);
+            }
+            let most = if self.files.of_title_memory(handle) { BRING_SHOWN } else { usual };
+            (most.min(left), left < most)
+        } else {
+            (usual, false)
+        };
+        let first = now / CAME;
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
         // (What makes it finer may be held for a later frame, and that frame may begin only after this.)
-        let hurried = self.files.hurry(self.whose[slot as usize].load(Acquire));
+        let hurried = self.files.hurry(handle);
         let came = self.files.wait(limit, || there(waits.load(Acquire)));
         drop(hurried);
         let took = began.elapsed().as_micros() as u64;
+        self.waited.fetch_add(took, Relaxed);
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
         c.bringing.fetch_add(took, Relaxed);
         c.bringing_most.fetch_max(took, Relaxed);
         slow::spent(On::Textures, began.elapsed());
-        if !came {
+        // (A wait cut short says nothing of whether the texture is worth waiting for: the next frame may try again.)
+        if !came && !cut {
             let w = waits.fetch_and(!WORTH, Release);
             if n < 12 {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
@@ -3234,7 +3294,13 @@ impl Views {
         self.shifts.va
     }
 
+    /// The engine ended a frame, one that counts or not ([`super::ends`]): what a frame has for waits is whole again.
+    pub(crate) fn waits_anew(&self) {
+        self.waited.store(0, Relaxed);
+    }
+
     pub(crate) fn frame(&self) {
+        self.waits_anew();
         if let Some(d) = &self.deferred {
             d.rotate(self);
         }
@@ -3320,7 +3386,7 @@ impl Views {
         let (entries, same) = c.entries();
         let [named, tops] = self.scenes.counts();
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; structures of instances: {} built, named by {} slots, shown {} times; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}, {} not waited for as the frame's waits were spent), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; structures of instances: {} built, named by {} slots, shown {} times; showing nothing: {n:?}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -3346,6 +3412,7 @@ impl Views {
             c.without.load(Relaxed),
             c.bringing.load(Relaxed) as f64 / 1000.0,
             c.bringing_most.load(Relaxed) as f64 / 1000.0,
+            c.spared.load(Relaxed),
             c.samplers.load(Relaxed),
             c.transient.load(Relaxed),
             c.loose.load(Relaxed),
@@ -5713,12 +5780,9 @@ mod tests {
         v.frame();
         assert_eq!((v.shown(50), reads(50), counts()), (None, vec![0; 16], [1, 0]));
         // One the title writes itself, and faster than it is brought: whoever needs it waits for what was written before he came, and no longer.
+        // (The slot shows nothing of it yet, so the wait is a long one.)
         let at = tiled.as_ptr() as u64;
         v.describe(54, &record(at, 0));
-        assert!(v.is_coming(54));
-        files.settle();
-        assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
-        files.memory_written(at);
         assert!(v.is_coming(54));
         std::thread::scope(|s| {
             let waits = s.spawn(|| v.bring(54));
@@ -5736,7 +5800,7 @@ mod tests {
         assert_eq!((v.is_coming(54), counts()), (true, [2, 0]));
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
-        // One written again and again is waited for a short time only, and the slot shows the one before.
+        // One written again and again.
         let often = || v.waits[54].load(Acquire) & OFTEN != 0;
         assert!(!often());
         for _ in 0..COUNTED {
@@ -5744,16 +5808,47 @@ mod tests {
             files.settle();
         }
         assert!(often());
+        // The slot shows the one before: it is waited for a short time only. (A frame on, what it has for waits is whole again.)
+        v.frame();
         files.memory_written(at);
         let began = Instant::now();
         v.bring(54);
-        assert!((BRING_AGAIN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
+        assert!((BRING_SHOWN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
         assert_eq!((v.is_coming(54), counts(), reads(54)), (false, [2, 1], row(0)));
         files.settle();
-        // Another texture in its place: from the beginning.
+        // The frame's waits are spent: such a slot goes on with the one before at once, and it is still worth waiting for.
+        let spared = || v.counts.spared.load(Relaxed);
+        files.memory_written(at);
+        v.waited.store(v.wait_budget.as_micros() as u64, Relaxed);
+        v.bring(54);
+        assert_eq!((v.is_coming(54), counts(), spared(), reads(54)), (true, [2, 1], 1, row(0)));
+        // One that shows nothing of its texture yet is waited for all the same.
+        let new = brought(1);
+        v.describe(57, &record(new, 1));
+        assert!(v.is_coming(57));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                files.settle();
+            });
+            v.bring(57);
+        });
+        assert_eq!((v.is_coming(57), counts(), spared(), reads(57)), (false, [3, 1], 1, row(1)));
+        v.frame();
+        assert_eq!(v.waited.load(Relaxed), 0);
+        files.settle();
+        // Its view written anew, for other levels: it is still written again and again.
         v.describe(54, &record(at, 1));
         files.settle();
-        assert_eq!((often(), reads(54)), (false, row(1)));
+        assert_eq!((often(), reads(54)), (true, row(1)));
+        // Another texture in its place: from the beginning.
+        let another = brought(2);
+        files.settle();
+        v.describe(54, &record(another, 2));
+        assert_eq!((often(), reads(54)), (false, row(2)));
+        v.describe(54, &record(at, 1));
+        files.settle();
+        assert_eq!(reads(54), row(1));
         // It becomes ours while the engine writes another view into a slot that shows it: the engine's stays.
         let other = brought(2);
         files.settle();

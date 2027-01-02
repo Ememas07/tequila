@@ -442,8 +442,7 @@ impl Loader {
     fn routed(&self, handle: u64, pressure: Pressure) -> Result<Supply, Live> {
         let Handed { ask } = lock(&self.handed).get(&handle).copied().ok_or(Live::Other)?;
         let store = self.store().ok_or(Live::NoStore)?;
-        // (DirectStorage unpacks from memory on the card. Rows for copies lie in the processor's.)
-        if pressure == Pressure::Tight {
+        if short_of_memory(self.wire.format(), pressure, super::card::refused()) {
             return Err(Live::Pressure);
         }
         if lock(&self.broken).contains(&(ask.content, ask.key)) {
@@ -515,6 +514,12 @@ impl Loader {
         self.counts.batches.fetch_add(1, Relaxed);
         self.wire.close(status_of(batches.ended), batches.ended);
         Some((self.wire.fence(), batches.ended))
+    }
+
+    /// Batches that were ended and that DirectStorage's fence has not passed. The files' lists that wait for them hold back what comes after.
+    pub(super) fn backlog(&self) -> u64 {
+        let ended = lock(&self.batches).ended;
+        ended.saturating_sub(self.wire.reached())
     }
 
     /// Everything that was handed over is over when this returns. (A list that was to wait for it will not run.)
@@ -610,6 +615,13 @@ impl Loader {
 /// For the end of a message about a card that stopped. Nothing without the cache.
 pub(super) fn stopped() -> String {
     with(Loader::stopped).unwrap_or_default()
+}
+
+/// Whether the card has too little memory for the way from the cache. DirectStorage unpacks GDeflate in memory on the card. LZ4 the processor unpacks
+/// into upload memory and the card only copies, which takes nothing of the card's beside the texture itself, and that is made either way: so LZ4 is
+/// left aside only while the card refuses memory.
+fn short_of_memory(format: Format, pressure: Pressure, refused: bool) -> bool {
+    pressure == Pressure::Tight && (format == Format::GDeflate || refused)
 }
 
 fn status_of(batch: u64) -> u32 {
@@ -1660,6 +1672,46 @@ mod tests {
             handle_api::issued(h);
             h
         }
+    }
+
+    #[test]
+    fn short_memory_keeps_only_what_the_card_unpacks_from_the_cache() {
+        for (format, pressure, refused, short) in [
+            (Format::GDeflate, Pressure::Tight, false, true),
+            (Format::GDeflate, Pressure::Small, false, false),
+            (Format::Lz4, Pressure::Tight, false, false),
+            (Format::Lz4, Pressure::Tight, true, true),
+            (Format::Lz4, Pressure::Normal, false, false),
+        ] {
+            assert_eq!(short_of_memory(format, pressure, refused), short, "{format:?} {pressure:?} {refused}");
+        }
+    }
+
+    /// With two batches on their way nothing more goes to the card that nobody waits for: what somebody waits for is not far behind then.
+    #[test]
+    fn no_more_than_two_batches_are_ahead_of_what_is_waited_for() {
+        let key = described(3, 512, 512, 1, 10, 98);
+        let Some((mut b, said, _, pieces)) = Bench::with_said(key, 7) else { return };
+        let h = b.asks(key, 4);
+        b.turn();
+        for first in [1, 0] {
+            set_levels(h, first);
+            assert!(!wants_reads(h));
+            handle_api::issued(h);
+            b.turn();
+        }
+        assert_eq!((lock(&said.ended).len(), b.loader.backlog()), (2, 2), "the third is held back");
+        let card = b.card.clone();
+        let waited = card.hurry(h);
+        b.turn();
+        assert_eq!(lock(&said.ended).len(), 3);
+        drop(waited);
+        // (The test's wire brings no byte: each batch fails, and the processor brings what it was to bring.)
+        (1..=3).for_each(|batch| said.come(batch, -1));
+        b.settle();
+        assert!(b.shown(h));
+        b.holds(&key, &pieces, 0);
+        assert_eq!(b.loader.backlog(), 0);
     }
 
     /// However far the files' own queue is, nothing is shown before DirectStorage's fence has passed: not the texture, nor another handle of it.

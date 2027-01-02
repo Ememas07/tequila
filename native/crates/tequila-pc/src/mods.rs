@@ -36,7 +36,8 @@
 //! `TEQUILA_FMP_ADAPTER=0` leaves that out. Without the pair nothing here changes.
 //!
 //! With a mod that has to do with the same code ([`job_code`]), or that nobody can tell it of, our changes to how the engine's threads wait and wake are
-//! left out ([`JOB_HOOKS`]). (In Tequila every mod does that, since 0.4.3: there they load after our changes, here before.)
+//! left out ([`JOB_HOOKS`]): those that change or call what the mod has to do with, or all of them where that cannot be told. (In Tequila every mod
+//! does that for all of them, since 0.4.3: there they load after our changes, here before.)
 //! `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them in any case, `0` leaves them out with any mod; a switch of theirs that the player sets holds for that one.
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
 //!
@@ -1468,14 +1469,18 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         }
         let vise = (vise_present || module_loaded("vise_core.dll")).then_some(&vise_dirs[..]);
         let clashes = job_clashes(&may_load_others, vise, job_code.as_ref(), &paths, &later);
-        let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), !clashes.is_empty());
+        let clashing: Vec<&str> = clashes.iter().flat_map(|clash| clash.hooks.iter().copied()).collect();
+        let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), &clashing);
+        let why: Vec<&str> = clashes.iter().map(|clash| clash.why.as_str()).collect();
         if !off.is_empty() {
-            tracing::info!(mods = ?all, disabled = ?off, why = ?clashes,
+            tracing::info!(mods = ?all, disabled = ?off, why = ?why,
                 "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
         } else if clashes.is_empty() {
             tracing::info!(mods = ?all, "mods: CPU job hooks kept, no mod has to do with that code. Set LARP_MODS_KEEP_JOB_HOOKS=0 to turn them off");
         } else if keep.as_deref().is_some_and(asks_on) {
             tracing::info!(mods = ?all, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        } else {
+            tracing::info!(mods = ?all, why = ?why, "mods: CPU job hooks kept, none that is to be left out for what was found");
         }
         for name in off {
             // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
@@ -1570,33 +1575,44 @@ fn asks_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
-/// what waits for ViceHook and loads once ours are in. `vise`: the folders of VISE, if it is there.
-fn job_clashes(proxies: &[String], vise: Option<&[PathBuf]>, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
+/// Why [`JOB_HOOKS`] cannot stay with what was loaded, and which of them; empty: they can. `paths`: the mods' files. `code`: the program as it was before
+/// them. `later`: what waits for ViceHook and loads once ours are in. `vise`: the folders of VISE, if it is there.
+fn job_clashes(proxies: &[String], vise: Option<&[PathBuf]>, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<job_code::Clash> {
+    use job_code::Clash;
     // (What these load in their turn is not known here.)
     let vises = |name: &str| name.eq_ignore_ascii_case(job_code::VISE_PROXY) && vise.is_some_and(job_code::vise_starts_from);
-    let mut why: Vec<String> = proxies.iter().filter(|name| !vises(name)).map(|name| format!("{name} in Tequila's folder may load others")).collect();
-    why.extend(later.iter().map(|path| format!("{} loads after them, with ViceHook", file_name(path))));
+    let mut why: Vec<Clash> = proxies.iter().filter(|name| !vises(name)).map(|name| Clash::all(format!("{name} in Tequila's folder may load others"))).collect();
+    why.extend(later.iter().map(|path| Clash::all(format!("{} loads after them, with ViceHook", file_name(path)))));
     let Some(code) = code else {
-        why.extend(vise.map(|_| "VISE loads plugins of its own".to_owned()));
-        why.push("the game's program could not be compared".into());
+        why.extend(vise.map(|_| Clash::all("VISE loads plugins of its own")));
+        why.push(Clash::all("the game's program could not be compared"));
         return why;
     };
     why.extend(vise.into_iter().flat_map(|dirs| code.vise(dirs)));
-    why.extend(code.changed().map(|rva| format!("the engine's code for its jobs was changed (+{rva:#x})")));
-    why.extend(paths.iter().filter_map(|path| code.clash(path)));
+    why.extend(code.changed());
+    // (A plugin host has the files beside it looked through, which are looked through by themselves too.)
+    for clash in paths.iter().flat_map(|path| code.clashes(path)) {
+        if !why.contains(&clash) {
+            why.push(clash);
+        }
+    }
     why
 }
 
-/// Which of [`JOB_HOOKS`] are left out with the mods there are: none if nothing `clashes`, unless the player asks for it (`keep` 0, or a list in `only`).
-fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, clashes: bool) -> Vec<&'static str> {
+/// Which of [`JOB_HOOKS`] are left out with the mods there are: those in `clashing`, unless the player asks for all (`keep` 0) or names them (`only`).
+fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>, clashing: &[&str]) -> Vec<&'static str> {
     if keep.is_some_and(asks_off) {
         return quiet_job_hooks(value, None, None);
     }
-    if !clashes && only.is_none_or(|list| list.trim().is_empty()) {
+    if only.is_some_and(|list| !list.trim().is_empty()) {
+        return quiet_job_hooks(value, keep, only);
+    }
+    if clashing.is_empty() {
         return Vec::new();
     }
-    quiet_job_hooks(value, keep, only)
+    let mut off = quiet_job_hooks(value, keep, None);
+    off.retain(|hook| clashing.contains(hook));
+    off
 }
 
 /// Which of [`JOB_HOOKS`] are left out because of a mod: those the player did not set, unless all are kept (`keep`) or only some are to go
@@ -1749,30 +1765,44 @@ mod tests {
     fn only_a_clash_or_the_player_turns_the_job_hooks_off() {
         let none = |_: &str| None;
         // A harmless mod.
-        assert!(job_hooks_off(none, None, None, false).is_empty());
-        assert!(job_hooks_off(none, Some("1"), None, false).is_empty());
-        assert!(job_hooks_off(none, Some(" "), Some(" "), false).is_empty());
-        // One that clashes.
-        assert_eq!(job_hooks_off(none, None, None, true), JOB_HOOKS);
-        assert!(job_hooks_off(none, Some("1"), None, true).is_empty());
-        assert!(job_hooks_off(none, Some("on"), None, true).is_empty());
+        assert!(job_hooks_off(none, None, None, &[]).is_empty());
+        assert!(job_hooks_off(none, Some("1"), None, &[]).is_empty());
+        assert!(job_hooks_off(none, Some(" "), Some(" "), &[]).is_empty());
+        // One that clashes with all.
+        assert_eq!(job_hooks_off(none, None, None, JOB_HOOKS), JOB_HOOKS);
+        assert!(job_hooks_off(none, Some("1"), None, JOB_HOOKS).is_empty());
+        assert!(job_hooks_off(none, Some("on"), None, JOB_HOOKS).is_empty());
         // The player's word, whatever the mod.
-        for clashes in [false, true] {
-            assert_eq!(job_hooks_off(none, Some("0"), None, clashes), JOB_HOOKS);
-            assert_eq!(job_hooks_off(none, Some(" off "), Some("TTAS_SPINFIX"), clashes), JOB_HOOKS);
-            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), clashes), ["LARP_TTAS_SPINFIX"]);
-            assert_eq!(job_hooks_off(none, None, Some("all"), clashes), JOB_HOOKS);
+        for clashing in [&[][..], JOB_HOOKS] {
+            assert_eq!(job_hooks_off(none, Some("0"), None, clashing), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, Some(" off "), Some("TTAS_SPINFIX"), clashing), JOB_HOOKS);
+            assert_eq!(job_hooks_off(none, None, Some("TTAS_SPINFIX"), clashing), ["LARP_TTAS_SPINFIX"]);
+            assert_eq!(job_hooks_off(none, None, Some("all"), clashing), JOB_HOOKS);
             let futex = |name: &str| (name == "LARP_JOB_FUTEX").then(|| "1".to_owned());
-            assert!(!job_hooks_off(futex, Some("0"), None, clashes).contains(&"LARP_JOB_FUTEX"));
+            assert!(!job_hooks_off(futex, Some("0"), None, clashing).contains(&"LARP_JOB_FUTEX"));
         }
+    }
+
+    #[test]
+    fn a_clash_leaves_out_only_what_it_clashes_with() {
+        let none = |_: &str| None;
+        assert_eq!(job_hooks_off(none, None, None, &["LARP_TTAS_SPINFIX"]), ["LARP_TTAS_SPINFIX"]);
+        // In the list's order, each once.
+        let two = ["LARP_SYSDEP_LINKED_RECHECK", "LARP_JOB_FUTEX", "LARP_JOB_FUTEX"];
+        assert_eq!(job_hooks_off(none, None, None, &two), ["LARP_JOB_FUTEX", "LARP_SYSDEP_LINKED_RECHECK"]);
+        assert!(job_hooks_off(none, Some("1"), None, &two).is_empty());
+        // One that the player set stays, also where it clashes.
+        let futex = |name: &str| (name == "LARP_JOB_FUTEX").then(|| "1".to_owned());
+        assert_eq!(job_hooks_off(futex, None, None, &["LARP_JOB_FUTEX", "LARP_PC_JOB_LOOK"]), ["LARP_PC_JOB_LOOK"]);
     }
 
     #[test]
     fn what_loads_others_or_cannot_be_compared_is_a_clash() {
         let why = job_clashes(&["winmm.dll".into()], Some(&[]), None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
         assert_eq!(why.len(), 5, "{why:?}");
-        assert!(why[0].contains("winmm.dll") && why[3].contains("VISE"));
-        assert!(why[1].starts_with("Map.asi loads after") && why[2].starts_with("xinput1_4.dll loads after"));
+        assert!(why[0].why.contains("winmm.dll") && why[3].why.contains("VISE"));
+        assert!(why[1].why.starts_with("Map.asi loads after") && why[2].why.starts_with("xinput1_4.dll loads after"));
+        assert!(why.iter().all(|clash| clash.hooks == JOB_HOOKS));
     }
 
     /// The DLL that starts VISE loads nothing but VISE; another of that name may load anything.
@@ -1784,7 +1814,7 @@ mod tests {
             std::fs::write(folder.join("xinput1_4.dll"), proxy).unwrap();
             let dirs = [folder.clone()];
             let why = job_clashes(&["XInput1_4.dll".into()], vise.then_some(&dirs[..]), None, &[], &[]);
-            why.iter().any(|why| why.starts_with("XInput1_4.dll"))
+            why.iter().any(|clash| clash.why.starts_with("XInput1_4.dll"))
         };
         let found = [blames_proxy(b"MZ vise_core_bootstrap\0", true), blames_proxy(b"MZ LoadLibraryW\0", true), blames_proxy(b"MZ vise_core_bootstrap\0", false)];
         std::fs::remove_dir_all(&folder).unwrap();

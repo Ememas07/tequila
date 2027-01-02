@@ -1741,7 +1741,14 @@ impl Files {
         (r.flying, p.begun, p.again, p.unasked) = (1, false, false, unasked);
         let eager = (!files_opt()).then(|| Tex::new(&self.card, &r.key, layout, 0));
         let load = Load { handle, layout: layout.clone(), bytes: Bytes::At(p.address, eager) };
-        lock(&self.loads.0).push_back(load);
+        let mut loads = lock(&self.loads.0);
+        // (Asked under the queue's lock: a wait that begins just now finds the load there, in [`Files::hurry`].)
+        if self.card.is_hurried(handle) {
+            loads.push_front(load);
+        } else {
+            loads.push_back(load);
+        }
+        drop(loads);
         self.loads.1.notify_one();
     }
 
@@ -2195,16 +2202,29 @@ impl Files {
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
-            let _now = self.card.hurry(handle);
+            let _now = self.hurry(handle);
             self.wait(limit, ready);
         }
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
     }
 
-    /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
+    /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]), and what the title wrote into its memory is laid
+    /// out before what else waits for a thread.
     pub(super) fn hurry(&self, handle: u64) -> super::files_card::Hurry<'_> {
-        self.card.hurry(handle)
+        let hurried = self.card.hurry(handle);
+        let mut loads = lock(&self.loads.0);
+        if let Some(at) = loads.iter().position(|l| l.handle == handle && matches!(l.bytes, Bytes::At(..)))
+            && let Some(reread) = loads.remove(at)
+        {
+            loads.push_front(reread);
+        }
+        hurried
+    }
+
+    /// Whether the handle is of a texture the title fills itself, in memory of its own.
+    pub(crate) fn of_title_memory(&self, handle: u64) -> bool {
+        self.books().get(handle).is_some_and(|r| r.own.is_some())
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is.
@@ -2910,6 +2930,36 @@ mod scheduling_tests {
         assert_eq!(r.flying, 0);
         assert!(Arc::ptr_eq(&old, r.shown.as_ref().unwrap()));
         std::hint::black_box(bytes);
+    }
+
+    #[test]
+    fn a_reread_of_the_titles_memory_that_is_waited_for_goes_first() {
+        let Some(gpu) = super::super::files_card::upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let size = tiles::layout(&key).unwrap().size as usize;
+        let memory = [vec![1u8; size], vec![2u8; size]];
+        let [one_at, two_at] = memory.each_ref().map(|m| m.as_ptr() as u64);
+        let [one, two] = [one_at, two_at].map(|at| files.plain(at, &key).unwrap());
+        assert!(files.of_title_memory(one) && !files.of_title_memory(0));
+        let queued = || lock(&files.loads.0).iter().map(|l| l.handle).collect::<Vec<_>>();
+        assert_eq!(queued(), [one, two]);
+        // Queued before the wait began: it moves to the front.
+        let waited = files.hurry(two);
+        assert_eq!(queued(), [two, one]);
+        files.settle();
+        // Queued while somebody waits: in front of what is there.
+        files.memory_written(one_at);
+        files.memory_written(two_at);
+        assert_eq!(queued(), [two, one]);
+        drop(waited);
+        files.settle();
+        // Nobody waits: as they come.
+        files.memory_written(one_at);
+        files.memory_written(two_at);
+        assert_eq!(queued(), [one, two]);
+        files.settle();
+        std::hint::black_box(memory);
     }
 
     #[test]

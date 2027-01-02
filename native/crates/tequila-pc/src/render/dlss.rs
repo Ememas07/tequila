@@ -282,7 +282,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
     if there != Some(1) {
-        return Err(format!("this card or driver has none ({why:x?})"));
+        return Err(none_here(why));
     }
     rr::offered(rays[0] == Some(1), &format!("another driver wanted: {:?}, the library's answer: {:x?}", rays[1], rays[2]));
     let _ = NGX.set(ngx);
@@ -290,6 +290,17 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     super::generate::offered(generates);
     log_state("init");
     Ok(path)
+}
+
+/// Why there is no DLSS here. `why`: the library's answer to how it began with Super Resolution.
+fn none_here(why: Option<u32>) -> String {
+    // (`NVSDK_NGX_Result_FAIL_FeatureNotFound`: it found nothing to load, which is as likely the files' fault as the card's.)
+    if why == Some(0xBAD0_0004) {
+        return "NVIDIA's library did not find it (0xbad00004): nvngx_dlss.dll or Streamline's files may be missing or damaged (get them anew, or see \
+                LARP_DLSS_PATH), or this card or driver has none"
+            .into();
+    }
+    format!("this card or driver has none ({why:x?})")
 }
 
 /// Gets DLSS ready if it is to be had.
@@ -748,6 +759,7 @@ fn quality(render: [u32; 2], output: [u32; 2]) -> i32 {
 }
 
 const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
 /// Ray Reconstruction's two of now.
 const RAYS_D: u32 = 4;
@@ -840,14 +852,19 @@ pub(super) fn on_ada() -> bool {
     *ADA.get_or_init(|| super::figures::card_name().is_some_and(|name| is_ada(&name)))
 }
 
-/// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
-/// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
+/// The models to try for DLSS in a mode ([`quality`]'s number), in turn. Nothing chosen: NVIDIA's for the mode, K for DLAA, quality and balanced, M for
+/// performance and L for ultra performance, each with K behind it for a library that is older (before 310.4). On RTX 20 and 30 it is K in every mode:
+/// M takes them a quarter of their frame rate and twice the memory. (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
 /// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
-fn models(asked: Option<u32>, older: bool) -> Vec<u32> {
+fn models(asked: Option<u32>, older: bool, quality: i32) -> Vec<u32> {
     match asked {
-        None if older => vec![PRESET_K],
-        None => vec![PRESET_M, PRESET_K],
         Some(asked) => vec![asked],
+        None if older => vec![PRESET_K],
+        None => match quality {
+            0 => vec![PRESET_M, PRESET_K],
+            3 => vec![PRESET_L, PRESET_K],
+            _ => vec![PRESET_K],
+        },
     }
 }
 
@@ -918,7 +935,7 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     let asked = asked_model();
     let older = super::figures::card_name().is_some_and(|name| is_older(&name)) && !super::unlock::int8_wanted();
     let mut said = Err("no model".to_owned());
-    for model in models(asked, older) {
+    for model in models(asked, older, request.quality) {
         said = feature_with(ngx, list, request, false, asked, model, [model; 6]);
         match &said {
             Ok(_) => break,
@@ -1424,7 +1441,10 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     });
     match done.unwrap_or_else(|| Err("no list of the engine's was found for it".to_owned())) {
         Ok(()) => {
-            EVALUATED.fetch_add(1, Relaxed);
+            // (While ANR is chosen, what stands in for it as it gets ready proves nothing of it: [`evaluate`] counts its own.)
+            if !upscaler::wants_anr() {
+                EVALUATED.fetch_add(1, Relaxed);
+            }
             DONE
         }
         Err(why) => {
@@ -1434,7 +1454,8 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
 }
 
-/// Counts successful upscaler evaluations so presents can tell whether upscaling ran.
+/// Counts successful upscaler evaluations so presents can tell whether upscaling ran. While ANR is the one chosen, only the pictures the library made
+/// itself: else another's pictures while it gets ready would prove `upscaler=anr` ([`crate::settings::trials`]).
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn evaluated() -> u64 {
@@ -1540,7 +1561,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             },
         };
         // SAFETY: the caller's.
-        return unsafe { anr::picture(context, r, &renderer, &engines) };
+        let made = unsafe { anr::picture(context, r, &renderer, &engines) };
+        // (While ANR is chosen only what the library made itself counts: [`EVALUATED`].)
+        if made.is_ok() && context.is_at_work() && upscaler::wants_anr() {
+            EVALUATED.fetch_add(1, Relaxed);
+        }
+        return made;
     }
     let reset = if asked.other.is_none() {
         let frame = renderer.space.frames();
@@ -2492,9 +2518,20 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_dlss_points_at_the_files_too() {
+        let missing = none_here(Some(0xBAD0_0004));
+        assert!(missing.contains("nvngx_dlss.dll") && missing.contains("Streamline") && missing.contains("card or driver"), "{missing}");
+        assert_eq!(none_here(Some(0xBAD0_0001)), "this card or driver has none (Some(bad00001))");
+    }
+
+    #[test]
     fn a_model_nobody_chose_goes_by_the_card_the_mode_and_the_driver() {
-        assert_eq!([models(None, false), models(None, true), models(Some(PRESET_M), true), models(Some(6), false)], [vec![13, 11], vec![11], vec![13], vec![6]]);
-        assert_eq!(models(Some(u32::MAX), false), [u32::MAX]);
+        // (Modes: performance, balanced, quality, ultra performance, ultra quality, full size.)
+        let [k, l, m] = [PRESET_K, PRESET_L, PRESET_M];
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|mode| models(None, false, mode)), [vec![m, k], vec![k], vec![k], vec![l, k], vec![k], vec![k]]);
+        assert_eq!([0, 3, 5].map(|mode| models(None, true, mode)), [vec![k], vec![k], vec![k]]);
+        assert_eq!([models(Some(PRESET_M), true, 3), models(Some(6), false, 0)], [vec![13], vec![6]]);
+        assert_eq!(models(Some(u32::MAX), false, 2), [u32::MAX]);
         assert!(["NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 2070", "NVIDIA RTX A4000", "Quadro RTX 4000"].into_iter().all(is_older));
         let newer = ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 5070", "NVIDIA RTX 2000 Ada Generation", "AMD Radeon RX 9070"];
         assert!(!newer.into_iter().any(is_older));

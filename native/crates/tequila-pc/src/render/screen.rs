@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -88,6 +88,8 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
+/// The window's buffers are made anew for a present or a new size that failed no more often than this.
+const ANEW_APART: Duration = Duration::from_secs(2);
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 /// For what has the interface in it: it finds where the radar and what stands on it begin.
 const LAID_CORNER: &[u8] = include_bytes!("../../shaders/screen_laid_corner.dxil");
@@ -180,6 +182,10 @@ struct State {
     warp: warp::Warp,
     /// The window is gone, and the run ends.
     lost: bool,
+    /// The window's buffers failed a present or a new size, as may happen when frame generation is switched on: they are made anew. And when they last
+    /// were for that.
+    broken: bool,
+    remade: Option<Instant>,
     shown: u64,
     covered: u64,
     microseconds: u64,
@@ -218,6 +224,8 @@ impl Screen {
             inside: None,
             warp: warp::Warp::default(),
             lost: false,
+            broken: false,
+            remade: None,
             shown: 0,
             covered: 0,
             microseconds: 0,
@@ -479,12 +487,14 @@ impl State {
         let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
-        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && !resize(c));
+        // (Kept, buffers that failed would fail at every present from now on: the picture would stand.)
+        let anew = self.broken && self.remade.is_none_or(|at| at.elapsed() >= ANEW_APART);
+        let as_ever = self.chain.as_ref().is_some_and(|c| !anew && wanted == self.whose && !another(c) && !resize(c));
         let mut ended = lists.filter(|l| l.at_the_end());
         if !(as_ever && overlap::ready() && !intel) {
             ended.take().inspect(|l| l.goes_on());
         }
-        if self.chain.as_ref().is_some_and(|c| wanted != self.whose || another(c)) {
+        if self.chain.as_ref().is_some_and(|c| anew || wanted != self.whose || another(c)) {
             // (Buffers stay with the queue they were made for.)
             self.catch_up()?;
             let _its = lock(&turn);
@@ -494,6 +504,10 @@ impl State {
             self.generated.forget_completed_reads();
             if let Some(chain) = self.chain.take() {
                 let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
+                if anew {
+                    tracing::warn!("PC renderer: the window's buffers are made anew, as they failed a present or a new size");
+                    (self.broken, self.remade) = (false, Some(Instant::now()));
+                }
                 chain.retire();
                 if leaving {
                     generate::let_go();
@@ -521,6 +535,7 @@ impl State {
                     }
                 }
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
+                self.broken = false;
                 window
             }
         };
@@ -535,13 +550,14 @@ impl State {
             return Ok(false);
         }
         self.generated.worked = None;
-        if as_ever && self.overlaps(request) { self.goes_on_showing()? } else { self.catch_up()? }
+        let caught_up = if as_ever && self.overlaps(request) { self.goes_on_showing() } else { self.catch_up() };
+        caught_up.inspect_err(|_| self.broken = true)?;
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if resize(chain) {
             let _its = lock(&turn);
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
             window::shows(meant);
-            chain.change(&self.device, size, shown, &mut self.pass, &mut self.sheets)?;
+            chain.change(&self.device, size, shown, &mut self.pass, &mut self.sheets).inspect_err(|_| self.broken = true)?;
         }
         if let Some(through) = chain.streamline.as_mut().filter(|t| t.is_news(dlss)) {
             if dlss {
@@ -575,16 +591,17 @@ impl State {
         };
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
         let looked = self.shots.wants(frame);
-        let made = self.generates(&engines, looked, request, &mut ended)?;
+        let made = self.generates(&engines, looked, request, &mut ended).inspect_err(|_| self.broken = true)?;
         if !made {
             // (This one is shown as it is, behind all of the last.)
-            self.catch_up()?;
+            self.catch_up().inspect_err(|_| self.broken = true)?;
         }
         if made || self.whose == Whose::Own {
             // (Nothing was made of it beside the next frame.)
             ended.take().inspect(|l| l.goes_on());
         }
         if made {
+            self.broken = false;
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             return Ok(true);
@@ -602,7 +619,10 @@ impl State {
         let list = flight.list.clone();
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = chain.targets.get(turn).ok_or("the window has a buffer nobody named")?;
+        let Some((buffer, view)) = chain.targets.get(turn) else {
+            self.broken = true;
+            return Err("the window has a buffer nobody named".into());
+        };
         let mut told = match &mut chain.streamline {
             Some(through) if dlss => Some(through.begins(request, looked, chain.window)),
             _ => None,
@@ -758,6 +778,7 @@ impl State {
         if let Some(through) = &mut chain.streamline {
             more = through.presented(told, done.is_ok());
         }
+        self.broken = done.is_err();
         done?;
         presented(more > 0);
         frames::given_with(more);
@@ -771,7 +792,10 @@ impl State {
 pub(super) fn presented(fg_ran: bool) {
     static LAST_EVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let eval = super::dlss::evaluated();
-    let upscaler_ran = LAST_EVAL.swap(eval, std::sync::atomic::Ordering::Relaxed) != eval;
+    // (Only the upscaler the player chose proves its settings. While ANR is chosen the count has ANR's own pictures alone ([`super::dlss::evaluated`]); here
+    // DLSS is left out where it does it for one whose context could not be made.)
+    let upscaler_ran = LAST_EVAL.swap(eval, std::sync::atomic::Ordering::Relaxed) != eval
+        && !(super::upscaler::may_be_dlss() && super::upscaler::who() != super::upscaler::Who::Dlss);
     crate::settings::trial_tick_present(crate::settings::trials::Group::Upscaler, upscaler_ran);
     crate::settings::trial_tick_present(crate::settings::trials::Group::FrameGen, fg_ran);
     if let Some(card) = super::card::get() {

@@ -73,6 +73,7 @@ pub(crate) mod gpu {
     }
 
     pub(crate) mod dlss {
+        const PRESET_K: u32 = 11;
         const PRESET_M: u32 = 13;
 
         /// A preset of DLSS by letter or number; the text again if it is none.
@@ -89,7 +90,7 @@ pub(crate) mod gpu {
         }
 
         pub(crate) fn preset_label(value: &str) -> String {
-            match parse_preset(value).unwrap_or(PRESET_M) {
+            match parse_preset(value).unwrap_or(PRESET_K) {
                 n @ 1..=15 => char::from(b'A' + (n - 1) as u8).to_string(),
                 n => n.to_string(),
             }

@@ -81,6 +81,9 @@ const AT_ONCE: u64 = 64 << 20;
 /// Small textures can fit by the thousand under AT_ONCE. Give the first ones a fence
 /// after about 1.6 ms of creation work at RC3's mean of 25 us per texture.
 const UPLOADS_PER_LIST: usize = 64;
+/// DirectStorage's batches on their way at most while nothing pending is waited for. A list waits for its batch on the copy queue, and all behind it
+/// with it: with the processor unpacking (LZ4) that takes a while, and what somebody waits for then comes behind these at the most.
+const CACHE_AHEAD: u64 = 2;
 /// With `LARP_PC_TURN_SMOOTH=1`, two full lists' worth of background uploads per frame, including mip changes.
 /// At 25 us per creation that leaves about 0.8 ms of the default budget for recording the copies.
 const UPLOADS_A_FRAME: usize = 2 * UPLOADS_PER_LIST;
@@ -2172,8 +2175,10 @@ impl Card {
     /// Asks for a texture to be filled. Those of one handle are done in the order they were asked for.
     pub(super) fn send(&self, job: Job) {
         let mut pending = lock(&self.pending);
+        let handle = job.handle;
         pending.jobs.push_back(job);
-        if self.options.queue && std::mem::replace(&mut pending.notified, true) {
+        // (One that is waited for wakes the worker though it was woken: it may sleep again and leave jobs, [`Card::cache_ahead`].)
+        if self.options.queue && std::mem::replace(&mut pending.notified, true) && !self.is_hurried(handle) {
             return;
         }
         drop(pending);
@@ -2498,6 +2503,23 @@ impl Card {
         // SAFETY: our event.
         let _ = unsafe { SetEvent(self.woken[0].0) };
         Hurry(self, handle)
+    }
+
+    /// Whether somebody waits for the handle just now ([`Card::hurry`]).
+    pub(super) fn is_hurried(&self, handle: u64) -> bool {
+        lock(&self.hurried).contains(&handle)
+    }
+
+    /// Whether [`CACHE_AHEAD`] batches of DirectStorage's are on their way, and nothing that is pending is waited for (neither a texture nor room for
+    /// rows).
+    fn cache_ahead(&self) -> bool {
+        if self.gdeflate.get().is_none_or(|loader| loader.backlog() < CACHE_AHEAD) || self.starved.load(Relaxed) > 0 {
+            return false;
+        }
+        // (In this order, as in [`Card::look`].)
+        let pending = lock(&self.pending);
+        let hurried = lock(&self.hurried);
+        !pending.jobs.iter().any(|j| hurried.contains(&j.handle))
     }
 
     /// Sends a closed list, and says which value the fence has when it is done.
@@ -3045,6 +3067,10 @@ impl Worker {
         let thread_was = THREAD_KIND.replace(WORKER_THREAD);
         let (mut ahead, mut uploading) = (true, false);
         loop {
+            // (Its first list's fence wakes us.)
+            if !self.flights.is_empty() && card.cache_ahead() {
+                break;
+            }
             let mut jobs = if ahead { card.ahead(&mut self.pace) } else { Vec::new() };
             ahead = jobs.is_empty();
             if ahead {

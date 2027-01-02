@@ -20,11 +20,12 @@ mod has put its own there, and both then run; the log says so, or why they canno
 mods, so they are off while mods are loaded, which is a little slower.
 `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;
 `LARP_MODS_DISABLE_JOB_HOOKS=<list>` (for example `LARP_TTAS_SPINFIX`) turns off only the ones
-you name. The native version loads mods before its own hooks and turns these off only for a mod
-that touches the same code, that cannot be looked through (packed), that loads plugins of its
-own (ViceHook, a proxy DLL beside `tequila.exe`), or that waits for ViceHook; the log says
-which and why. VISE's own files and everything in its `plugins` folder are looked through the same
-way; if its plugins lie elsewhere, the hooks go off. A mod for the controls in `mods` usually
+you name. The native version loads mods before its own hooks and turns off only the ones that
+change or call code a mod touches. It turns off all of them for a mod that cannot be looked through
+(packed), that may load other mods unseen (such as a proxy DLL beside `tequila.exe`), or that waits
+for ViceHook; the log says which and why. ViceHook is looked through together with the `.asi` files
+beside it. VISE's own files and everything in its `plugins` folder are looked through the same way;
+if its plugins lie elsewhere, all of the hooks go off. A mod for the controls in `mods` usually
 leaves them on. If a mod misbehaves there, try `LARP_MODS_KEEP_JOB_HOOKS=0`, which turns them off with any mod. Changes made with any
 of the tools below apply at the next start.
 
@@ -74,8 +75,8 @@ The VISE runner appears under **Mods > Installed** in the launcher as a switch t
 default. Until you turn it on, nothing of it is downloaded, installed, or loaded, and it costs nothing.
 Turning it on downloads the pinned, SHA-256-verified VISE release archive and installs its files
 automatically beside `tequila.exe` and in `native`; the same switch takes its loader and plugins out
-again. While it is on, the job-system CPU hooks stay on only if none of its files or plugins touches
-the same code, as described above.
+again. While it is on, a job-system CPU hook stays on only if none of its files or plugins touches
+the code that hook changes or calls, as described above.
 
 ## Turning mods off
 
