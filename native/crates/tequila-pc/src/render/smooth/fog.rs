@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // PengVIn 0.3.3 (868b0c8, external/fog), adapted for Direct3D 12 by TrustNo1 in Darner (3392ea7e).
 //! Moving light reveals a four-pixel pattern where the engine combines new fog samples with earlier frames.
-//! Filter the current light and transmittance in two passes. The engine's history stays intact.
-use std::sync::Mutex;
+//! Filter the current light and transmittance in two rounds of two passes (rows, then columns): one round evens out
+//! the pattern, the second the blocks that remain in narrow beams. The engine's history stays intact.
+//!
+//! On RX 9000 cards some fog samples come out far too bright and form a grid of dots. There the first pass holds each
+//! point to those around it (Darner a7c59fcf, <https://git.gtahub.st/TrustNo1/Darner>, GPL-3.0-or-later).
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 
 use super::super::engine::Pipe;
 use super::super::passes::{Is, Pass, texture, turn_batch};
@@ -25,6 +30,29 @@ const CLEAR: u32 = 24;
 
 const PROGRAM: &[u8] = include_bytes!("../../../shaders/fog_even.dxil");
 const FORMATS: [DXGI_FORMAT; 2] = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R10G10B10A2_UNORM];
+/// Runs of the horizontal and vertical passes.
+const ROUNDS: u32 = 2;
+/// How far before or behind a neighbour may be and still count, as a share of the point's distance.
+const STRICT: f32 = 0.02;
+
+/// Whether a PCI maker and device number are those of an RX 9000 card.
+fn rx9000(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && (0x7550..=0x759f).contains(&device)
+}
+
+/// Whether the device's card makes the dots. `false` if Windows does not say which card it is.
+fn lone_dots(device: &ID3D12Device) -> bool {
+    static LONE: OnceLock<bool> = OnceLock::new();
+    *LONE.get_or_init(|| {
+        // SAFETY: plain creations and questions.
+        let card = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|adapter| adapter.GetDesc1())
+        };
+        card.is_ok_and(|of| rx9000(of.VendorId, of.DeviceId))
+    })
+}
 
 struct Between {
     size: [u32; 2],
@@ -73,7 +101,7 @@ pub(super) fn fits(light: &Tex, clear: &Tex, depth: &Tex) -> Result<(), String> 
     Ok(())
 }
 
-/// Record both passes and return all textures to their original layout.
+/// Record both rounds and return all textures to their original layout.
 pub(super) fn record(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList7,
@@ -95,7 +123,8 @@ pub(super) fn record(
         kept.between = Some(Between { size, textures: [a?, b?] });
     }
     if kept.pass.is_none() {
-        kept.pass = Some(Pass::new(device, PROGRAM, 2, 3, 2)?);
+        // Four constants: the direction (two), the depth tolerance, and whether to hold points to their neighbours.
+        kept.pass = Some(Pass::new(device, PROGRAM, 4, 3, 2)?);
     }
     let (Some(pass), Some(Between { textures: between, .. })) = (&mut kept.pass, &kept.between) else { return Err("no program".into()) };
     let groups = size.map(|s| s.div_ceil(8));
@@ -104,16 +133,23 @@ pub(super) fn record(
     let with = |of: [_; 2]| [(of[0], FORMATS[0]), (of[1], FORMATS[1])];
     let ours = [&between[0], &between[1]];
 
+    let strict = STRICT.to_bits();
+    let lone = lone_dots(device);
+
     use Is::{Home, Read, Written};
-    turn_batch(list, &[(ours[0], Home, Written), (ours[1], Home, Written)]);
-    let [a, b] = with(theirs);
-    pass.run(device, list, &[1, 0], &[Some(a), Some(b), far], &with(ours), groups);
+    for round in 0..ROUNDS {
+        // The dots are in the engine's samples, so only the pass that reads those needs the neighbour clamp.
+        let hold = u32::from(lone && round == 0);
+        turn_batch(list, &[(ours[0], Home, Written), (ours[1], Home, Written)]);
+        let [a, b] = with(theirs);
+        pass.run(device, list, &[1, 0, strict, hold], &[Some(a), Some(b), far], &with(ours), groups);
 
-    turn_batch(list, &[(ours[0], Written, Read), (ours[1], Written, Read), (theirs[0], Home, Written), (theirs[1], Home, Written)]);
-    let [a, b] = with(ours);
-    pass.run(device, list, &[0, 1], &[Some(a), Some(b), far], &with(theirs), groups);
+        turn_batch(list, &[(ours[0], Written, Read), (ours[1], Written, Read), (theirs[0], Home, Written), (theirs[1], Home, Written)]);
+        let [a, b] = with(ours);
+        pass.run(device, list, &[0, 1, strict, 0], &[Some(a), Some(b), far], &with(theirs), groups);
 
-    turn_batch(list, &[(ours[0], Read, Home), (ours[1], Read, Home), (theirs[0], Written, Home), (theirs[1], Written, Home)]);
+        turn_batch(list, &[(ours[0], Read, Home), (ours[1], Read, Home), (theirs[0], Written, Home), (theirs[1], Written, Home)]);
+    }
     Ok(())
 }
 

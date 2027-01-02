@@ -1,4 +1,5 @@
 // One texel of what an upscaler reads without what is no number, for clean.hlsl: Tequila's crates/larp-gpu/src/dlss/sanitize.rs (GPL-3.0-or-later).
+// The search out to 128 texels follows finite.hlsli in bloody-native (https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later).
 float clean(float v, bool non_negative)
 {
     if (!isfinite(v))
@@ -12,20 +13,23 @@ float4 larp_clean(float4 v, bool non_negative)
 }
 
 // What stands in for the broken colour at `at`: the mean of the finite ones
-// around it, one texel away, else two, else four; 0 where all of them are
-// broken. The brightest of three or more is left out, so a lone spark beside it
-// is not made wider; it never goes into the sum, where it would round the
-// colours of a dark place away. `size` texels of `from` are in use.
+// around it, one texel away, else two, four and so on up to 128; 0 where all of
+// them are broken. The brightest of three or more is left out, so a lone spark
+// beside it is not made wider; it never goes into the sum, where it would round
+// the colours of a dark place away. `size` texels of `from` are in use.
+// The distance doubles each step, so a broken texel costs at most 64 reads
+// (8 steps of 8), however large the broken area is.
 float3 larp_around(Texture2D<float4> from, int2 at, int2 size)
 {
     float4 sum = 0.0;
-    [loop] for (int reach = 1; reach <= 4 && sum.w == 0.0; reach *= 2)
+    [loop] for (int reach = 1; reach <= 128 && sum.w == 0.0; reach *= 2)
     {
         float3 top = 0.0;
         [loop] for (uint i = 0; i < 9; i++)
         {
             int2 beside = at + reach * (int2(i % 3, i / 3) - 1);
-            if (all(beside >= 0) && all(beside < size))
+            // (The fifth is the broken texel itself.)
+            if (i != 4 && all(beside >= 0) && all(beside < size))
             {
                 float3 v = from.Load(int3(beside, 0)).rgb;
                 if (all(isfinite(v)))

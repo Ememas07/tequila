@@ -92,7 +92,7 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     let (after, through) = (texels(&gpu, &lit), texels(&gpu, &clear));
     // The mean of four by four points, of which seven are new.
     let mean = (9.0 + 7.0 * 4.0) / 16.0;
-    for (x, y) in (2..SIZE[1] - 2).flat_map(|y| (2..30).map(move |x| (x, y))) {
+    for (x, y) in (4..SIZE[1] - 4).flat_map(|y| (2..30).map(move |x| (x, y))) {
         let (v, c) = (red(after[y as usize][x as usize]), through[y as usize][x as usize]);
         assert!((v - mean).abs() < 0.02, "{x} {y}: {v}, not {mean}");
         assert!(((c & 1023) as f32 - (9.0 * 800.0 + 7.0 * 400.0) / 16.0).abs() < 2.0, "{x} {y}: {}", c & 1023);
