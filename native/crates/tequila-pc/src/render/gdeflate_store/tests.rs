@@ -520,6 +520,39 @@ fn a_crash_while_moving_loses_nothing() {
 }
 
 #[test]
+fn writes_resume_after_a_locked_journal_prevents_replacement_and_reopen() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let folder = Folder::new("journal-lock");
+    let limits = Limits { seal_on_commit: true, ..limits(8 * MIB) };
+    let (mut disk, mut reader) = open(&folder, limits);
+    disk.commit(vec![put(1, 0, 5000)]);
+    assert!(get(&mut reader, 1).is_some());
+    let before = folder.bytes();
+    // Allow the existing writer, but deny replacement. Once it closes for
+    // the rename, hold the old journal read-only across the next two puts.
+    let no_delete = fs::OpenOptions::new().read(true).share_mode(3).open(folder.journal()).unwrap();
+    assert!(disk.save_use().is_err());
+    let no_write = fs::OpenOptions::new().read(true).share_mode(1).open(folder.journal()).unwrap();
+    drop(no_delete);
+    for _ in 0..2 {
+        disk.commit(vec![put(2, 0, 5000)]);
+        assert!(disk.failed.take().is_some());
+        assert_eq!(folder.bytes(), before);
+        assert!(get(&mut reader, 2).is_none());
+    }
+    drop(no_write);
+    disk.commit(vec![put(2, 0, 5000)]);
+    assert!(disk.failed.is_none());
+    assert_eq!((disk.stats.written, disk.stats.refused), (2, 2));
+    drop((disk, reader));
+    let (_disk, mut reader) = open(&folder, limits);
+    for n in 1..=2 {
+        assert_eq!(get(&mut reader, n), Some(payload(n, 0, 5000)));
+    }
+}
+
+#[test]
 fn a_rewrite_that_did_not_end_changes_nothing() {
     let folder = Folder::new("rewrite");
     let (mut disk, _) = open(&folder, limits(8 * MIB));
@@ -638,6 +671,65 @@ fn readers_and_the_writer_at_once() {
     assert!(stats.evicted > 0 && stats.peak <= cap, "{stats:?}");
     drop(store);
     assert_eq!(verify(&folder.0, Mode::Bounded(cap)).unwrap(), 0);
+}
+
+#[test]
+fn sealed_segments_can_be_evicted_while_the_loader_caches_every_file() {
+    use std::collections::VecDeque;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+
+    static FILES: Mutex<VecDeque<(PathBuf, fs::File, u64)>> = Mutex::new(VecDeque::new());
+    let folder = Folder::new("cached-handles");
+    let cap = 4 * MIB;
+    let limits = Limits {
+        seal_on_commit: true,
+        release_file: |path| super::super::gdeflate_loader::remove_cached(&mut FILES.lock().unwrap(), path, 1).is_some(),
+        ..limits(cap)
+    };
+    let (mut disk, mut reader) = open(&folder, limits);
+    let len = limits.segment as usize;
+    // Each commit seals a new file. All fit in the loader's 64-file LRU,
+    // so no unrelated read will release the oldest ones for us.
+    for n in 0..40 {
+        disk.commit(vec![put(n, 0, len)]);
+        assert_eq!(disk.stats.refused, 0, "put {n}: {:?}", disk.failed);
+        assert!(disk.stats.peak <= cap && folder.bytes() <= cap);
+        let path = reader.find(&key(n)).unwrap().place().0.to_owned();
+        let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let mut files = FILES.lock().unwrap();
+        files.push_back((path, handle, 1));
+        assert_eq!(files.len() as u64, disk.stats.entries, "only retired handles should go");
+    }
+    assert!(disk.stats.evicted > 0);
+    assert_eq!(get(&mut reader, 39), Some(payload(39, 0, len)));
+    FILES.lock().unwrap().clear();
+}
+
+#[test]
+fn outstanding_reads_stay_charged_until_their_handles_close() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let folder = Folder::new("pending-reads");
+    let cap = 4 * MIB;
+    let limits = Limits { seal_on_commit: true, ..limits(cap) };
+    let (mut disk, mut reader) = open(&folder, limits);
+    let len = limits.segment as usize;
+    let mut pending = Vec::new();
+    for n in 0..14 {
+        disk.commit(vec![put(n, 0, len)]);
+        let found = reader.find(&key(n)).unwrap();
+        pending.push(fs::OpenOptions::new().read(true).share_mode(1).open(found.place().0).unwrap());
+    }
+    disk.commit(vec![put(14, 0, len)]);
+    assert_eq!(disk.failed.take().unwrap().kind(), ErrorKind::QuotaExceeded);
+    assert_eq!(disk.stats.on_disk, folder.bytes());
+    assert!(disk.stats.evicted > 0 && get(&mut reader, 14).is_none());
+    drop(pending);
+    disk.commit(vec![put(14, 0, len)]);
+    assert!(disk.failed.is_none() && disk.stats.peak <= cap);
+    assert_eq!(disk.stats.on_disk, folder.bytes());
+    assert_eq!(get(&mut reader, 14), Some(payload(14, 0, len)));
 }
 
 #[test]

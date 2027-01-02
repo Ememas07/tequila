@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What DXIL cannot say, or a card does badly, in words it can. Each pass does
 //! one thing to the clean program and says whether it changed something.
 
@@ -11,6 +12,7 @@ mod decided;
 mod marks;
 mod mesh;
 mod neighbours;
+mod no_hit;
 mod nvidia;
 mod one_lane;
 mod opposites;
@@ -86,7 +88,9 @@ const PASSES: [Pass<Options>; 6] = [
 const CARD: [Pass<Options>; 2] = [Pass::new("helpers", nvidia::helpers::run), Pass::new("numbers", nvidia::numbers::run)];
 
 /// What is there twice once all of it is written out.
-const LAST: [Pass<Options>; 6] = [
+const LAST: [Pass<Options>; 7] = [
+    // While each ray has a query of its own.
+    Pass::new("no hit", no_hit::run),
     Pass::new("decided", |p, _| decided::run(p)).saves(Saving::Decided),
     Pass::new("above", |p, _| above::run(p)).saves(Saving::Above),
     Pass::new("repeats", |p, _| repeats::run(p)).saves(Saving::Repeats),
@@ -106,12 +110,12 @@ fn by_name(p: &Clean, options: &Options) -> bool {
 /// the module says beside its lines.
 pub(super) fn lower(p: &mut Clean, options: &Options) -> Result<Says, Refused> {
     checked(p, "the passes before writing")?;
-    let limits = match pairs::run(p, options) {
-        Ok(limits) => limits,
+    let pairs::Done { limits, plan } = match pairs::run(p, options) {
+        Ok(done) => done,
         Err(why) => return no_rule(why, u32::MAX),
     };
     checked(p, "pairs of lanes")?;
-    if let Err(why) = nvidia::meets::run(p, options) {
+    if let Err(why) = nvidia::meets::run(p, options, plan) {
         return no_rule(why, u32::MAX);
     }
     checked(p, "meetings of the group")?;
@@ -134,5 +138,6 @@ pub(super) fn lower(p: &mut Clean, options: &Options) -> Result<Says, Refused> {
         return no_rule("a loop with neither an end nor a limit", place);
     }
     let rows_unnamed = options.faults.rows_stale && !matches!(p.stage, Stage::Compute { .. });
-    Ok(Says { wave, count_helpers, fused_by_name, rows_unnamed })
+    let aligned = options.savings.has(Saving::Aligned);
+    Ok(Says { wave, count_helpers, fused_by_name, rows_unnamed, aligned })
 }

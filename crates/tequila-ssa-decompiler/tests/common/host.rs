@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! The host the tool writes for: where the native D3D12 back end of the game
 //! host binds what a program reads. Registers are the title's root slots, so
 //! no root signature is needed to know them.
@@ -97,7 +98,7 @@ impl Engine {
 
     /// A slot of the sampler heap.
     fn sampler(table: Option<Table>, entry: u32) -> Place {
-        Place::Slot(Slot { table, entry, last: OWN_SAMPLERS - 1, start: None, scene: None, element: None })
+        Place::Slot(Slot { table, entry, last: OWN_SAMPLERS - 1, start: None, scene: None, element: None, texels: None })
     }
 
     fn slot(&self, r: &Resource, table: Option<Table>, entry: u32) -> Slot {
@@ -116,11 +117,17 @@ impl Engine {
             start: (raw && may_start_off && self.starts_on_16).then_some(start),
             scene: (r.shape == Shape::Scene).then_some(SceneWord { words: VIEW_WORDS, word: SCENE }),
             element: (r.shape == Shape::Structured { stride: 0 }).then_some(StartWords { shift: 0, mask: (1 << 26) - 1, ..start }),
+            texels: (table.is_some() && r.class == Class::Write && r.shape == Shape::Structured { stride: 4 })
+                .then_some(StartWords { shift: 31, mask: 1, ..start }),
         }
     }
 }
 
 impl Host for Engine {
+    fn views_start_on(&self) -> u32 {
+        if self.starts_on_16 { 16 } else { 4 }
+    }
+
     fn hit_points(&self) -> Option<HitPoints> {
         Some(HitPoints { words: VIEW_WORDS, deformed: self.points, strands: self.points + 1 })
     }
@@ -139,7 +146,7 @@ impl Host for Engine {
             Bound::Fixed(s) => match self.samplers.iter().position(|have| *have == s) {
                 Some(n) => {
                     let entry = OWN_SAMPLERS + n as u32;
-                    Ok(Place::Slot(Slot { table: None, entry, last: entry, start: None, scene: None, element: None }))
+                    Ok(Place::Slot(Slot { table: None, entry, last: entry, start: None, scene: None, element: None, texels: None }))
                 }
                 None => Err("a sampler of the program that has no slot"),
             },

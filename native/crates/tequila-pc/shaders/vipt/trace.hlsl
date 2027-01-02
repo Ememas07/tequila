@@ -10,7 +10,7 @@ cbuffer Settings : register(b0)
 {
     uint bounces, samples;
     float plantsReach; // how far a pixel looks for plants in the picture
-    uint shades;       // the title's own shade: 10 bits each of 1/100
+    uint shades;       // the title's own shade: 10 bits each of 1/100; tile mask in the sun passes
     float strength, split;
     uint mode, second; // 8 bits of what is ours, 8 of the merge, 5 of what is cut
     float farFade, clampMax;
@@ -18,6 +18,9 @@ cbuffer Settings : register(b0)
     float reach, sunReach;
     uint tune, picks;
 };
+// "second": whether there is a second scene (bit 0), and from bit 8 on what is put right here (FIX_ROUND and on).
+#define SECOND ((second & 1u) != 0u)
+#define FIX(bit) (((second >> 8) & (bit)) != 0u)
 // "tune": for how many frames a way and a lamp are kept (2 to this, 0 none),
 // how many pixels around share theirs, then switches.
 #define KEEP_PATHS (tune & 7u)
@@ -128,9 +131,9 @@ uint hilbert(uint2 p)
     }
     return i;
 }
-float2 evenly(uint2 p, uint t, uint2 shift = 0u)
+float2 evenly(uint2 p, uint t, uint2 shift = 0u, uint phase = 0u)
 {
-    uint i = hilbert(p) + 288u * (t & 1023u);
+    uint i = phase + hilbert(p) + 288u * (t & 1023u);
     return float2(i * 3242174889u + shift.x, i * 2447445414u + shift.y) * (1.0 / 4294967296.0);
 }
 float3 cosineSample(float3 n, float2 u)
@@ -155,6 +158,9 @@ void frame(float3 n, out float3 t, out float3 k)
 // where something was but its corners are not known. Neither is a place: the pool is read by its address, without an end.
 #define NOBODY 0xfffffffeu
 uint viewOf(uint handle) { return min(handle & 0x7ffffffu, 606782u); }
+// (After Cobalt 1.0.5.) What names no view of the title's: nothing at all, or past the last of its places. Such a one was
+// read as the empty view: every texel a hole, every colour black, a lamp's own picture dark.
+#define NO_VIEW(slot) (FIX(FIX_VIEWS) && ((slot) == 0u || (slot) >= 606782u))
 uint shiftOf(uint slot) { return shifts.Load(slot << 2); }
 uint recordWord(uint record, uint at)
 {
@@ -168,7 +174,9 @@ uint4 recordWord4(uint record, uint at)
 }
 uint3 corners(uint handle, uint prim)
 {
-    uint slot = viewOf(handle), s = shiftOf(slot);
+    uint slot = viewOf(handle);
+    if (NO_VIEW(slot)) return 0u;
+    uint s = shiftOf(slot);
     ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
     uint2 h = b.Load2(s);
     uint base = ((h.x << 4) & 0x1ffff0u) | 12u;
@@ -186,6 +194,7 @@ uint3 corners(uint handle, uint prim)
 }
 void texcoords(uint slot, uint3 v, out float2 a, out float2 b, out float2 c, uint which = 12u)
 {
+    if (NO_VIEW(slot)) { a = 0.0; b = 0.0; c = 0.0; return; }
     ByteAddressBuffer buf = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
     uint s = shiftOf(slot), w = buf.Load(which + s);
     uint3 at = ((w >> 3) & 60u) * v + ((w >> 7) & 0x1fffffcu) + s;
@@ -202,6 +211,21 @@ void texcoords(uint slot, uint3 v, out float2 a, out float2 b, out float2 c, uin
         c = max(float2((q.z << 16) >> 16, q.z >> 16) / 32767.0, -1.0) * scale;
     }
 }
+// How the rays go. They find the very same things whichever of these is set, bit by bit ("programs.rs" has the test):
+//  - what is no triangle (the title has boxes among its things) is left out by the card itself: the walk only passed it by,
+//    but counted it. (So a few rays in a million, through very many things, now get to their end where they were given up before it.)
+//  - ONE_WALK, which the build gives the longest programs (build_vipt.rs): a walk over what a ray meets holds all of "solid", and stood in
+//    such a program up to seventy times. The card waited longer for its code than for the rays. There every ray to a light goes by one
+//    walk, and "solid" looks once for leaves and for what has holes. Short programs are a little faster with a walk for each;
+//  - RAYS_BEFORE: as all of it was (LARP_VIPT_RAYS=0 when the crate is built).
+#ifdef RAYS_BEFORE
+#undef ONE_WALK
+#define TRIANGLES RAY_FLAG_NONE
+#define A_TRIANGLE(q) (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+#else
+#define TRIANGLES RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+#define A_TRIANGLE(q) true
+#endif
 // Fences, grilles, railings: the title's rays take them for walls. Ours look
 // for the holes.
 bool cutOut(uint head, uint record) { return (head & 256u) && ((head & 7u) == 0u || (head & 7u) == 2u) && asfloat(recordWord(record, 84)) > 0.0; }
@@ -216,7 +240,7 @@ static bool gSea = false;
 bool holeless(uint indices, uint record, uint prim, float2 bary)
 {
     uint slot = viewOf(recordWord(record, 52));
-    if (slot == 0u) return true;
+    if (slot == 0u || NO_VIEW(slot)) return true;
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), corners(indices, prim), a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
@@ -225,6 +249,40 @@ bool holeless(uint indices, uint record, uint prim, float2 bary)
 }
 // The cut-out test of the title's own resolve: type 3, alpha at least 0.1.
 static uint gPane = 0xffffffffu; // the last one gone through, for the log
+#ifdef ONE_WALK
+bool solid(uint record, uint prim, float2 bary)
+{
+    uint4 head = recordWord4(record, 0);
+    if (head.x & SEE_THROUGH)
+    {
+        if (gSea && isWater(head.x)) return true;
+        gPane = record;
+        return false;
+    }
+    bool leaf = (head.x & 7u) == 3u;
+    if (!leaf && !cutOut(head.x, record)) return true;
+    // One look for both, leaves and what has holes ("holeless").
+    uint view = viewOf(recordWord(record, 52));
+    // Trees far off, without a texture of their own: about half of them holes.
+    if (view == 0u) return !leaf || (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
+    float2 a, b, c;
+    texcoords(viewOf(recordWord(record, 16)), corners(head.w, prim), a, b, c);
+    float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
+    float least = 0.1;
+    if (leaf)
+    {
+        float4 xform = asfloat(recordWord4(record, 68));
+        uv = uv * xform.xy + xform.zw;
+    }
+    else
+    {
+        if (!all(isfinite(uv))) return true;
+        least = max(asfloat(recordWord(record, 84)), 0.1);
+    }
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(view)];
+    return t.SampleLevel(wrapLinear, uv, 1.0).w >= least;
+}
+#else
 bool solid(uint record, uint prim, float2 bary)
 {
     uint4 head = recordWord4(record, 0);
@@ -236,7 +294,8 @@ bool solid(uint record, uint prim, float2 bary)
     }
     if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
     // Trees far off, without a texture of their own: about half of them holes.
-    if (viewOf(recordWord(record, 52)) == 0u) return (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
+    uint leaf_ = viewOf(recordWord(record, 52));
+    if (leaf_ == 0u || NO_VIEW(leaf_)) return (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
     uint3 v = corners(head.w, prim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
@@ -246,6 +305,7 @@ bool solid(uint record, uint prim, float2 bary)
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(recordWord(record, 52)))];
     return t.SampleLevel(wrapLinear, uv, 1.0).w >= 0.1;
 }
+#endif
 struct Hit
 {
     uint kind;      // 0 sky, 1 hit
@@ -260,7 +320,7 @@ struct Hit
 #define WALK(q, limit) \
     { uint n = 0; while (q.Proceed()) { \
         if (++n > limit) { q.Abort(); break; } \
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) { \
+        if (A_TRIANGLE(q)) { \
             uint r = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u; \
             if (solid(r, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit(); } } }
 
@@ -283,7 +343,7 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax, out HitMe
     mesh = (HitMesh)0;
     Hit h = (Hit)0;
     RayDesc r = { o, tmin, d, tmax };
-    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
     uint kinds = gMirror ? 0x0Fu : 0u;
     if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u ^ kinds, r);
     else q.TraceRayInline(scene, RAY_FLAG_NONE, FOR_LIGHT ^ kinds, r);
@@ -306,7 +366,7 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax, out HitMe
     if (!which && r.TMax > SHAPES_FROM)
     {
         r.TMin = max(tmin, SHAPES_FROM);
-        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> s;
+        RayQuery<TRIANGLES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> s;
         s.TraceRayInline(scene, RAY_FLAG_NONE, SHAPES, r);
         WALK(s, 96u)
         if (s.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -330,6 +390,7 @@ Hit intersect1(uint which, float3 o, float3 d, float tmin, float tmax, out HitMe
     mesh.transform = m;
     return h;
 }
+#include "kept_triangle.hlsli"
 Hit withGeometry(Hit h, HitMesh mesh, float3 o, float3 d)
 {
     if (!h.kind) return h;
@@ -339,14 +400,11 @@ Hit withGeometry(Hit h, HitMesh mesh, float3 o, float3 d)
     float3x3 m = mesh.transform;
     uint off = mesh.sceneIndex ? instances1.Load(4u * mesh.instanceIndex) : instances.Load(4u * mesh.instanceIndex);
     if (off >= NOBODY) return h;
-    uint count = triangles.Load(off);
-    if (g >= count) return h;
-    uint2 bounds = triangles.Load2(off + 4u * (g + 1u));
-    if (bounds.y <= bounds.x || h.prim >= bounds.y - bounds.x) return h;
-    uint at = off + 4u * (count + 2u) + 36u * (bounds.x + h.prim);
-    float3 a = asfloat(triangles.Load3(at)), b = asfloat(triangles.Load3(at + 12)), c = asfloat(triangles.Load3(at + 24));
+    float3 b, c;
+    bool exact;
+    if (!keptEdges(off, g, h.prim, b, c, exact)) return h;
     gTurned = m;
-    float3 n = cross(mul(m, b - a), mul(m, c - a));
+    float3 n = cross(mul(m, b), mul(m, c));
     float l = length(n);
     if (!(l > 1e-12) || !isfinite(l)) return h;
     n /= l;
@@ -355,22 +413,60 @@ Hit withGeometry(Hit h, HitMesh mesh, float3 o, float3 d)
     h.shaped = true;
     return h;
 }
+#ifdef RAYS_BEFORE
 Hit intersect(float3 o, float3 d, float tmin, float tmax, out HitMesh mesh)
 {
     Hit h = (Hit)0;
     mesh = (HitMesh)0;
-    if (second) h = intersect1(1u, o, d, tmin, tmax, mesh);
+    if (SECOND) h = intersect1(1u, o, d, tmin, tmax, mesh);
     HitMesh nearMesh;
     Hit g = intersect1(0u, o, d, tmin, h.kind ? h.t : tmax, nearMesh);
     if (g.kind) { mesh = nearMesh; return g; }
     return h;
 }
+#else
+Hit intersect(float3 o, float3 d, float tmin, float tmax, out HitMesh mesh)
+{
+    Hit h = (Hit)0;
+    mesh = (HitMesh)0;
+    RayDesc r = { o, tmin, d, tmax };
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
+    uint kinds = gMirror ? 0x0Fu : 0u;
+    // One walk for all three: what is near in the second scene, the first, and its plain shapes far off.
+    [loop] for (uint step_ = SECOND ? 0u : 1u; step_ < 3u; step_++)
+    {
+        if (step_ == 2u) { if (!(r.TMax > SHAPES_FROM)) break; r.TMin = max(tmin, SHAPES_FROM); }
+        if (step_ == 0u) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u ^ kinds, r);
+        else q.TraceRayInline(scene, RAY_FLAG_NONE, step_ == 1u ? FOR_LIGHT ^ kinds : SHAPES, r);
+        WALK(q, 96u)
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) continue;
+        h.kind = 1;
+        h.t = q.CommittedRayT();
+        h.bary = q.CommittedTriangleBarycentrics();
+        h.prim = q.CommittedPrimitiveIndex();
+        h.instance = q.CommittedInstanceID();
+        mesh.geometry = q.CommittedGeometryIndex();
+        h.record = ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + mesh.geometry) * 116u;
+        mesh.sceneIndex = step_ == 0u ? 1u : 0u;
+        mesh.instanceIndex = q.CommittedInstanceIndex();
+        mesh.transform = (float3x3)q.CommittedObjectToWorld3x4();
+        r.TMax = h.t;
+    }
+    return h;
+}
+#endif
 // The rays' models are coarse: what a mirror shows of them is as round as their
 // maker meant it, by the normals of their corners, read as the title reads them.
 // Right after the ray that found it.
 float3 cornerNormal(uint w, uint rule)
 {
     if (rule == 0u) return float3(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u) * (2.0 / 1023.0) - 1.0;
+    // ("octDecode" takes 0 to 1 and spreads it itself: spread twice, every such normal was wrong. Found by Cobalt 1.0.5.)
+    if (FIX(FIX_ROUND))
+    {
+        if (rule == 1u || int(w) < 0) return octDecode(float2(w & 1023u, (w >> 10) & 1023u) / 1023.0);
+        return octDecode(float2(w & 255u, (w >> 8) & 255u) / 255.0);
+    }
     if (rule == 1u || int(w) < 0) return octDecode(float2(w & 1023u, (w >> 10) & 1023u) * (2.0 / 1023.0) - 1.0);
     return octDecode(float2(w & 255u, (w >> 8) & 255u) * (2.0 / 255.0) - 1.0);
 }
@@ -385,11 +481,13 @@ float3 rounded(Hit h, float3 d)
     uint3 v = corners(recordWord(h.record, 12), h.prim), w;
     if (own)
     {
+        if (NO_VIEW(viewOf(apart))) return h.normal;
         Buffer<uint> b = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(apart))];
         w = uint3(b[(place.x + v.x) * place.y], b[(place.x + v.y) * place.y], b[(place.x + v.z) * place.y]);
     }
     else
     {
+        if (NO_VIEW(slot)) return h.normal;
         ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
         uint3 at = place.z + v * place.w + shiftOf(slot);
         w = uint3(b.Load(at.x), b.Load(at.y), b.Load(at.z));
@@ -459,7 +557,7 @@ bool ofLeaves(uint record) { uint2 head = uint2(recordWord(record, 0), recordWor
 bool clear1(uint which, float3 o, float3 d, float tmax)
 {
     RayDesc r = { o, min(gFirst, 0.5 * tmax), d, tmax };
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    RayQuery<TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     // Leaves close by do not count ("gSkip"), all else does: the title has carpets
     // and curtains for leaves too, and a table on one had no shade under it.
     [loop] for (uint turn = 0; turn < 2u; turn++)
@@ -486,15 +584,60 @@ bool clear1(uint which, float3 o, float3 d, float tmax)
     WALK(q, 48u)
     return q.CommittedStatus() == COMMITTED_NOTHING;
 }
+// How far a ray goes in the second scene, if not as far as in the first ("lampGap1").
+static float gFar1 = -1.0;
+#ifdef ONE_WALK
 bool clear(float3 o, float3 d, float tmax)
 {
-    return clear1(0u, o, d, tmax) && (!second || clear1(1u, o, d, tmax));
+    float first = min(gFirst, 0.5 * tmax);
+    RayQuery<TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    // One walk for all of them: the near things, those of the second scene, and what is asked again of either.
+    RayDesc r = { o, first, d, tmax };
+    bool which = false, again = false, last = false;
+    uint mask = gInTheWay, flags = RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+    [loop] while (true)
+    {
+        if (which) q.TraceRayInline(scene1, flags, mask, r);
+        else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask, r);
+        WALK(q, 48u)
+        bool open = q.CommittedStatus() == COMMITTED_NOTHING;
+        if (!last)
+        {
+            if (!open)
+            {
+                float t = q.CommittedRayT();
+                uint record = ((q.CommittedInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CommittedGeometryIndex()) * 116u;
+                // Leaves close by do not count ("gSkip"), all else does: the title has carpets
+                // and curtains for leaves too, and a table on one had no shade under it.
+                if (!again && gSkip > 0.004 && t < gSkip && ofLeaves(record)) { r.TMin = min(gSkip, 0.5 * tmax); again = true; continue; }
+                if (!which || !inShell(q.CommittedTriangleFrontFace(), t, record)) return false;
+                flags = RAY_FLAG_CULL_BACK_FACING_TRIANGLES; last = true;
+                continue;
+            }
+            if (!which && tmax > SHAPES_FROM) { r.TMin = SHAPES_FROM; mask = SHAPES; last = true; continue; }
+        }
+        if (!open) return false;
+        if (which || !SECOND) return true;
+        // The ground of the rays' scene is rougher than the picture's and here and
+        // there above it: from below it does not count, as for the sun.
+        which = true; again = false; last = false;
+        mask = gToLamp ? LAMPS_ROOM : 218u; flags = gToLamp ? RAY_FLAG_CULL_BACK_FACING_TRIANGLES : RAY_FLAG_NONE;
+        if (gFar1 > 0.0) { tmax = min(tmax, gFar1); r.TMax = tmax; }
+        r.TMin = min(gFirst, 0.5 * tmax);
+    }
+    return false;
 }
-bool clearToLamp(float3 o, float3 d, float tmax)
+#else
+bool clear(float3 o, float3 d, float tmax)
 {
-    gInTheWay = LAMPS_NEAR; gToLamp = true;
+    return clear1(0u, o, d, tmax) && (!SECOND || clear1(1u, o, d, gFar1 > 0.0 ? min(tmax, gFar1) : tmax));
+}
+#endif
+bool clearToLamp(float3 o, float3 d, float tmax, float far1)
+{
+    gInTheWay = LAMPS_NEAR; gToLamp = true; gFar1 = far1;
     bool open = clear(o, d, tmax);
-    gInTheWay = FOR_LIGHT; gToLamp = false;
+    gInTheWay = FOR_LIGHT; gToLamp = false; gFar1 = -1.0;
     return open;
 }
 #include "colour.hlsli"
@@ -504,7 +647,9 @@ bool backwards(Hit h)
 {
     uint4 head = recordWord4(h.record, 0);
     if (!h.shaped || !roomy(head.x >> 22)) return false;
-    gVb = viewOf(recordWord(h.record, 16)); gVs = shiftOf(gVb);
+    gVb = viewOf(recordWord(h.record, 16));
+    if (NO_VIEW(gVb)) return false;
+    gVs = shiftOf(gVb);
     gV = corners(head.w, h.prim);
     ByteAddressBuffer b = ResourceDescriptorHeap[NonUniformResourceIndex(gVb)];
     uint w = b.Load(vertexAt(44u).x);
@@ -525,7 +670,7 @@ float3 albedo(Hit h, float footprint, out uint what)
     gCut = cutOut(head.x, h.record) || (head.x & 7u) == 3u;
     bool generic = ((head.x >> 16) & 1u) || family0(head.x);
     uint family = head.x & 7u;
-    if (gKnown)
+    if (gKnown && !NO_VIEW(viewOf(recordWord(h.record, 16))))
     {
         gVb = viewOf(recordWord(h.record, 16)); gVs = shiftOf(gVb);
         gV = corners(head.w, h.prim);
@@ -558,7 +703,7 @@ float3 albedo(Hit h, float footprint, out uint what)
         float4 xform = asfloat(recordWord4(h.record, 68));
         uv = uv * xform.xy + xform.zw;
     }
-    if (!all(isfinite(uv))) return 0.32;
+    if (!all(isfinite(uv)) || NO_VIEW(viewOf(recordWord(h.record, 52)))) return 0.32;
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(recordWord(h.record, 52)))];
     float2 size; float mips;
     t.GetDimensions(0, size.x, size.y, mips);
@@ -570,7 +715,7 @@ float3 albedo(Hit h, float footprint, out uint what)
     if (family == 1u) colour = lerp(clamp(lum(colour), 0.08, 0.45), colour, 0.25); // people: tint masks
     what = 1;
     uint palette = recordWord(h.record, 60) & 0x7ffffffu;
-    if (generic && palette != 0u)
+    if (generic && palette != 0u && !NO_VIEW(palette) && !NO_VIEW(slot))
     {
         Texture1D<float4> p = ResourceDescriptorHeap[NonUniformResourceIndex(min(palette, 606782u))];
         uint w; p.GetDimensions(w);
@@ -606,7 +751,9 @@ float3 glow(Hit h, float3 d, float footprint)
     if (!gKnown || (mode & 8u) == 0u) return 0.0;
     int row = glowRow(gHead.x >> 22), room = roomRow(gHead.x >> 22);
     if (room < 0 ? row < 0 : gRooms <= 0.0) return 0.0;
-    gVb = viewOf(recordWord(h.record, 16)); gVs = shiftOf(gVb);
+    gVb = viewOf(recordWord(h.record, 16));
+    if (NO_VIEW(gVb)) return 0.0;
+    gVs = shiftOf(gVb);
     gV = corners(gHead.y, h.prim);
     gW3 = float3(1.0 - h.bary.x - h.bary.y, h.bary);
     gArea = h.worldArea; gFoot = footprint; gShaped = h.shaped;
@@ -628,6 +775,21 @@ uint2 lampC(uint i) { return world.Load2(readyAt(i) + 32u); } // cone, type
 float2 lampR(uint i) { return asfloat(world.Load2(readyAt(i) + 40u)); } // size; strength of its gleam, below 0 if the title keeps it
 uint lampClip(uint i) { return world.Load(readyAt(i) + 48u); } // where it may shine, OFF_CLIP
 uint lampMore(uint i) { return world.Load(readyAt(i) + 52u); } // its size for highlights, roughening, start of its cone
+// How much of this lamp goes through what is thin, and how far before it the title's own rays to it end ("lampKeep").
+// Ours end LAMP_GAP before every lamp, or there. That is for the scene the title's rays have: what the second one has
+// of a lamp's own fitting theirs never meet, so in there ours stay as they were ("lampGap1"; below 0: nothing of its own).
+float lampSends(uint i) { return float(world.Load(OFF_BEAM + i * 32u + 28u) & 255u) / 255.0; }
+float lampGapOf(uint i)
+{
+    if (!FIX(FIX_NEAR)) return LAMP_GAP;
+    float ends = f16tof32((world.Load(OFF_BEAM + i * 32u + 28u) >> 8) & 65535u);
+    return ends >= 0.0 && ends < 100.0 ? max(ends, 0.005) : LAMP_GAP;
+}
+float lampGap1(float span, float own) { return FIX(FIX_NEAR) ? max(span - own, 0.01) : -1.0; }
+// Whether this pixel is indoors by the title's stencil ("place"), where the lamp lights the outdoors alone: the title's
+// lighting has nothing left of it there ("light_mask" of tiled_lighting.hlsli).
+static bool gIndoor = false;
+bool lampBarred(uint i) { return gIndoor && (lampClip(i) & LAMP_OUTDOORS) != 0u; }
 uint lampFar(uint j) { return world.Load(OFF_READY + 16400u + j * 4u); }
 void loadLamps()
 {
@@ -644,15 +806,33 @@ float faceAt(bool away, float3 o, float3 d, float tmax)
     float t = -1.0;
     RayDesc r = { o, 0.0, d, tmax };
     uint flags = away ? RAY_FLAG_CULL_FRONT_FACING_TRIANGLES : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-    [loop] for (uint which = 0; which < (second ? 2u : 1u); which++)
+    [loop] for (uint which = 0; which < (SECOND ? 2u : 1u); which++)
     {
-        RayQuery<RAY_FLAG_NONE> q;
+        RayQuery<TRIANGLES> q;
         if (which) q.TraceRayInline(scene1, flags, 218u, r);
         else q.TraceRayInline(scene, flags, FOR_LAMPS, r);
         WALK(q, 48u)
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) { t = q.CommittedRayT(); r.TMax = t; }
     }
     return t;
+}
+// Whether there is any face: the first one met will do.
+bool facesAt(float3 o, float3 d, float tmax)
+{
+#if defined(RAYS_BEFORE) || defined(ONE_WALK)
+    return faceAt(false, o, d, tmax) >= 0.0;
+#else
+    RayDesc r = { o, 0.0, d, tmax };
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    [loop] for (uint which = 0; which < (SECOND ? 2u : 1u); which++)
+    {
+        if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
+        else q.TraceRayInline(scene, RAY_FLAG_NONE, FOR_LAMPS, r);
+        WALK(q, 48u)
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return true;
+    }
+    return false;
+#endif
 }
 bool figureAround(float3 o)
 {
@@ -665,7 +845,7 @@ bool figureAround(float3 o)
         float3 d = k < 6u ? float3((k >> 1) == 0u, (k >> 1) == 1u, (k >> 1) == 2u) * (k & 1u ? 1.0 : -1.0)
             : float3(k & 1u ? 1.0 : -1.0, k & 2u ? 1.0 : -1.0, k & 4u ? 1.0 : -1.0) * 0.57735;
         float t = faceAt(true, o, d, FIGURE_WIDE);
-        if (faceAt(false, o, d, t < 0.0 ? FIGURE_WIDE : t) >= 0.0 || (t >= 0.0 && t < 0.3)) { if (++other > 4u) return false; }
+        if ((t >= 0.0 && t < 0.3) || facesAt(o, d, t < 0.0 ? FIGURE_WIDE : t)) { if (++other > 4u) return false; }
         else if (t < 0.0) { if (++open > 5u) return false; }
         else sum += t;
     }
@@ -772,6 +952,22 @@ float doors(uint i, float3 v, float3 axis)
     float q = saturate(-sy * dot(up, k) * rsqrt(max(dot(k, k), 1e-12)) * f16tof32(w40) + f16tof32(w40 >> 16));
     return p * p * (3.0 - 2.0 * p) * q * q * (3.0 - 2.0 * q);
 }
+// A surface near a lamp has its light as from a ball, not from a point: what is around a bulb and turned away from its
+// middle is lit too, as the title has it ("round_light_at" of tiled_lighting.hlsli). "gBall": in this program, for what the
+// eye sees; "gGleamBy": what "lampLight" multiplied too much by then for the lamp's highlight, which stays as it was.
+static bool gBall = false;
+static float gGleamBy = 1.0;
+// How much a surface gets of that, as a cosine. "c": the cosine to its middle, below 0 if that lies behind the surface;
+// "s2": its size over its distance, squared (1 where the surface touches it).
+float roundFaces(float c, float s2)
+{
+    s2 = clamp(s2, 1e-4, 0.9999);
+    if (c > 0.0 && c * c > s2) return min(c, 1.0);
+    float sine = sqrt(max(1.0 - c * c, 1e-6));
+    float x = sqrt(1.0 / s2 - 1.0), y = clamp(-x * c / sine, -1.0, 1.0), k = sine * sqrt(max(1.0 - y * y, 0.0));
+    float e = (c * acos(y) - x * k) * s2 + atan(k / max(x, 1e-4));
+    return max(e, 0.0) * INV_PI / s2;
+}
 // How much of a lamp counts: of what bounces, the share the title lets it have, none for
 // many of them. A mirror shows what stands there as it looks, with all that shines on it
 // ("gPlain"): by their shares alone trees lit from below were black in the water.
@@ -790,6 +986,12 @@ float guessed(uint i, float3 p, float3 n, out float leans)
     float3 l = v * rsqrt(max(d2, 1e-8));
     float side = saturate(dot(n, l));
     if (lampC(i).y == 2u) { leans = saturate(dot(n, l) + 0.3); side = 1.0; }
+    // (By what it will be worth, or a lamp that the surface is turned away from is never asked.)
+    if (gBall && lampC(i).y != 3u)
+    {
+        float faces = roundFaces(dot(n, l), lampR(i).x * lampR(i).x / max(d2, 1e-8));
+        if (lampC(i).y == 2u) leans = max(leans, faces); else side = max(side, faces);
+    }
     float value = lampB(i).w * w * side / (d2 + gClose + gNear);
     if (lampC(i).y == 1u)
     {
@@ -808,6 +1010,7 @@ float3 beam(uint i, uint type, float3 axis, float3 v, float3 l, float d2)
     if (b.x == 0u || type == 3u) return 1.0;
     float3 side = asfloat(world.Load3(OFF_LAMP + i * LAMP_SIZE + 80u)), across = cross(axis, side), t;
     uint slot = min(b.x, 606782u);
+    if (NO_VIEW(slot)) return 1.0; // (no picture of its own: all of the beam)
     if (type == 1u)
     {
         uint2 w = world.Load2(OFF_BEAM + i * 32u + 16u);
@@ -847,6 +1050,15 @@ float3 lampLight(uint i, float3 p, float3 n, float least, out float3 l, out floa
     distance = sqrt(d2);
     l = v / max(distance, 1e-4);
     cosine = saturate(dot(n, l));
+    gGleamBy = 1.0;
+    if (gBall && type != 3u)
+    {
+        // (Of a spot as "value" has it below: from its tip, with its size added.)
+        float3 o = type == 1u ? v + axis * (float(lampMore(i) >> 24) / 255.0) : v;
+        float plain = cosine;
+        cosine = roundFaces(dot(n, l), r2 / max(dot(o, o) + (type == 1u ? r2 : 0.0), 1e-8));
+        gGleamBy = plain / max(cosine, 1e-4);
+    }
     float faces = max(cosine, least);
     float fade = saturate(d2 * asfloat(e.y) + asfloat(e.x));
     float near = gClose + gNear, value = window(d2, lampA(i).w) * fade * faces * r2 / (d2 + near);
@@ -1052,7 +1264,7 @@ template<uint MOST> float3 direct(float3 p, float3 n, float3 geometric, uint tur
         if (!any(v > 0.0) || !all(isfinite(v))) continue;
         float often = gWorth > 0.0 ? min(lum(v) * gWorth / WORTH_LEAST, 1.0) : 1.0;
         if (often < 1.0 && rnd() >= often) continue;
-        if (clearToLamp(o, l, max(dist - LAMP_GAP, 0.01))) { e += v / often; gLit |= 2u; }
+        if (clearToLamp(o, l, max(dist - lampGapOf(pick[t]), 0.01), lampGap1(dist, LAMP_GAP))) { e += v / often; gLit |= 2u; }
     }
     gNear = 0.0;
     return e;
@@ -1139,7 +1351,7 @@ float3 drawnLight(float3 p, float3 n, out float3 skin)
     }
     if (!pick) return 0.0;
     drawnLamp(pick, there, n, l, dist);
-    return clearToLamp(p + n * 0.012, l, max(dist - LAMP_GAP, 0.01)) ? all_ : 0.0;
+    return clearToLamp(p + n * 0.012, l, max(dist - LAMP_GAP, 0.01), -1.0) ? all_ : 0.0;
 }
 float3 skyLight(float3 d)
 {
@@ -1150,6 +1362,37 @@ float3 skyLight(float3 d)
 }
 
 // ------------------------------------------------------------ once per frame
+// A comparison toggle can keep the allocation. Restarting the tick alone
+// leaves spatial keys live and makes old frame numbers valid again. Drop
+// their indices and pending sums, keeping this frame's surfaces and lamps.
+void forgetRange(uint i, uint first, uint end)
+{
+    for (uint at = first + i * 16u; at < end; at += CELLS * 16u) world.Store4(at, 0u);
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void forget(uint i : SV_DispatchThreadID)
+{
+    forgetRange(i, OFF_LIGHT, OFF_GLOW);
+    forgetRange(i, OFF_CACHE, OFF_PLACE); // header, keys and requests
+    forgetRange(i, OFF_HINT, OFF_HINT_WAY);
+    forgetRange(i, OFF_HINT_NEW, OFF_HINTED);
+    forgetRange(i, OFF_HINT_CUT, OFF_SEEN + 32u);
+    forgetRange(i, OFF_EVEN, OFF_SHORE);
+    forgetRange(i, OFF_FAR_HEAD, OFF_FAR_BODY);
+    forgetRange(i, OFF_LOT, lotAt(0u, 0u)); // counts and both sets of pens
+    if (i != 0u) return;
+    // Tick one reads side zero. Zero itself would be a valid previous tick.
+    world.Store4(OFF_SLOT + 1024u, 0xffffffffu);
+    world.Store2(OFF_FOG, 0xffffffffu);
+    world.Store(OFF_CAM + 12u, 0u);
+    world.Store(76, world.Load(OFF_FAR + 4u));
+    world.Store2(704, 0u);
+    world.Store2(120, 0u);
+    world.Store3(984, 0u);
+    world.Store4(OFF_RAYS + 24u, 0u);
+}
+
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void settings()
@@ -1246,6 +1489,14 @@ bool hair(uint2 p)
     Texture2D<float4> t = ResourceDescriptorHeap[slot];
     return (uint(255.0 * t[p].w) & 31u) == 6u;
 }
+// The title's number for the kind of matter a pixel is of (5 and 27: what is thin and lets light through), 255 if not known.
+uint kindAt(uint2 p)
+{
+    uint slot = world.Load(892);
+    if (slot == 0u || slot >= 999999u) return 255u;
+    Texture2D<float4> t = ResourceDescriptorHeap[slot];
+    return uint(255.0 * t[p].w) & 31u;
+}
 float3 sunNormal(uint2 p)
 {
     Texture2D<float4> t = ResourceDescriptorHeap[gSlots.y];
@@ -1297,13 +1548,11 @@ float2 blown(uint record, uint prim, float2 bary, float3 p)
 {
     uint off = instances1.Load(4u * gInstance);
     if (off >= NOBODY) return bary;
-    uint count = triangles.Load(off);
-    if (gPart >= count) return bary;
-    uint2 bounds = triangles.Load2(off + 4u * (gPart + 1u));
-    if (bounds.y <= bounds.x || prim >= bounds.y - bounds.x) return bary;
-    uint at = off + 4u * (count + 2u) + 36u * (bounds.x + prim);
-    float3 a = asfloat(triangles.Load3(at)), b = asfloat(triangles.Load3(at + 12)), c = asfloat(triangles.Load3(at + 24));
-    float3 u = mul((float3x3)gPlace, b - a), v = mul((float3x3)gPlace, c - a), n = cross(u, v);
+    // (Of what was there before this light was turned on only the direction is kept: it stands still.)
+    float3 b, c;
+    bool exact;
+    if (!keptEdges(off, gPart, prim, b, c, exact) || !exact) return bary;
+    float3 u = mul((float3x3)gPlace, b), v = mul((float3x3)gPlace, c), n = cross(u, v);
     float3 w = flutter(p + camera(gTick ^ 1u).position, (prim >> 1) * 0x9e3779b1u ^ record ^ gInstance * 0x85ebca77u);
     // Seen from its edge a sheet would slide without end.
     float area = dot(n, n), k = dot(gWay, n);
@@ -1320,7 +1569,8 @@ bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p)
     if (head.x & SEE_THROUGH) return false;
     if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
     // Trees far off as the eye sees them: the ones above cast their shade.
-    if (viewOf(recordWord(record, 52)) == 0u) return false;
+    uint leaf_ = viewOf(recordWord(record, 52));
+    if (leaf_ == 0u || NO_VIEW(leaf_)) return false;
     if (gWind) bary = blown(record, prim, bary, p);
     uint3 v = corners(head.w, prim);
     float2 a, b, c;
@@ -1354,14 +1604,14 @@ bool ofTree(uint first, uint which)
 float block(uint which, uint mask, float3 o, float3 d, float tmin, float tmax, uint flags = RAY_FLAG_NONE)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<TRIANGLES> q;
     if (which) q.TraceRayInline(scene1, flags, mask, r);
     else q.TraceRayInline(scene, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask, r);
     uint n = 0;
     while (q.Proceed())
     {
         if (++n > 64u) { q.Abort(); break; }
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (A_TRIANGLE(q))
         {
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
             if (gSolid && ofTree(q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu, q.CandidateGeometryIndex())) continue;
@@ -1383,7 +1633,7 @@ bool ofWood()
     if (head.y & 32u) return false;
     if ((head.x & 7u) != 3u) return true;
     uint view = viewOf(recordWord(gBlocker, 52));
-    if (view == 0u) return false;
+    if (view == 0u || NO_VIEW(view)) return false;
     uint3 v = corners(head.w, gPrim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(gBlocker, 16)), v, a, b, c);
@@ -1403,7 +1653,8 @@ float castBy()
     uint4 head = recordWord4(gBlocker, 0);
     if (head.y & 32u) return 0.8;
     if ((head.x & 7u) != 3u) return 1.0;
-    return viewOf(recordWord(gBlocker, 52)) == 0u ? 0.6 : 0.8;
+    uint leaf_ = viewOf(recordWord(gBlocker, 52));
+    return leaf_ == 0u || NO_VIEW(leaf_) ? 0.6 : 0.8;
 }
 // Things in the rays' scene are simpler than in the picture: they stand a
 // little before or behind it. How far before the pixel its rays must start to
@@ -1422,7 +1673,7 @@ Hit phantom(float3 p, float3 back, float reach_)
 {
     HitMesh mesh;
     Hit h = intersect1(0u, p, back, 0.0, reach_, mesh);
-    if (second)
+    if (SECOND)
     {
         HitMesh otherMesh;
         Hit other = intersect1(1u, p, back, 0.0, h.kind ? h.t : reach_, otherMesh);
@@ -1501,7 +1752,7 @@ void beforeAll(inout Outer o, float3 p, float3 n, float3 back, float z)
 Outer outsideNear(float3 p, float3 back, float z)
 {
     Outer o = (Outer)0;
-    if (!second || z > 40.0) return o;
+    if (!SECOND || z > 40.0) return o;
     float r = 0.1 + 0.001 * z, t = block(1u, 218u, p + back * r, -back, 0.0, 2.0 * r);
     o.person = t >= 0.0 && isPerson();
     if (!o.person)
@@ -1530,7 +1781,7 @@ Outer outside(float3 p, float3 n, float3 back, float z)
 float leaves_(float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE> q;
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
     q.Proceed();
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1555,10 +1806,10 @@ bool buried(float3 o, float3 d, float tmin, float tmax, bool met)
 float underFloor(float3 o, float sole)
 {
     RayDesc r = { o, 0.0, float3(0.0, 0.0, 1.0), sole };
-    RayQuery<RAY_FLAG_CULL_NON_OPAQUE> q;
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE> q;
     float up = 0.0;
     // The rooms around the player are in the second scene alone.
-    [loop] for (uint which = 0; which < (second ? 2u : 1u); which++)
+    [loop] for (uint which = 0; which < (SECOND ? 2u : 1u); which++)
     {
         if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
         else q.TraceRayInline(scene, RAY_FLAG_NONE, FOR_LIGHT, r);
@@ -1596,9 +1847,9 @@ Hit fromFloor(inout float3 o, float3 d, float3 face, float tmin, float tmax, flo
 bool grownOn(float3 p, float3 n, float near)
 {
     RayDesc r = { p + n * near, 0.0, -n, 2.0 * near };
-    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE> q;
+    RayQuery<TRIANGLES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_CULL_NON_OPAQUE> q;
     // The rooms around the player are in the second scene alone.
-    [loop] for (uint which = 0; which < (second ? 2u : 1u); which++)
+    [loop] for (uint which = 0; which < (SECOND ? 2u : 1u); which++)
     {
         if (which) q.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, r);
         else q.TraceRayInline(scene, RAY_FLAG_NONE, 218u, r);
@@ -1631,13 +1882,13 @@ float3 startOf(Outer o, float3 p, float3 n, float3 back, float z)
 float building(float3 o, float3 d, float tmin, float tmax)
 {
     RayDesc r = { o, tmin, d, tmax };
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
+    RayQuery<TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 0x80u, r);
     uint n = 0;
     while (q.Proceed())
     {
         if (++n > 64u) { q.Abort(); break; }
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (A_TRIANGLE(q))
         {
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
             if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
@@ -1669,6 +1920,16 @@ float treeAt(uint v) { uint k = (v >> 4) & 15u; return k ? 0.7 * exp2(0.5 * floa
 float2 unpackSun(uint v) { return float2(v & 1u, float((v >> 1) & 7u) / 7.0); }
 
 #define SUN_DISC 0.0047
+// hilbert repeats every 64 pixels. Along a long penumbra that gives RR the
+// same error, in the same columns, frame after frame. Shift the sequence per
+// tile, keeping neighbouring samples stratified and the temporal step intact.
+// Both sun passes must use the same shift. A zero mask gives hash32(0) == 0.
+float2 sunSample(uint2 p, uint2 shift)
+{
+    uint2 tile = p & shades;
+    uint phase = hash32(tile.x | (tile.y << 16));
+    return evenly(p, gTick, shift, phase);
+}
 // Whose shade it is, in the sun's two passes. The rays' alone ("fine" at 0), or no light
 // where the title's own mask has less than one part of that. The title's is drawn from
 // other shapes, at another edge: where both have the shade of one thing it is seen twice.
@@ -1885,11 +2146,11 @@ bool castMet(float3 p, float3 n, float3 s, float far, float turn)
         RayDesc r = { at - d * room, 0.0, d, 2.0 * room };
         // (Half as far aside: lower, they met the ground that the shade falls on.)
         if (i >= 2u) { r.Origin = at + d * (0.5 * room) - s * along; r.Direction = s; r.TMax = 2.0 * along; }
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
-        [loop] for (uint which = 0; which < (second ? 2u : 1u); which++)
+        RayQuery<TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> q;
+        [loop] for (uint which = 0; which < (SECOND ? 2u : 1u); which++)
         {
             if (which) q.TraceRayInline(scene, RAY_FLAG_NONE, 0x80u, r);
-            else if (second) q.TraceRayInline(scene1, RAY_FLAG_NONE, 0xE5u, r);
+            else if (SECOND) q.TraceRayInline(scene1, RAY_FLAG_NONE, 0xE5u, r);
             else q.TraceRayInline(scene, RAY_FLAG_NONE, 0x80u, r);
             q.Proceed();
             if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) return true;
@@ -1977,7 +2238,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         place = outside(p, n, back, z);
         known = true;
         float3 o = startOf(place, p, n, back, z);
-        float2 u = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
+        float2 u = sunSample(id.xy, uint2(0x9e3779b9u, 0x7f4a7c15u));
         float3 side, up;
         across(s, side, up);
         float r = SUN_DISC * sqrt(u.x), a = 6.2831853 * u.y;
@@ -1985,7 +2246,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
         // Hair and skin are finer in the picture than in the scene of the rays.
         float skip = place.found && !place.person ? 0.0 : 0.012 + 0.001 * z;
         float t = building(o, d, skip, sunReach);
-        if (t < 0.0 && second)
+        if (t < 0.0 && SECOND)
         {
             bool sways = LEANING && TREES < 2u && !place.person && (ALONE || shadeBeside(mask, int2(id.xy)));
             float3 wind = sways ? leanAt(p + camera(gTick ^ 1u).position) : 0.0;
@@ -2179,7 +2440,7 @@ bool drawnToSun(uint2 id, float3 p, float3 n, float z, bool person)
     float3 s = -normalize(asfloat(world.Load3(880))), yz = cross(y, f), zx = cross(f, x);
     float whole = dot(yz, x), pixel = z * 2.0 * length(y) / float(gSize.y), to = person ? 0.12 : 0.5, from = max(0.004, 1.5 * pixel);
     if (z > 40.0 || from >= to || abs(whole) < 1e-9 || dot(s, n) <= 0.0) return false;
-    float off = 0.003 + 0.0008 * z, thick = 0.05 + 0.005 * z, turn = evenly(id, gTick, uint2(0x51ed270bu, 0x2127599bu)).x;
+    float off = 0.003 + 0.0008 * z, thick = 0.05 + 0.005 * z, turn = sunSample(id, uint2(0x51ed270bu, 0x2127599bu)).x;
     float3 start = p + n * off;
     [loop] for (uint i = 0; i < 10u; i++)
     {
@@ -2238,11 +2499,11 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
     bool told = false, coarse = false;
     Casts k;
     if (ALONE && MOVING && !person && !(lump && TREES >= 1u) && (kept.x > 0.5 || tree > 0.0)
-        && castsAt(sunRay(id.xy) * z, evenly(id.xy, gTick, uint2(0x510e527fu, 0x9b05688cu)).x, k))
+        && castsAt(sunRay(id.xy) * z, sunSample(id.xy, uint2(0x510e527fu, 0x9b05688cu)).x, k))
     {
         float3 n = sunNormal(id.xy), s = -normalize(asfloat(world.Load3(880)));
         float c = max(dot(n, s), 0.15), least = 0.05 + 2.0 * k.grain * sqrt(1.0 - c * c) / c, met = tree;
-        float2 turn = evenly(id.xy, gTick, uint2(0x6a09e667u, 0xbb67ae85u)), grid = evenly(id.xy, gTick, uint2(0x9e3779b9u, 0x7f4a7c15u));
+        float2 turn = sunSample(id.xy, uint2(0x6a09e667u, 0xbb67ae85u)), grid = sunSample(id.xy, uint2(0x9e3779b9u, 0x7f4a7c15u));
         // (The coarsest of its pictures has buildings and the crowns of trees, but no ledge, no plant
         // on a wall and no pole: farther off than the third one reaches, the title follows rays of its
         // own and what is drawn. There the title's own shade counts too, further down. Which one it is
@@ -2265,12 +2526,15 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
             bool near = tree > 0.0;
             float light = castPast(k, near ? tree : 12.0, least, turn, grid, near && !woodNear(id.xy, z));
             // The picture has no such plant: the ray's word stands, however much of the sun it shows.
-            if (k.grain > 0.03 && kept.x < 0.5 && met > 0.0 && light > PLANT_LIGHT && !castKnown(k, met, least, evenly(id.xy, gTick, uint2(0x3c6ef372u, 0xa54ff53au)).x)) light = 0.0;
+            if (k.grain > 0.03 && kept.x < 0.5 && met > 0.0 && light > PLANT_LIGHT && !castKnown(k, met, least, sunSample(id.xy, uint2(0x3c6ef372u, 0xa54ff53au)).x)) light = 0.0;
             // (Sooner than "gone": ledges and awnings are not in the rays' scene from twenty metres on.)
             float mapped = NO_FAR ? 0.0 : max(far_, smoothstep(CAST_OWN, 2.0 * CAST_OWN, gCastAt));
             // (Near by too, what the rays do not have at all.)
             if (!near && mapped < 1.0 && light < ours && !castMet(sunRay(id.xy) * z, n, s, gCastAt, turn.x)) mapped = 1.0;
-            ours = near ? light : lerp(ours, min(ours, light), mapped);
+            // Under leaves close by, the rays' own word stands where a square of that picture is wider than the edge that the
+            // sun's disc gives.
+            float fine = near && FIX(FIX_CRISP) ? smoothstep(0.5, 1.0, 2.0 * SUN_DISC * tree / max(k.grain, 1e-4)) : 1.0;
+            ours = near ? (fine < 1.0 ? lerp(ours, light, fine) : light) : lerp(ours, min(ours, light), mapped);
         }
         // A wire's shade is the title's own, as wide and as dark as it draws it.
         float drawn = saturate(was * was / max(cloud, 0.02));
@@ -2314,7 +2578,14 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
         if (under) ours = kept.x;
     }
     ours = sqrt(ours * cloud);
-    shade[id.xy] = lerp(ours, was, saturate((z - 0.8 * sunReach) / (0.2 * sunReach))).xxxx;
+    ours = lerp(ours, was, saturate((z - 0.8 * sunReach) / (0.2 * sunReach)));
+    // A ray to the sun starts on the eye's side of a surface. Of one that is turned away from the sun it has to go through
+    // that very surface, and says nothing there. Of what is solid that is all one, but blinds and curtains that the sun
+    // shines through had our shade in rough blocks: the title lets it through what is thin by a rule of its own.
+    float theirsBy = 0.0;
+    if (FIX(FIX_BACK)) theirsBy = smoothstep(0.0, 0.15, dot(sunNormal(id.xy), normalize(asfloat(world.Load3(880)))));
+    if (FIX(FIX_SHEER)) { uint kind = kindAt(id.xy); if (kind == 5u || kind == 27u) theirsBy = 1.0; }
+    shade[id.xy] = (theirsBy > 0.0 ? lerp(ours, was, theirsBy) : ours).xxxx;
 }
 
 // ------------------------------------------------------------ for the log

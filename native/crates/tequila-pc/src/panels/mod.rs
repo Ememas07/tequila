@@ -13,9 +13,9 @@ pub(crate) use f1::set_by_rows;
 mod figures;
 pub(crate) mod leave;
 mod limits;
-mod load;
+pub(crate) mod load;
 mod notice;
-mod overlay;
+pub(crate) mod overlay;
 mod page;
 mod paint;
 mod quick_card;
@@ -40,7 +40,7 @@ use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
 use notice::Notices;
-pub(crate) use notice::{brief, show as notice};
+pub(crate) use notice::{brief, show as notice, strip};
 use page::Page;
 
 /// A panel as it lies over a picture.
@@ -219,6 +219,13 @@ fn more_figures() {
 
 /// Does what the player asked with a pad.
 pub(crate) fn asked(what: Asked) {
+    // (The free camera has the pads: nothing opens over it, the view stays, and a picture asked for there is one without our panels.)
+    if crate::scene::photo::active() {
+        if matches!(what, Asked::Screenshot) {
+            screenshot::take_bare();
+        }
+        return;
+    }
     match what {
         // (Without the thread nobody would close it again.)
         Asked::Menu if THREAD.get().is_some() => tell(Event::Menu),
@@ -278,6 +285,45 @@ fn has_other_use(key: u8) -> bool {
         || own.into_iter().any(|own| mnk::is_own_key(own, key))
 }
 
+/// Alt+F4, which closes the game whatever is open.
+fn closes(message: u32, wparam: usize, lparam: isize) -> bool {
+    const F4: usize = 0x73;
+    const ALT: isize = 1 << 29;
+    message == WM_SYSKEYDOWN && wparam == F4 && lparam & ALT != 0
+}
+
+/// Whether a key that went down is for the free camera (`scene/photo.rs`), to open it. `vipts`: with Shift it is VIPT's, if that is there.
+fn for_photo(its: bool, taken: bool, shift: bool, vipts: bool) -> bool {
+    its && !taken && !(shift && vipts)
+}
+
+/// Keys while the free camera is out are its own, and its key opens it. `None`: the message is for somebody else.
+fn photo_message(message: u32, wparam: usize, lparam: isize, again: bool) -> Option<bool> {
+    use crate::scene::photo;
+    const EXTENDED: isize = 1 << 24;
+    let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down && !matches!(message, WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR) || closes(message, wparam, lparam) {
+        return None;
+    }
+    if photo::active() {
+        if down && !again {
+            photo::key_down(which(wparam, lparam));
+        }
+        return Some(true);
+    }
+    let its = !matches!(message, WM_CHAR | WM_SYSCHAR) && photo::is_key(wparam, lparam & EXTENDED != 0);
+    let taken = || is_menu_key(wparam) || is_overlay_key(wparam) || mods_key(wparam);
+    // SAFETY: a plain question about a key.
+    let shift = || unsafe { GetKeyState(VK_SHIFT.into()) } < 0;
+    if !its || !for_photo(its, taken(), shift(), render::vipt::seen()) {
+        return None;
+    }
+    if down && !again {
+        photo::asked();
+    }
+    Some(true)
+}
+
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F1: usize = 0x70;
@@ -299,6 +345,9 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    if ours && !open() && let Some(taken) = photo_message(message, wparam, lparam, again) {
+        return taken;
+    }
     // Let both key edges reach the mod, including system key messages.
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
         && ours && !open()
@@ -362,6 +411,13 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        // (Behind the others: a key that somebody has stays his.)
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && crate::journal::is_mark_key(wparam) => {
+            if !again {
+                crate::journal::marked();
+            }
+            true
+        }
         // (With nothing to dismiss the key is the game's.)
         WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
         // (Also with the menu open, whose keys are those without an F.)
@@ -396,6 +452,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         WM_KILLFOCUS => {
+            crate::scene::photo::lost_focus();
             tell(Event::Away);
             false
         }
@@ -860,6 +917,18 @@ mod tests {
         assert!(!should_hide_panes(true, true, true));
         assert!(!should_hide_panes(false, false, true));
         assert!(!should_hide_panes(true, false, false));
+    }
+
+    #[test]
+    fn the_free_cameras_key_is_its_own_only_where_it_is_on_and_nobody_else_has_it() {
+        assert!(for_photo(true, false, false, false) && for_photo(true, false, false, true) && for_photo(true, false, true, false));
+        assert!(!for_photo(true, false, true, true), "Shift+End splits VIPT's picture");
+        assert!(!for_photo(true, true, false, false) && !for_photo(false, false, false, false));
+        // It is off in a test, as in a game where nobody turned it on: End is not taken.
+        for message in [WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_KILLFOCUS] {
+            assert_eq!(photo_message(message, END.into(), 1 << 24, false), None);
+        }
+        assert!(closes(WM_SYSKEYDOWN, 0x73, 1 << 29) && !closes(WM_KEYDOWN, 0x73, 0) && !closes(WM_SYSKEYDOWN, 0x79, 0));
     }
 
     #[test]

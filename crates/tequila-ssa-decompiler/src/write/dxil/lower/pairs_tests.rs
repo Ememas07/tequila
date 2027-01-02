@@ -1,15 +1,24 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 use super::super::turns;
 use super::*;
 use crate::build::{Build, bytes, entry, whole};
 use crate::clean::*;
 use crate::run::{Memory, run as compute, run_by_waves};
+use crate::savings::Savings;
 use crate::write::dxil::Waves;
 
-/// A card whose waves have 32 lanes, none with 64.
+#[path = "pairs/tests/apart.rs"]
+mod apart;
+#[path = "pairs/tests/meet.rs"]
+mod meet;
+
+/// A card whose waves have 32 lanes, none with 64, and every program with a
+/// question in pairs.
 const CARD: Options = Options {
     waves: Waves { least: 32, most: 32, name_32: false },
     threads_in_quads: false,
     threads_in_line: false,
+    savings: Savings::NONE,
     ..crate::write::dxil::tests::OPTIONS
 };
 
@@ -122,15 +131,21 @@ fn stored(p: &Clean) -> Memory {
 }
 
 fn halves(p: &Clean) -> Clean {
+    halves_on(p, &CARD)
+}
+
+fn halves_on(p: &Clean, card: &Options) -> Clean {
     let mut after = p.clone();
-    run(&mut after, &CARD).unwrap();
+    run(&mut after, card).unwrap();
     check::check(&after).unwrap_or_else(|e| panic!("{e} {}", text::print(&after)));
     assert_eq!(after.wave, 32);
     after
 }
 
-/// The program in pairs gives what it gives in waves of 64.
+/// The program in pairs gives what it gives in waves of 64, and so it does in
+/// waves of 32 that meet, where it has that form.
 fn same(p: &Clean) -> Clean {
+    meet::met(p);
     let after = halves(p);
     let Stage::Compute { threads } = p.stage else { panic!() };
     let all = count(threads);
@@ -688,7 +703,7 @@ fn a_loop_that_lanes_leave_one_by_one_keeps_its_end() {
             let limit = turns::loops(&p)[0].most;
             assert_eq!(limit, if read { 1 << 16 } else { most_turns });
             let mut after = p.clone();
-            assert_eq!(run(&mut after, &CARD), Ok(vec![(Loop(0), limit)]));
+            assert_eq!(run(&mut after, &CARD).unwrap().limits, [(Loop(0), limit)]);
             assert_eq!(turns::loops(&after)[0].ends, turns::By::Unknown);
             turns::run(&mut after, &[(Loop(0), limit)]);
             check::check(&after).unwrap();

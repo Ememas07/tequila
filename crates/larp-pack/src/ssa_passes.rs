@@ -329,7 +329,12 @@ enum Item {
 }
 
 fn signed(v: u64) -> i64 {
-    if v & 1 == 0 { (v >> 1) as i64 } else { -((v >> 1) as i64) }
+    // LLVM's sign-rotated integer encoding reserves negative zero for the minimum i64.
+    match v {
+        1 => i64::MIN,
+        _ if v & 1 == 0 => (v >> 1) as i64,
+        _ => -((v >> 1) as i64),
+    }
 }
 
 fn unsigned(v: i64) -> u64 {
@@ -2684,6 +2689,25 @@ mod tests {
         for how in 0..64 {
             assert!(opposite(how).is_none_or(|o| opposite(o) == Some(how)), "{how}");
         }
+    }
+
+    #[test]
+    fn decided_reads_the_i64_sign_bit_as_an_unsigned_upper_bound() {
+        let container = crate::ballots::tests::synthetic_pixel_container("cmp_zero");
+        let mut read = Read::of(&container).unwrap();
+        let p = &mut read.program;
+        let zero = p.constant(64, 0).unwrap();
+        let high = p.constant(64, 1 << 63).unwrap();
+        let cmp = p.fresh();
+        let end = p.blocks[0].len() - 1;
+        p.blocks[0].insert(end, Inst { id: Some(cmp), code: code::CMP, args: vec![zero, high], imm: vec![36] });
+
+        // The original constant records survive a byte-for-byte round trip even if the pass misreads them.
+        let bytes = read.written().unwrap();
+        let p = Read::of(&bytes).unwrap().program;
+        let cmp = &p.blocks[0][end];
+        assert_eq!(answered(&p, u32::from).get(&cmp.id.unwrap()), Some(&1), "0 ult 2^63");
+        assert_eq!(p.int(cmp.args[1]), Some(1 << 63));
     }
 
     #[test]

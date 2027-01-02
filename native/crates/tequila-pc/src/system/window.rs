@@ -466,6 +466,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     match message {
         // (All of it is painted anew with every frame.)
         WM_ERASEBKGND => return Some(1),
+        WM_ENDSESSION if wparam != 0 => crate::settings::trial_clean_exit(),
         // (Windows' own colours may be others now.)
         WM_SETTINGCHANGE => super::comfort::dress(window),
         WM_ACTIVATE if ABOVE_ALL.load(Acquire) => {

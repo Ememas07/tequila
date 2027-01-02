@@ -32,6 +32,18 @@ pub(super) enum Rule {
     Share,
     /// A factor of every update.
     Power,
+    /// A length of time each update divides its progress by. A shorter update
+    /// divides by a longer one, which is exact as long as the share is small.
+    Span,
+}
+
+/// How much of the way `updates` console updates go, each taking the share `k`.
+pub(super) fn share(k: f64, updates: f64) -> f64 {
+    if updates == 1.0 {
+        k
+    } else {
+        1.0 - (1.0 - k).powf(updates)
+    }
 }
 
 impl Rule {
@@ -43,7 +55,7 @@ impl Rule {
             }
             Rule::Step => constant.is_finite() && constant != 0.0,
             Rule::Share => constant > 0.0 && constant < 1.0,
-            Rule::Power => constant.is_finite() && constant > 0.0,
+            Rule::Power | Rule::Span => constant.is_finite() && constant > 0.0,
         }
     }
 
@@ -51,7 +63,7 @@ impl Rule {
     pub(super) fn plain(self, constant: f32) -> u32 {
         match self {
             Rule::Count | Rule::Mark => constant as u32,
-            Rule::Step | Rule::Share | Rule::Power => constant.to_bits(),
+            Rule::Step | Rule::Share | Rule::Power | Rule::Span => constant.to_bits(),
         }
     }
 
@@ -66,7 +78,7 @@ impl Rule {
                 frames
             }
         };
-        let frames = clock.step / CONSOLE_STEP;
+        let updates = clock.updates();
         let value = match self {
             Rule::Count => return count(),
             Rule::Mark => {
@@ -77,10 +89,10 @@ impl Rule {
                     before
                 };
             }
-            _ if (frames - 1.0).abs() <= SAME => k,
-            Rule::Step => k * frames,
-            Rule::Share => 1.0 - (1.0 - k).powf(frames),
-            Rule::Power => k.powf(frames),
+            Rule::Step => k * updates,
+            Rule::Share => share(k, updates),
+            Rule::Power => k.powf(updates),
+            Rule::Span => k / updates,
         };
         (value as f32).to_bits()
     }
@@ -120,6 +132,17 @@ impl Clock {
         self.head = (self.head + 1) % FRAMES;
         self.ends[self.head] = end;
         true
+    }
+
+    /// How many console updates the last frame stands for. Exactly one while
+    /// it is as good as the console's.
+    pub(super) fn updates(&self) -> f64 {
+        let updates = self.step / CONSOLE_STEP;
+        if (updates - 1.0).abs() <= SAME {
+            1.0
+        } else {
+            updates
+        }
     }
 
     /// The time the last `count` frames took.

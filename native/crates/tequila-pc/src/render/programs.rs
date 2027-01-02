@@ -145,6 +145,9 @@ pub(crate) struct Program {
     pub(crate) role: Option<super::recorder::estimate::Role>,
 }
 
+#[path = "../journal/taps/programs.rs"]
+mod tap;
+
 /// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
 pub(super) fn without_depth(of: &Pipeline) -> Option<Pipeline> {
     let mut g = of.graphics.clone().filter(|g| g.depth_format != DXGI_FORMAT_UNKNOWN)?;

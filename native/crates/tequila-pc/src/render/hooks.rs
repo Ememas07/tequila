@@ -35,6 +35,8 @@ use super::turns::{Card, Turns};
 use super::views::TITLE;
 use crate::title::get;
 
+#[path = "hair_pieces.rs"]
+mod hair_pieces;
 #[path = "lock_opt_eh.rs"]
 mod lock_opt_eh;
 
@@ -1149,7 +1151,7 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
-    if result & 0xff != 0 {
+    if result & 0xff != 0 && !hair_pieces::taken(object) {
         // SAFETY: the buffer the engine has just made.
         listening("a buffer's creation", |s| unsafe { if !ray_scratch::left_bare(s, object) { s.r.buffers.created(object) } });
     }
@@ -1284,12 +1286,13 @@ extern "system" fn frame_ends() -> u64 {
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
-            if super::listing::on() {
+            if super::listing::on() && !super::lists::ours() {
                 super::listing::lay("-buffers.txt".into(), s.r.buffers.all().into_bytes());
                 if labels::on() {
                     super::listing::lay("-labels.txt".into(), labels::text(s.base).into_bytes());
                 }
             }
+            crate::journal::frame_records(r);
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
@@ -1299,6 +1302,7 @@ extern "system" fn frame_ends() -> u64 {
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::ab::frame();
         s.r.views.settle();
+        crate::journal::frame();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
             s.given_back.frame(s.r.views.now(), |record| {
@@ -1374,13 +1378,20 @@ impl State {
             18 => other(crate::system::others()),
             19 => other(crate::engine::order::line()),
             20 => other(super::reflex::line()),
-            21 => other(super::tickhold::line()),
+            21 => {
+                other(super::tickhold::line());
+                other(super::input_wait::line());
+                other(super::tex_frame_budget::line());
+            }
             22 => other(super::warp::line()),
             23 => other(super::ledger::line()),
             24 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
-            25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
+            25 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
-            27 => other(crate::engine::object_room::line()),
+            27 => {
+                other(crate::engine::object_room::line());
+                other(crate::engine::bones::line());
+            }
             28 => other(crate::engine::job_room::line()),
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
@@ -1609,6 +1620,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         }
         rays::install(base)?;
         super::rings::install(base)?;
+        hair_pieces::install(base);
         on256::install(base)?;
         super::asked::install(base);
     }

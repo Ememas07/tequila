@@ -96,6 +96,8 @@ struct Limits {
     /// Room on the drive that puts leave to others.
     keep_free: u64,
     free: fn(&Path) -> Option<u64>,
+    /// Give back a retired segment held open by the loader's file cache.
+    release_file: fn(&Path) -> bool,
     /// Seal each segment on flush so published segments are never reopened for write.
     seal_on_commit: bool,
 }
@@ -109,11 +111,11 @@ impl Limits {
         };
         // Small enough that one beside the others takes little of the cap, large enough that the whole title is some hundred files.
         let segment = (cap / 32).clamp(256 << 10, 256 << 20) & !(journal::PAGE - 1);
-        Some(Self { cap, segment, keep_free: 4 * GIB, free: free_space, seal_on_commit: false })
+        Some(Self { cap, segment, keep_free: 4 * GIB, free: free_space, release_file: super::gdeflate_loader::release_file, seal_on_commit: false })
     }
 }
 
-fn free_space(dir: &Path) -> Option<u64> {
+pub(super) fn free_space(dir: &Path) -> Option<u64> {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let mut free = 0;
     // SAFETY: the name ends in a zero and the number outlives the call.
@@ -167,6 +169,7 @@ pub(crate) enum Refused {
 pub(crate) struct Store {
     shared: Arc<Shared>,
     largest: u64,
+    cap: u64,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -187,7 +190,7 @@ impl Store {
         let shared = disk.shared.clone();
         let batch = BATCH.min(limits.segment / 4);
         let writer = std::thread::Builder::new().name("gdeflate store".into()).spawn(move || write(disk, &hear, batch))?;
-        Ok(Self { shared, largest: limits.segment, writer: Some(writer) })
+        Ok(Self { shared, largest: limits.segment, cap: limits.cap, writer: Some(writer) })
     }
 
     /// One for each thread that looks things up.
@@ -223,6 +226,19 @@ impl Store {
         hear.recv().map_err(|_| gone())?
     }
 
+    /// How many more bytes fit before the store drops something for them, each payload counted by [`Store::takes`]. `None`: there is no cap. Right
+    /// behind a [`Store::flush`] only. (As [`Disk::room`] counts, with an eighth of a segment over for what a commit needs for a moment.)
+    pub(crate) fn room(&self) -> Option<u64> {
+        let (stats, segment) = (self.stats(), self.largest);
+        let taken = stats.on_disk + journal::room_of(stats.entries as usize) + segment + segment / 4;
+        (self.cap != u64::MAX).then(|| self.cap.saturating_sub(taken))
+    }
+
+    /// What a payload of so many bytes takes of [`Store::room`]: whole pages, and its record twice.
+    pub(crate) fn takes(bytes: usize) -> u64 {
+        journal::pages(bytes as u64) + 2 * journal::RECORD as u64
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         *self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -241,6 +257,7 @@ fn write(mut disk: Disk, hear: &Receiver<Msg>, batch: u64) {
     disk.settle();
     let mut saved = Instant::now();
     let mut next = None;
+    let mut full = false;
     loop {
         let msg = match next.take() {
             Some(msg) => msg,
@@ -274,7 +291,11 @@ fn write(mut disk: Disk, hear: &Receiver<Msg>, batch: u64) {
                 disk.commit(puts);
                 disk.shared.queued.fetch_sub(bytes, Relaxed);
                 if let Some(e) = &disk.failed {
-                    tracing::debug!("GDeflate store: {e}");
+                    if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) && !std::mem::replace(&mut full, true) {
+                        tracing::warn!(refused = disk.stats.refused, keeps_free_mib = disk.keeps_free() >> 20, "GDeflate store: nothing more is written for now: {e}");
+                    } else {
+                        tracing::debug!("GDeflate store: {e}");
+                    }
                 }
                 if saved.elapsed() > USE_EVERY {
                     save_use(&mut disk, &mut saved);

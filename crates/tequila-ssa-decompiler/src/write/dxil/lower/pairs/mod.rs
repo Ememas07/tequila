@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! A console wave of 64 lanes on a card whose waves have 32.
 //!
 //! - A group of up to 32 threads is one wave there and here.
@@ -5,7 +6,10 @@
 //!   lanes do not see each other's stores before they meet, runs in waves of 32
 //!   as it stands.
 //!   A vote that only spares the lanes a branch none of them takes asks
-//!   nothing: see [`saves_work`].
+//!   nothing: see [`saves_work`]; nor does a question about a value the whole
+//!   group has the same of ([`own_answers`]).
+//! - Where asked for, a program runs in waves of 32 that meet wherever the
+//!   console's wave is in step, if it has such a form ([`meet`]).
 //! - Any other runs in pairs: lane `n` of the card runs lanes `n` and `n + 32`
 //!   of the console, line for line, so that the wave of the card holds all of
 //!   the console's. What the lanes ask each other is put together of the two
@@ -20,15 +24,19 @@ mod flow;
 mod lanes;
 mod lines;
 mod make;
+mod meet;
 mod order;
 pub(super) mod plan;
 mod runs;
+mod steps;
 
 use super::super::Options;
 use super::turns::Limits;
-use crate::clean::{Body, Clean, Input, Lanes, Op, Stage, Stmt, Value, What, each_line};
+use crate::clean::{Body, Clean, Input, Lanes, Op, Scan, Stage, Stmt, Value, What, each_line};
+use crate::savings::Saving;
 use crate::write::pc_forms;
 use order::{Ask, Order};
+use plan::Plan;
 
 /// Lanes of the card's wave, and of one half of the console's.
 const HALF: u32 = 32;
@@ -37,28 +45,44 @@ const HALF: u32 = 32;
 /// a value there that it would not have on the console.
 const QUAD: &str = "a read across the quad on a way that not every lane goes";
 
-/// The limits the loops keep of the console's form, for `turns`. An error names
-/// what has no such form.
-pub(super) fn run(p: &mut Clean, options: &Options) -> Result<Limits, String> {
-    let Stage::Compute { threads } = p.stage else { return Ok(Limits::new()) };
+/// What the passes behind this one have to know of what it made.
+#[derive(Default)]
+pub(super) struct Done {
+    /// The limits the loops keep of the console's form, for `turns`.
+    pub limits: Limits,
+    /// Of waves that meet, what the whole group has the same of.
+    pub plan: Option<Plan>,
+}
+
+/// An error names what has no such form.
+pub(super) fn run(p: &mut Clean, options: &Options) -> Result<Done, String> {
+    let Stage::Compute { threads } = p.stage else { return Ok(Done::default()) };
     let has = |lanes: u8| (options.waves.least..=options.waves.most).contains(&lanes);
     if p.wave != 64 || has(64) || !has(32) {
-        return Ok(Limits::new());
+        return Ok(Done::default());
     }
     let group = threads.iter().product::<u32>();
     if group <= HALF {
         p.wave = 32;
-        return Ok(Limits::new());
+        return Ok(Done::default());
     }
-    let saves = saves_work(p);
-    if !asks(p, &saves) && !Order::new(p, if group <= 64 { Ask::Both } else { Ask::StoreThenRead }).counts() {
-        // Not what a line that is gone would have asked.
-        for (d, _) in p.values.iter_mut().zip(&saves).filter(|(d, saves)| crosses(d.op) && !**saves) {
-            d.op = Op::Undefined;
-            d.args = [Value::NONE; 4];
+    let ask = if group <= 64 { Ask::Both } else { Ask::StoreThenRead };
+    let (own, order) = (saves_work(p), Order::new(p, ask).counts());
+    if stands(p, &own, order) {
+        return Ok(Done::default());
+    }
+    if options.savings.has(Saving::Apart) {
+        let plan = Plan::of_halves(p);
+        let (own, order) = (own_answers(p, &plan), Order::by(p, plan).counts());
+        if stands(p, &own, order) {
+            return Ok(Done::default());
         }
-        p.wave = 32;
-        return Ok(Limits::new());
+    }
+    if options.savings.has(Saving::Meetings)
+        && let Some(plan) = meet::run(p, group)
+    {
+        crate::uniform::uniform(p);
+        return Ok(Done { plan: Some(plan), ..Done::default() });
     }
     let halves = match flow::halves(p, threads) {
         // Then each asks its neighbours by number, as `FIRST` would have it in
@@ -74,7 +98,46 @@ pub(super) fn run(p: &mut Clean, options: &Options) -> Result<Limits, String> {
     (*p, limits) = halves?;
     crate::dead::dead(p);
     crate::uniform::uniform(p);
-    Ok(limits)
+    Ok(Done { limits, plan: None })
+}
+
+/// Makes `p` one in waves of 32 where it may run so as it stands: it asks
+/// nothing but what each half may answer by itself (`own`), and no lane sees what
+/// another one stores before they meet.
+fn stands(p: &mut Clean, own: &[bool], order: bool) -> bool {
+    if order || asks(p, own) {
+        return false;
+    }
+    ask_half(p, own);
+    true
+}
+
+/// Leaves of the questions to the wave those each half answers by itself.
+fn ask_half(p: &mut Clean, own: &[bool]) {
+    for (d, _) in p.values.iter_mut().zip(own).filter(|(d, own)| crosses(d.op) && !**own) {
+        // What a line that is gone would have asked.
+        d.op = Op::Undefined;
+        d.args = [Value::NONE; 4];
+    }
+    p.wave = 32;
+}
+
+/// The questions each half of the wave answers by itself as the whole wave
+/// would: those of [`saves_work`], and those about a value that the whole group
+/// has the same of.
+fn own_answers(p: &Clean, plan: &Plan) -> Vec<bool> {
+    use Scan::{And, FloatMax, FloatMin, Or, SignedMax, SignedMin, UnsignedMax, UnsignedMin};
+    let mut own = saves_work(p);
+    for (own, d) in own.iter_mut().zip(&p.values) {
+        // The same of one lane as of many that have the same.
+        let of_any = match d.op {
+            Op::AnyLane | Op::FirstLane => true,
+            Op::Reduce(how) => matches!(how, And | Or | FloatMin | FloatMax | SignedMin | SignedMax | UnsignedMin | UnsignedMax),
+            _ => false,
+        };
+        *own |= of_any && plan.one[d.args[0].0 as usize];
+    }
+    own
 }
 
 /// Whether it asks lanes of the other half, or for a number that tells them
@@ -83,9 +146,9 @@ fn crosses(op: Op) -> bool {
     op.lanes() == Some(Lanes::Wave) && !matches!(op, Op::LaneSwizzle { .. })
 }
 
-fn asks(p: &Clean, saves: &[bool]) -> bool {
+fn asks(p: &Clean, own: &[bool]) -> bool {
     let mut asks = false;
-    each_line(p, p.main, &mut |s| asks |= matches!(s, Stmt::Let(v) | Stmt::Do(v) if crosses(p.def(v).op) && !saves[v.0 as usize]));
+    each_line(p, p.main, &mut |s| asks |= matches!(s, Stmt::Let(v) | Stmt::Do(v) if crosses(p.def(v).op) && !own[v.0 as usize]));
     asks
 }
 

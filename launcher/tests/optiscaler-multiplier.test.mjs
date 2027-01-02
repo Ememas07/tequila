@@ -54,7 +54,7 @@ test('only with DLSS frames on a GeForce card', () => {
   assert.equal(optiscalerFollows(on, 'default', true), true)
   assert.equal(optiscalerFollows(on, 'dlss', true), true)
   assert.equal(optiscalerFollows(on, 'dlss', false), false)
-  for (const other of ['fsr', 'xess']) assert.equal(optiscalerFollows(on, other, true), false)
+  for (const other of ['fsr', 'xess', 'anr']) assert.equal(optiscalerFollows(on, other, true), false)
   assert.equal(optiscalerFollows({ ...on, optiscalerXefg: false }, 'dlss', true), false)
   assert.equal(optiscalerFollows({ ...on, dlssInt8: 'm-int8' }, 'dlss', true), false)
 })

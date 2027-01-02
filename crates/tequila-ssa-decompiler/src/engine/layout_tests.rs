@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 use super::super::Driver;
 use super::*;
 use crate::savings::Savings;
@@ -134,6 +135,18 @@ fn an_element_without_a_size_has_that_of_its_descriptor() {
     }
 }
 
+/// The console's atomics are the same on texels and on elements of one word.
+#[test]
+fn a_written_buffer_of_words_says_whether_it_is_of_texels() {
+    let of = |class, stride, bound| slot(AMD, &resource(class, Shape::Structured { stride }, bound));
+    let s = of(Class::Write, 4, table(8));
+    assert_eq!((s.texels, s.last), (Some(StartWords { shift: 31, mask: 1, ..WORDS }), (1 << 21) - 1));
+    assert_eq!(slot(Card { driver: Driver::Radv, ..AMD }, &resource(Class::Write, Shape::Structured { stride: 4 }, table(8))).texels, s.texels);
+    for other in [of(Class::Read, 4, table(8)), of(Class::Write, 8, table(8)), of(Class::Write, 4, Bound::Heap)] {
+        assert_eq!(other.texels, None);
+    }
+}
+
 /// What a hit asks for: two views of the heap by their number alone.
 #[test]
 fn the_points_of_a_hit_are_named_behind_the_view_words() {
@@ -172,7 +185,7 @@ fn a_sampler_of_the_program_is_where_the_host_books_it_and_is_named_once() {
     };
     let of = |compares| resource(Class::Sampler, Shape::Sampler { compares }, Bound::Fixed(one));
     let on = layout(AMD);
-    let place = Place::Slot(Slot { table: None, entry: 1030, last: 1030, start: None, scene: None, element: None });
+    let place = Place::Slot(Slot { table: None, entry: 1030, last: 1030, start: None, scene: None, element: None, texels: None });
     for compares in [false, true, false] {
         assert_eq!(on.place(&of(compares), false), Ok(place));
     }

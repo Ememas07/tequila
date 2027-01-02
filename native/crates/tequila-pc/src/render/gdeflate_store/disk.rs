@@ -352,10 +352,24 @@ impl Disk {
         self.active_writer.take().map_or(Ok(()), |(_, file)| file.sync_data())
     }
 
+    /// A failed replacement can leave the old journal temporarily locked by
+    /// another process. Retry on the next write without creating a blank one.
+    fn ensure_journal(&mut self) -> io::Result<()> {
+        if self.journal.is_none() {
+            let file = OpenOptions::new().read(true).write(true).open(self.dir.join(JOURNAL))?;
+            if file.metadata()?.len() != self.journal_len {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.journal = Some(file);
+        }
+        Ok(())
+    }
+
     fn append_records(&mut self, records: &[Record], flush: bool) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
+        self.ensure_journal()?;
         let bytes = image(records);
         let Some(journal) = &self.journal else { return Err(ErrorKind::NotFound.into()) };
         let written = write_at(journal, &bytes, self.journal_len).and_then(|()| if flush { journal.sync_data() } else { Ok(()) });
@@ -385,7 +399,6 @@ impl Disk {
         if let Err(e) = fs::rename(&fresh, &path) {
             drop(file);
             let _ = fs::remove_file(&fresh);
-            self.journal = Some(OpenOptions::new().read(true).write(true).open(&path)?);
             return Err(e);
         }
         self.journal = Some(file);
@@ -423,7 +436,13 @@ impl Disk {
     }
 
     fn remove_file(&mut self, path: PathBuf, len: u64) {
-        match fs::remove_file(&path) {
+        // DirectStorage opens with FILE_SHARE_READ only. Its idle handles can
+        // otherwise keep evicted bytes charged indefinitely at the cap.
+        let mut result = fs::remove_file(&path);
+        if result.as_ref().is_err_and(is_sharing_violation) && (self.limits.release_file)(&path) {
+            result = fs::remove_file(&path);
+        }
+        match result {
             Err(e) if e.kind() != ErrorKind::NotFound => self.stuck.push((path, len)),
             _ => self.held = self.held.saturating_sub(len),
         }
@@ -527,6 +546,11 @@ impl Disk {
         Ok(bytes)
     }
 
+    /// What puts leave free on the drive.
+    pub fn keeps_free(&self) -> u64 {
+        self.limits.keep_free
+    }
+
     fn disk_has(&self, need: u64, beside: u64) -> bool {
         need == 0 || (self.limits.free)(&self.dir).is_none_or(|free| free >= need.saturating_add(beside))
     }
@@ -598,6 +622,11 @@ impl Disk {
 
     /// Answers how many were written.
     fn write(&mut self, puts: Vec<(Put, [u8; 32])>) -> u64 {
+        // Don't leave an unrecorded segment per batch while the journal is locked.
+        if let Err(e) = self.ensure_journal() {
+            self.failed = Some(e);
+            return 0;
+        }
         if let Err(e) = self.room(puts.iter().map(|(put, _)| pages(put.stored.len() as u64)).sum(), puts.len()) {
             self.failed = Some(e);
             return 0;

@@ -429,7 +429,8 @@ mod tests {
         assert_eq!(split_workers(private, false), None);
         assert_eq!(split_workers(private, true), Some(BUILT));
         assert_eq!(split_workers(workers(Some("5"), true, true, 8, 24), true), Some(BUILT));
-        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(6));
+        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(BUILT));
+        assert_eq!(split_workers(workers(None, true, true, 8, 16), true), Some(7));
         assert_eq!(split_workers(Some(8), false), None);
         assert_eq!(split_workers(Some(8), true), Some(8));
     }
@@ -437,13 +438,14 @@ mod tests {
     #[test]
     fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
         for auto in [None, Some("auto"), Some(""), Some("0"), Some("bad")] {
-            assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
+            assert_eq!([8, 12, 14, 15, 16, 24].map(|n| workers(auto, true, true, 8, n)), [None, None, None, None, Some(7), Some(7)]);
             assert_eq!(workers(auto, true, false, 8, 24), None);
             assert_eq!(workers(auto, false, false, 8, 24), Some(8));
         }
         assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, true, 8, 24)), [Some(8), Some(6), None]);
         assert_eq!(workers(None, true, true, 5, 24), None);
         assert_eq!(workers(None, true, true, 6, 24), Some(6));
+        assert_eq!(workers(Some("6"), true, true, 8, 12), Some(6), "an asked count holds on few processors");
         let t = &super::super::places().unwrap().subrender.unwrap().beside;
         assert_eq!(kinds(t, None, true), Some(vec![0x5c43]));
         assert_eq!(kinds(t, None, false), None);
@@ -1006,6 +1008,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 }
 
 /// Nerr 7.1 (GPL-3.0-or-later). The render thread leaves eleven slots for workers and loans.
+/// Below 16 logical processors the title keeps its five and lends nothing, unless a count is asked for.
 fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, logical: usize) -> Option<usize> {
     if !asynchronous || is_count(asked) {
         return resolve_workers(asked, most, logical);
@@ -1013,11 +1016,11 @@ fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, log
     if !lend || most <= BUILT {
         return None;
     }
-    let count = (logical / 2).clamp(BUILT + 1, most.min(7));
+    let count = (logical >= 16).then(|| most.min(7));
     if let Some(text) = asked.filter(|v| !is_auto_text(v)) {
-        tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {count}");
+        tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {}", count.unwrap_or(BUILT));
     }
-    Some(count)
+    count
 }
 
 fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bool) -> Option<Vec<u32>> {

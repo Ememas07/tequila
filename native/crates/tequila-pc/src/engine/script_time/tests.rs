@@ -109,6 +109,22 @@ fn steps_shares_and_factors_add_up_to_the_same_in_a_second() {
 }
 
 #[test]
+fn a_span_covers_its_way_in_the_same_time_at_every_rate() {
+    // Each update goes `time since the start / span` of what is left.
+    let left = |rate: f64| {
+        let span = f64::from(float(Rule::Span, 6500.0, &after(rate, 10)));
+        (1..=rate as usize).fold(1.0, |left, frame| {
+            left * (1.0 - frame as f64 * 1000.0 / rate / span)
+        })
+    };
+    assert_eq!(float(Rule::Span, 6500.0, &after(30.0, 10)), 6500.0);
+    assert!((float(Rule::Span, 6500.0, &after(60.0, 10)) - 13000.0).abs() < 0.01);
+    for rate in [60.0, 120.0, 240.0] {
+        assert!((left(rate) - left(30.0)).abs() < 0.02, "{rate}");
+    }
+}
+
+#[test]
 fn what_is_no_step_is_left_out() {
     let mut clock = after(120.0, 1000);
     let before = Rule::Step.bits(0.1, 0, &clock);
@@ -210,6 +226,148 @@ fn the_two_instructions_put_their_slot_on_the_stack() {
         ([FULL, 0xAAAA_AAAA_8123_4567, FULL, FULL], 0),
         "32 bits; the title's code moves the end"
     );
+}
+
+/// What [`load_of_field`] leaves for `number`, the third of its object, and
+/// whether everything around it stayed.
+fn field(number: f32, step: bool) -> f32 {
+    const FULL: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    let object = [f32::NAN, f32::NAN, f32::NAN, number, f32::NAN];
+    let top = object.as_ptr() as u64;
+    let mut stack = [FULL, top, FULL];
+    let start = (&raw mut stack[1]).wrapping_add(1);
+    let mut end = start;
+    let operand = 4 | u64::from(step);
+    interpret(
+        load_of_field as *const () as usize,
+        0xFFFF_FFFF_FFFF_FF00 | operand,
+        &mut end,
+    );
+    assert_eq!((end, stack[0], stack[2]), (start, FULL, FULL));
+    assert_eq!(stack[1] >> 32, top >> 32, "four bytes, as the title writes");
+    f32::from_bits(stack[1] as u32)
+}
+
+#[test]
+fn a_number_of_an_object_is_fitted_as_it_is_read() {
+    let _one = ONE.lock().unwrap();
+    for rate in [15.0, 29.95, 30.0, 60.0, 144.0, 1000.0] {
+        let clock = after(rate, 3);
+        UPDATES.store((clock.updates() as f32).to_bits(), Ordering::Relaxed);
+        for number in [0.001f32, 0.05, 0.175, 0.5, 0.9] {
+            for (step, rule) in [(false, Rule::Share), (true, Rule::Step)] {
+                let (ours, exact) = (field(number, step), float(rule, number, &clock));
+                assert!(
+                    (ours - exact).abs() <= exact * 1e-5,
+                    "{number} at {rate}: {ours} for {exact}"
+                );
+            }
+        }
+        // Not a share, so not touched.
+        for number in [0.0, -1.0, 1.0, 2.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(field(number, false).to_bits(), number.to_bits());
+        }
+    }
+    UPDATES.store(1.0f32.to_bits(), Ordering::Relaxed);
+    for step in [false, true] {
+        assert_eq!(field(0.05, step), 0.05);
+    }
+}
+
+#[test]
+fn a_field_edit_is_the_titles_load_and_ours_of_the_same_number() {
+    let row = |edit: &str| {
+        format!(
+            "{}[[row]]\nfix = \"fix_script_time\"\nscript = 1\ncode_len = 64\nfunction = 0\nfunction_len = 64\nblake3 = \"{}\"\nedits = [{{ at = 0, from = \"b93e77\", to = \"e85e85\", slot = 0 }}, {edit}]\n",
+            "[[slot]]\nnumber = 0\nrule = \"count\"\nconstant = 10.0\n",
+            "0".repeat(64)
+        )
+    };
+    let share = "{ at = 8, from = \"4cfe15\", to = \"bcc915\", field = \"share\" }";
+    let step = "{ at = 8, from = \"4cfe3d\", to = \"bcc998\", field = \"step\" }";
+    for good in [share, step] {
+        let (rows, _) = parse(&row(good)).expect("a load of a number");
+        assert_eq!(rows[0].slots().collect::<Vec<_>>(), [0]);
+    }
+    for (what, edit) in [
+        ("another load", share.replace("4cfe", "b93e")),
+        ("another of ours", share.replace("bcc9", "e85e")),
+        ("no rule", share.replace(", field = \"share\"", "")),
+        ("an unknown rule", share.replace("\"share", "\"count")),
+        ("a share of another number", share.replace("bcc915", "bcc916")),
+        ("a step without its mark", step.replace("bcc998", "bcc93d")),
+        ("a slot", share.replace("field = \"share\"", "slot = 1")),
+        ("another length", share.replace("15", "1500")),
+    ] {
+        assert!(parse(&row(&edit)).is_none(), "{what}");
+    }
+}
+
+/// The interpreter's own decoding of an instruction: its first two bytes times
+/// 0x3315 are the code, the others are an operand under a fixed key.
+const CODE_FACTOR: u16 = 0x3315;
+const OPERAND_KEY: [u8; 8] = [0x85, 0x94, 0xa7, 0xb6, 0xc1, 0xd0, 0xe3, 0xf2];
+const OPERAND_FACTOR: u8 = 0x6d;
+
+fn decoded(instruction: &[u8]) -> (u16, Vec<u8>) {
+    let code = u16::from_le_bytes([instruction[0], instruction[1]]).wrapping_mul(CODE_FACTOR);
+    let operand = instruction[2..].iter().zip(OPERAND_KEY);
+    (code, operand.map(|(b, k)| (b ^ k).wrapping_mul(OPERAND_FACTOR)).collect())
+}
+
+/// Every shipped edit, read as the title's interpreter reads it: a slot states
+/// the constant the script loads at that place, and our instruction names that
+/// slot; a field is the same number of the same object.
+#[test]
+fn every_edit_decodes_to_the_constant_and_slot_it_states() {
+    let (rows, slots) = parse(ROWS).unwrap();
+    let (mut loads, mut fields) = (0, 0);
+    for row in rows.iter().filter(|r| r.fix != rows::Fix::TiringPrompt) {
+        for (from, to, slot) in row.instructions() {
+            let Some(slot) = slot else {
+                if let ((60, there), (108, ours)) = (decoded(from), decoded(to)) {
+                    assert_eq!(there[0] % 4, 0);
+                    assert_eq!(ours[0] & !1, there[0]);
+                    fields += 1;
+                }
+                continue;
+            };
+            let slot = slots.iter().find(|s| s.number == slot).unwrap();
+            let states = match (decoded(from), decoded(to)) {
+                ((45, constant), (264, ours)) => {
+                    assert_eq!(ours[0], slot.number);
+                    u32::from(constant[0])
+                }
+                ((46, constant), (411, ours)) => {
+                    assert_eq!(ours, [slot.number, 0, 0, 0]);
+                    u32::from_le_bytes(constant.try_into().unwrap())
+                }
+                other => panic!("script {:#x}: {other:?}", row.script),
+            };
+            assert_eq!(states, slot.rule.plain(slot.constant), "{:#x}", row.script);
+            loads += 1;
+        }
+    }
+    assert_eq!((loads, fields), (136, 3));
+}
+
+#[test]
+#[ignore = "TEQUILA_TEST_PROGRAM points to the retail executable, read only"]
+fn retail_program_has_the_keys_its_instructions_are_read_with() {
+    let base = super::super::program_tests::lay_out().base;
+    let has = |rva: usize, bytes: &[u8]| super::super::image::matches(base, rva, bytes);
+    assert!(has(0x617_8ee0, &OPERAND_KEY));
+    assert!(has(0x615_957c, &[OPERAND_FACTOR, 0]));
+    // imul eax, eax, 3315h; movzx ebx, ax; jmp [r12 + rbx*8]
+    let dispatch = [0x69, 0xc0, 0x15, 0x33, 0, 0, 0x0f, 0xb7, 0xd8, 0x41, 0xff, 0x24, 0xdc];
+    assert!(has(0x3de_2671, &dispatch));
+    // The title's load of four bytes from an object, code 60: the place ours reads.
+    let load = [
+        0x49, 0x8b, 0x45, 0x00, 0x0f, 0xb6, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x48, 0xf8, 0x8b, 0x4c,
+        0x11, 0x08,
+    ];
+    assert!(has(0x3de_6d87, &load));
+    assert!(has(0x655_3900 + 60 * 8, &(base + 0x3de_6d87).to_le_bytes()));
 }
 
 #[test]
@@ -324,11 +482,14 @@ fn smallest_step_and_longest_timer_survive_history_wrap() {
 #[test]
 fn retail_tables_are_complete_and_strict() {
     let (rows, slots) = parse(ROWS).unwrap();
-    assert_eq!(slots.len(), 44);
-    assert_eq!(rows.len(), 60);
+    assert_eq!(slots.len(), 55);
+    assert_eq!(rows.len(), 92);
+    let functions: std::collections::BTreeSet<_> =
+        rows.iter().map(|r| (r.script, r.start())).collect();
+    assert_eq!(functions.len(), 90);
     let default: Vec<_> = rows.iter().filter(|r| r.fix == rows::Fix::Timing).collect();
-    assert_eq!(default.len(), 42);
-    assert_eq!(default.iter().flat_map(|r| r.slots()).count(), 69);
+    assert_eq!(default.len(), 73);
+    assert_eq!(default.iter().flat_map(|r| r.slots()).count(), 112);
     assert_eq!(
         rows.iter()
             .filter(|r| r.fix == rows::Fix::TiringPrompt)
@@ -510,6 +671,7 @@ fn installation_checks_every_site_before_writing_and_forwards_the_tick() {
             read(sites.call.0),
             read(sites.spare[0].0),
             read(sites.spare[1].0),
+            read(sites.spare[2].0),
         ]
     };
     for (at, bytes) in &windows {
@@ -544,11 +706,12 @@ fn installation_checks_every_site_before_writing_and_forwards_the_tick() {
     assert_ne!(read(sites.call.0), before[1]);
     assert_eq!(read(sites.spare[0].0), load_of_3 as *const () as usize);
     assert_eq!(read(sites.spare[1].0), load_of_6 as *const () as usize);
+    assert_eq!(read(sites.spare[2].0), load_of_field as *const () as usize);
     assert_eq!(NEXT_OF_3.load(Ordering::Relaxed), base + 0x3de_263c);
     assert_eq!(NEXT_OF_6.load(Ordering::Relaxed), base + 0x3de_6fb7);
     let running = RUNNING.get().unwrap();
-    let expected = 42
-        + 17 * usize::from(larp_core::switch::on("LARP_PC_SCRIPT_TIME_UNSURE"))
+    let expected = 73
+        + 18 * usize::from(larp_core::switch::on("LARP_PC_SCRIPT_TIME_UNSURE"))
         + usize::from(larp_core::switch::on("LARP_PC_SCRIPT_TIME_TIRING_PROMPT"));
     assert_eq!(running.rows.len(), expected);
     for slot in &running.slots {
@@ -579,6 +742,7 @@ fn installation_checks_every_site_before_writing_and_forwards_the_tick() {
         assert_eq!(unsafe { tick(flag) }, flag);
     }
     assert_eq!(SLOTS[0].load(Ordering::Relaxed), 80);
+    assert_eq!(f32::from_bits(UPDATES.load(Ordering::Relaxed)), 0.125);
     for dt in [0.0, f32::NAN, 30.0] {
         put(sites.step, &dt.to_le_bytes());
         assert_eq!(unsafe { tick(42) }, 42);

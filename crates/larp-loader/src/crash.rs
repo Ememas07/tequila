@@ -593,7 +593,9 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let fault = unsafe { &*(*info).ExceptionRecord };
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
-        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+        && (crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            || crate::script_null::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            || crate::kind_lookup_guard::recover(fault, unsafe { &mut *(*info).ContextRecord }))
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -1181,6 +1183,9 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(counts) = crate::script_null::counts() {
+        line(fixed!(256, "  {counts}").as_str());
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {

@@ -11,6 +11,9 @@
 //! director stops showing them; no script knows of ours, so that one stop,
 //! known by where it is called from, is left out while ours is up
 //! ([`stop_showing`]).
+//!
+//! The lean, and whose camera has the picture, are from Xiaohu 4.3.0 (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later),
+//! `native/crates/xiaohu-native-pc/src/scene/camera.rs`, for Photo Mode.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -79,6 +82,10 @@ static STOP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicUsize = AtomicUsize::new(0);
 static STOPS: AtomicU32 = AtomicU32::new(0);
 static OURS: Mutex<Option<Ours>> = Mutex::new(None);
+/// How far ours leans to the side, in degrees (a float's bits): nought for a scene, Photo Mode's own (`photo.rs`).
+static ROLL: AtomicU32 = AtomicU32::new(0);
+/// How often the title stopped showing ours since it was made (it is shown again each time).
+static AGAIN: AtomicU32 = AtomicU32::new(0);
 /// Cameras no longer shown that are still to be destroyed.
 static LEAVING: Mutex<Vec<Leaving>> = Mutex::new(Vec::new());
 /// For so many ticks a camera stays after it was last shown. The title keeps a reference to the camera the picture is taken from, and the jobs of
@@ -191,6 +198,7 @@ impl Ours {
         ours.place(n, pose);
         n.call(Native::SetCamActive, &mut cells(&[camera as u32 as u64, 1]), 2, 0);
         STOPS.store(0, Ordering::Relaxed);
+        AGAIN.store(0, Ordering::Relaxed);
         KEPT.store(director, Ordering::Release);
         // SAFETY: as above.
         unsafe { ours.on_or_off(SHOW) };
@@ -204,7 +212,8 @@ impl Ours {
         let camera = u64::from(self.camera as u32);
         let at = vector(pose.at);
         n.call(Native::SetCamCoord, &mut cells(&[camera, at[0], at[1], 0]), 4, 0);
-        let turn = vector([pose.pitch.to_radians(), 0.0, pose.heading.to_radians()]);
+        let roll = f32::from_bits(ROLL.load(Ordering::Relaxed));
+        let turn = vector([pose.pitch.to_radians(), roll.to_radians(), pose.heading.to_radians()]);
         n.call(Native::SetCamRot, &mut cells(&[camera, turn[0], turn[1], 2, 0]), 5, 0);
         n.call(Native::SetCamFov, &mut cells(&[camera, u64::from(pose.fov.to_bits())]), 2, 0);
     }
@@ -231,6 +240,7 @@ pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
     let state = unsafe { ((ours.director + SHOWN) as *const u32).read_volatile() };
     if state > 1 {
         ours.again += 1;
+        AGAIN.store(ours.again, Ordering::Relaxed);
         if ours.again <= 3 {
             tracing::warn!("scene: the title stopped showing its camera (state {state}); shown again");
         }
@@ -240,8 +250,37 @@ pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
     Ok(())
 }
 
+/// How far the camera leans to the side from the next [`show`] on, in degrees. [`end`] puts it straight again.
+pub(super) fn roll(degrees: f32) {
+    ROLL.store(degrees.to_bits(), Ordering::Relaxed);
+}
+
+/// How often the title stopped showing ours since it was made: something of the title's, or a mod, wants the picture.
+pub(super) fn shown_again() -> u32 {
+    AGAIN.load(Ordering::Relaxed)
+}
+
+/// Whether a state of the director's says that script cameras are shown, or on their way in.
+fn shows(state: u32) -> bool {
+    state <= 1
+}
+
+/// Somebody else's script camera has the picture: a script of the title's, or a mod. Never while ours is up, nor where [`install`] was not.
+pub(super) fn others() -> bool {
+    let Some(&base) = BASE.get() else { return false };
+    if OURS.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+        return false;
+    }
+    // SAFETY: compared at install; a word of the live director.
+    unsafe {
+        let director = std::mem::transmute::<usize, extern "C" fn() -> usize>(base + DIRECTOR)();
+        director >= 0x1_0000 && shows(((director + SHOWN) as *const u32).read_volatile())
+    }
+}
+
 /// Hands the picture back to the title's cameras.
 pub(super) fn end(n: &Natives<'_>) {
+    ROLL.store(0, Ordering::Relaxed);
     let Some(ours) = OURS.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
     KEPT.store(0, Ordering::Release);
     // SAFETY: as in `new`.
@@ -290,6 +329,13 @@ mod tests {
         assert_eq!(MAKE_BODY - MAKE, 6 + 7 + 2);
         assert_eq!((SITES[4].2, STOP_HEAD[8..].to_vec()), (&STOP_HEAD[..], vec![0x48, 0x83, 0xec, 0x28]));
         assert_eq!(KIND, super::super::joaat("default_scripted_camera"));
+    }
+
+    #[test]
+    fn script_cameras_are_somebody_elses_while_they_are_shown_or_come() {
+        assert_eq!([0, 1, 2, 3, 7].map(shows), [true, true, false, false, false]);
+        // Where the camera was never made ready nobody is asked.
+        assert!(BASE.get().is_some() || !others());
     }
 
     /// The thunk builds the frame the body takes down.

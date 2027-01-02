@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v1.1.0-rc1** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v2.0.0-rc1** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support** (with major AMD RDNA layout, probe, and water-sparkle UX improvements in v1.0.0): it does not work on every card yet.
 
@@ -141,11 +141,11 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## The Native Version (optional)
+## Starting the game
 
-Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
+Tequila 2.0 runs Native only. It builds a Windows program on your PC from your own copy of the game. If your PC cannot run Native, see the [releases page](https://github.com/recompdev/tequila/releases) for **2.0.0-legacy**, the last version with the Classic renderer.
 
-- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
+- Choose **Play** in either launcher layout. Existing saves, `settings.ini`, key bindings and mods are kept. The Classic launcher look is still available under Settings.
 - **The first start prepares the game once.** The **Play** tab shows both steps and the time left:
   1. *Converting the game's shaders*, about 10 minutes on a fast processor.
   2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
@@ -153,12 +153,15 @@ Tequila can also run the game as a Windows program of its own, made on your PC f
 - **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
 - **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
 - **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
-- **Options without effect there:** Kept mips, Texture streaming policy, LOD fade variants, Rain streak barrier fix, Shader Preparation and Lazy Pipeline Compilation belong to parts only the classic version has. The launcher says so at each of them.
 - **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
 
 The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ---
+
+### Running VIrage
+
+On the Play page, choose **Benchmark** to start a VIrage session. If the launcher shows **Install VIrage**, select it first. The default route is a 60-second city flight. VIrage closes the game after the run. Open **Console → Performance tools → Results** for the files. In the Classic launcher layout, **Results** is directly on Console. Normal Play leaves VIrage off.
 
 ## Building from Source (Windows x64)
 
@@ -191,20 +194,20 @@ A test fails that your change has nothing to do with? See [docs/testing.md](docs
 ```powershell
 cd native
 cargo build --release --locked -p tequila-game --lib
-cargo build --release --locked -p tequila-native --bin tequila-native
+cargo build --release --locked -p tequila-game --bin tequila-native
 ```
 
 Outputs `native\target\release\tequila_native.dll` and `native\target\release\tequila-native.exe`.
 
-### Classic Engine (`tequila.exe`)
+### Native host (`tequila.exe`)
+
+From the repository root, run
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "local"
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
-cargo build --release --locked -p larp --bin tequila
+cargo build --release --locked -p larp --features native-pack --bin tequila
 ```
 
-Outputs `target\release\tequila.exe` (classic engine alone).
+Outputs `target\release\tequila.exe`. To package the host with the native runtime, use `scripts/build-release.ps1`.
 
 ### Full Portable Package
 
@@ -214,3 +217,5 @@ Outputs `target\release\tequila.exe` (classic engine alone).
 .\scripts\build-release.ps1 -Lto thin -SkipInstaller -AllowDirty   # fast local test build
 .\scripts\build-release.ps1 -Lto fat                               # full release build (clean tree)
 ```
+
+Test packages built with `-TestPasswordFile` include VIrage. Use `-IncludeVIrage` to bundle it in a build without a password.

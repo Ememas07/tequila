@@ -39,11 +39,11 @@ const CONTROL_MOST: usize = 4096;
 const CONTROL_NEW: &str = r#"{"followGame":true,"mode":"follow","multiplier":2,"dlssgDefaults":1,"version":13}"#;
 
 /// Whether a start is to have it: the option is on, and nothing else makes the pictures between two. DLSS INT8 does
-/// that itself (the two crash together), and with FSR's or XeSS's own frame generation there would be two at once.
+/// that itself (the two crash together), and with FSR's, XeSS's or ANR's own frame generation there would be two at once.
 pub fn wanted(launch: &LaunchOptions, settings: &Values) -> bool {
     let value = |key: &str| settings.get(key).map(|v| v.trim().to_ascii_lowercase());
     let generates = !matches!(value("frame_generation").as_deref(), None | Some("off" | "default"));
-    let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess"));
+    let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess" | "anr"));
     !launch.optiscaler_xefg && launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
 }
 
@@ -803,7 +803,7 @@ mod tests {
         assert!(!wanted(&launch, &dlss), "off by default");
         launch.xemfg_standalone = true;
         assert!(wanted(&launch, &dlss) && wanted(&launch, &Values::new()));
-        for other in ["fsr", "xess"] {
+        for other in ["fsr", "xess", "anr"] {
             assert!(!wanted(&launch, &values(&[("frame_generation", "2x"), ("frame_generator", other)])));
             assert!(wanted(&launch, &values(&[("frame_generation", "off"), ("frame_generator", other)])));
         }

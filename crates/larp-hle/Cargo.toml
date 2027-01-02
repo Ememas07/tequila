@@ -13,6 +13,7 @@ larp-gpu.workspace = true
 larp-hdr.workspace = true
 larp-loader.workspace = true
 larp-pe.workspace = true
+larp-triggers.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
 larp-deflate.workspace = true

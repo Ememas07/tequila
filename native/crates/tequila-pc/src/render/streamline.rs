@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
 use super::dlss_inputs::{says, unless_off};
-use super::generate::{MOST, Said, View, single};
+use super::generate::{MOST_BY_DLSS, Said, View, single};
 
 // ---- The library's structures, by the headers of version 2.14.16 ----------------------------------------------------------------------------
 
@@ -1411,7 +1411,7 @@ static GIVEN: Mutex<Options> = Mutex::new(Options { accepted: 0, sent: false, re
 
 impl Options {
     fn apply(&mut self, on: bool, requested: u32, recompose: bool, send: impl FnOnce(u32, bool) -> bool) -> Option<u32> {
-        let count = if on { requested.min(self.retry.unwrap_or(MOST)) } else { requested };
+        let count = if on { requested.min(self.retry.unwrap_or(MOST_BY_DLSS)) } else { requested };
         let key = options_key(on, count, recompose);
         if self.accepted != key {
             if self.sent {
@@ -1461,11 +1461,12 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
 
 /// How many pictures to a frame there are to ask it for, where so many were `offered` as all this began.
 pub(super) fn most(offered: u32) -> u32 {
-    if active() { most_of(offered, SAID_MOST.load(Relaxed), stepped_down_max()) } else { offered }
+    if active() { most_of(offered, SAID_MOST.load(Relaxed), stepped_down_max(), super::unlock::cap()) } else { offered }
 }
 
-fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
-    offered.max(said).min(refused_above.unwrap_or(MOST)).clamp(1, MOST)
+/// `cap`: what it says of itself may be more than a player's library makes ([`super::unlock::cap`]).
+fn most_of(offered: u32, said: u32, refused_above: Option<u32>, cap: u32) -> u32 {
+    offered.max(said).min(refused_above.unwrap_or(cap)).clamp(1, cap)
 }
 
 /// From the next present on `count` pictures are made to each of the engine's frames, or none; what it needs for them stays while it rests, so that it
@@ -1477,7 +1478,7 @@ pub(super) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
 }
 
 fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
-    let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST)) } else { count.clamp(1, MOST) };
+    let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST_BY_DLSS)) } else { count.clamp(1, MOST_BY_DLSS) };
     let apart = on && recompose && wants_coverage();
     let viewport = viewport();
     let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1537,7 +1538,7 @@ fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
 /// none: it refuses.
 pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
     dlssg(false, 1, false)?;
-    Some(count.max(1).min(stepped_down_max().unwrap_or(MOST)))
+    Some(count.max(1).min(stepped_down_max().unwrap_or(MOST_BY_DLSS)))
 }
 
 /// The window's buffers are about to be others, or to go: DLSS's pictures are off, for it to let go of those there are. That is what the next present is told,
@@ -1612,7 +1613,7 @@ pub(super) fn dlssg_state() -> Option<(u32, u32, u32)> {
             if super::refresh::interval() != 0 { ", which is asked for" } else { "" }
         );
     }
-    SAID_MOST.fetch_max(state.num_frames_to_generate_max.min(MOST), Relaxed);
+    SAID_MOST.fetch_max(state.num_frames_to_generate_max.min(MOST_BY_DLSS), Relaxed);
     Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }
 
@@ -2022,7 +2023,7 @@ mod tests {
         let off = options_key(false, 1, false);
         let mut keys = std::collections::HashSet::from([0, off]);
         assert_eq!(keys.len(), 2);
-        for count in 1..=MOST {
+        for count in 1..=MOST_BY_DLSS {
             for ui in [false, true] {
                 assert!(keys.insert(options_key(true, count, ui)));
                 assert_eq!(options_key(false, count, ui), off);
@@ -2033,8 +2034,11 @@ mod tests {
     #[test]
     fn as_many_as_it_says_and_no_more_than_it_took() {
         // An RTX 40 by itself; with the player's own library; one that says so only once it runs.
-        assert_eq!([most_of(1, 0, None), most_of(3, 1, None), most_of(1, 3, None)], [1, 3, 3]);
-        assert_eq!([most_of(3, 3, Some(1)), most_of(3, 5, Some(2)), most_of(0, 0, None), most_of(1, 5, None)], [1, 2, 1, MOST]);
+        assert_eq!([most_of(1, 0, None, 5), most_of(3, 1, None, 3), most_of(1, 3, None, 5)], [1, 3, 3]);
+        assert_eq!([most_of(3, 3, Some(1), 5), most_of(3, 5, Some(2), 5), most_of(0, 0, None, 5), most_of(1, 9, None, 5)], [1, 2, 1, 5]);
+        // An RTX 50 makes 6x, from the start or once it runs; an older driver or file says 4x. With a player's library there are never more than 4x.
+        assert_eq!([most_of(5, 0, None, 5), most_of(3, 5, None, 5), most_of(3, 3, None, 5), most_of(5, 5, Some(4), 5)], [5, 5, 3, 4]);
+        assert_eq!([most_of(3, 5, None, 3), most_of(5, 5, None, 3), most_of(5, 5, Some(4), 3)], [3; 3]);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! Calls of DXIL's own operations.
 
 use super::value::component;
@@ -294,8 +295,9 @@ impl<'a> Ops<'a> {
         self.op("dx.op.getDimensions", answer, Attr::ReadOnly, 72, &[h, level])
     }
 
-    /// The components of a raw buffer from byte `at` on.
-    pub fn raw_load(&mut self, h: V, at: V, ty: clean::Ty) -> V {
+    /// The components of a raw buffer from byte `at` on, whose address `on`
+    /// divides.
+    pub fn raw_load(&mut self, h: V, at: V, ty: clean::Ty, on: u32) -> V {
         let (name, answer) = match ty.scalar {
             Scalar::F32 => ("dx.op.rawBufferLoad.f32", "dx.types.ResRet.f32"),
             Scalar::F16 => ("dx.op.rawBufferLoad.f16", "dx.types.ResRet.f16"),
@@ -305,18 +307,19 @@ impl<'a> Ops<'a> {
         let of = component(self.m, ty.scalar);
         let answer = self.m.named_struct(answer, vec![of, of, of, of, self.t.i32]);
         let (none, mask) = (self.m.undef(self.t.i32), self.m.i8((1 << ty.width) - 1));
-        let align = self.m.i32(ty.scalar.bits() / 8);
+        let align = self.m.i32(on);
         self.op(name, answer, Attr::ReadOnly, 139, &[h, at, none, mask, align])
     }
 
-    pub fn raw_store(&mut self, h: V, at: V, data: &[V], of: Scalar) {
+    /// The same for what is written.
+    pub fn raw_store(&mut self, h: V, at: V, data: &[V], of: Scalar, on: u32) {
         let name = match of {
             Scalar::F32 => "dx.op.rawBufferStore.f32",
             Scalar::F16 => "dx.op.rawBufferStore.f16",
             Scalar::U16 | Scalar::I16 => "dx.op.rawBufferStore.i16",
             _ => "dx.op.rawBufferStore.i32",
         };
-        let align = self.m.i32(of.bits() / 8);
+        let align = self.m.i32(on);
         let of = component(self.m, of);
         let (none, rest) = (self.m.undef(self.t.i32), self.m.undef(of));
         let mut args = [h, at, none, rest, rest, rest, rest, self.m.i8((1 << data.len()) - 1), align];

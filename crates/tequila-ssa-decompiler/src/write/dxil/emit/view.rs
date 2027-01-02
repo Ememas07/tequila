@@ -1,15 +1,25 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! From a resource to a handle, through what the host answered.
 
 use super::Emit;
 use super::entry::BindingClass;
 use super::ops::{Ops, Props, Written};
 use super::textures::{Texel, has_texels};
-use crate::clean::{self, Access, Binding, Class, Def, ResourceId, Shape, Value};
+use crate::clean::{self, Access, Binding, Class, Def, ResourceId, Shape, Value, What};
 use crate::write::dxil::format::{Bin, Pred, V};
 use crate::write::dxil::{Place, Refused, Register, Slot, StartWords, Table, no_rule};
 
 /// The bytes of a constant view whose size only the host knows: D3D12's most.
 const CONSTANT_VIEW: u32 = 0x1_0000;
+
+/// A buffer of texels among DXIL's kinds of resources, and its whole numbers of
+/// 32 bits among the types of components.
+const TEXEL_BUFFER: u32 = 10;
+const UNSIGNED: u32 = 5;
+
+/// What divides the address of a view of the root signature, and that of every
+/// view: the bytes of a word.
+const ROOT_VIEW_ON: u32 = 4;
 
 /// A view a line can use.
 #[derive(Debug, Clone, Copy)]
@@ -17,11 +27,16 @@ pub(super) struct View {
     pub handle: V,
     /// The bytes in front of the console's first one.
     pub start: Option<V>,
+    /// The console's first byte is at an address this divides.
+    pub on: u32,
     /// Whether the slot holds a scene, where the program computes the slot of
     /// one.
     pub scene: Option<V>,
     /// The bytes of an element, where only the descriptor says them.
     pub element: Option<V>,
+    /// Where only the descriptor says whether the words are texels: the yes or
+    /// no, and the view as one of texels, which has no bytes in front.
+    pub texels: Option<(V, V)>,
 }
 
 /// A register some line reads.
@@ -63,6 +78,9 @@ pub(super) struct Views<'a> {
     pub coherent: Vec<bool>,
     /// What the texels of each resource are.
     pub texels: &'a [Texel],
+    /// Resources with atomics and no other access, which would tell a buffer of
+    /// texels from one of elements.
+    atomics_alone: Vec<bool>,
     /// The first word of each table read.
     table_words: Vec<(Register, V)>,
     tables: Vec<HeldTable>,
@@ -82,6 +100,7 @@ impl<'a> Views<'a> {
             long_atomics: false,
             coherent: vec![false; places.len()],
             texels,
+            atomics_alone: vec![false; places.len()],
             table_words: Vec::new(),
             tables: Vec::new(),
             made: Vec::new(),
@@ -166,7 +185,11 @@ impl Emit<'_> {
         for (a, _) in accesses {
             if let Some(on) = a.on {
                 self.views.coherent[on.resource.0 as usize] |= a.coherent;
+                self.views.atomics_alone[on.resource.0 as usize] = true;
             }
+        }
+        for on in accesses.iter().filter(|(a, _)| !matches!(a.what, What::Atomic { .. })).filter_map(|(a, _)| a.on) {
+            self.views.atomics_alone[on.resource.0 as usize] = false;
         }
         for (on, d) in accesses.iter().flat_map(|(a, d)| a.bindings().map(move |on| (on, d))) {
             if let Some(Place::Slot(slot)) = self.views.places[on.resource.0 as usize] {
@@ -203,12 +226,13 @@ impl Emit<'_> {
     }
 
     /// What the word of a view's slot is asked for: the bytes in front of its
-    /// first one, and those of an element.
-    fn asked_of_the_word(&self, r: ResourceId, slot: Slot) -> [Option<StartWords>; 2] {
+    /// first one, those of an element, and whether it is one of texels.
+    fn asked_of_the_word(&self, r: ResourceId, slot: Slot) -> [Option<StartWords>; 3] {
+        let alone = self.views.atomics_alone[r.0 as usize];
         let r = &self.p.resources[r.0 as usize];
         let buffer = matches!(r.class, Class::Read | Class::Write);
         let no_size = r.shape == Shape::Structured { stride: 0 };
-        [slot.start.filter(|_| buffer), slot.element.filter(|_| buffer && no_size)]
+        [slot.start.filter(|_| buffer), slot.element.filter(|_| buffer && no_size), slot.texels.filter(|_| buffer && alone)]
     }
 
     pub fn written(&self, r: ResourceId) -> Written {
@@ -257,13 +281,18 @@ impl Emit<'_> {
             Place::Register(_) if r.ordered => return no_rule("an ordered buffer of a register", place),
             Place::Register(r) => {
                 let bytes = if class == BindingClass::Constants { CONSTANT_VIEW } else { 0 };
-                View { handle: self.views.bind(&mut self.o, class, r, bytes, props), start: None, scene: None, element: None }
+                let handle = self.views.bind(&mut self.o, class, r, bytes, props);
+                View { handle, start: None, on: ROOT_VIEW_ON, scene: None, element: None, texels: None }
             }
             Place::Entry { register, slot } => match self.views.typed(&mut self.o, class, register, props) {
                 Some(handle) => {
-                    let [start, _] = self.asked_of_the_word(on.resource, slot);
-                    let start = start.map(|of| self.start_of_entry(slot, of));
-                    View { handle, start, scene: None, element: None }
+                    let asked = self.asked_of_the_word(on.resource, slot);
+                    let [start, _, texels] = self.numbers(asked, |e, words| e.word_of_entry(slot, words));
+                    let texels = texels.map(|is| {
+                        let (at, _) = self.heap_slot(on, slot);
+                        self.of_texels(on, is, at)
+                    });
+                    View { handle, start, on: self.starts_on(start), scene: None, element: None, texels }
                 }
                 None => self.heap_view(on, slot, props),
             },
@@ -273,29 +302,77 @@ impl Emit<'_> {
         Ok(view)
     }
 
-    /// The bytes in front of the view at a known entry of its table: the word of
-    /// its slot is as far from that of the table's first as the entry says, and
-    /// the driver takes that into the load.
-    fn start_of_entry(&mut self, slot: Slot, of: StartWords) -> V {
+    /// What divides the address of a view of a descriptor, with what its word
+    /// says stands in front of it.
+    fn starts_on(&self, start: Option<V>) -> u32 {
+        if start.is_some() { ROOT_VIEW_ON } else { self.host.views_start_on().max(ROOT_VIEW_ON) }
+    }
+
+    /// The numbers asked of a slot's word, which is read once.
+    fn numbers(
+        &mut self,
+        asked: [Option<StartWords>; 3],
+        mut word_of: impl FnMut(&mut Self, Register) -> V,
+    ) -> [Option<V>; 3] {
+        let mut read: Option<(Register, V)> = None;
+        asked.map(|of| {
+            let of = of?;
+            let word = match read {
+                Some((words, word)) if words == of.words => word,
+                _ => word_of(self, of.words),
+            };
+            read = Some((of.words, word));
+            let m = &mut *self.o.m;
+            let number = if of.shift == 0 {
+                word
+            } else {
+                let shift = m.i32(of.shift);
+                m.bin(Bin::LShr, word, shift)
+            };
+            let mask = m.i32(of.mask);
+            Some(m.bin(Bin::And, number, mask))
+        })
+    }
+
+    /// The word of a known entry of a table: it is as far from that of the
+    /// table's first as the entry says, and the driver takes that into the load.
+    fn word_of_entry(&mut self, slot: Slot, words: Register) -> V {
         let table = slot.table.expect("an entry is one of a table");
         let word = self.views.table_word(&mut self.o, table.word);
-        let words = self.views.bind(&mut self.o, BindingClass::Read, of.words, 0, Props::RAW);
+        let words = self.views.bind(&mut self.o, BindingClass::Read, words, 0, Props::RAW);
         let o = &mut self.o;
         // Slots are whole descriptors: nothing is lost below.
         let shift = o.m.i32(table.shift - 2);
         let first = o.m.bin(Bin::LShr, word, shift);
         let entry = o.m.i32(4 * slot.entry);
         let at = o.m.bin(Bin::Add, first, entry);
-        let word = o.raw_load(words, at, clean::Ty::U32);
-        let word = o.m.extract(word, 0);
-        let (shift, mask) = (o.m.i32(of.shift), o.m.i32(of.mask));
-        let bytes = o.m.bin(Bin::LShr, word, shift);
-        o.m.bin(Bin::And, bytes, mask)
+        let word = o.raw_load(words, at, clean::Ty::U32, 4);
+        o.m.extract(word, 0)
     }
 
-    fn heap_view(&mut self, on: Binding, slot: Slot, props: Props) -> View {
+    /// The word of the slot `at`.
+    fn word_of_slot(&mut self, at: V, words: Register) -> V {
+        let words = self.views.bind(&mut self.o, BindingClass::Read, words, 0, Props::RAW);
+        let o = &mut self.o;
+        let two = o.m.i32(2);
+        let byte = o.m.bin(Bin::Shl, at, two);
+        let word = o.raw_load(words, byte, clean::Ty::U32, 4);
+        o.m.extract(word, 0)
+    }
+
+    /// The written buffer in the slot `at` as one of `R32_UINT` texels, and
+    /// whether it is one: `is`, not 0.
+    fn of_texels(&mut self, on: Binding, is: V, at: V) -> (V, V) {
+        let props = Props::texels(TEXEL_BUFFER, Some(self.written(on.resource)), UNSIGNED, 1);
+        let no = self.o.m.i32(0);
+        self.views.from_heap = true;
+        (self.o.m.cmp(Pred::Ne, is, no), self.o.heap_handle(at, on.per_lane, props))
+    }
+
+    /// The slot a binding names, held inside the heap, and the program's number
+    /// in it.
+    fn heap_slot(&mut self, on: Binding, slot: Slot) -> (V, Option<V>) {
         let index = on.index.map(|i| self.part(i, 0));
-        let asked = self.asked_of_the_word(on.resource, slot);
         let o = &mut self.o;
         let start = slot.table.map(|table| self.views.table_start(o, table, index.is_none()));
         let held = start.is_some_and(|s| s.1);
@@ -316,40 +393,25 @@ impl Emit<'_> {
             let last = o.m.i32(slot.last);
             o.binary(40, at, last)
         };
-        let mut word_of = |o: &mut Ops, words| {
-            let words = self.views.bind(o, BindingClass::Read, words, 0, Props::RAW);
-            let two = o.m.i32(2);
-            let byte = o.m.bin(Bin::Shl, at, two);
-            let word = o.raw_load(words, byte, clean::Ty::U32);
-            o.m.extract(word, 0)
-        };
-        let scene = slot.scene.filter(|_| on.index.is_some()).map(|scene| {
-            let word = word_of(o, scene.words);
-            let is = o.m.i32(scene.word);
-            o.m.cmp(Pred::Eq, word, is)
+        (at, index)
+    }
+
+    fn heap_view(&mut self, on: Binding, slot: Slot, props: Props) -> View {
+        let (at, index) = self.heap_slot(on, slot);
+        let scene = slot.scene.filter(|_| index.is_some()).map(|scene| {
+            let word = self.word_of_slot(at, scene.words);
+            let is = self.o.m.i32(scene.word);
+            self.o.m.cmp(Pred::Eq, word, is)
         });
-        let mut read: Option<(Register, V)> = None;
-        let [start, element] = asked.map(|of| {
-            let of = of?;
-            let word = match read {
-                Some((words, word)) if words == of.words => word,
-                _ => word_of(o, of.words),
-            };
-            read = Some((of.words, word));
-            let number = if of.shift == 0 {
-                word
-            } else {
-                let shift = o.m.i32(of.shift);
-                o.m.bin(Bin::LShr, word, shift)
-            };
-            let mask = o.m.i32(of.mask);
-            Some(o.m.bin(Bin::And, number, mask))
-        });
+        let asked = self.asked_of_the_word(on.resource, slot);
+        let [start, element, texels] = self.numbers(asked, |e, words| e.word_of_slot(at, words));
+        let texels = texels.map(|is| self.of_texels(on, is, at));
         if self.p.resources[on.resource.0 as usize].class == Class::Sampler {
             self.views.samplers = true;
         } else {
             self.views.from_heap = true;
         }
-        View { handle: o.heap_handle(at, on.per_lane, props), start, scene, element }
+        let starts = self.starts_on(start);
+        View { handle: self.o.heap_handle(at, on.per_lane, props), start, on: starts, scene, element, texels }
     }
 }

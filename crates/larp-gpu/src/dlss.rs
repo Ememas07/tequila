@@ -76,6 +76,8 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+/// Only the native version has it (Apex Neural Rendering); its panels are drawn by the same code.
+pub const ANR: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -421,6 +423,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    crate::rayregen::note_reset();
     crate::rr::reset_guides(None);
     // Beer RR: the raw chain's views and traces were of the old targets.
     crate::rrraw::state::reset_boot_generation();
@@ -1653,6 +1656,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    crate::rayregen::note_depth_inverted(ctx.flags & FFX_DEPTH_INVERTED != 0);
     if upscaler == DLSS {
         crate::rr::make_ahead();
         menu::make_ahead();
@@ -1862,7 +1866,15 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
-            let i = match header_type(desc) {
+            let kind = header_type(desc);
+            if kind == QUERY_JITTER_OFFSET && code == FFX_OK {
+                let (x, y): (*const f32, *const f32) = (read(desc.cast_const(), 0x18), read(desc.cast_const(), 0x20));
+                if !x.is_null() && !y.is_null() {
+                    // SAFETY: `fsr::query` returned `FFX_OK` and populated both non-null out pointers.
+                    crate::rayregen::note_jitter(unsafe { [x.read_unaligned(), y.read_unaligned()] });
+                }
+            }
+            let i = match kind {
                 QUERY_PHASE_COUNT => 0,
                 QUERY_JITTER_OFFSET => 1,
                 _ => 2,
@@ -1901,11 +1913,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let (jx, jy) = (halton(i, 2) - 0.5, halton(i, 3) - 0.5);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(jx);
+                y.write(jy);
             }
+            crate::rayregen::note_jitter([jx, jy]);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {

@@ -23,7 +23,9 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+tequila-anr = { path = "crates/tequila-anr" }
 tequila-input = { path = "crates/tequila-input" }
+tequila-journal = { path = "crates/tequila-journal" }
 tequila-overlay = { path = "crates/tequila-overlay" }
 tequila-pc = { path = "crates/tequila-pc" }
 tequila-sound = { path = "crates/tequila-sound" }
@@ -47,6 +49,7 @@ larp-wide = { path = "../crates/larp-wide" }
 larp-hdr = { path = "../crates/larp-hdr" }
 # People, cars and leaves for reflected rays; the classic version has it too.
 larp-rays = { path = "../crates/larp-rays" }
+larp-triggers = { path = "../crates/larp-triggers" }
 
 
 # External crates

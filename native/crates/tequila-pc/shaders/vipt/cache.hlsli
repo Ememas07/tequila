@@ -71,8 +71,28 @@ uint cellAt(float3 p, float3 n, float size, uint level, bool make)
     // Else each step left dark squares on the walls.
     uint4 lit = 0u, lit1 = 0u;
     uint from = cellFind(cellKey(p, n, size * 2.0, level + 1u));
-    if (from == NO_CELL && level > 0u) from = cellFind(cellKey(p, n, size * 0.5, level - 1u));
-    if (from != NO_CELL)
+    bool grew = from == NO_CELL && level > 0u;
+    if (grew && !FIX(FIX_SEED)) from = cellFind(cellKey(p, n, size * 0.5, level - 1u));
+    if (grew && FIX(FIX_SEED))
+    {
+        // It covers several of the smaller ones: the mean of that at the place it is asked for and of
+        // those around it on the surface, not the one alone.
+        float3 t, k, sum = 0.0, sum1 = 0.0;
+        float parts = 0.0;
+        frame(n, t, k);
+        [loop] for (uint j = 0u; j < 5u; j++)
+        {
+            float3 q = j == 0u ? p : p + (((j & 1u) ? t : -t) + ((j & 2u) ? k : -k)) * (0.25 * size);
+            uint one = cellFind(cellKey(q, n, size * 0.5, level - 1u));
+            if (one == NO_CELL) continue;
+            uint4 a_ = world.Load4(OFF_LIT + one * 32u), b_ = world.Load4(OFF_LIT + one * 32u + 16u);
+            if (!(f16tof32(a_.w) >= CELL_SURE) || !all(isfinite(asfloat(a_.xyz))) || !all(isfinite(asfloat(b_.xyz)))) continue;
+            if (parts == 0.0) { lit.w = (a_.w & 0xffff0000u) | f32tof16(CELL_SURE); lit1.w = b_.w; }
+            sum += asfloat(a_.xyz); sum1 += asfloat(b_.xyz); parts += 1.0;
+        }
+        if (parts > 0.0) { lit.xyz = asuint(sum / parts); lit1.xyz = asuint(sum1 / parts); }
+    }
+    else if (from != NO_CELL)
     {
         lit = world.Load4(OFF_LIT + from * 32u); lit1 = world.Load4(OFF_LIT + from * 32u + 16u);
         if (f16tof32(lit.w) >= CELL_SURE) lit.w = (lit.w & 0xffff0000u) | f32tof16(CELL_SURE); else { lit = 0u; lit1 = 0u; }

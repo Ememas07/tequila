@@ -989,6 +989,18 @@ fn the_start_shows_how_many_pipelines_there_are() {
     assert_eq!((starts.shown, overlay::lay([2560, 1440]).len()), (None, before));
 }
 
+#[test]
+fn the_lamps_in_water_are_set_below_max_ray_tracing() {
+    let keys = ["beer_rr", "water_steady", "water_brightness", "water_sharpness"];
+    let all = larp_game::settings::SETTINGS;
+    let of = |key: &str| all.iter().find(|s| s.key == key).unwrap();
+    assert!(keys.iter().all(|key| menu::page_of_key(key) == Some(menu::RAY_TRACING_PAGE)));
+    assert!(keys[1..].iter().all(|key| of(key).when == larp_game::settings::When::Now));
+    // (Each step of the slider is one the renderer knows: quarters up to four times.)
+    assert!(of("water_brightness").choices.iter().enumerate().all(|(i, c)| c.value == 1.0 + i as f64 / 4.0 && c.text == format!("{:.0}%", c.value * 100.0)));
+    assert!(of("water_brightness").choices.len() == 13 && of("water_sharpness").choices.iter().any(|c| c.text == "normal" && c.value == 2.0));
+}
+
 /// Every visible setting in `settings::shown()` must map explicitly to one
 /// of the 11 F10 categories (zero dropped or silently uncategorized settings).
 #[test]
@@ -1011,7 +1023,7 @@ fn every_shown_setting_lands_in_a_category() {
     assert_eq!(menu::page_of_key("supersampling"), Some(menu::DISPLAY_PAGE));
     assert_eq!(menu::page_of_key("f10_style"), Some(menu::INTERFACE_PAGE));
     assert_eq!(menu::page_of_key("audio_volume"), Some(menu::AUDIO_PAGE));
-    assert_eq!(menu::page_names().len(), 12);
+    assert_eq!(menu::page_names().len(), 13);
     // Frame generation and what keeps its delay low are together, apart from the upscalers.
     for key in ["frame_generator", "frame_generation", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"] {
         assert_eq!(menu::page_of_key(key), Some(menu::FRAME_GEN_PAGE), "{key}");
@@ -1217,6 +1229,20 @@ fn f10_controls_set_vibration_and_key_strength_and_keep_them() {
     press(&mut menu, menu::CONFIRM);
     assert_eq!(vibration::strength(), 55.0);
     assert!(read().contains("vibration_strength = 55"));
+
+    // The grips go on past the game's own strength, and from the end to the start.
+    let grips = Control::Strength(Strength::Vibration);
+    assert_eq!((grips.choices().0.len(), grips.choices().0.last().unwrap().as_str()), (41, "200%"));
+    assert!(grips.choose(40).contains("200%"));
+    assert_eq!(vibration::strength(), 200.0);
+    assert!(read().contains("\nvibration_strength = 200"));
+    go_to(&mut menu, Strength::Vibration);
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::RIGHT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(vibration::strength(), 0.0);
+    grips.choose(11);
+    assert_eq!(Control::Strength(Strength::TriggerVibration).choices().0.last().unwrap(), "100%");
 
     go_to(&mut menu, Strength::TriggerVibration);
     press(&mut menu, menu::CONFIRM);

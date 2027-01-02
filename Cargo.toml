@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*"]
 exclude = ["native"]
 
 [workspace.package]
-version = "1.2.0-rc2"
+version = "2.0.0-rc1"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -35,6 +35,7 @@ larp-wide = { path = "crates/larp-wide" }
 larp-hdr = { path = "crates/larp-hdr" }
 # People, cars and leaves for reflected rays; the native version has it too.
 larp-rays = { path = "crates/larp-rays" }
+larp-triggers = { path = "crates/larp-triggers" }
 larp-recomp = { path = "crates/larp-recomp" }
 larp-archive = { path = "crates/larp-archive" }
 larp-pack = { path = "crates/larp-pack" }

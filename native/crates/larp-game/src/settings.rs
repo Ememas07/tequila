@@ -198,6 +198,8 @@ pub enum Ours {
     SkipStart,
     /// Where pictures of the screen go: 0 the player's data, 1 Windows' Pictures, 2 Videos/Captures.
     ScreenshotFolder,
+    /// The End key stops the world and frees the camera (`scene/photo.rs`).
+    PhotoMode,
     /// How loud what the reverbs give is.
     SpeakerVolume,
     /// The output the sound goes to, by its place in the list of them the program has in this run (the file names it by Windows' name for it).
@@ -228,6 +230,12 @@ pub enum Ours {
     CutsceneGate,
     /// Light from walls and floors is kept from more frames, and steadier (`render::renewed`): 0 the title's own way, 1 on.
     SteadyLight,
+    /// With Max Ray Tracing, lamps in water are gathered over frames and do not flash (`render::raw`): 0 off to 3.
+    WaterSteady,
+    /// How bright those lamps are shown there, 1 to 4 times as they are.
+    WaterBrightness,
+    /// From spread and smooth (0) to as the rays found them (4).
+    WaterSharpness,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
     /// The light of the finished picture on a screen in HDR, times this.
@@ -401,7 +409,9 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
-            Self::DolbyVision | Self::SteadyLight => "off",
+            Self::DolbyVision | Self::SteadyLight | Self::WaterSteady => "off",
+            Self::WaterBrightness => "100%",
+            Self::WaterSharpness => "normal",
             Ours::PadFirstPerson | Ours::AntiLag2 => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -416,7 +426,7 @@ impl Ours {
             Ours::AudioSpeakers | Ours::AudioLatency => "auto",
             Ours::AudioCores => "fast",
             Ours::AudioMuteBackground | Ours::AudioRealtime => "off",
-            Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch | Ours::CutsceneGate => "off",
+            Ours::PhotoMode | Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch | Ours::CutsceneGate => "off",
         }
     }
 }
@@ -701,6 +711,21 @@ scene_levels!(
     76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100
 );
 
+const WATER_BRIGHTNESS: &[Choice] = &[
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("175%", 1.75),
+    c("200%", 2.0),
+    c("225%", 2.25),
+    c("250%", 2.5),
+    c("275%", 2.75),
+    c("300%", 3.0),
+    c("325%", 3.25),
+    c("350%", 3.5),
+    c("375%", 3.75),
+    c("400%", 4.0),
+];
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Depth of field: also in cutscenes alone. (Off stays first and on last, as in a switch.)
 const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("cutscenes", 2.0), c("on", 1.0)];
@@ -1159,9 +1184,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR, XeSS or ANR (experimental, get it in the launcher's Runtimes) to change the render scale.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("anr", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -1228,7 +1253,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "Ray Reconstruction",
-        about: "DLSS cleans up ray tracing. Force on: not paused at low VRAM, also for Max RT (next start). Can overfill VRAM and stutter.",
+        about: "DLSS or ANR cleans up ray tracing. Force on: not paused at low VRAM, also for Max RT (next start). Can overfill VRAM and stutter.",
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0), c(RR_FORCE, 2.0)],
         when: When::Now,
@@ -1238,7 +1263,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "beer_rr",
         page: Page::Picture,
         label: "Max Ray Tracing",
-        about: "Beer RR reflections: sharper on water, wet roads, glass and cars. Needs an RTX card, DLSS and Ray Reconstruction.",
+        about: "Beer RR reflections: sharper on water, wet roads, glass and cars. Needs an RTX card with DLSS, or ANR on any card, and Ray Reconstruction.",
         target: Target::BeerRr,
         choices: SWITCH,
         when: When::Start("the title's code is patched for it once, before it runs"),
@@ -1268,9 +1293,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (DLSS 2x to 4x, and 5x and 6x on an RTX 50 by itself; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc; ANR up to 6x). Needs DLSS, FSR, XeSS or ANR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -1278,9 +1303,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (nvngx_dlssg.dll; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside the program).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (nvngx_dlssg.dll; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside the program), or Apex Neural Rendering, ANR (experimental; 2x to 6x on any card; its files in anr\\ beside the program).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("anr", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -1842,10 +1867,40 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "water_steady",
+        page: Page::Picture,
+        label: "Steady water lights",
+        about: "Lamps and signs mirrored in water do not flicker. Higher is calmer. Needs Max Ray Tracing and Water in Ray Reconstruction.",
+        target: Target::Ours(Ours::WaterSteady),
+        choices: &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_brightness",
+        page: Page::Picture,
+        label: "Water light brightness",
+        about: "How bright lamps and signs are in water. 100% is as the rays found them. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterBrightness),
+        choices: WATER_BRIGHTNESS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "water_sharpness",
+        page: Page::Picture,
+        label: "Water sharpness",
+        about: "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
+        target: Target::Ours(Ours::WaterSharpness),
+        choices: &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "The model Ray Reconstruction works with. Auto: D.",
+        about: "The model Ray Reconstruction works with. Auto: D. E leaves a ghost behind fast vehicles and spots of light in their shadows.",
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
@@ -2336,6 +2391,16 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         None,
     ),
+    // (From Xiaohu 4.3.0, GPL-3.0-or-later.)
+    ours(
+        "photo_mode",
+        "Free-camera photo mode",
+        "End stops the world and frees the camera: fly, zoom, change hour and weather, save a clean picture. Next start. With OptiScaler: Home.",
+        Ours::PhotoMode,
+        SWITCH,
+        When::Start("its places in the title are taken before that runs"),
+        Some("LARP_PC_PHOTO_MODE"),
+    ),
     ours(
         "dsp_gain",
         "World speaker volume",
@@ -2670,8 +2735,9 @@ mod tests {
     fn tequilas_rows_come_first_and_are_the_truth() {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
-        // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
-        let said_otherwise = ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach"];
+        // Which files are wanted (Frame Warp needs none here), that it is changed at once, and what ANR does.
+        let said_otherwise =
+            ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach", "upscaler", "ray_reconstruction", "beer_rr", "frame_generation"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());
         assert_eq!(TEQUILAS, tequila::SETTINGS.len());
         for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
@@ -2686,6 +2752,12 @@ mod tests {
             let mut mine: Vec<_> = ours.choices.iter().map(|c| (c.text, c.value)).collect();
             if key == "depth_of_field" {
                 assert_eq!(mine.remove(1), ("cutscenes", 2.0));
+            }
+            // Nor does Classic have ANR, which alone makes four and five pictures between two.
+            match key {
+                "upscaler" | "frame_generator" => assert_eq!(mine.pop(), Some(("anr", 4.0))),
+                "frame_generation" => assert_eq!(mine.split_off(mine.len() - 2), [("5x", 4.0), ("6x", 5.0)]),
+                _ => {}
             }
             assert_eq!(mine, values, "{key}");
             if live.contains(&key) {

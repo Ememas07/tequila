@@ -1,11 +1,11 @@
 export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
+export type Tab = 'Home' | 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console' | 'Notes'
 
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders' | 'profile' | 'prebuildFastStream'
 /** Upkeep of the Fast-Stream Cache, by the same runner. Answered by `fast-stream-cache`. */
 export type FastStreamKind = 'fastStreamSize' | 'clearFastStream'
-export type SettingsTab =
+export type SettingsTab = 'launcher' | 'modified'
   | 'graphics'
   | 'upscaling'
   | 'framegen'
@@ -38,11 +38,11 @@ export interface Paths {
   cacheDir: string
   fastStreamDir: string
   bindings: string
-  shaderReplace: string
 }
 
 export interface LaunchOptions {
-  engine: string
+  engine: 'native'
+  leftClassic: boolean
   console: string
   resolution: string
   /** Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`). */
@@ -52,9 +52,6 @@ export interface LaunchOptions {
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
-  texturePolicy: string | null
-  quadPrewarm: boolean
-  rainBarriers: string | null
   amdFoliageFix: boolean
   /** Native with DLSS or DLAA. On by default. */
   fineHair: boolean
@@ -81,7 +78,6 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string
-  lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
   trophies: boolean
@@ -99,6 +95,8 @@ export interface LaunchOptions {
   asyncCompute: boolean
   weatherFix: boolean
   steadyLight: boolean
+  /** What the native engine writes down of a session: how much, how often, the areas it leaves out, and what a press of Insert saves. */
+  journal: { level: number; every: string; without: string[]; before: number; frames: number; take: boolean }
   /** The Debug tab's text, one variable to a line. */
   debugVars: string
   rtFarObjects: boolean
@@ -106,12 +104,18 @@ export interface LaunchOptions {
   sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
+  dsTriggerStyle: string
+  dsRoadFeel: string
+  triggerFullLeft: string
+  triggerFullRight: string
   dsLightbar: string
   xboxLed: string
   xboxTriggers: boolean
+  dsKnocks: boolean
   dsHaptics: boolean
   dsSpeaker: 'off' | 'police' | 'all'
   dsPhoneCalls: boolean
+  dsCarFeel: boolean
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
@@ -136,6 +140,12 @@ export interface LaunchOptions {
   optiscalerXefg: boolean
   /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */
   optiscalerXefgMultiplier: number
+  /** OptiScaler-F5 in OptiScaler's place, with its DLSS 5 Neural Rendering instead of Tequila's own. */
+  optiscalerF5: boolean
+  /** What OptiScaler makes the frames from: `nvngx` or `streamline` (the game's DLSS), or `upscaler`. */
+  optiscalerFgInput: string
+  /** What makes the frames behind OptiScaler: `xess`, `dlss` or `fsr`. */
+  optiscalerFgOutput: string
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
   /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
@@ -202,6 +212,7 @@ export interface Playtime {
 }
 
 export interface Bootstrap {
+  leftClassic: boolean
   appVersion: string
   config: Config
   configPath: string
@@ -210,6 +221,10 @@ export interface Bootstrap {
   notice: string | null
   playtime: Playtime
   autoPlay?: boolean
+  /** The player went back to this version. */
+  chosenVersion: boolean
+  /** Was switched to and did not start. */
+  failedVersion: string | null
 }
 
 export interface ReleaseEntry {
@@ -226,6 +241,13 @@ export interface ReleaseEntry {
   isNewer: boolean
   /** A release candidate, by its tag. */
   candidate: boolean
+}
+
+/** The versions to choose from (src-tauri/src/updater.rs, which keeps them and asks GitHub only now and then). */
+export interface ReleaseList {
+  releases: ReleaseEntry[]
+  /** False: GitHub did not answer. These are the last known ones. */
+  complete: boolean
 }
 
 export interface LaunchCommandPreview {
@@ -297,6 +319,7 @@ export interface Hardware {
 }
 
 export interface ProcessStatus {
+  gameRunning: boolean
   kind: ProcessKind
   active: boolean
   message: string
@@ -339,6 +362,10 @@ export interface Package {
   detail: string
   folder: string
   status: 'Verified' | 'Installed' | 'Missing'
+  /** Tequila never downloads it: the player brings it. */
+  by_hand: boolean
+  /** How many files the package needs. */
+  files: number
   missing: string[]
   mismatched: string[]
   /** Files only an option of the package needs that are not there. */
@@ -424,6 +451,9 @@ export interface FastStreamCache {
   freedBytes: number
   /** Files another program holds, which stay. */
   failedFiles: number
+  /** Where it lies, and the free bytes of that drive. */
+  folder: string
+  freeDiskBytes: number | null
 }
 
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */

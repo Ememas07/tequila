@@ -87,6 +87,12 @@ const fn listed(source: &str, hash: u64) -> bool {
     false
 }
 
+/// Whether the renderer has a program of its own for `hash`.
+#[cfg(test)]
+pub(super) fn has_builtin(hash: u64) -> bool {
+    listed(DLL, hash)
+}
+
 const fn available() -> [bool; RULES.len()] {
     let mut yes = [false; RULES.len()];
     let mut i = 0;
@@ -721,6 +727,8 @@ mod tests {
     #[test]
     #[ignore = "reads the local game shader archive and requires the Windows SDK DXIL validator"]
     fn archive_and_pack() {
+        use crate::ssa_passes::{Driver, Savings, optimise};
+
         let game = std::path::PathBuf::from(std::env::var_os("TEQUILA_EH_TEST_GAME").unwrap());
         let files = larp_archive::files(&game).unwrap();
         let ids = all();
@@ -780,13 +788,15 @@ mod tests {
             let tight = Tight::of(std::iter::empty(), card);
             let mut made = crate::program(FOG, c, &tight);
             assert_eq!(made.len(), 1);
-            let made = made.pop().unwrap().unwrap();
+            let mut made = made.pop().unwrap().unwrap();
             assert_eq!(made.bindings, base.bindings);
-            assert_eq!(
-                made.code,
-                if enabled() { &changed } else { &base.code }.as_slice()
-            );
+            // The pack applies the driver's SSA passes after choosing the fog translation.
+            let source = if enabled() { &changed } else { &base.code };
+            let savings = Savings::of_environment(Driver::of(card));
+            let expected = optimise(source, savings);
+            assert_eq!(&made.code, expected.as_ref().map_or(source, |(code, _)| code));
             validator.validate(&mut changed).unwrap();
+            validator.validate(&mut made.code).unwrap();
         }
     }
 }

@@ -294,6 +294,13 @@ fn archives(compat: &Path, overlay: impl Fn(&str) -> Option<Patches>) -> io::Res
         .collect())
 }
 
+/// Whether the texture plugin (`loaded`) changes any. It comes with VISE and loads for every player of a VISE mod, and without texture files it stands
+/// by. What it can change goes through the storage client, which connects before the guard looks or never ([`crate::system::storage::connect`]),
+/// or is a loose file that Native itself puts into the pool.
+fn textures_replaced(loaded: bool, client: impl FnOnce() -> bool, loose: impl FnOnce() -> bool) -> bool {
+    loaded && (client() || loose())
+}
+
 fn snapshot() -> io::Result<Guard> {
     let exe = std::env::current_exe()?;
     let program = exe.parent().ok_or(io::ErrorKind::InvalidData)?;
@@ -313,7 +320,11 @@ fn snapshot() -> io::Result<Guard> {
     }
     let mut guard = Guard {
         watch_data: mods::title_watch::active() || mods::generic_data_rpf_watch(),
-        textures: mods::module_loaded("vise-textures.asi"),
+        textures: textures_replaced(
+            mods::module_loaded("vise-textures.asi"),
+            crate::system::storage::client_connected,
+            crate::system::has_loose_textures,
+        ),
         ..Guard::default()
     };
     let mut hash = blake3::Hasher::new();
@@ -432,6 +443,18 @@ mod tests {
             Some(patches("data/other.rpf"))
         });
         assert!(source.is_some_and(|s| s.namespace(Some(40..41)).is_none() && s.namespace(Some(25..40)) == Some(guard.order)));
+    }
+
+    /// VISE's texture plugin alone, on standby, keeps nobody from the cache. With a client or a file of textures it does.
+    #[test]
+    fn a_texture_plugin_on_standby_leaves_the_cache_open() {
+        for (loaded, client, loose, replaced) in
+            [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, false)]
+        {
+            let guard = Guard { textures: textures_replaced(loaded, || client, || loose), order: [3; 32], ..Guard::default() };
+            let state = guard.texture_state(client, false);
+            assert_eq!(state, if replaced { TextureGuard::Blocked } else { TextureGuard::Clean([3; 32]) });
+        }
     }
 
     #[test]

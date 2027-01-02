@@ -36,14 +36,15 @@ void lampKeep(uint at, uint to, uint beam_, uint clip, float3 pos, float3 rgb, f
     world.Store2(beam_ + 16u, uint2(lightWord(at + 40), lightWord(at + 112)));
     // How large it is for its shadows (two halves, as the size at 44). The title keeps two sizes: that at 44
     // is for how its light grows close by, up to twenty times as large, and shadows made with it were a blur.
-    // Then how much of it goes through what is thin, in parts of 255.
-    world.Store2(beam_ + 24u, uint2(lightWord(at + 128), (lightWord(at + 60) >> 16) & 255u));
+    // Then how much of it goes through what is thin, in parts of 255, and above that (a half) how far before
+    // it the title's own rays to it end (559d9f0184e15fe3: the way to the lamp less the lower half at 104).
+    world.Store2(beam_ + 24u, uint2(lightWord(at + 128), ((lightWord(at + 60) >> 16) & 255u) | (lightWord(at + 104) & 65535u) << 8));
     world.Store4(to + 80, uint4(asuint(side), asuint(lum(rgb) * r2)));
     // Rooms keep their lamps in by planes, not by walls: the title's own rule.
     uint planes = (w24 & 0x1000000u) ? min(lightWord(at + 60) >> 24, 11u) : 0u;
     uint w64 = lightWord(at + 64), w72 = lightWord(at + 72), w76 = lightWord(at + 76);
     world.Store3(clip, uint3(planes | ((w24 & 0x9000000u) == 0x9000000u ? 256u : 0u) | ((w24 & 0x4000000u) ? 512u : 0u)
-                             | ((w24 & 0x20000u) ? 1024u : 0u) | ((w24 & 0x40000u) ? 2048u : 0u) | (f32tof16(min(bounce, 1000.0)) << 16),
+                             | ((w24 & 0x20000u) ? 1024u : 0u) | ((w24 & 0x40000u) ? 2048u : 0u) | ((w24 & 0x200000u) ? LAMP_OUTDOORS : 0u) | (f32tof16(min(bounce, 1000.0)) << 16),
                              asuint(1.0 / max(asfloat(lightWord(at + 88)) * r2, 1e-12)), (w72 >> 16) | ((w76 >> 24) << 16) | (w64 & 0xff000000u)));
     // The picture of what shines in it, seen in its highlight: which, how much
     // the light itself takes of it, how many sizes of it; where it lies on it.

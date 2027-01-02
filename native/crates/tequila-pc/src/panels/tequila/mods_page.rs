@@ -85,7 +85,7 @@ impl ModsPage {
 
 /// What is wrong with the whole, the most telling first.
 fn warnings(snapshot: &Snapshot) -> Vec<String> {
-    let mut all = Vec::new();
+    let mut all = snapshot.problems.clone();
     if snapshot.library_damaged {
         all.push(i18n::text("menu.f10.mods.warn_library").to_owned());
     }

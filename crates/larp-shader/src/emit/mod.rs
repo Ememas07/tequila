@@ -154,7 +154,7 @@ pub use lower::{
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (RDNA#164).
-pub use lower::{host_on_wine, set_host_wine};
+pub use lower::{host_on_wine, set_host_wine, set_lane_picks_checked};
 pub use bitcode::join_edges_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{

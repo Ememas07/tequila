@@ -204,7 +204,7 @@ impl Space {
             b.places.insert(g, tile);
             *b.together.entry(tile).or_default() += 1;
             let heap = b.heap(tile.0)?;
-            self.set_granule(g, Tile::new(heap.cpu + tile.1 as usize * GRANULE as usize, heap.gpu_upload, tile.1 == 0));
+            self.set_granule(g, Tile::new(heap.cpu + tile.1 as usize * GRANULE as usize, heap.gpu_upload, tile.1 == 0, heap.spill));
         }
         Ok(moves.len() as u64 * GRANULE)
     }

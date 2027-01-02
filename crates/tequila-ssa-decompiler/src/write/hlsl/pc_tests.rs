@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! The PC text of small programs: what our DXIL does, in the words of HLSL.
 
 #[path = "../../../tests/common/host.rs"]

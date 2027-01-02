@@ -36,6 +36,9 @@ use super::limit::{self, Pressure};
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
 
+#[path = "../journal/taps/files.rs"]
+pub(crate) mod tap;
+
 /// Single rollback for streaming changes, independent of the existing per-feature switches.
 pub(super) fn stream_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -359,6 +362,8 @@ struct Landed {
     pieces: BTreeMap<usize, usize>,
     bytes: usize,
     failed: bool,
+    /// How it came, for the journal alone.
+    heard: Option<Box<tap::Heard>>,
 }
 
 impl Landed {
@@ -1502,15 +1507,16 @@ impl Files {
     }
 
     pub(super) fn bytes_landed(&self, b: &Arc<Buffer>, from: usize, bytes: usize, ok: bool) {
-        let failed = {
+        let (failed, heard) = {
             let mut l = lock(&b.landed);
+            l.hears();
             let was = l.bytes;
             l.receive(from, (from + bytes).min(b.bytes), files_opt());
             l.failed |= !ok;
             if l.bytes < b.bytes || was == b.bytes {
                 return;
             }
-            l.failed
+            (l.failed, l.heard.take())
         };
         self.buffers.write().unwrap_or_else(|e| e.into_inner()).remove(&b.block.at);
         self.reading.fetch_sub(1, Relaxed);
@@ -1525,6 +1531,7 @@ impl Files {
             let front = r.changes.front().map(|c| c.id);
             let (cpu_read, shifted, kind, key, content, held) = (r.cpu_read, r.shifted, r.kind, r.key, r.content, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
+            let told = heard.and_then(|heard| heard.came(b, c.tex.as_ref()?));
             // Two handles can miss the same Name at open. Reuse only a whole texture
             // already published by the worker. Keep the usual ordered hit job, including
             // its store reference, and never skip a CPU image or a partial change.
@@ -1537,6 +1544,9 @@ impl Files {
                 && let Some(tex) = store.find(name, &key)
             {
                 self.counts.reused.fetch_add(1, Relaxed);
+                if let Some(whose) = told {
+                    crate::journal::texture_is(whose, Arc::as_ptr(&tex) as usize);
+                }
                 c.tex = Some(tex);
                 c.found = true;
                 c.open = 0;
@@ -1878,6 +1888,7 @@ impl Files {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
         }
         self.arrive(handle, there.then_some(&tex), (!filled).then_some(&tex));
+        crate::journal::texture_arrives((handle, Arc::as_ptr(&tex) as usize), there);
         drop(over);
         if !filled {
             return;
@@ -2345,7 +2356,10 @@ impl Files {
         let new = (range.first, r.mips().max(range.first));
         let mut books = self.books();
         self.open(&mut books.store, &mut r, range.first, new);
-        books.insert(r).unwrap_or(HANDLE)
+        let opened = tap::opened(&r, None);
+        let handle = books.insert(r).unwrap_or(HANDLE);
+        tap::told(handle, opened);
+        handle
     }
 
     pub(super) fn set_levels(&self, handle: u64, first: u32) {
@@ -2357,7 +2371,9 @@ impl Files {
         };
         if first < r.target { &self.counts.grown } else { &self.counts.shrunk }.fetch_add(1, Relaxed);
         let new = r.brings(first);
+        let had = r.target;
         self.open(store, r, first, new);
+        tap::told(handle, tap::opened(r, Some(had)));
     }
 
     pub(super) fn wants_reads(&self, handle: u64) -> bool {

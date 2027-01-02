@@ -11,11 +11,11 @@
 //!
 //! **While it is off** a word is read for each dispatch and draw, and no memory, pipeline or list is ours. **While something is missing** the engine's
 //! own light stays, whole, and F1 and the log say what is missing: [`Here::turn`] looks each frame at what lasts, [`Here::begins`] and [`Here::scenes`]
-//! at the frame itself. What of the engine's own light ours replaces is only left out in frames whose light is ours ([`Here::runs`]).
+//! at the frame itself. The engine's probes and mirror tiles are culled on the GPU only while our light replaces them ([`Here::runs`]).
 //!
 //! After VIPT 0.4.2 by noasden (`ATTRIBUTION.md`), whose shaders these are; there it is a mod that listens to Direct3D from outside.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,36 @@ pub(crate) const BOTH: &str = "Left: the game's light. Right: VIPT";
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What nobody gets any more, until the card is through with it.
+///
+/// Who recorded with it had his own hold on it ([`Arc`]), and may have begun his list only after it was taken away: on another thread than the one a frame
+/// ends on, or as NVIDIA's call for a picture, whose list comes behind the one its guides were made in. Lists count from when nobody has such a hold any
+/// more, not from when it was taken away.
+struct Leaves<T> {
+    what: T,
+    alone: Option<Instant>,
+}
+
+impl<T> Leaves<T> {
+    fn new(what: T) -> Leaves<T> {
+        Leaves { what, alone: None }
+    }
+
+    /// Whether it may go. `held`: somebody may still record with it. `through`: the card is through with all lists begun before then.
+    fn may_go(&mut self, held: impl FnOnce(&mut T) -> bool, now: Instant, through: impl FnOnce(Instant) -> bool) -> bool {
+        if held(&mut self.what) {
+            self.alone = None;
+            return false;
+        }
+        through(*self.alone.get_or_insert(now))
+    }
+}
+
+/// Somebody else has a hold on it. (Of something nobody can get any more: what is found alone stays so.)
+fn is_shared<T: ?Sized>(what: &mut Arc<T>) -> bool {
+    Arc::get_mut(what).is_none()
 }
 
 /// The scenes the rays of a frame go through: the card's addresses of the structures, and of where the triangles of their instances are.
@@ -104,7 +134,7 @@ struct Making {
 struct House {
     making: Option<Making>,
     /// What lists on their way to the card may still use, and since when nobody else does.
-    old: Vec<(Instant, Arc<Tracer>)>,
+    old: Vec<(Instant, Box<Tracer>)>,
     /// It could not be made for this level.
     refused: Option<(usize, String)>,
     /// Since when it is there for nothing.
@@ -140,7 +170,9 @@ pub(super) struct Here {
     open: AtomicBool,
     /// Something is held, or a thread is at work.
     any: AtomicBool,
-    tracer: Mutex<Option<Arc<Tracer>>>,
+    // Readers cover recording, including any list opened after looking up the tracer.
+    // The writer timestamps retirement only once all such lists have begun.
+    tracer: RwLock<Option<Box<Tracer>>>,
     house: Mutex<House>,
     named: Mutex<Option<Named>>,
     last: Mutex<Last>,
@@ -164,15 +196,44 @@ pub(super) struct Here {
 
 pub(super) static HERE: Here = Here::new();
 
+/// Keeps a single tracer and its guide resources published until the last recording step.
+pub(super) struct Recording<'a, T = Tracer>(RwLockReadGuard<'a, Option<Box<T>>>);
+
+impl<'a, T> Recording<'a, T> {
+    fn acquire(slot: &'a RwLock<Option<Box<T>>>, open: &AtomicBool) -> Option<Self> {
+        let tracer = slot.read().unwrap_or_else(|e| e.into_inner());
+        (open.load(Relaxed) && tracer.is_some()).then_some(Self(tracer))
+    }
+}
+
+impl<T> std::ops::Deref for Recording<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_deref().expect("a recording owns a live tracer")
+    }
+}
+
 /// Whether recorders have to look at what they dispatch and draw.
 #[inline]
 pub(super) fn open() -> bool {
     HERE.open.load(Relaxed)
 }
 
+/// [`places::hash::SUN_LAST`] and the programs of [`tracer::JOBS`], in one row: it is looked through for each dispatch.
+const KNOWN: [u64; tracer::JOBS.len() + 1] = {
+    let mut all = [places::hash::SUN_LAST; tracer::JOBS.len() + 1];
+    let mut i = 0;
+    while i < tracer::JOBS.len() {
+        all[i] = tracer::JOBS[i].0.hash;
+        i += 1;
+    }
+    all
+};
+
 /// Whether something of ours is to be done at this program of the engine's.
 pub(super) fn knows(program: u64) -> bool {
-    program == places::hash::SUN_LAST || tracer::JOBS.iter().any(|(title, _)| title.hash == program)
+    KNOWN.contains(&program)
 }
 
 /// The engine ended a frame.
@@ -195,7 +256,7 @@ pub(crate) fn clock(hours: u32, minutes: u32) {
 
 /// Its memory and programs are there: turned on, it needs a frame or two.
 pub(crate) fn ready() -> bool {
-    held(&HERE.tracer).is_some()
+    HERE.tracer.read().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// The light on the screen is ours.
@@ -232,7 +293,7 @@ impl Here {
         Here {
             open: AtomicBool::new(false),
             any: AtomicBool::new(false),
-            tracer: Mutex::new(None),
+            tracer: RwLock::new(None),
             house: Mutex::new(House { making: None, old: Vec::new(), refused: None, idle: None }),
             named: Mutex::new(None),
             last: Mutex::new(Last { size: [0; 2], times: 0, profile: 0 }),
@@ -272,9 +333,19 @@ impl Here {
         let made = self.water.load(Relaxed);
         made != 0 && (frames + 1).abs_diff(made) <= 1
     }
-    pub(super) fn tracer(&self) -> Option<Arc<Tracer>> {
-        held(&self.tracer).clone().filter(|_| self.open.load(Relaxed))
+    pub(super) fn tracer(&self) -> Option<Recording<'_>> {
+        Recording::acquire(&self.tracer, &self.open)
     }
+
+    // Called under the publication write lock. A late gather cannot republish the
+    // previous world's state, even on a quick off/on that reuses the allocation.
+    fn reset_world(&self) {
+        self.ran.store(0, Relaxed);
+        self.water.store(0, Relaxed);
+        *held(&self.named) = None;
+        held(&self.last).times = 0;
+    }
+
     pub(super) fn profile(&self) -> &'static Profile {
         &PROFILES[settings::profile()]
     }
@@ -330,16 +401,20 @@ impl Here {
 
     /// Once a frame: memory and programs come when they are wanted and go when they are not.
     fn turn(&self, r: &Renderer) {
-        self.split.store(settings::split(), Relaxed);
         let mut house = held(&self.house);
         house.old.retain(|(since, _)| !r.lists.through(*since));
         looks::tell(&self.looks, |since| r.lists.through(since));
+        let on = settings::on();
+        let wanted = if on { self.wanted(r) } else { Err(String::new()) };
+        let mut current = self.tracer.write().unwrap_or_else(|e| e.into_inner());
+        self.split.store(settings::split(), Relaxed);
         let guides = guides::frame(|since| r.lists.through(since));
         if let Some(making) = house.making.take_if(|m| m.thread.is_finished()) {
             match making.thread.join().unwrap_or_else(|_| Err("the thread that made it broke off".into())) {
                 Ok(tracer) => {
                     tracing::info!("VIPT: ready, for up to {} pixels, with {} MiB", world::SIZES[tracer.level], world::size_for(world::SIZES[tracer.level]) >> 20);
-                    let before = held(&self.tracer).replace(Arc::new(tracer));
+                    self.reset_world();
+                    let before = current.replace(Box::new(tracer));
                     house.old.extend(before.map(|e| (Instant::now(), e)));
                 }
                 Err(why) if !making.given_up.load(Relaxed) => {
@@ -349,13 +424,11 @@ impl Here {
                 Err(_) => {}
             }
         }
-        let on = settings::on();
         if !on {
             // (Turned on again, it is tried again.)
             house.refused = None;
         }
-        let wanted = if on { self.wanted(r) } else { Err(String::new()) };
-        let have = held(&self.tracer).as_ref().map(|e| e.level);
+        let have = current.as_ref().map(|e| e.level);
         let open = match &wanted {
             Ok(level) => {
                 house.idle = None;
@@ -380,7 +453,7 @@ impl Here {
                     if let Some(making) = &house.making {
                         making.given_up.store(true, Relaxed);
                     }
-                    let old = held(&self.tracer).take();
+                    let old = current.take();
                     if old.is_some() {
                         guides::leave();
                     }
@@ -390,7 +463,12 @@ impl Here {
                 false
             }
         };
+        if !open && self.open.load(Relaxed) {
+            self.reset_world();
+        }
         self.open.store(open, Relaxed);
+        let has_tracer = current.is_some();
+        drop(current);
         if settings::owes() {
             let refused = matches!(&wanted, Ok(level) if house.refused.as_ref().is_some_and(|r| r.0 == *level));
             if let Some(news) = self.news(wanted.as_ref().err(), refused) {
@@ -398,7 +476,7 @@ impl Here {
                 crate::panels::brief(&news);
             }
         }
-        let holds = held(&self.tracer).is_some() || held(&self.looks).is_some() || house.making.is_some() || !house.old.is_empty();
+        let holds = has_tracer || held(&self.looks).is_some() || house.making.is_some() || !house.old.is_empty();
         let any = guides || holds || house.refused.is_some();
         self.any.store(any, Relaxed);
     }
@@ -435,12 +513,11 @@ impl Here {
 
     /// Those scenes, if the card has them built and they are of these frames.
     pub(super) fn scenes(&self, rays: &Rays, frames: u64) -> Result<Scenes, String> {
+        if super::renewed::normals::vipt_waits() {
+            return Err("its rays need more of every triangle than is kept in this run. Leave it on in the menu and start the game again".into());
+        }
         let named = (*held(&self.named)).ok_or("the game has not said which structures its rays go through")?;
-        choose(named, frames, |at| {
-            // (Only what is built has its triangles beside it, and what was given back has neither.)
-            rays.at(at).and_then(|(_, built)| built)?;
-            rays.beside(at).map(|place| rays.pool() + place)
-        })
+        choose(named, frames, |at| rays.built_instances(at).map(|place| rays.pool() + place))
     }
 
     /// Whether this frame can be ours, and what it begins with. `size`: of the depth its gather reads.
@@ -475,8 +552,8 @@ impl Here {
         self.split.load(Relaxed)
     }
 
-    /// Whether the engine's probes and its rays for mirrors have nothing to do in this frame.
-    pub(super) fn leaves_out(&self, frames: u64) -> bool {
+    /// Whether VIPT replaces the engine's light across the full picture.
+    pub(super) fn replaces_light(&self, frames: u64) -> bool {
         self.runs(frames) && !self.split()
     }
 
@@ -583,4 +660,8 @@ fn make(device: &ID3D12Device, level: usize) -> Making {
 }
 
 #[cfg(test)]
+mod fixes_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod passes_tests;

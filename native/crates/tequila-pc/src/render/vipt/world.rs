@@ -13,8 +13,8 @@ use super::super::{card, limit};
 use crate::d3d::err;
 
 /// How many pixels the picture may have. The first does for 2560 x 1440 with DLSS Quality and most else, the second for wide screens with it, the
-/// third for 3440 x 1440 without upscaling and 4K with it. (`SIZES` of `build_vipt.rs`, `PIXELS` in `shared.hlsli`.)
-pub(super) const SIZES: [u64; 3] = [1 << 21, 3 << 20, 19 << 18];
+/// third for 3440 x 1440 without upscaling and 4K with it, the fourth for native 4K. (`SIZES` of `build_vipt.rs`, `PIXELS` in `shared.hlsli`.)
+pub(super) const SIZES: [u64; 4] = [1 << 21, 3 << 20, 19 << 18, 3840 * 2160];
 
 /// The cells of the light cache, and how many of them get new light at most.
 pub(super) const CELLS: u64 = 1 << 19;
@@ -54,12 +54,15 @@ const MODEST: u64 = 5 << 19;
 /// What a card needs for more: 12 GB, of which a little less can be had. With less, ours and all that the game holds for such a picture would go back
 /// and forth.
 const AMPLE: u64 = 11 << 30;
+/// The native 4K buffer alone takes over 1.5 GiB. Reserve it for 16 GB cards and up, allowing for memory the driver keeps.
+const UHD_MEMORY: u64 = 15 << 30;
 
 /// Which of [`SIZES`] a picture takes on a card with so much memory, or what to tell the player.
 pub(super) fn room(picture: [u32; 2], memory: u64) -> Result<usize, &'static str> {
     let asked = pixels(picture);
     match SIZES.iter().position(|most| asked <= *most) {
         None => Err("The picture is too large: a lower DLSS mode or resolution helps"),
+        Some(3) if memory < UHD_MEMORY => Err("This picture needs a card with 16 GB: a lower DLSS mode helps"),
         Some(_) if asked > MODEST && memory < AMPLE => Err("This picture needs a card with 12 GB: a lower DLSS mode helps"),
         Some(level) => Ok(level),
     }
@@ -68,6 +71,8 @@ pub(super) fn room(picture: [u32; 2], memory: u64) -> Result<usize, &'static str
 /// The buffer and the memory it lies in, which has to live as long.
 pub(super) struct World {
     pub(super) buffer: ID3D12Resource,
+    /// Its address on the card, which stays: each pass of ours is given it.
+    pub(super) at: u64,
     _heap: ID3D12Heap,
 }
 
@@ -138,7 +143,8 @@ pub(super) fn made(device: &ID3D12Device, bytes: u64, given_up: &dyn Fn() -> boo
         let buffer = buffer.ok_or("no buffer of paths")?;
         // (A name for whoever looks at a capture.)
         let _ = buffer.SetName(windows::core::w!("VIPT's world"));
-        Ok(World { buffer, _heap: heap })
+        let at = buffer.GetGPUVirtualAddress();
+        Ok(World { buffer, at, _heap: heap })
     }
 }
 
@@ -149,14 +155,22 @@ pub(super) fn cover([w, h]: [u32; 2]) -> [u32; 2] {
 
 /// The usual pictures of a level, and `now`, which may be wider than any of them (screens of 32:9).
 pub(super) fn most(level: usize, now: [u32; 2]) -> [u32; 2] {
-    let usual: [u32; 2] = if level == 0 { [320, 180] } else { [480, 208] };
+    let usual: [u32; 2] = match level {
+        0 => [320, 180],
+        1 | 2 => [480, 208],
+        _ => cover([3840, 2160]),
+    };
     let now = if pixels(now) <= SIZES[level] { cover(now) } else { [0; 2] };
     [usual[0].max(now[0]), usual[1].max(now[1])]
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::render::vipt) fn standard_offset(name: &str) -> u64 {
+        values::of(include_str!("../../../shaders/vipt/shared.hlsli"), "", name)
+    }
 
     const GB: u64 = 1 << 30;
 
@@ -176,16 +190,34 @@ mod tests {
     fn the_memory_is_as_long_as_the_programs_say() {
         let text = include_str!("../../../shaders/vipt/shared.hlsli");
         for (level, pixels) in SIZES.into_iter().enumerate() {
-            let defines = ["", "WIDE", "LARGE"][level];
+            let defines = ["", "WIDE", "LARGE", "UHD"][level];
             let end = values::of(text, defines, "OFF_END");
             assert_eq!(end, size_for(pixels), "{defines}");
             assert_eq!(values::of(text, defines, "PIXELS"), pixels);
+            assert_eq!(values::of(text, defines, "RAYS"), RAYS * pixels);
+            // stages.hlsl packs the pixel into ray.x and the first ray into the low bits of OFF_THRU.
+            assert!(pixels <= 1 << 23 && RAYS * pixels <= 1 << 24);
+            assert!(end < 1 << 31);
         }
         let numbers = [("CELLS", CELLS), ("TODO_MAX", CELLS_LIT), ("HINTS", HINTS)];
         numbers.iter().for_each(|(name, value)| assert_eq!(values::of(text, "", name), *value, "{name}"));
-        assert_eq!(values::of(text, "", "RAYS"), RAYS * SIZES[0]);
-        // (A raw view of a buffer reaches 4 GB; the programs' numbers are of 32 bits.)
-        assert!(size_for(SIZES[2]) < 1 << 31);
+    }
+
+    /// Between cellsAim and cellsSettle, shade can send every cell ray to shadeHeavy, then on to goOn.
+    #[test]
+    fn cell_origins_and_weights_survive_the_ray_lists() {
+        let source = concat!(include_str!("../../../shaders/vipt/shared.hlsli"), "\n", include_str!("../../../shaders/vipt/stages.hlsl"));
+        for defines in ["", "WIDE", "LARGE"] {
+            let at = |name| values::of(source, defines, name);
+            let list = CELLS_LIT * at("CELL_RAYS") * 4;
+            let heavy_end = at("OFF_HEAVY") + 4;
+            let from = at("OFF_FROM");
+            let end = at("OFF_FIRST") + CELLS_LIT * 8; // first ray and packed hint
+            assert!(at("OFF_LEAVES") + list <= heavy_end - list);
+            assert!(heavy_end <= at("OFF_GOING"));
+            assert!(from + CELLS_LIT * 16 <= at("OFF_FIRST"));
+            assert!(at("OFF_GOING") + list <= from && end <= at("OFF_THRU"), "{defines}: cell data {from}..{end} overlaps ray scratch");
+        }
     }
 
     #[test]
@@ -199,7 +231,7 @@ mod tests {
                         let [w, h] = cover(size);
                         assert!(w * 8 >= size[0] && h * 8 >= size[1] && u64::from(w * h) * 64 <= SIZES[level], "{size:?} by {w} x {h}");
                     }
-                    Err(_) => assert!(pixels(size) > SIZES[2], "{size:?}"),
+                    Err(_) => assert!(pixels(size) > *SIZES.last().unwrap(), "{size:?}"),
                 }
             }
         }
@@ -212,11 +244,36 @@ mod tests {
             assert!(room(size, 10 * GB).is_err());
             assert!(room(size, 12 * GB - (300 << 20)).is_ok());
         }
-        assert!(room([3840, 2160], 32 * GB).is_err());
+    }
+
+    #[test]
+    fn native_4k_has_its_own_memory_limit() {
+        let native = [3840, 2160];
+        // The old ceilings still apply, even one 8-pixel row beyond each limit.
+        assert_eq!(room([2560, 1024], 8 * GB), Ok(1));
+        assert!(room([2560, 1032], 8 * GB).is_err());
+        assert_eq!(room([2432, 2048], 12 * GB), Ok(2));
+        assert!(room([2432, 2056], 12 * GB).is_err());
+        for memory in [0, 8 * GB, 10 * GB, 12 * GB, 15 * GB - 1] {
+            for size in [[3840, 1440], native] {
+                assert!(room(size, memory).is_err_and(|why| why.contains("16 GB")));
+            }
+        }
+        // The previous largest layout is still used on 12 GB cards and for upscaled 4K.
+        for memory in [12 * GB, 32 * GB] {
+            assert_eq!(room([3440, 1440], memory), Ok(2));
+            assert_eq!(room([2960, 1664], memory), Ok(2));
+        }
+        assert_eq!(most(3, [0, 0]), cover(native));
+        for memory in [15 * GB, 16 * GB - (300 << 20), 24 * GB, 32187 << 20] {
+            assert_eq!(room(native, memory), Ok(3));
+            assert!(room([3841, 2160], memory).is_err());
+            assert!(room([3840, 2161], memory).is_err());
+        }
     }
 
     /// The numbers a header defines, worked out as the compiler would.
-    mod values {
+    pub(in super::super) mod values {
         use std::collections::HashMap;
 
         pub fn of(text: &str, defined: &str, name: &str) -> u64 {

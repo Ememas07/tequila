@@ -1,3 +1,4 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! What the host answers. The writer knows no root signature and no card.
 
 use super::{Refused, no_rule};
@@ -14,6 +15,12 @@ pub trait Host {
     /// Where `resource` is. `chosen`: the program computes which descriptor of
     /// several it takes. A resource the host does not bind is refused by name.
     fn place(&self, resource: &Resource, chosen: bool) -> Result<Place, &'static str>;
+
+    /// What divides the address each view of a descriptor starts at, apart from
+    /// what [`Slot::start`] counts. 4: nothing but whole words.
+    fn views_start_on(&self) -> u32 {
+        4
+    }
 
     /// How to find the points of a triangle a ray hit, which D3D12 does not
     /// give. `None`: a program that asks for one is refused by name.
@@ -77,6 +84,10 @@ pub struct Slot {
     /// of one are, as the descriptor has them. `None` where the host does not
     /// tell them.
     pub element: Option<StartWords>,
+    /// Written buffers of one word per element: where it is said, not 0, that the
+    /// descriptor is one of texels. An atomic looks the same on both. `None`
+    /// where the host has no such buffer there.
+    pub texels: Option<StartWords>,
 }
 
 /// The constant buffer whose first word says where the table starts in the
@@ -94,7 +105,7 @@ pub struct Table {
 
 /// A raw buffer with one word per slot, and in it the number `word >> shift &
 /// mask`: how many bytes, at most 15, the host's view of the slot starts before
-/// the console's, or how many an element has.
+/// the console's, or how many an element has, or whether it is one of texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartWords {
     pub words: Register,
@@ -231,6 +242,8 @@ pub(in crate::write) struct Says {
     pub fused_by_name: bool,
     /// No row of constants is read by a number the driver knows.
     pub rows_unnamed: bool,
+    /// Accesses of several words name what divides their address.
+    pub aligned: bool,
 }
 
 /// The lanes a wave of the card can have.

@@ -57,38 +57,62 @@ const DEPTH_OF_FIELD: &[title::Choice] = &[
     title::Choice { text: "on", value: 1.0 },
 ];
 
+/// The words ANR adds to the title's choices. Only the native version knows them; the classic registry stays as it is.
+const UPSCALERS: &[title::Choice] = &[
+    title::Choice { text: "off", value: 0.0 },
+    title::Choice { text: "dlss", value: 1.0 },
+    title::Choice { text: "fsr", value: 2.0 },
+    title::Choice { text: "xess", value: 3.0 },
+    title::Choice { text: "anr", value: 4.0 },
+];
+const FRAME_GENERATORS: &[title::Choice] = &[
+    title::Choice { text: "dlss", value: 1.0 },
+    title::Choice { text: "fsr", value: 2.0 },
+    title::Choice { text: "xess", value: 3.0 },
+    title::Choice { text: "anr", value: 4.0 },
+];
+/// `5x` and `6x`: the native version alone, by ANR, and by DLSS on an RTX 50.
+const FRAME_GENERATION: &[title::Choice] = &[
+    title::Choice { text: "off", value: 0.0 },
+    title::Choice { text: "2x", value: 1.0 },
+    title::Choice { text: "3x", value: 2.0 },
+    title::Choice { text: "4x", value: 3.0 },
+    title::Choice { text: "5x", value: 4.0 },
+    title::Choice { text: "6x", value: 5.0 },
+];
+
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
     let core = [
         // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
         FileSetting {
             key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
-            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Requires Native. Applies at the next launch.",
+            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Applies at the next launch.",
             choices: TitleChoices::Fixed(&[Choice { text: "hardware", value: 1.0 }, Choice { text: "software", value: 2.0 }, Choice { text: "off", value: 0.0 }]),
             default_detail: Some("hardware"), at_launch: false, free: None,
         },
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
-            about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
+            about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires DLSS Ray Reconstruction and DXR 1.1.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "lite", value: 1.0 }, Choice { text: "full", value: 2.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "standalone_rtao", page: Page::Picture, label: "Standalone RTAO",
-            about: "Trace ambient occlusion while Path Tracing is off. Requires Native, DXR 1.1 and DLSS, FSR or XeSS.",
+            about: "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         // VIPT by noasden, GPL-3.0-or-later. It never changes another option, and no other option changes it: only presets put it off.
         FileSetting {
             key: "vipt", page: Page::Picture, label: "VIPT Path Tracing",
-            about: "Experimental. Path traced sun, lamps, bounced light and reflections by VIPT. Requires Native, Ray Tracing, DLSS and Ray Reconstruction, and turns none of them on by itself. The first start takes a minute or more.",
+            about: "Experimental. Path traced sun, lamps, bounced light and reflections by VIPT. Requires Ray Tracing, DLSS and Ray Reconstruction, and turns none of them on by itself. The first start takes a minute or more.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "vipt_profile", page: Page::Picture, label: "VIPT profile",
-            about: "How many rays VIPT may use. Normal is meant for most cards, Light is the fastest, High and Max cost much more. Requires Native.",
+            about: "How many rays VIPT may use. Normal is meant for most cards, Light is the fastest, High and Max cost much more.",
             choices: TitleChoices::Fixed(&[
                 Choice { text: "normal", value: 0.0 },
                 Choice { text: "light", value: 1.0 },
@@ -99,13 +123,13 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         },
         FileSetting {
             key: "vipt_split", page: Page::Picture, label: "VIPT comparison",
-            about: "The left half of the picture keeps the game's own light, the right half has VIPT's. Costs more than VIPT alone. Requires Native.",
+            about: "The left half of the picture keeps the game's own light, the right half has VIPT's. Costs more than VIPT alone.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "sharper_textures", page: Page::Picture, label: "Sharper Textures",
-            about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full. Requires Native.",
+            about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
@@ -119,7 +143,7 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         // that are active in Native F10 (`rr_mode` is retired and listed in `LEGACY_DEAD`).
         FileSetting {
             key: "rr_preset", page: Page::Picture, label: "Ray Reconstruction preset",
-            about: "The model Ray Reconstruction works with. Auto: D.",
+            about: "The model Ray Reconstruction works with. Auto: D. E leaves a ghost behind fast vehicles and spots of light in their shadows.",
             choices: TitleChoices::Fixed(&[
                 Choice { text: "auto", value: 0.0 },
                 Choice { text: "d", value: 4.0 },
@@ -160,9 +184,15 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         .chain(overlay())
         .chain(sound())
         .filter(|def| !SETTINGS.iter().any(|s| s.key == def.key));
-    SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
+    SETTINGS.iter().filter(|s| !s.ini_only() && s.key != "rr_mode").map(|s| FileSetting {
         key: s.key, page: s.page, label: s.label, about: s.about,
-        choices: if s.key == "depth_of_field" { TitleChoices::Fixed(DEPTH_OF_FIELD) } else { s.choices },
+        choices: match s.key {
+            "depth_of_field" => TitleChoices::Fixed(DEPTH_OF_FIELD),
+            "upscaler" => TitleChoices::Fixed(UPSCALERS),
+            "frame_generator" => TitleChoices::Fixed(FRAME_GENERATORS),
+            "frame_generation" => TitleChoices::Fixed(FRAME_GENERATION),
+            _ => s.choices,
+        },
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain(extras)
 }
@@ -248,7 +278,7 @@ fn native_upscaling() -> [FileSetting; 5] {
 }
 
 /// Ray tracing & fallback lighting rows that only the native version keeps.
-fn native_ray_tracing() -> [FileSetting; 12] {
+fn native_ray_tracing() -> [FileSetting; 15] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -261,6 +291,12 @@ fn native_ray_tracing() -> [FileSetting; 12] {
         c("off", 0.0), c("10%", 0.03), c("20%", 0.06), c("30%", 0.09), c("40%", 0.12), c("50%", 0.15),
         c("60%", 0.18), c("70%", 0.21), c("80%", 0.24), c("90%", 0.27), c("100%", 0.3),
     ];
+    const WATER_STEADY: &[Choice] = &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)];
+    const WATER_BRIGHTNESS: &[Choice] = &[
+        c("100%", 1.0), c("125%", 1.25), c("150%", 1.5), c("175%", 1.75), c("200%", 2.0),
+        c("225%", 2.25), c("250%", 2.5), c("275%", 2.75), c("300%", 3.0), c("325%", 3.25), c("350%", 3.5), c("375%", 3.75), c("400%", 4.0),
+    ];
+    const WATER_SHARPNESS: &[Choice] = &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)];
     const LIGHT_ESTIMATE: &[Choice] = &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)];
     const NEUTRAL_PROBE: &[Choice] = &[c("off", 0.0), c("on", 0.3)];
     const FOG_CAP: &[Choice] = &[c("1", 1.0), c("0.5", 0.5), c("0.6", 0.6), c("0.75", 0.75), c("1.5", 1.5), c("2", 2.0), c("no cap", 0.0)];
@@ -342,6 +378,27 @@ fn native_ray_tracing() -> [FileSetting; 12] {
             "Lights the room in mirrors, which is black otherwise. More is brighter. Needs the light estimate. Only with ray tracing off.",
             MIRROR_LIGHT,
             "1",
+        ),
+        native(
+            "water_steady",
+            "Steady water lights",
+            "Lamps and signs mirrored in water do not flicker. Higher is calmer. Needs Max Ray Tracing and Water in Ray Reconstruction.",
+            WATER_STEADY,
+            "off",
+        ),
+        native(
+            "water_brightness",
+            "Water light brightness",
+            "How bright lamps and signs are in water. 100% is as the rays found them. Needs Steady water lights.",
+            WATER_BRIGHTNESS,
+            "100%",
+        ),
+        native(
+            "water_sharpness",
+            "Water sharpness",
+            "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
+            WATER_SHARPNESS,
+            "normal",
         ),
         // (Not shown: the launcher's own switch stands for it, `Config::follow_steady_light`.)
         native("steady_indirect_light", "", "", SWITCH, "off"),
@@ -430,7 +487,7 @@ fn native_picture_and_effects() -> [FileSetting; 8] {
 }
 
 /// Display, camera, overlay, world & system rows that only the native version keeps.
-fn native_display_and_system() -> [FileSetting; 24] {
+fn native_display_and_system() -> [FileSetting; 25] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -565,6 +622,13 @@ fn native_display_and_system() -> [FileSetting; 24] {
             "Where pictures of the screen go: beside your saves, in Pictures, or in Videos/Captures.",
             SHOT_FOLDER,
             "tequila",
+        ),
+        native(
+            "photo_mode",
+            "Free-camera photo mode",
+            "End stops the world and frees the camera: fly, zoom, change the hour and the weather, and save a clean picture. With OptiScaler the key is Home. Applies at the next launch.",
+            SWITCH,
+            "off",
         ),
         native(
             "dsp_gain",
@@ -2666,6 +2730,20 @@ mod tests {
         assert!(!valid_choice("f10_style", "invalid"));
     }
 
+    /// An old settings.ini key absent from Native must not be offered as a control.
+    #[test]
+    fn settings_missing_in_natives_table_are_hidden() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shown = definitions();
+        let Ok(native) = fs::read_to_string(repo.join("native/crates/larp-game/src/settings.rs")) else { return };
+        let reno4 = fs::read_to_string(repo.join("crates/larp-game/src/reno4_rows.rs")).unwrap_or_default();
+        for def in SETTINGS {
+            let key = format!("\"{}\"", def.key);
+            let there = native.contains(&key) || (native.contains("reno4_rows.rs") && reno4.contains(&key));
+            assert!(there || !shown.iter().any(|row| row.key == def.key), "{}", def.key);
+        }
+    }
+
     #[test]
     fn the_fsr_version_is_offered_and_kept_as_written() {
         let def = definitions().into_iter().find(|def| def.key == "fsr_version").unwrap();
@@ -2718,6 +2796,7 @@ mod tests {
             ("pause_idle", "5 min"),
             ("record_side", "off"),
             ("screenshot_folder", "pictures"),
+            ("photo_mode", "on"),
             ("dsp_gain", "150%"),
             ("stretch", "on"),
             ("pause_bars", "off"),

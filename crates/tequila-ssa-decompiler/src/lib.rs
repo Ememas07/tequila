@@ -2,7 +2,7 @@
 //!
 //! `read` knows the console, `clean` is the program as data, `improve` makes a clean program better, `write` knows
 //! where it goes. They meet in `clean` only; `pass` runs their passes, and `edit`, `rules`, `range`, `functions`,
-//! `numbers`, `uniform` and `uses` are tools on a clean program that any of them may use.
+//! `numbers`, `triangle`, `uniform` and `uses` are tools on a clean program that any of them may use.
 //!
 //! [`decompile_and_emit`] is the way in: a container, a [`TargetProfile`] and the
 //! [`Savings`] in, the DXIL for that target out. Driver and wave width are data,
@@ -18,7 +18,11 @@
 //! VIctory, larp, Leila, EngineHook. The GFX10 tables and decoding in
 //! `read/gfx10` and the DXIL file format in `write/dxil/format` are derived from
 //! VIctory. Changed for Tequila on 2026-12-31: `target` is new, the command line
-//! tool is gone, and the tests open the software adapter themselves. This crate
+//! tool is gone, and the tests open the software adapter themselves. Brought up to EngineHook
+//! 3.5.0 (GPL-3.0-or-later) on 2027-01-01: waves of 64 whose halves meet or run
+//! apart (`write/dxil/lower/pairs`), questions of a ray's hit only behind one
+//! (`lower/no_hit`), the corners of a triangle (`triangle`), what divides an
+//! address, and buffers of texels. This crate
 //! stays under GPL-3.0-or-later.
 
 #![forbid(unsafe_code)]
@@ -67,6 +71,7 @@ pub mod read;
 mod rules;
 pub mod savings;
 pub mod target;
+pub mod triangle;
 #[cfg(test)]
 #[allow(dead_code, reason = "shared with the tests that draw")]
 #[path = "../tests/common/run.rs"]

@@ -398,13 +398,16 @@ fn preinput() -> bool {
 /// the limit, and two of them would be in each other's way.
 pub(super) fn before_input(others: bool) -> Duration {
     let now = Instant::now();
-    let until = before_input_state().until(preinput(), others, now);
-    let Some(until) = until else { return Duration::ZERO };
+    let limit = before_input_state().until(preinput(), others, now);
+    // (Or for the card, whichever is later: [`super::input_wait`].)
+    let Some(until) = limit.max(super::input_wait::until(others, now)) else { return Duration::ZERO };
     sleep(until.saturating_duration_since(Instant::now()), TICK);
     let took = now.elapsed();
     let us = took.as_micros() as u64;
-    TICKS[0].fetch_add(1, Relaxed);
-    TICKS[1].fetch_add(us, Relaxed);
+    if limit.is_some() {
+        TICKS[0].fetch_add(1, Relaxed);
+        TICKS[1].fetch_add(us, Relaxed);
+    }
     // (The limit's wait as much as the one for the turn: whoever asks whether the processor is the limit has to know.)
     SLEPT.fetch_add(us, Relaxed);
     took

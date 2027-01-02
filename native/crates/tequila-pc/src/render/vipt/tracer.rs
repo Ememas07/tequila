@@ -41,11 +41,21 @@ macro_rules! own {
             fn of(mut take: impl FnMut(&str) -> Result<ID3D12PipelineState, String>) -> Result<Own, String> {
                 Ok(Own { $($field: take($name)?,)* })
             }
+            #[cfg(test)]
+            fn name_of(&self, state: &ID3D12PipelineState) -> &'static str {
+                $(if std::ptr::eq(state, &self.$field) { return $name; })*
+                "none of these"
+            }
+            #[cfg(test)]
+            pub(in crate::render) fn named(&self, name: &str) -> &ID3D12PipelineState {
+                $(if name == $name { return &self.$field; })*
+                panic!("no program {name}")
+            }
         }
     };
 }
 own! {
-    settings: "settings", ready: "ready", grid: "grid",
+    forget: "forget", settings: "settings", ready: "ready", grid: "grid",
     far_keep: "farKeep", far_age: "farAge", far_add: "farAdd",
     hints: "hints",
     cells_find: "cellsFind", cells_aim: "cellsAim", cells_settle: "cellsSettle",
@@ -56,9 +66,6 @@ own! {
     glass_find: "glassFind", glass_tally: "glassTally", glass_trace: "glassTrace", glass_mix: "glassMix",
     water_find: "waterFind", water_tally: "waterTally", water_trace: "waterTrace", water_mix: "waterMix",
 }
-
-/// A program that runs on what one of the engine's was given, by name and numbers of groups.
-pub(in crate::render) type Run<'a> = (&'static str, &'a ID3D12PipelineState, [u32; 3]);
 
 /// What ours run on beside one of the engine's programs: one signature for all of them.
 pub(in crate::render) struct Beside {
@@ -73,9 +80,16 @@ pub(in crate::render) struct Beside {
 
 impl Beside {
     /// Those of `runs` that there are. (Without the ones that may be missing, [`optional`], little is.)
-    pub(in crate::render) fn runs(&self, runs: &[(&'static str, [u32; 3])]) -> Vec<Run<'_>> {
-        runs.iter().filter_map(|&(name, groups)| Some((name, &self.states.iter().find(|s| s.0 == name)?.1, groups))).collect()
+    /// Each with its name and its groups.
+    pub(in crate::render) fn runs<'a>(&'a self, runs: &'a [(&'static str, [u32; 3])]) -> impl Iterator<Item = (&'static str, &'a ID3D12PipelineState, [u32; 3])> {
+        runs.iter().filter_map(|&(name, groups)| Some((name, &self.states.iter().find(|s| s.0 == name)?.1, groups)))
     }
+}
+
+/// Whether this one may run beside all that come before it in its row of [`JOBS`], back to the last one that waited: none of them writes what it reads or
+/// writes, nor reads what it writes. (`tests.rs` has what each of them touches.)
+pub(in crate::render) fn beside_the_last(name: &str) -> bool {
+    matches!(name, "sky" | "clouds" | "skyFine" | "lampsSame" | "fogLight" | "putWaves")
 }
 
 /// Ours, by the engine's program they run beside: before it, then behind it.
@@ -136,6 +150,8 @@ pub(in crate::render) struct Tracer {
     /// Without it only those lamps are missing.
     pub(in crate::render) drawn: Option<Drawn>,
     orders: [ID3D12Resource; 3],
+    /// Their addresses.
+    orders_at: [u64; 3],
     indirect: ID3D12CommandSignature,
 }
 
@@ -150,16 +166,14 @@ impl Tracer {
         self.beside.iter().find(|b| b.title.hash == hash)
     }
     pub(in crate::render) fn world_at(&self) -> u64 {
-        // SAFETY: a live buffer.
-        unsafe { self.world.buffer.GetGPUVirtualAddress() }
+        self.world.at
     }
     /// The memory of the paths, to copy from.
     pub(in crate::render) fn buffer(&self) -> &ID3D12Resource {
         &self.world.buffer
     }
     fn orders_at(&self, which: Orders) -> u64 {
-        // SAFETY: as above.
-        unsafe { self.orders[which as usize].GetGPUVirtualAddress() }
+        self.orders_at[which as usize]
     }
 
     /// Makes all of it. The first time a driver sees these programs it takes a minute and more, so this is a thread's work; `given_up` stops it.
@@ -197,16 +211,37 @@ impl Tracer {
         drop(next);
         let own = Own::of(|name| ours.iter().find(|o| o.0 == name).map(|o| o.1.clone()).ok_or_else(|| format!("{name} was not made")))?;
 
-        let orders = || own_buffer(device, ORDERS);
-        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
-        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
-        let mut indirect: Option<ID3D12CommandSignature> = None;
-        // SAFETY: a description of one argument that lives for the call.
-        unsafe { device.CreateCommandSignature(&desc, None, &mut indirect) }.map_err(err("an indirect signature"))?;
+        let orders = [own_buffer(device, ORDERS)?, own_buffer(device, ORDERS)?, own_buffer(device, ORDERS)?];
+        // SAFETY: live buffers.
+        let orders_at = orders.each_ref().map(|o| unsafe { o.GetGPUVirtualAddress() });
+        let indirect = by_counts(device)?;
         // (Last: it is half a gigabyte and more, and is not wanted if any of the rest is refused.)
         let world = world::made(device, world::size_for(world::SIZES[level]), given_up)?;
-        Ok(Tracer { level, world, signature: signature.clone(), own, beside, drawn, orders: [orders()?, orders()?, orders()?], indirect: indirect.ok_or("no indirect signature")? })
+        Ok(Tracer { level, world, signature: signature.clone(), own, beside, drawn, orders, orders_at, indirect })
     }
+
+    /// Only those of our own programs that are named, and in the place of each other one that does next to nothing; none beside the engine's.
+    #[cfg(test)]
+    pub(in crate::render) fn of_some(device: &ID3D12Device, level: usize, names: &[&str], bytes: u64) -> Result<Tracer, String> {
+        let signature = signature_in(device, programs::code("settings", level)?)?;
+        let least = pipeline(device, &signature, programs::code("tallyNone", level)?)?;
+        let own = Own::of(|name| if names.contains(&name) { pipeline(device, &signature, programs::code(name, level)?) } else { Ok(least.clone()) })?;
+        let orders = [own_buffer(device, ORDERS)?, own_buffer(device, ORDERS)?, own_buffer(device, ORDERS)?];
+        // SAFETY: live buffers.
+        let orders_at = orders.each_ref().map(|o| unsafe { o.GetGPUVirtualAddress() });
+        let world = world::made(device, bytes, &|| false)?;
+        Ok(Tracer { level, world, signature, own, beside: Vec::new(), drawn: None, orders, orders_at, indirect: by_counts(device)? })
+    }
+}
+
+/// For dispatches whose groups stand in a buffer.
+fn by_counts(device: &ID3D12Device) -> Result<ID3D12CommandSignature, String> {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+    let mut indirect: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of one argument that lives for the call.
+    unsafe { device.CreateCommandSignature(&desc, None, &mut indirect) }.map_err(err("an indirect signature"))?;
+    indirect.ok_or_else(|| "no indirect signature".into())
 }
 
 /// The signature a program was compiled with.
@@ -280,28 +315,100 @@ pub(in crate::render) fn all_is_seen(list: &ID3D12GraphicsCommandList7) {
     global(list, ANYTHING, ANYTHING);
 }
 
+/// What the next pass of [`Steps`] has to wait for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owed {
+    Nothing,
+    /// What passes wrote.
+    Written,
+    /// That, and counts of groups among it.
+    Counted,
+}
+
+/// The same for the next of ours, which may run by counts that were written: one call, so the card stops once.
+fn next_and_counts(list: &ID3D12GraphicsCommandList7) {
+    let [written, counted] = [WRITTEN, COUNTED].map(|to| D3D12_GLOBAL_BARRIER { SyncBefore: WRITTEN.0, SyncAfter: to.0, AccessBefore: WRITTEN.1, AccessAfter: to.1 });
+    let both = [written, counted];
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 2, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: both.as_ptr() } };
+    // SAFETY: a list of the caller's; the barriers live for the call.
+    unsafe { list.Barrier(&[group]) };
+}
+
 /// What one of ours wrote is seen by the next.
 pub(in crate::render) fn next(list: &ID3D12GraphicsCommandList7) {
     global(list, WRITTEN, WRITTEN);
 }
 
 /// An open list with our signature and its arguments set, and who is told what comes next (for the times of passes).
+///
+/// A pass waits for those before it unless it is said to run beside them ([`Self::along`]). The wait is asked for by the one that needs it, and whoever
+/// hands out the steps lets all be seen behind the last of them: nothing is waited for twice.
 pub(in crate::render) struct Steps<'a> {
-    pub(in crate::render) tracer: &'a Tracer,
-    pub(in crate::render) list: &'a ID3D12GraphicsCommandList7,
-    pub(in crate::render) mark: &'a mut dyn FnMut(&'static str),
+    tracer: &'a Tracer,
+    list: &'a ID3D12GraphicsCommandList7,
+    mark: &'a mut dyn FnMut(&'static str),
+    /// [`settings::fast_barriers`]. If not, each pass ends with a wait of its own, as in VIPT 0.4.2.
+    fast: bool,
+    owed: Owed,
 }
 
-impl Steps<'_> {
-    /// # Safety
-    /// As the type says.
-    unsafe fn go(&self, state: &ID3D12PipelineState, [x, y, z]: [u32; 3]) {
+impl<'a> Steps<'a> {
+    /// (What was written before these steps is seen by them already.)
+    pub(in crate::render) fn new(tracer: &'a Tracer, list: &'a ID3D12GraphicsCommandList7, fast: bool, mark: &'a mut dyn FnMut(&'static str)) -> Self {
+        Steps { tracer, list, mark, fast, owed: Owed::Nothing }
+    }
+
+    /// The wait that is still owed.
+    fn wait(&mut self) {
+        match std::mem::replace(&mut self.owed, Owed::Nothing) {
+            Owed::Nothing => return,
+            Owed::Written => next(self.list),
+            Owed::Counted => next_and_counts(self.list),
+        }
+        #[cfg(test)]
+        told::tell(told::Event::Wait);
+    }
+
+    /// Behind a pass.
+    fn wrote(&mut self, what: Owed) {
+        if self.fast {
+            if self.owed != Owed::Counted {
+                self.owed = what;
+            }
+            return;
+        }
+        next(self.list);
+        if what == Owed::Counted {
+            global(self.list, WRITTEN, COUNTED);
+        }
+        #[cfg(test)]
+        told::tell(told::Event::Wait);
+    }
+
+    unsafe fn dispatch(&self, state: &ID3D12PipelineState, [x, y, z]: [u32; 3]) {
         // SAFETY: the caller's.
         unsafe {
             self.list.SetPipelineState(state);
             self.list.Dispatch(x, y, z);
         }
-        next(self.list);
+        #[cfg(test)]
+        told::tell(told::Event::Pass(self.tracer.own.name_of(state)));
+    }
+
+    /// # Safety
+    /// As the type says.
+    unsafe fn go(&mut self, state: &ID3D12PipelineState, groups: [u32; 3]) {
+        self.wait();
+        // SAFETY: the caller's.
+        unsafe { self.dispatch(state, groups) };
+        self.wrote(Owed::Written);
+    }
+
+    /// One that shares nothing with those since the last wait, and runs beside them.
+    unsafe fn along(&mut self, state: &ID3D12PipelineState, groups: [u32; 3]) {
+        // SAFETY: the caller's.
+        unsafe { self.dispatch(state, groups) };
+        self.wrote(Owed::Written);
     }
 
     unsafe fn word(&self, at: u32, value: u32) {
@@ -309,21 +416,31 @@ impl Steps<'_> {
         unsafe { self.list.SetComputeRoot32BitConstants(root::WORDS, 1, (&raw const value).cast(), at) };
     }
 
-    /// A program that writes how many groups the next ones need.
-    unsafe fn count(&self, state: &ID3D12PipelineState) {
+    /// Whose counts the next passes write and run by.
+    unsafe fn orders(&self, which: Orders) {
         // SAFETY: the caller's.
-        unsafe { self.go(state, [1, 1, 1]) };
-        global(self.list, WRITTEN, COUNTED);
+        unsafe { self.list.SetComputeRootUnorderedAccessView(root::ORDERS, self.tracer.orders_at(which)) };
+    }
+
+    /// A program that writes how many groups the next ones need.
+    unsafe fn count(&mut self, state: &ID3D12PipelineState) {
+        self.wait();
+        // SAFETY: the caller's.
+        unsafe { self.dispatch(state, [1, 1, 1]) };
+        self.wrote(Owed::Counted);
     }
 
     /// One that runs as many as were counted at this place.
-    unsafe fn counted(&self, orders: Orders, state: &ID3D12PipelineState, at: u64) {
+    unsafe fn counted(&mut self, orders: Orders, state: &ID3D12PipelineState, at: u64) {
+        self.wait();
         // SAFETY: the caller's; counts of ours that a program before this one wrote.
         unsafe {
             self.list.SetPipelineState(state);
             self.list.ExecuteIndirect(&self.tracer.indirect, 1, &self.tracer.orders[orders as usize], at, None, 0);
         }
-        next(self.list);
+        #[cfg(test)]
+        told::tell(told::Event::Pass(self.tracer.own.name_of(state)));
+        self.wrote(Owed::Written);
     }
 
     /// What lies in the row of rays goes its way: what each meets, its colour, the sun behind leaves, and on from where nothing is known yet.
@@ -331,7 +448,9 @@ impl Steps<'_> {
         let own = &self.tracer.own;
         // SAFETY: the caller's.
         unsafe {
-            self.list.SetComputeRootUnorderedAccessView(root::ORDERS, self.tracer.orders_at(Orders::Paths));
+            if !self.fast {
+                self.orders(Orders::Paths);
+            }
             (self.mark)(names[0]);
             self.count(&own.tally);
             self.counted(Orders::Paths, &own.shoot, 0);
@@ -348,7 +467,7 @@ impl Steps<'_> {
     }
 
     /// The lamps far off, and what a frame begins with.
-    unsafe fn begin(&self) {
+    unsafe fn begin(&mut self) {
         let own = &self.tracer.own;
         // SAFETY: the caller's.
         unsafe {
@@ -360,41 +479,76 @@ impl Steps<'_> {
     }
 
     /// Which lamps are near each place of the world.
-    unsafe fn grid(&self) {
+    unsafe fn grid(&mut self) {
         // SAFETY: the caller's.
-        unsafe { self.go(&self.tracer.own.grid, [48 / 8, 48 * 12 / 8, 1]) };
+        unsafe { self.go(&self.tracer.own.grid, GRID) };
+    }
+
+    /// From what a frame begins with to the rays of the light cache, one after the other.
+    unsafe fn cells_in_turn(&mut self) {
+        let own = &self.tracer.own;
+        // SAFETY: the caller's.
+        unsafe {
+            self.begin();
+            (self.mark)("VIPT hints");
+            self.go(&own.hints, HINTED);
+            (self.mark)("VIPT lamp grid");
+            self.grid();
+            (self.mark)("VIPT cells find");
+            self.go(&own.cells_find, FOUND);
+            (self.mark)("VIPT cells aim");
+            self.go(&own.cells_aim, LIT);
+        }
+    }
+
+    /// The same side by side. The lamps go through five passes of a few groups, each of which reads what the last one wrote; the hints and the cells of the
+    /// light cache are a million threads and a half that know of no lamp. So these fill the card while those wait for each other.
+    unsafe fn cells_beside(&mut self) {
+        let own = &self.tracer.own;
+        // SAFETY: the caller's.
+        unsafe {
+            self.go(&own.far_keep, [512, 1, 1]);
+            self.along(&own.cells_find, FOUND);
+            self.go(&own.far_age, [8, 1, 1]);
+            self.along(&own.hints, HINTED);
+            self.go(&own.far_add, [8, 1, 1]);
+            self.go(&own.ready, [1, 1, 1]);
+            (self.mark)("VIPT lamp grid and cells aim");
+            self.grid();
+            self.along(&own.cells_aim, LIT);
+        }
     }
 
     /// All the light of a frame, from what the picture shows to what lies in our memory for the engine's passes to take. `words`: those that are set.
     ///
     /// # Safety
     /// As the type says; what the picture shows is in the memory ("gbufferFull").
-    pub(in crate::render) unsafe fn paths(&mut self, words: &[u32; 16], [w, h]: [u32; 2]) {
+    pub(in crate::render) unsafe fn paths(&mut self, words: &[u32; 16], [w, h]: [u32; 2], anew: bool) {
         let own = &self.tracer.own;
         let every = [w, h, 1];
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("VIPT begin");
+            if self.fast {
+                self.orders(Orders::Paths);
+            }
+            if anew {
+                self.go(&own.forget, [(world::CELLS / 64) as u32, 1, 1]);
+            }
             self.go(&own.settings, [1, 1, 1]);
-            self.begin();
-            (self.mark)("VIPT hints");
-            self.go(&own.hints, [256, (world::HINTS / 256) as u32, 1]);
-            (self.mark)("VIPT lamp grid");
-            self.grid();
-            (self.mark)("VIPT cells find");
-            self.go(&own.cells_find, [(world::CELLS / 64) as u32, 1, 1]);
-            (self.mark)("VIPT cells aim");
-            let lit = [64, (world::CELLS_LIT / 64 / 64) as u32, 1];
-            self.go(&own.cells_aim, lit);
+            if self.fast { self.cells_beside() } else { self.cells_in_turn() }
             self.rays(["VIPT cells shoot", "VIPT cells shade", "VIPT cells leaf sun", "VIPT cells go on"]);
             (self.mark)("VIPT cells settle");
-            self.go(&own.cells_settle, lit);
-            self.go(&own.tally_none, [1, 1, 1]);
+            self.go(&own.cells_settle, LIT);
+            // (It empties the count of the row, which "cellsSettle" does not ask: it knows the rays of each cell by their place.)
+            self.along(&own.tally_none, [1, 1, 1]);
             (self.mark)("VIPT aim");
             self.go(&own.aim, every);
             let whole = words[at::WHOLE as usize];
             for part in 0..world::RAYS as u32 {
-                self.word(at::WHOLE, whole | part << 24);
+                if part != 0 || !self.fast {
+                    self.word(at::WHOLE, whole | part << 24);
+                }
                 self.rays(["VIPT shoot", "VIPT shade", "VIPT leaf sun", "VIPT go on"]);
             }
             self.word(at::WHOLE, whole);
@@ -406,16 +560,16 @@ impl Steps<'_> {
             self.go(&own.look, every);
             // The haze has nothing to do with the picture: it runs beside "mix".
             (self.mark)("VIPT haze and mix");
+            self.wait();
             // (Side by side the engine's probes run, and light its haze on both sides.)
             if words[at::SPLIT as usize] == 0 {
                 self.word(at::BOUNCES, words[at::BOUNCES as usize].min(2));
                 self.word(at::HEDGE, settings::HAZE.to_bits());
-                self.list.SetPipelineState(&own.fog);
-                self.list.Dispatch(16, 9, 6);
+                self.dispatch(&own.fog, [16, 9, 6]);
                 self.word(at::BOUNCES, words[at::BOUNCES as usize]);
                 self.word(at::HEDGE, words[at::HEDGE as usize]);
             }
-            self.go(&own.mix, every);
+            self.along(&own.mix, every);
             (self.mark)("VIPT even");
             self.go(&own.even_find, every);
             self.go(&own.even, every);
@@ -438,12 +592,23 @@ impl Steps<'_> {
         };
         // SAFETY: the caller's.
         unsafe {
-            self.list.SetComputeRootUnorderedAccessView(root::ORDERS, self.tracer.orders_at(orders));
+            self.orders(orders);
             (self.mark)(name);
-            self.begin();
-            self.grid();
-            self.go(find, [w, h, 1]);
-            self.count(tally);
+            if self.fast {
+                // Which pixels are of glass has nothing to do with the lamps.
+                self.go(&own.far_keep, [512, 1, 1]);
+                self.along(find, [w, h, 1]);
+                self.count(tally);
+                self.along(&own.far_age, [8, 1, 1]);
+                self.go(&own.far_add, [8, 1, 1]);
+                self.go(&own.ready, [1, 1, 1]);
+                self.grid();
+            } else {
+                self.begin();
+                self.grid();
+                self.go(find, [w, h, 1]);
+                self.count(tally);
+            }
             self.counted(orders, trace, 0);
             // (Not every pixel of water has a ray, but each is mixed.)
             self.counted(orders, mix, if water { 16 } else { 0 });
@@ -462,6 +627,33 @@ impl Steps<'_> {
             self.go(&own.sun_trace, [w, h, 1]);
             self.go(&own.sun_compose, [w, h, 1]);
         }
+    }
+}
+
+/// Groups of passes whose size is not the picture's: the blocks of air around the camera, the hints, the cells of the light cache, those that get new light.
+const GRID: [u32; 3] = [48 / 8, 48 * 12 / 8, 1];
+const HINTED: [u32; 3] = [256, (world::HINTS / 256) as u32, 1];
+const FOUND: [u32; 3] = [(world::CELLS / 64) as u32, 1, 1];
+const LIT: [u32; 3] = [64, (world::CELLS_LIT / 64 / 64) as u32, 1];
+
+/// What [`Steps`] put in a list, for the tests.
+#[cfg(test)]
+pub(super) mod told {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(in super::super) enum Event {
+        Pass(&'static str),
+        Wait,
+    }
+    thread_local!(static TOLD: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) });
+
+    pub(super) fn tell(event: Event) {
+        TOLD.with_borrow_mut(|t| t.push(event));
+    }
+    /// Since it was last asked, on this thread.
+    pub(in super::super) fn taken() -> Vec<Event> {
+        TOLD.take()
     }
 }
 

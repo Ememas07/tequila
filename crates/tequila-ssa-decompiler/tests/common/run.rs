@@ -1,8 +1,11 @@
+// From EngineHook 3.5.0 (GPL-3.0-or-later); adapted for Tequila.
 //! Runs a clean program on the processor, the lanes of a group in step: the
 //! judge of what `write` makes of it. Small and plain, not fast.
 
 #[path = "texels.rs"]
 mod texels;
+
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::compute::compute;
 use tequila_ssa_decompiler::clean::*;
@@ -17,7 +20,8 @@ pub struct Memory {
     /// The textures, each with the number of its resource; `buffers` has no
     /// words for one.
     pub textures: Vec<(usize, Texture)>,
-    /// The typed buffers of whole numbers.
+    /// The typed buffers of whole numbers, also those the program takes for
+    /// buffers of elements.
     pub whole: Vec<usize>,
     /// The typed buffers of halves, two in a word: their views are of whole
     /// numbers of 16 bits, as the title's.
@@ -45,8 +49,21 @@ pub struct Shaded {
     pub counts: [u32; 2],
 }
 
+/// The waves of a group one behind the other, each to its next meeting: who runs
+/// has the memory and the words of the group.
+struct Ring {
+    next: Sender<(Memory, Vec<u32>)>,
+    take: Receiver<(Memory, Vec<u32>)>,
+    /// The lanes of this wave.
+    all: Vec<bool>,
+    met: u32,
+}
+
+const MISSED: &str = "a lane misses a meeting of its group";
+
 struct Run<'a> {
     p: &'a Clean,
+    ring: Option<Ring>,
     memory: &'a mut Memory,
     group_id: [u32; 3],
     threads: [u32; 3],
@@ -83,17 +100,45 @@ pub fn run(p: &Clean, groups: [u32; 3], memory: &mut Memory) -> Result<u32, &'st
     Ok(turns)
 }
 
-/// Runs one group, `wave` lanes to their end before the next ones begin: what
-/// an adapter may do with a program whose lanes never meet. A program that
-/// gives something else then has lanes that hang on the order.
+/// Runs one group, `wave` lanes as far as they come before the next ones begin:
+/// to their end, or to a meeting of the group, behind which the first go on when
+/// all are there. That is what an adapter may do with a program. One that gives
+/// something else then has lanes that hang on the order. An error where a wave
+/// misses a meeting, or a lane of one.
 #[allow(dead_code, reason = "not every user of this file has such programs")]
 pub fn run_by_waves(p: &Clean, wave: usize, memory: &mut Memory) -> Result<(), &'static str> {
     let Stage::Compute { threads } = p.stage else { panic!("a dispatch of another stage") };
     let lanes = threads.iter().product::<u32>() as usize;
-    let mut r = Run::new(p, memory, threads, lanes);
-    for first in (0..lanes).step_by(wave) {
-        r.body(p.main, (0..lanes).map(|lane| lane / wave == first / wave).collect())?;
+    let count = lanes.div_ceil(wave);
+    let (mut next, takes): (Vec<_>, Vec<_>) = (0..count).map(|_| channel()).unzip();
+    let group = vec![0; p.group_bytes.div_ceil(4) as usize];
+    next[0].send((std::mem::take(memory), group)).unwrap();
+    next.rotate_left(1);
+    let ends = std::thread::scope(|scope| {
+        let each = next.into_iter().zip(takes).enumerate().map(|(n, (next, take))| {
+            scope.spawn(move || {
+                let mut mine = Memory::default();
+                let mut r = Run::new(p, &mut mine, threads, lanes);
+                let all: Vec<bool> = (0..lanes).map(|lane| lane / wave == n).collect();
+                r.ring = Some(Ring { next, take, all: all.clone(), met: 0 });
+                r.take()?;
+                r.body(p.main, all)?;
+                r.pass()?;
+                // The first wave gets what the last one leaves.
+                if n == 0 {
+                    r.take()?;
+                }
+                let met = r.ring.map(|ring| ring.met);
+                Ok((met, mine))
+            })
+        });
+        each.collect::<Vec<_>>().into_iter().map(|wave| wave.join().unwrap_or(Err("a wave fails"))).collect::<Vec<_>>()
+    });
+    let mut ends = ends.into_iter().collect::<Result<Vec<_>, _>>()?;
+    if ends.iter().any(|end| end.0 != ends[0].0) {
+        return Err(MISSED);
     }
+    *memory = std::mem::take(&mut ends[0].1);
     Ok(())
 }
 
@@ -125,6 +170,7 @@ impl<'a> Run<'a> {
     fn new(p: &'a Clean, memory: &'a mut Memory, threads: [u32; 3], lanes: usize) -> Self {
         Run {
             p,
+            ring: None,
             memory,
             group_id: [0; 3],
             threads,
@@ -137,6 +183,29 @@ impl<'a> Run<'a> {
             turns: 0,
             shaded: Shaded::default(),
         }
+    }
+
+    /// Waits until it is this wave's turn.
+    fn take(&mut self) -> Result<(), &'static str> {
+        let Some(ring) = &self.ring else { return Ok(()) };
+        (*self.memory, self.group) = ring.take.recv().map_err(|_| MISSED)?;
+        Ok(())
+    }
+
+    fn pass(&mut self) -> Result<(), &'static str> {
+        let Some(ring) = &self.ring else { return Ok(()) };
+        ring.next.send((std::mem::take(self.memory), std::mem::take(&mut self.group))).map_err(|_| MISSED)
+    }
+
+    /// The group meets: the lanes `on` come by.
+    fn meet(&mut self, on: &[bool]) -> Result<(), &'static str> {
+        let Some(ring) = &mut self.ring else { return Ok(()) };
+        ring.met += 1;
+        if on != ring.all {
+            return Err(MISSED);
+        }
+        self.pass()?;
+        self.take()
     }
 
     /// Whether a lane is a pixel that is written, or no pixel.
@@ -152,6 +221,7 @@ impl<'a> Run<'a> {
                 break;
             }
             match line {
+                Stmt::Do(v) if self.p.def(v).op == (Op::GroupBarrier { meets: true }) => self.meet(&on)?,
                 Stmt::Let(v) | Stmt::Do(v) => self.define(v, &on),
                 Stmt::Set(j, v) => {
                     for n in (0..on.len()).filter(|&n| on[n]) {
@@ -372,10 +442,7 @@ impl<'a> Run<'a> {
     }
 
     fn access(&mut self, a: &Access, ty: Ty, lane: usize) -> [u32; 4] {
-        let number = a.on.map(|on| {
-            assert_eq!(on.index, None, "a chosen descriptor");
-            on.resource.0 as usize
-        });
+        let number = a.on.map(|on| self.named(on, lane));
         if let What::Size { .. } = a.what {
             return [4 * self.memory.buffers[number.unwrap()].len() as u32, 0, 0, 0];
         }

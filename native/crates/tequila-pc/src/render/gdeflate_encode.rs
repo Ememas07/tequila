@@ -7,7 +7,8 @@
 //! 256 MiB. Split larger archive ranges at the source.
 //!
 //! One payload is one DirectStorage request. Give the cache writer the length
-//! separately and store the stream unchanged (compression format 1).
+//! separately and store the stream unchanged (compression format 1, or an LZ4
+//! frame with LARP_PC_FAST_CACHE_CODEC=lz4, see fast_codec).
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -29,6 +30,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, s};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
+use super::fast_codec::{Encoder, Format};
 use super::{files_tiles, limit};
 
 pub(crate) fn enabled() -> bool {
@@ -128,12 +130,21 @@ impl Codec {
         unsafe { out.set_len(written) };
         Ok(out)
     }
+
+    /// Fills `out` from a stream of [`Self::compress`]. (The decoder trusts what it gets.)
+    #[cfg(test)]
+    pub(super) fn unpack_to(&mut self, stream: &[u8], out: &mut [u8]) -> bool {
+        let mut written = 0;
+        // SAFETY: a live codec used by this thread alone, and two slices that do not overlap.
+        let hr = unsafe { (self.methods().decompress)(self.object.as_raw(), stream.as_ptr(), stream.len(), out.as_mut_ptr(), out.len(), &mut written) };
+        hr.is_ok() && written == out.len()
+    }
 }
 
 /// Synchronous setup probe, including factory creation. Pass the absolute
 /// directory of the trusted DirectStorage installation. No PATH or CWD search.
 pub fn available(dir: &Path) -> bool {
-    enabled() && Codec::open(dir).is_some()
+    enabled() && Encoder::open(Format::asked(), dir).is_some()
 }
 
 /// A single complete mip of one array slice (all depth slices for a volume).
@@ -257,7 +268,7 @@ impl Live {
             return None;
         }
         Self::spawn(move |rx, control| {
-            if let Some(mut codec) = Codec::open(&dir) {
+            if let Some(mut codec) = Encoder::open(Format::asked(), &dir) {
                 run(
                     rx,
                     control,
@@ -372,7 +383,7 @@ pub fn preconvert<F: FnOnce() -> io::Result<Job>>(
     if !enabled() {
         return Err(ErrorKind::Unsupported.into());
     }
-    let mut codec = Codec::open(dir).ok_or(ErrorKind::Unsupported)?;
+    let mut codec = Encoder::open(Format::asked(), dir).ok_or(ErrorKind::Unsupported)?;
     convert(checkpoint, generation, jobs, cancel, store, progress, |bytes| codec.compress(bytes, 1))
 }
 
@@ -443,6 +454,19 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// A stream of [`Codec::compress`] unpacked again.
+#[cfg(test)]
+pub(super) fn unpacked(dir: &Path, stream: &[u8], raw: usize) -> Vec<u8> {
+    let codec = Codec::open(dir).unwrap();
+    let (mut out, mut written) = (vec![0; raw], 0);
+    // SAFETY: a live codec used by this thread alone, and room for what the stream was made from.
+    let hr = unsafe {
+        (codec.methods().decompress)(codec.object.as_raw(), stream.as_ptr(), stream.len(), out.as_mut_ptr(), raw, &mut written)
+    };
+    assert!(hr.is_ok() && written == raw);
+    out
 }
 
 #[cfg(test)]

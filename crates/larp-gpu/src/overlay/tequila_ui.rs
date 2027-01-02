@@ -108,7 +108,11 @@ impl TelemetrySnapshot {
             })
             .or_else(|| crate::dlss::output_size().map(|(ow, oh)| short_res(ow, oh)));
 
-        let upscaler_badge = crate::dlss::active_preset().map(|preset| format!("DLSS · {preset}"));
+        let upscaler_badge = if crate::dlss::upscaler() == crate::dlss::ANR {
+            Some("ANR".to_owned())
+        } else {
+            crate::dlss::active_preset().map(|preset| format!("DLSS · {preset}"))
+        };
 
         let fg_badge = fg_badge(
             crate::xefg::badge(),
