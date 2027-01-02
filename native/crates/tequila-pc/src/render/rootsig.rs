@@ -14,6 +14,9 @@
 //! The four shared descriptors stay put and spilled words have an immutable upload. Other data is volatile by default. With
 //! `LARP_PC_ROOTSIG_STATIC_CBV=1` the recorder rebinds root CBVs before writes so their data can be static while set at execute.
 //! SRVs, UAVs and table data remain volatile, including across copies and compute passes.
+//!
+//! With `LARP_PC_FRESH_ROOT_CONSTANTS=1` the words go behind a constant view although there is room for them as root constants
+//! ([`fresh_words`]).
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 
@@ -40,6 +43,15 @@ const TABLE_SPACE: u32 = 2;
 pub(super) fn static_cbv() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_PC_ROOTSIG_STATIC_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_PC_FRESH_ROOT_CONSTANTS=1`: every block of a program's words goes into memory written for the call, behind a constant view. It is
+/// for NVIDIA's driver 621.47, which was seen to give a program the root constants of a call long before; from such words a program takes the
+/// places of its tables. Found by Cobalt 1.0.0; adapted by way of bloody-native (GPL-3.0-or-later). Off unless asked for, and the same for
+/// the whole process.
+fn fresh_words() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_FRESH_ROOT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A root signature as D3D12 takes it, and what to set in it.
@@ -162,7 +174,7 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
-    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages)) {
+    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages, fresh_words())) {
         let count = b.word_count();
         if count > 0 {
             let at = if behind_view { WordsAt::View { param: params.words_view(stage) } } else { WordsAt::Constants { param: params.constants(stage, count) } };
@@ -224,15 +236,16 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
     Ok(Signature { bytes, plan: Plan { slot_entries, slot_index, system, reno4, stages: plans, dwords } })
 }
 
-/// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
-fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
+/// The stages whose words go behind a constant view: those that have to for the rest to fit, the longest block first, and with `fresh` every
+/// stage that has words. (A block is four words or more, so a view never takes more room than it.)
+fn words_in_views(stages: &[(Stage, &Bindings)], fresh: bool) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
     let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
         let count = stages[i].1.word_count();
-        if total <= MOST_WORDS || count <= VIEW_WORDS {
+        if (!fresh && total <= MOST_WORDS) || count <= VIEW_WORDS {
             break;
         }
         views[i] = true;
@@ -829,6 +842,15 @@ pub(crate) mod tests {
         // Of two of a length the first; and both when one is not enough.
         assert_eq!(at(&with_buffers(VERTEX, 24, 7), &with_buffers(PIXEL, 24, 7)), (vec![true, false], 54));
         assert_eq!(at(&with_buffers(VERTEX, 20, 14), &with_buffers(PIXEL, 24, 14)), (vec![true, true], 60));
+    }
+
+    #[test]
+    fn asked_for_fresh_words_every_block_goes_behind_a_view() {
+        let (vertex, pixel, none) = (with_buffers(VERTEX, 16, 6), with_buffers(PIXEL, 1, 6), Data::of(PIXEL).read().unwrap());
+        let stages = [(Stage::Vertex, &vertex), (Stage::Pixel, &pixel)];
+        assert_eq!(words_in_views(&stages, false), [false, false]);
+        assert_eq!(words_in_views(&stages, true), [true, true]);
+        assert_eq!(words_in_views(&[(Stage::Vertex, &vertex), (Stage::Pixel, &none)], true), [true, false]);
     }
 
     #[test]
