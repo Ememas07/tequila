@@ -10,8 +10,8 @@
 //! - Optional, after init: `tq_modhost_set_snapshot_v1` and `tq_modhost_claim_engine_range_v1`.
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -27,7 +27,10 @@ const TQ_IMAGE_NATIVE: u32 = 0x1;
 const TQ_LOG_ERROR: i32 = 0;
 const TQ_LOG_WARN: i32 = 1;
 const TQ_LOG_INFO: i32 = 2;
+const TQ_OK: i32 = 0;
+const TQ_ERR_INVALID_ARG: i32 = 1;
 const TQ_ERR_UNSUPPORTED: i32 = 2;
+const TQ_ERR_NOT_FOUND: i32 = 3;
 /// The sections whose bytes the host gets to scan.
 const SNAPSHOTS: [&CStr; 2] = [c".text", c".rdata"];
 /// Larger than any section of the program: not copied.
@@ -106,6 +109,87 @@ unsafe extern "C" fn engine_log(_ctx: *mut c_void, level: i32, utf8: *const c_ch
             _ => tracing::debug!(target: "modhost", "{msg}"),
         }
     });
+}
+
+/// The folder of the game's own files, which [`resolve_base`] answers from.
+static CONTENT_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// The folder `LARP_GAME_DIR` names, else that of the program, as the start takes it.
+fn content_root(program: Option<&Path>) -> Option<PathBuf> {
+    let named = larp_core::Config::load().ok().and_then(|config| config.game_dir);
+    named.or_else(|| program.map(Path::to_owned)).and_then(|dir| std::path::absolute(dir).ok())
+}
+
+/// `tq_engine_services_v1::resolve_base`: the game's own file behind `key`.
+///
+/// # Safety
+/// `key` is null or NUL-terminated; `out_is_stock` and `out_len` are null or valid; `out_buf` is null or holds
+/// `*out_len` bytes.
+unsafe extern "C" fn resolve_base(
+    _ctx: *mut c_void,
+    key: *const c_char,
+    out_is_stock: *mut i32,
+    out_buf: *mut c_char,
+    out_len: *mut usize,
+) -> i32 {
+    // A panic must not unwind into the host.
+    std::panic::catch_unwind(|| {
+        let root = CONTENT_ROOT.get().and_then(Option::as_deref);
+        // SAFETY: this function's own contract.
+        unsafe { resolve_under(root, key, out_is_stock, out_buf, out_len) }
+    })
+    .unwrap_or(TQ_ERR_UNSUPPORTED)
+}
+
+/// [`resolve_base`] with the content in `root`. Too small a buffer, or none: `TQ_ERR_INVALID_ARG`, with the length
+/// needed (NUL included) in `*out_len`, as the host's own `resolve` answers.
+///
+/// # Safety
+/// As [`resolve_base`].
+unsafe fn resolve_under(
+    root: Option<&Path>,
+    key: *const c_char,
+    out_is_stock: *mut i32,
+    out_buf: *mut c_char,
+    out_len: *mut usize,
+) -> i32 {
+    if key.is_null() || out_is_stock.is_null() || out_len.is_null() {
+        return TQ_ERR_INVALID_ARG;
+    }
+    // SAFETY: not null, so NUL-terminated by the caller's promise.
+    let Ok(key) = unsafe { CStr::from_ptr(key) }.to_str() else {
+        return TQ_ERR_INVALID_ARG;
+    };
+    // Relative and staying under the root: no leading separator, drive, stream or `..`.
+    let relative: PathBuf = Path::new(key).components().collect();
+    if key.is_empty()
+        || key.starts_with(['/', '\\'])
+        || key.contains(':')
+        || !Path::new(key).components().all(|part| matches!(part, Component::Normal(_)))
+    {
+        return TQ_ERR_INVALID_ARG;
+    }
+    let Some(path) = root.map(|root| root.join(relative)).filter(|path| path.is_file()) else {
+        return TQ_ERR_NOT_FOUND;
+    };
+    let Some(path) = path.to_str() else {
+        return TQ_ERR_UNSUPPORTED;
+    };
+    let needed = path.len() + 1;
+    // SAFETY: both are not null, and valid by the caller's promise.
+    let capacity = unsafe {
+        out_is_stock.write(1);
+        out_len.replace(needed)
+    };
+    if out_buf.is_null() || capacity < needed {
+        return TQ_ERR_INVALID_ARG;
+    }
+    // SAFETY: the buffer holds `capacity >= needed` bytes and does not overlap our own string.
+    unsafe {
+        std::ptr::copy_nonoverlapping(path.as_ptr(), out_buf.cast::<u8>(), path.len());
+        out_buf.add(path.len()).write(0);
+    }
+    TQ_OK
 }
 
 /// The started host. Its DLL stays loaded for the process.
@@ -251,12 +335,17 @@ pub(super) fn init(folders: &[&Path], image_base: usize, title_size: u32) {
         tracing::debug!("mods: no {} beside the program", DLLS[0]);
         return;
     };
+    // (Set before the host can ask. The first folder is the program's.)
+    CONTENT_ROOT.get_or_init(|| content_root(folders.first().copied()));
     match start(&path, image_base, title_size) {
         Ok(started) => {
             tracing::info!(path = %path.display(), "mods: mod host started");
             *host = Some(started);
         }
-        Err(why) => tracing::warn!(path = %path.display(), "mods: mod host not started: {why}"),
+        Err(why) => {
+            tracing::warn!(path = %path.display(), "mods: mod host not started: {why}");
+            super::installed::record_failure("mod host", &why);
+        }
     }
 }
 
@@ -296,7 +385,7 @@ fn start(path: &Path, image_base: usize, title_size: u32) -> Result<Host, String
         image: image(image_base, title_size, &found),
         ctx: std::ptr::null_mut(),
         log: Some(engine_log),
-        resolve_base: None,
+        resolve_base: Some(resolve_base),
     };
     // SAFETY: the documented entry of a host of this ABI, with a struct that lives through the call.
     let code = unsafe { init(&services) };
@@ -342,7 +431,7 @@ unsafe fn exports(module: *mut c_void) -> Result<(Init, Host, Extras), String> {
 }
 
 /// Hands an event to the host. `None`: there is none.
-#[allow(dead_code)] // Events are wired by subsequent phases.
+#[allow(dead_code)] // No event call sites exist yet.
 pub(super) fn dispatch(event: u32, data: &[u8]) -> Option<i32> {
     // (Not held during the call: the host may come back in here.)
     let host = *HOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,6 +524,58 @@ mod tests {
         let mut ranges = ENGINE_RANGES;
         ranges.sort_unstable();
         assert!(ranges.windows(2).all(|pair| pair[0].0 + pair[0].1 <= pair[1].0));
+    }
+
+    /// [`resolve_under`] with a buffer of `capacity` bytes: status, stock flag, length, text.
+    fn ask(root: &Path, key: &[u8], capacity: usize) -> (i32, i32, usize, Vec<u8>) {
+        let key = [key, b"\0"].concat();
+        let (mut stock, mut len, mut buf) = (-1, capacity, vec![0xAAu8; capacity]);
+        // SAFETY: a terminated key, and a buffer of `len` bytes.
+        let code = unsafe { resolve_under(Some(root), key.as_ptr().cast(), &mut stock, buf.as_mut_ptr().cast(), &mut len) };
+        (code, stock, len, buf)
+    }
+
+    #[test]
+    fn resolve_base_refuses_what_is_not_a_relative_key() {
+        let temp = super::super::tests::Temp::new("modhost-keys");
+        temp.write("a.dat", "");
+        for key in [&b""[..], b"/a.dat", b"\\a.dat", b"C:/a.dat", b"a.dat:stream", b"../a.dat", b"x/../a.dat", b"\xFF"] {
+            assert_eq!(ask(&temp.0, key, 1024).0, TQ_ERR_INVALID_ARG, "{key:?}");
+        }
+        // SAFETY: null pointers are refused before any is read.
+        let code = unsafe { resolve_base(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(code, TQ_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn resolve_base_gives_an_existing_file_as_stock() {
+        let temp = super::super::tests::Temp::new("modhost-found");
+        temp.write("data/a.dat", "");
+        let (code, stock, len, buf) = ask(&temp.0, b"data/a.dat", 1024);
+        assert_eq!((code, stock), (TQ_OK, 1));
+        let path = temp.0.join("data").join("a.dat");
+        assert_eq!(&buf[..len], [path.to_str().unwrap().as_bytes(), b"\0"].concat());
+    }
+
+    #[test]
+    fn resolve_base_says_a_missing_file_is_not_found() {
+        let temp = super::super::tests::Temp::new("modhost-missing");
+        temp.write("data/a.dat", "");
+        for key in [&b"data/b.dat"[..], b"data"] {
+            assert_eq!(ask(&temp.0, key, 1024).0, TQ_ERR_NOT_FOUND, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_base_says_how_long_a_short_buffer_must_be() {
+        let temp = super::super::tests::Temp::new("modhost-short");
+        let needed = temp.write("a.dat", "").to_str().unwrap().len() + 1;
+        for capacity in [0, needed - 1] {
+            let (code, _, len, buf) = ask(&temp.0, b"a.dat", capacity);
+            assert_eq!((code, len), (TQ_ERR_INVALID_ARG, needed));
+            assert!(buf.iter().all(|&b| b == 0xAA));
+        }
+        assert_eq!(ask(&temp.0, b"a.dat", needed).0, TQ_OK);
     }
 
     #[test]

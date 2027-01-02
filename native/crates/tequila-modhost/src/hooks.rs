@@ -26,6 +26,36 @@ pub fn classify_prologue(code: &[u8]) -> Prologue {
     }
 }
 
+/// A jump left by another hook, followed to where it leads, and the code that takes its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpPlan {
+    /// Where the jump at `at` goes.
+    pub target: u64,
+    /// The original bytes, then an absolute jump to the stub.
+    pub patch: Vec<u8>,
+}
+
+/// Plans the repair of a function at `at` whose first five bytes were replaced by a `jmp rel32`.
+/// `original` is what stood there; `now` is what stands there, with room for the patch. Writes no memory.
+///
+/// `None` unless `original` is a plain prologue and only the jump differs from it.
+pub fn plan_relocated_jump(now: &[u8], original: &[u8], at: u64, stub: u64) -> Option<JumpPlan> {
+    /// `jmp qword ptr [rip+0]`: the address follows.
+    const JMP_ABSOLUTE: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
+    if original.len() < 5
+        || classify_prologue(original) != Prologue::Plain
+        || now.len() < original.len() + JMP_ABSOLUTE.len() + size_of::<u64>()
+        || now[0] != 0xE9
+        || now[5..original.len()] != original[5..]
+    {
+        return None;
+    }
+    let rel = i32::from_le_bytes(now[1..5].try_into().ok()?);
+    let target = at.checked_add(5)?.checked_add_signed(i64::from(rel))?;
+    let patch = [original, &JMP_ABSOLUTE, &stub.to_le_bytes()].concat();
+    Some(JumpPlan { target, patch })
+}
+
 struct Claim {
     id: u64,
     /// `None`: reserved by the engine.
@@ -175,6 +205,53 @@ mod tests {
         // Too short to hold the instruction.
         assert_eq!(classify_prologue(&[0xE9, 1, 2]), Prologue::Plain);
         assert_eq!(classify_prologue(&[]), Prologue::Plain);
+    }
+
+    const ORIGINAL: [u8; 7] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x90];
+
+    fn jumped(rel: i32) -> Vec<u8> {
+        let mut now = vec![0xCC; ORIGINAL.len() + 14];
+        now[..ORIGINAL.len()].copy_from_slice(&ORIGINAL);
+        now[0] = 0xE9;
+        now[1..5].copy_from_slice(&rel.to_le_bytes());
+        now
+    }
+
+    #[test]
+    fn relocated_jump_forward_and_backward() {
+        let stub = 0x1122_3344_5566_7788;
+        let plan = plan_relocated_jump(&jumped(0x100), &ORIGINAL, 0x1000, stub).unwrap();
+        assert_eq!(plan.target, 0x1105);
+        let mut patch = ORIGINAL.to_vec();
+        patch.extend([0xFF, 0x25, 0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        assert_eq!(plan.patch, patch);
+        let plan = plan_relocated_jump(&jumped(-0x100), &ORIGINAL, 0x1000, stub).unwrap();
+        assert_eq!(plan.target, 0xF05);
+    }
+
+    #[test]
+    fn relocated_jump_refusals() {
+        let plan = |now: &[u8], original: &[u8], at| plan_relocated_jump(now, original, at, 1);
+        let good = jumped(0);
+        assert!(plan(&good, &ORIGINAL, 0x1000).is_some());
+        let mut call = good.clone();
+        call[0] = 0xE8;
+        assert_eq!(plan(&call, &ORIGINAL, 0x1000), None);
+        let mut tail = good.clone();
+        tail[6] ^= 1;
+        assert_eq!(plan(&tail, &ORIGINAL, 0x1000), None);
+        assert_eq!(plan(&good[..good.len() - 1], &ORIGINAL, 0x1000), None);
+        assert_eq!(plan(&good, &ORIGINAL[..4], 0x1000), None);
+        // Past either end of the address space.
+        assert_eq!(plan(&good, &ORIGINAL, u64::MAX - 4), None);
+        assert_eq!(plan(&jumped(1), &ORIGINAL, u64::MAX - 5), None);
+        assert_eq!(plan(&jumped(-6), &ORIGINAL, 0), None);
+        // An original that was a jump or call itself.
+        for first in [0xE8, 0xE9] {
+            let mut original = ORIGINAL;
+            original[0] = first;
+            assert_eq!(plan(&good, &original, 0x1000), None);
+        }
     }
 
     #[test]

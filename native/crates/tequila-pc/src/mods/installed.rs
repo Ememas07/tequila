@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use larp_modman::{DISABLED_DIR, DOT_DISABLED_DIR, mod_kind};
 use serde_json::Value;
@@ -48,6 +49,22 @@ pub(crate) struct Snapshot {
     pub(crate) problems: Vec<String>,
 }
 
+/// `(name, reason)` of what failed to load in this process.
+static FAILURES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Keeps a failure for [`here`] to show, once.
+pub(super) fn record_failure(name: &str, reason: &str) {
+    let mut failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    if !failures.iter().any(|(n, r)| n == name && r == reason) {
+        failures.push((name.to_owned(), reason.to_owned()));
+    }
+}
+
+fn add_failures(snapshot: &mut Snapshot) {
+    let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    snapshot.problems.extend(failures.iter().map(|(name, reason)| format!("{name} failed to load: {reason}")));
+}
+
 /// The snapshot of the game this program belongs to.
 pub(crate) fn here() -> Snapshot {
     let Some(program) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())) else { return Snapshot::default() };
@@ -59,7 +76,9 @@ pub(crate) fn here() -> Snapshot {
         std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("app.tequila.launcher"))
     };
     let launcher = launcher_folder(root, &program, elsewhere);
-    scan(&program, launcher.as_deref())
+    let mut snapshot = scan(&program, launcher.as_deref());
+    add_failures(&mut snapshot);
+    snapshot
 }
 
 /// Where the launcher keeps its own files: beside itself if it is a portable one, else `elsewhere`.
@@ -523,6 +542,19 @@ mod tests {
 
         folder.put("mods/all-off.txt", "");
         assert!(conflicts_with(&folder.0, true).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_failure_is_kept_once_and_is_no_part_of_a_scan() {
+        let folder = Folder::new("failures");
+        record_failure("failure-test", "first");
+        record_failure("failure-test", "first");
+        record_failure("failure-test", "second");
+        let mut snapshot = scan(&folder.0, None);
+        let ours = |s: &Snapshot| s.problems.iter().filter(|p| p.starts_with("failure-test ")).cloned().collect::<Vec<_>>();
+        assert!(ours(&snapshot).is_empty());
+        add_failures(&mut snapshot);
+        assert_eq!(ours(&snapshot), ["failure-test failed to load: first", "failure-test failed to load: second"]);
     }
 
     #[test]

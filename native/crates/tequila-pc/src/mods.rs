@@ -1601,6 +1601,7 @@ fn report(event: ModEvent) {
             let name = file_stem(&dll);
             let meaning = error_meaning(code).unwrap_or("Windows says no more");
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load: {meaning}");
+            installed::record_failure(&name, &format!("{meaning} (error {code})"));
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
