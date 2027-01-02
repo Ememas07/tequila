@@ -1033,9 +1033,7 @@ function problemTotal() {
   let n = conflictCount();
   if (hasAchievements()) n++;
   if (on.some(f => /(^|\/)(mods|plugins|scripts)\//i.test(f.path) && /^(dxgi|d3d12)\.dll$/i.test(fileName(f.path)))) n++;
-  const hasOpti = on.some(f => f.is_optiscaler);
-  const hasUnl = on.some(f => f.is_unlocker);
-  if (hasOpti && hasUnl) n++;
+
   return n;
 }
 
@@ -2349,18 +2347,6 @@ function viewHealth() {
       what: "Two different files share this name, which can confuse the game.",
       todo: "Keep only the one you want.",
       paths: c.paths
-    });
-  }
-  const hasOpti = on.some(f => f.is_optiscaler);
-  const hasUnl = on.some(f => f.is_unlocker);
-  if (hasOpti && hasUnl) {
-    items.push({
-      sev: "danger",
-      badge: "Clash",
-      title: "OptiScaler and MFG Unlocker are both installed",
-      what: "These two graphics mods conflict with each other and can crash the game.",
-      todo: "Turn one of them off.",
-      paths: on.filter(f => f.is_optiscaler || f.is_unlocker).map(f => f.path)
     });
   }
   const misplaced = on.filter(f => /(^|\/)(mods|plugins|scripts)\//i.test(f.path) && /^(dxgi|d3d12)\.dll$/i.test(fileName(f.path)));
