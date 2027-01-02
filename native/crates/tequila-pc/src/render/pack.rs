@@ -417,6 +417,9 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0xee41_ebc3_eb3f_bbdc, stage: Stage::Quad, expected_binds: "4ee8e35acbdeeaa1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ee41ebc3eb3fbbdc.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xf95c_2dcd_205a_0f5f, stage: Stage::Pixel, expected_binds: "fbe6f47bcb52d0af", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f95c2dcd205a0f5f.pixel.dxil") },
     BuiltinNative { hash: 0xf95c_2dcd_205a_0f5f, stage: Stage::Quad, expected_binds: "218866be2844fb73", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f95c2dcd205a0f5f.quad-mask-pixel.dxil") },
+    // The light of the air. Coroq's program (GPL-3.0-or-later, https://git.gtahub.st/InternalEXE/coroq), by way of
+    // https://git.gtahub.st/bloodyguy/bloody-native. Source: `shaders/programs/cf7a9d328289d2a8.compute.hlsl`.
+    BuiltinNative { hash: 0xcf7a_9d32_8289_d2a8, stage: Stage::Compute, expected_binds: "66d37c8552ff05db", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/cf7a9d328289d2a8.compute.dxil") },
 ];
 
 struct BuiltinNative {
