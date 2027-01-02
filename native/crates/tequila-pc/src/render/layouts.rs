@@ -1455,9 +1455,10 @@ impl Tracker {
             let mut hands = 0;
             for c in of {
                 if !c.hands_over() {
-                    if self.shares && c.from == Layout::Home
+                    // (Not only as it leaves home: one that was read first is written from wherever that left it.)
+                    if self.shares
                         && let Some(state) = self.states.get_mut(&c.id)
-                        && state.first != First::Wrote
+                        && (c.from == Layout::Home && state.first != First::Wrote || state.first == First::Read)
                         && state.begins(c.to, self.elsewhere)
                     {
                         let (sync, access) = c.to.uses();
