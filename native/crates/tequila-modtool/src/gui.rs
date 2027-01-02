@@ -81,21 +81,42 @@ fn absolute(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// The folder given, else the last one used, else the folder of this program if the game is in it.
-fn initial_root(given: Option<PathBuf>) -> Option<PathBuf> {
-    let saved = || -> Option<PathBuf> {
-        let text = std::fs::read_to_string(data_folder()?.join("last-root.txt")).ok()?;
-        Some(PathBuf::from(text.trim())).filter(|p| p.is_dir())
-    };
-    let beside = || -> Option<PathBuf> {
-        let folder = std::env::current_exe().ok()?.parent()?.to_owned();
-        folder.join("tequila.exe").is_file().then_some(folder)
-    };
+/// The install holding this program: its own folder, or the one above a `tools` folder.
+fn find_beside(exe: &Path) -> Option<PathBuf> {
+    let has_game = |folder: &Path| folder.join("tequila.exe").is_file();
+    let folder = exe.parent()?;
+    if has_game(folder) {
+        return Some(folder.to_owned());
+    }
+    folder
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("tools"))
+        .then(|| folder.parent())
+        .flatten()
+        .filter(|parent| has_game(parent))
+        .map(Path::to_owned)
+}
+
+/// The folder given, else the install holding this program, else the last one used.
+fn resolve_initial_root(
+    given: Option<PathBuf>,
+    exe: Option<&Path>,
+    saved: Option<PathBuf>,
+) -> Option<PathBuf> {
     given
         .filter(|p| p.is_dir())
-        .or_else(saved)
-        .or_else(beside)
+        .or_else(|| exe.and_then(find_beside))
+        .or_else(|| saved.filter(|p| p.is_dir()))
         .map(absolute)
+}
+
+/// The folder given, else the install holding this program, else the last one used.
+fn initial_root(given: Option<PathBuf>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let saved = data_folder()
+        .and_then(|folder| std::fs::read_to_string(folder.join("last-root.txt")).ok())
+        .map(|text| PathBuf::from(text.trim()));
+    resolve_initial_root(given, exe.as_deref(), saved)
 }
 
 struct Output {
@@ -2258,6 +2279,62 @@ mod tests {
         let answer = pack(&shared, &["mods/a.dll"], None).unwrap();
         assert!(!temp.has("mods/a.dll") && temp.has("native/mods/a.dll"));
         assert!(warned(&answer, "differs"));
+    }
+
+    #[test]
+    fn given_folder_wins_over_beside_and_saved() {
+        let (temp, _) = Temp::new("rootgiven");
+        temp.write("given/keep", b"");
+        temp.write("install/tequila.exe", b"");
+        temp.write("saved/tequila.exe", b"");
+        let root = resolve_initial_root(
+            Some(temp.0.join("given")),
+            Some(&temp.0.join("install/tequila-modtool.exe")),
+            Some(temp.0.join("saved")),
+        );
+        assert_eq!(root, Some(absolute(temp.0.join("given"))));
+    }
+
+    #[test]
+    fn tools_folder_resolves_to_install_over_saved() {
+        let (temp, _) = Temp::new("roottools");
+        temp.write("install/tequila.exe", b"");
+        temp.write("old/tequila.exe", b"");
+        for tools in ["tools", "Tools"] {
+            let exe = temp.0.join("install").join(tools).join("tequila-modtool.exe");
+            let root = resolve_initial_root(None, Some(&exe), Some(temp.0.join("old")));
+            assert_eq!(root, Some(absolute(temp.0.join("install"))));
+        }
+    }
+
+    #[test]
+    fn program_in_install_folder_resolves_to_it() {
+        let (temp, _) = Temp::new("rootbeside");
+        temp.write("install/tequila.exe", b"");
+        temp.write("old/tequila.exe", b"");
+        let exe = temp.0.join("install/tequila-modtool.exe");
+        let root = resolve_initial_root(None, Some(&exe), Some(temp.0.join("old")));
+        assert_eq!(root, Some(absolute(temp.0.join("install"))));
+    }
+
+    #[test]
+    fn folder_without_the_game_falls_back_to_saved() {
+        let (temp, _) = Temp::new("rootrandom");
+        temp.write("random/keep", b"");
+        temp.write("saved/keep", b"");
+        let exe = temp.0.join("random/tequila-modtool.exe");
+        let root = resolve_initial_root(None, Some(&exe), Some(temp.0.join("saved")));
+        assert_eq!(root, Some(absolute(temp.0.join("saved"))));
+    }
+
+    #[test]
+    fn only_a_tools_folder_looks_one_level_up() {
+        let (temp, _) = Temp::new("rootother");
+        temp.write("install/tequila.exe", b"");
+        temp.write("saved/keep", b"");
+        let exe = temp.0.join("install/other/tequila-modtool.exe");
+        let root = resolve_initial_root(None, Some(&exe), Some(temp.0.join("saved")));
+        assert_eq!(root, Some(absolute(temp.0.join("saved"))));
     }
 
     #[test]
