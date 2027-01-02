@@ -87,6 +87,7 @@ mod map_instances_eh;
 mod masked_stores;
 mod missing_part;
 mod model_waits;
+pub mod native_jobs;
 mod near_detail;
 mod node_lock;
 mod node_wait;
@@ -446,6 +447,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     lamp_sort::install(base);
     kind_lookup::install(base);
     tick_4da0::install(base);
+    // (Opt-in native job loops, off unless `LARP_NATIVE_JOBS=1`.)
+    // SAFETY: by contract.
+    unsafe { native_jobs::install(base) };
     addon_records::install(base);
     uploads::install(base);
     // SAFETY: by contract.
