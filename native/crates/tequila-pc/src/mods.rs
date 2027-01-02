@@ -1205,20 +1205,52 @@ pub(crate) fn kerosene_menu() -> bool {
 /// The mods that would change the game's texture files if it started now, as far as that is known without loading any: what
 /// [`crate::engine::gdeflate_mod_guard`] finds once it runs. Empty: none.
 pub(crate) fn of_textures(game: &Path) -> Vec<String> {
-    const TEXTURES: &str = "vise-textures.asi";
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let root = program.as_deref().and_then(tequilas);
     let named = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
-    let dirs = dirs_of(named, program.as_deref());
+    let dirs = dirs_of(named.clone(), program.as_deref());
     let on = !larp_modman::env_off() && !dirs.iter().any(|dir| larp_modman::is_all_off(dir));
     // (VISE loads what is in its own folder whether or not mods are off.)
     let plugins = [root, program.as_deref()].into_iter().flatten().map(|dir| dir.join("plugins"));
     let folders = plugins.chain(dirs.iter().filter(|_| on).cloned());
-    let mut found: Vec<String> = folders.map(|dir| dir.join(TEXTURES)).filter(|file| file.is_file()).map(|file| file.display().to_string()).collect();
+    // (The plugin stands by without texture files. VISE may read them with mods off too.)
+    let beside = [root, program.as_deref()].into_iter().flatten().flat_map(|dir| [dir.join("mods/textures"), dir.join("packages")]);
+    let textures: Vec<PathBuf> = beside.chain(named).collect();
+    let mut found = of_textures_in(folders, &textures);
     if let Some(root) = root.filter(|_| on && compat_enabled() && !std::env::var("LARP_MOD_OVERLAYS").is_ok_and(|v| asks_off(&v))) {
         found.extend(overlays::texture_files(root, game));
     }
     found
+}
+
+/// The texture plugins in `folders`, if any of the `textures` folders holds a file for them.
+fn of_textures_in(folders: impl Iterator<Item = PathBuf>, textures: &[PathBuf]) -> Vec<String> {
+    let plugins: Vec<PathBuf> = folders.map(|dir| dir.join("vise-textures.asi")).filter(|file| file.is_file()).collect();
+    if plugins.is_empty() || !has_dgtex_files(textures) {
+        return Vec::new();
+    }
+    plugins.iter().map(|file| file.display().to_string()).collect()
+}
+
+/// Whether there is a `.dgtex` file below any of `roots`. Like the scan in `system/files/dgtex.rs`, it passes over links and names that start with a dot.
+fn has_dgtex_files(roots: &[PathBuf]) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let mut pending = roots.to_vec();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & 0x400 != 0 || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() && entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dgtex")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn module_loaded(name: &str) -> bool {
@@ -1623,6 +1655,44 @@ fn report(event: ModEvent) {
 mod tests {
     use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, job_clashes, job_hooks_off, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
+
+    /// What [`super::of_textures_in`] reports with the plugin installed and these `files`, below a fresh folder called `name`.
+    fn texture_plugins_with(name: &str, files: &[&str]) -> usize {
+        let root = std::env::temp_dir().join(format!("tequila-textures-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["plugins", "mods/textures/real-a", "mods/textures/real-b", "packages"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["plugins/vise-textures.asi"].iter().chain(files) {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let textures = [root.join("mods/textures"), root.join("packages")];
+        let found = super::of_textures_in([root.join("plugins")].into_iter(), &textures);
+        std::fs::remove_dir_all(&root).unwrap();
+        found.len()
+    }
+
+    #[test]
+    fn the_texture_plugin_without_texture_files_changes_nothing() {
+        assert_eq!(texture_plugins_with("none", &["mods/textures/real-a/readme.txt"]), 0);
+    }
+
+    #[test]
+    fn the_texture_plugin_counts_with_a_texture_file_in_mods() {
+        assert_eq!(texture_plugins_with("mods", &["mods/textures/real-a/one.dgtex"]), 1);
+    }
+
+    #[test]
+    fn the_texture_plugin_counts_with_a_texture_file_in_a_package() {
+        assert_eq!(texture_plugins_with("package", &["packages/id/one.DGTEX"]), 1);
+    }
+
+    #[test]
+    fn texture_files_in_hidden_folders_are_passed_over() {
+        assert_eq!(texture_plugins_with("hidden", &["mods/textures/.disabled/one.dgtex", "packages/.disabled/two.dgtex"]), 0);
+    }
 
     #[test]
     fn the_folders_are_tequilas_wherever_this_program_lies() {
