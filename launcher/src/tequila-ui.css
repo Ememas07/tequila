@@ -4458,7 +4458,6 @@ button.fact-item:hover {
 }
 
 .flicker-duration {
-  margin-left: auto;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }

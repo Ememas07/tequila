@@ -278,6 +278,18 @@ fn holds(unlocker: bool, other: u32) -> &'static str {
     }
 }
 
+/// The player's MFG Unlocker shows the engine's frames alone although more pictures are asked for: the small overlay says so then, which would leave
+/// generated pictures out without a word.
+pub(crate) fn held_at_1x() -> bool {
+    let other = OTHERWISE.load(Relaxed);
+    other & 15 == 1
+        && super::unlock::loaded()
+        && super::upscaler::who() != super::upscaler::Who::Own
+        && asked().1 == Generator::Dlss
+        && super::streamline::has_window()
+        && wanted().is_ok_and(|made| made > 0 && other >> 4 == made + 1)
+}
+
 /// No pictures are generated while a cutscene plays, if the player wants that (`LARP_CUTSCENE_GATE=1`, the setting `cutscene_gate`).
 static NOT_IN_CUTSCENES: AtomicBool = AtomicBool::new(false);
 

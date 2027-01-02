@@ -809,6 +809,7 @@ const YIELDING: &[&str] = &[
     "LARP_PC_SCRIPT_TIME_FIX",
     "LARP_PC_PREINPUT_PACE",
     "LARP_PC_AMD_AGS",
+    "LARP_DLSS_INT8_FG",
 ];
 
 /// Sets an option's variable, for preparation and play alike, unless the player gave it a value in the Debug tab or before the launcher's start.
@@ -1444,6 +1445,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         // (With XeSS's own frame generation chosen the package makes none.)
         if launch.dlss_int8_fg_engine != config::FG_ENGINE_DLSS && xess_fg_mult.is_none() && !anr_fg {
             child.env("LARP_DLSS_INT8_FG_ENGINE", &launch.dlss_int8_fg_engine);
+        }
+        // (In MFG mode the package makes the pictures even without MFGUnlocker.dll, unless FSR, XeSS or ANR is chosen to:
+        // an RTX 20 or 30 has no other way to DLSS's.)
+        let another_makes = matches!(saved_settings.get("frame_generator").map(String::as_str), Some("fsr" | "xess" | "anr"));
+        if launch.use_mfg_unlocker && !another_makes {
+            unless_given(&mut child, &debug, "LARP_DLSS_INT8_FG", "1");
         }
     }
     child
@@ -3601,6 +3608,18 @@ mod tests {
             child.get_envs().find(|(key, _)| *key == "LARP_DLSS_INT8_FG_ENGINE").and_then(|(_, value)| Some(value?.to_owned()))
         };
         assert_eq!(engine(&config), Some("xess".into()));
+        // In MFG mode the package is to make the pictures itself, unless another is chosen to.
+        let makes = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().any(|(key, value)| key == "LARP_DLSS_INT8_FG" && value.is_some())
+        };
+        assert!(makes(&config));
+        config.launch.use_mfg_unlocker = false;
+        assert!(!makes(&config));
+        config.launch.use_mfg_unlocker = true;
+        fs::create_dir_all(&config.paths.data_dir).unwrap();
+        crate::settings::save(&config.paths.data_dir, &Values::from([("frame_generator".into(), "fsr".into())])).unwrap();
+        assert!(!makes(&config));
         config.launch.dlss_int8 = "off".into();
         assert_eq!(engine(&config), None);
         assert!(is_managed_larp_env("LARP_DLSS_INT8_FG_ENGINE"));

@@ -242,9 +242,9 @@ fn native_upscaling() -> [FileSetting; 5] {
         native(
             "dlss_preset",
             "DLSS model",
-            "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
+            "Default: K for DLAA/Quality/Balanced, M for Performance, L for Ultra Performance. RTX 20/30 without INT8: K in every mode.",
             DLSS_PRESETS,
-            "m, k on RTX 20 and 30",
+            "by mode, k on RTX 20 and 30",
         ),
         native(
             "fsr4_int8",
@@ -668,7 +668,7 @@ fn native_display_and_system() -> [FileSetting; 25] {
         native(
             "hud_placement",
             "HUD placement",
-            "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
+            "Where the whole HUD and menus sit on a picture wider than 16:9: Centered 16:9 or Screen edges.",
             HUD_PLACEMENT,
             "centered",
         ),

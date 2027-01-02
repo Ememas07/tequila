@@ -103,6 +103,10 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     if key == LAMPS_ON_RADEON.key {
         return lamps(crate::render::is_radeon(), chosen, own, |free| switch(free, yes));
     }
+    // Unchosen: High, once the tree mend is in (Darner d5a4b230, GPL-3.0-or-later).
+    if key == "imposter_quality" && chosen.is_none() && TREES.load(Acquire) && own.is_some_and(|v| v < 2.0) {
+        return Some(2.0);
+    }
     let trees = TREES.load(Acquire) && matches!(key, "tree_quality" | "imposter_quality");
     let now = by_rules(key, chosen, own, |free| trees || switch(free, yes));
     match key {

@@ -411,6 +411,8 @@ struct Config {
     neural: bool,
     fg: u32,
     warp: bool,
+    /// VIPT's light is on the screen. (Only the native renderer has it, and says so as path tracing.)
+    vipt: bool,
     preset: Option<String>,
 }
 
@@ -426,6 +428,7 @@ impl Config {
             neural: crate::dlss::nr::epoch() != 0,
             fg: crate::xefg::status().map_or_else(|| crate::dlssfg::generated_each() + 1, |(_, each)| each),
             warp: crate::framewarp::active(),
+            vipt: crate::rr::paths(),
             preset,
         })
     }
@@ -445,7 +448,8 @@ impl Config {
             3 => 60,
             _ => 75,
         };
-        let extras = 90 * i32::from(self.rr) + 80 * i32::from(self.neural) + 25 * i32::from(self.warp);
+        // VIPT keeps a buffer of about 979 MiB on the card.
+        let extras = 90 * i32::from(self.rr) + 80 * i32::from(self.neural) + 25 * i32::from(self.warp) + 96 * i32::from(self.vipt);
         f64::from(base + resolution + fg + extras) / 100.0
     }
 
@@ -482,6 +486,9 @@ impl Config {
         }
         if self.warp {
             features.push("frame_warp".into());
+        }
+        if self.vipt {
+            features.push("vipt".into());
         }
         if let Some(preset) = &self.preset {
             features.push(format!("dlss_preset={preset}"));
@@ -1283,6 +1290,8 @@ mod tests {
             x.fg = fg;
             assert_eq!(x.estimate_gb(), estimate);
         }
+        x.vipt = true;
+        assert_eq!(x.estimate_gb(), 9.31);
     }
 
     #[test]

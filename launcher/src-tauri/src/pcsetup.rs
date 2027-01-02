@@ -865,10 +865,22 @@ fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str>
     found
 }
 
-fn check_controllers(procs: &[String]) -> Check {
+/// Whether HidHide's driver is on this PC (its service, or the driver's file). It hides controllers from the programs it was not told of, also while
+/// none of the remappers that brought it runs.
+fn hidhide_installed() -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|root| Path::new(&root).join(r"System32\drivers\HidHide.sys").is_file())
+        || reg_value(r"HKLM\SYSTEM\CurrentControlSet\Services\HidHide", "ImagePath").is_some()
+}
+
+/// `hidhide`: [`hidhide_installed`].
+fn check_controllers(procs: &[String], hidhide: bool) -> Check {
     let title = "Controller remappers";
     let found = running(REMAPPERS, procs);
-    if found.is_empty() {
+    // (A DualSense on a cable that Windows refuses to open, "Access is denied", is most often one this driver hides.)
+    let hidden = "HidHide is installed: if a DualSense on USB is not taken (Access is denied), add tequila.exe under Applications in HidHide Configuration Client, or turn off its device hiding.";
+    if found.is_empty() && hidhide {
+        Check::new("remappers", title, Status::Warn, format!("None running. {hidden}"))
+    } else if found.is_empty() {
         Check::new(
             "remappers",
             title,
@@ -876,12 +888,13 @@ fn check_controllers(procs: &[String]) -> Check {
             "None running. If buttons still feel swapped, turn off Steam Input for TEQUILA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
+        let also = if hidhide { format!(" {hidden}") } else { String::new() };
         Check::new(
             "remappers",
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (TEQUILA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (TEQUILA reads Xbox, PlayStation and most pads directly).{also}",
                 found.join(", ")
             ),
         )
@@ -1122,7 +1135,7 @@ pub fn quiet_checks(
     checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_controllers(&procs));
+    checks.push(check_controllers(&procs, hidhide_installed()));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
@@ -1770,6 +1783,17 @@ mod tests {
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.starts_with("RivaTuner Statistics Server running"), "{}", check.detail);
         }
+    }
+
+    #[test]
+    fn an_installed_hidhide_is_told_of_with_or_without_a_remapper() {
+        let procs = ["ds4windows.exe".to_owned()];
+        assert_eq!(check_controllers(&[], false).status, Status::Ok);
+        for check in [check_controllers(&[], true), check_controllers(&procs, true)] {
+            assert_eq!(check.status, Status::Warn);
+            assert!(check.detail.contains("HidHide"), "{}", check.detail);
+        }
+        assert!(!check_controllers(&procs, false).detail.contains("HidHide"));
     }
 
     #[test]

@@ -41,6 +41,8 @@ export function allowsNative(console, resolution, upscaler, nvidia, ultrawide = 
 /** What a PS5 Pro preset sets but leaves to the player afterwards: the upscaler's quality, and `PLAYERS_OWN` in settings.rs, which it keeps where the player has a value. */
 const PLAYERS_CHOICE = new Set([
   'upscaler_mode', 'frame_generation', 'frame_generator', 'frame_rate', 'first_person', 'motion_blur', 'reflex', 'draw_scale',
+  // VIPT changes no other option, so turning it on leaves the preset chosen.
+  'vipt',
 ])
 /** Off is what these are by themselves: a file from before them has no line. */
 const OFF_BY_ITSELF = new Set(['beer_rr', 'path_tracing', 'standalone_rtao', 'vipt', 'sharper_textures'])

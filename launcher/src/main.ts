@@ -454,6 +454,11 @@ function isRtx50Gpu(): boolean {
   return Boolean(hardware?.gpu && /RTX\s*50\d\d/i.test(hardware.gpu))
 }
 
+/** The cards the DLSS INT8 package is for. */
+function isRtx2030Gpu(): boolean {
+  return Boolean(hardware?.gpu && /RTX\s*[23]0\d\d/i.test(hardware.gpu))
+}
+
 /** What 3x and 4x of the native engine wait for on an RTX 40. */
 type NativeMfg = 'found' | 'missing' | 'streamline' | 'off'
 
@@ -464,10 +469,10 @@ const nativeMfgTexts: Record<NativeMfg, string> = {
   off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2×.',
 }
 
-/** That, or nothing where it is no question: an RTX 50 makes them by itself. */
+/** That, or nothing where it is no question: an RTX 50 makes them by itself, and an RTX 20 or 30 is no RTX 40. */
 function nativeMfg(): NativeMfg | undefined {
   if (!mfgStatus) return undefined
-  if (!isNvidiaGpu() || isRtx50Gpu()) return undefined
+  if (!isNvidiaGpu() || isRtx50Gpu() || isRtx2030Gpu()) return undefined
   if (['fsr', 'xess', 'anr'].includes(settingValue('frame_generator'))) return undefined
   if (!mfgStatus.found) return 'missing'
   if (mfgStatus.streamline === false) return 'streamline'
@@ -518,12 +523,14 @@ function dlssMost(): number {
   }
   // (The INT8 package makes its own with Intel's model, unlocker or not.)
   if (config.launch.dlssInt8 !== 'off' && config.launch.dlssInt8FgEngine === 'xess') return 4
+  // (In MFG mode it makes them with DLSS's model too, with or without MFGUnlocker.dll: `LARP_DLSS_INT8_FG` in process.rs.)
+  if (isRtx2030Gpu() && config.launch.useMfgUnlocker && !config.launch.optiscalerXefg && config.launch.dlssInt8 !== 'off') return 4
   // (Before the answer is there, nothing is held against the player. DLSS INT8 does not load MFG-Unlocker.)
   const unlocked = config.launch.useMfgUnlocker && !config.launch.optiscalerXefg &&
     config.launch.dlssInt8 === 'off' &&
     (!mfgStatus || (mfgStatus.found && mfgStatus.streamline !== false))
   if (unlocked) return 4
-  if (/RTX\s*[23]0\d\d/i.test(hardware?.gpu ?? '')) return 0
+  if (isRtx2030Gpu()) return 0
   return 2
 }
 
@@ -4779,13 +4786,14 @@ function renderFgStatus(): string {
       text: maker === 'fsr' ? t('AMD FSR makes one extra frame for each one the game draws: 2× on every card. For more, choose another mode:') : now.most ? t('Normal makes {0}× at most on your card. For more, choose another mode:', now.most) : t('DLSS makes no frames on this card in this mode.'),
       action: go('mfg') + go('optiscaler'),
     })
-  } else if (mode === 'mfg' && !off && !conflict && maker !== 'xemfg' && now.most < 4) {
+  } else if (mode === 'mfg' && !off && !conflict && maker !== 'xemfg' && now.most < 4 && !isRtx2030Gpu() && config.launch.dlssInt8 === 'off') {
     const mfg = nativeMfg()
     notes.push({ warn: true, text: t(nativeMfgTexts[mfg && mfg !== 'found' ? mfg : 'missing']) })
   }
   if ((mode === 'mfg' || (mode === 'optiscaler' && !nvidia)) && maker !== 'fsr') notes.push({ text: t('AMD FSR frame generation (2×, every card) runs in Normal mode.'), action: useFsr })
   if (config.launch.dlssInt8 !== 'off') {
-    if (mode === 'mfg' && !off && nvidia) notes.push({ text: t('DLSS INT8 is on and makes the frames itself, so MFG-Unlocker is not loaded.'), action: act('int8-off', 'Turn off DLSS INT8') })
+    // (On an RTX 20 or 30 that is what INT8 is for: nothing to turn off.)
+    if (mode === 'mfg' && maker === 'dlss' && nvidia) notes.push({ text: t('DLSS INT8 is on and makes the frames itself, so MFG-Unlocker is not loaded.'), action: isRtx2030Gpu() ? undefined : act('int8-off', 'Turn off DLSS INT8') })
     else if (mode === 'normal') notes.push({ text: t('To use OptiScaler, turn off DLSS INT8 first.'), action: act('int8-off', 'Turn off DLSS INT8') })
   }
   if (!off && settingValue('upscaler') === 'off') {
@@ -4800,7 +4808,7 @@ function renderFgStatus(): string {
     : maker === 'fsr' ? ['fsr']
     : maker === 'xess' ? ['xess']
     : maker === 'anr' ? ['anr']
-    : !off && nvidia ? ['dlss', 'streamline', ...(mode === 'mfg' && !isRtx50Gpu() ? ['mfg'] : [])]
+    : !off && nvidia ? ['dlss', 'streamline', ...(mode === 'mfg' && !isRtx50Gpu() ? [config.launch.dlssInt8 === 'off' ? 'mfg' : 'dlss-int8'] : [])]
     : []
   const missing = runtimesChecked ? packages.filter(pkg => needs.includes(pkg.id) && pkg.status === 'Missing') : []
   if (missing.length) {

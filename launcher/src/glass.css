@@ -415,7 +415,7 @@ html[data-theme=paper] #app-frame .setup-tag-info{color:#075b91}
 #app-frame .console-actions button.filter-pill{
  background:color-mix(in srgb,var(--bg-elevated) 85%,transparent);color:var(--fg)
 }
-#app-frame .preview-page button.filter-pill[aria-pressed=true],
+#app-frame :is(.preview-page,.glass-scroll) button.filter-pill[aria-pressed=true],
 #app-frame button.btn.primary,.glass-dialog button.btn.primary{
  background:var(--accent);color:var(--accent-fg);font-weight:700;
  border-color:color-mix(in srgb,var(--accent-fg) 30%,transparent);

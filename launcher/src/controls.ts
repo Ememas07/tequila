@@ -496,9 +496,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssPreset',
     label: 'DLSS Super Resolution Preset',
-    description: 'Applies when Ray Reconstruction is off. Default requests M, or K on RTX 20/30 cards and DLSS runtimes older than 310.4.',
+    description: 'Applies when Ray Reconstruction is off. Default follows NVIDIA’s per-mode table: K for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance. RTX 20/30 cards without DLSS INT8 use K in every mode, and so does a DLSS runtime too old for M or L.',
     control: 'select',
-    choices: [['default', 'Default (M · RTX 20/30: K)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Default (by mode: K · M · L)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'rrWater',

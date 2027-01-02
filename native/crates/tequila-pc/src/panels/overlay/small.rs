@@ -73,6 +73,9 @@ impl Said {
         let mut said = Said { words: vec![(known(few.frame).map_or("-".into(), rate), Kind::Figure), ("FPS".into(), Kind::Label)] };
         if let Some(n) = few.shown {
             said.add([("FG".into(), Kind::Before), (n.to_string(), Kind::Shown)]);
+        } else if crate::render::generate::held_at_1x() {
+            said.add([("FG".into(), Kind::Before), ("1x".into(), Kind::Full)]);
+            said.words.push(("held by MFG Unlocker".into(), Kind::Label));
         }
         if let Some(ms) = known(few.frame).filter(|_| look.detail) {
             said.add([(format!("{ms:.1}"), Kind::Figure), ("ms".into(), Kind::Label)]);
