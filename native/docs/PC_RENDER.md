@@ -297,7 +297,7 @@ of the engine's says so. **Whatever has a fixed size and holds constants has to 
 
 `shared_buffers.rs`. The engine traces reflections three times a frame (what is solid, water, glass), and has five work buffers for each: the rays, which
 of them are traced, what they hit, and two lists of the hits by material. They are alike, none is used while another pass runs, and the programs that come
-first in a pass only write them. So the same memory lies behind all three: 130 MiB less at 1968x1104, whether water is in sight or not. Each keeps its
+first in a pass only write them. So the same memory lies behind all three: 129 MiB less at 1968x1104, whether water is in sight or not. Each keeps its
 address and its views; only the tiles behind change (`Space::share`). Which buffers they are, the programs that write them say, and the other two are those
 that look just like them: if there are not three in all, each keeps its own. It happens when such a program is recorded, to those of the three that nobody
 wrote for more than six frames, so at the first frame of the world, or after a pause. Only 64 KiB granules that one buffer has for itself go together. A
