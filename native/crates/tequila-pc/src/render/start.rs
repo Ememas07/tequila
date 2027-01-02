@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
@@ -24,11 +25,12 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{Pipelines, kept_here};
+use super::pipelines::{Made, Pipelines, kept_here};
 use super::slow;
 use super::preload::{Preload, likely};
 use super::prepare;
 use super::programs::Programs;
+use super::pt::reservoir::{allocate_buffer, buffer_desc};
 use super::raw;
 use super::raw_shadows;
 use super::recorder::{Renderer, ScratchSweep};
@@ -38,6 +40,7 @@ use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;
 use super::views::{Views, Writer};
+use crate::d3d::err;
 use crate::panels::building;
 use crate::system::window;
 
@@ -59,6 +62,12 @@ const LOAD_THREADS: usize = 2;
 const WAIT: Duration = Duration::from_secs(60);
 /// A turn of the pipelines ([`Pipelines::turn`]).
 const TURN: Duration = Duration::from_secs(1);
+/// So many pipelines go into one list of [`warm`].
+const WARM_AT_ONCE: usize = 64;
+/// How long [`warm`] waits for pipelines that are still being made.
+const WARM_FOR: Duration = Duration::from_secs(300);
+/// How long it waits for the card to be through with one of its lists.
+const WARM_CARD: Duration = Duration::from_secs(30);
 
 /// So often in a run the threads of a game that stands still are told of: each time is some hundred stacks.
 const STACKS: u32 = 3;
@@ -437,6 +446,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 tracing::info!("PC renderer: {compute} compute programs were not compiled before play: they are now, after {:.1} s", began.elapsed().as_secs_f64());
             }
             let there = r.programs.ahead(&before, 0);
+            // (Only NVIDIA's driver is known to gain by it.)
+            if warmup_asked(std::env::var("LARP_PC_PIPELINE_WARMUP").ok().as_deref()) && super::is_nvidia() {
+                // The compute pipelines among what was just asked for, those drawn with last first.
+                warm_beside(&device, r.clone(), before.iter().take(there).filter(|(of, _)| of.compute.is_some()).cloned().collect());
+            }
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
@@ -529,6 +543,116 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
     since.or_else(|| Some(Instant::now()))
 }
 
+/// Whether pipelines are handed to the driver ahead of their first use: `LARP_PC_PIPELINE_WARMUP=1`. Off without it, for nobody has tried it in the
+/// game yet.
+fn warmup_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// [`warm`] on a thread of its own, which waits for the pipelines. (Not on `pc-ahead`: [`super::preload::pace_startup`] would hold it back there.)
+fn warm_beside(device: &ID3D12Device, r: Arc<Renderer>, compute: Vec<Wanted>) {
+    if compute.is_empty() {
+        return;
+    }
+    let device = device.clone();
+    let work = move || {
+        let began = Instant::now();
+        // (They are asked for already: this only hands them out.)
+        let waiting = compute.iter().map(|(of, quad)| r.programs.pipelines.prepare(of, *quad)).collect();
+        match warm(&device, waiting) {
+            Ok(set) => tracing::info!(set, of = compute.len(), ms = began.elapsed().as_millis() as u64,
+                "PC renderer: compute pipelines of earlier runs were handed to the driver ahead (LARP_PC_PIPELINE_WARMUP=1)"),
+            Err(why) => tracing::warn!(why, "PC renderer: compute pipelines were not handed to the driver ahead"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("pc-warmup".into()).spawn(work) {
+        tracing::warn!("PC renderer: no thread to hand pipelines to the driver ahead: {e}");
+    }
+}
+
+/// Sets each compute pipeline once in a list of a queue of its own, before a frame needs it (`docs/PC_RENDER.md`, "Calls that take long": the first
+/// `ExecuteCommandLists` behind 200 that no list had before took 1 ms, and 57 ms at the most). An `ExecuteIndirect` follows each, whose count, nought,
+/// is in a buffer of the card's: NVIDIA's driver leaves out what it sees is empty, as it does `Dispatch(0, 0, 0)`, and the card runs nothing.
+/// Pipelines still being made are waited for. Returned: how many were set.
+fn warm(device: &ID3D12Device, mut waiting: Vec<Arc<Made>>) -> Result<usize, String> {
+    let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    // SAFETY: plain creations on a live device, each from a description that lives for its call. The new list is open and is closed at once.
+    let (queue, allocator, list, done) = unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue"))?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("memory for a list"))?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list"))?;
+        list.Close().map_err(err("closing a list"))?;
+        let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?;
+        (queue, allocator, list, done)
+    };
+    // (Our signatures index both heaps themselves: a list has to have both set before it sets one. Nothing here reads them.)
+    let heap = |kind| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+        // SAFETY: as above.
+        unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.map(Some).map_err(err("a descriptor heap"))
+    };
+    let heaps = [heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?, heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?];
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+    let mut orders: Option<ID3D12CommandSignature> = None;
+    // SAFETY: one argument, which lives for the call, and a plain dispatch takes no root signature.
+    unsafe { device.CreateCommandSignature(&desc, None, &mut orders) }.map_err(err("an indirect signature"))?;
+    let orders = orders.ok_or("no indirect signature")?;
+    // (A committed buffer begins with noughts in it. It is the count and the arguments both.)
+    let nought = allocate_buffer(device, &buffer_desc(256, D3D12_RESOURCE_FLAG_NONE), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)
+        .map_err(|e| format!("a buffer: {e:?}"))?;
+
+    let (began, mut set, mut handed) = (Instant::now(), 0, 0u64);
+    while !waiting.is_empty() && began.elapsed() < WARM_FOR {
+        // SAFETY: the card is through with the one list that had this memory (waited for below).
+        unsafe { allocator.Reset().and_then(|()| list.Reset(&allocator, None)) }.map_err(err("beginning a list"))?;
+        // SAFETY: an open list and live heaps.
+        unsafe { list.SetDescriptorHeaps(&heaps) };
+        // What the list names stays here until the card is through with it: a state may be taken away meanwhile.
+        let mut held = Vec::with_capacity(WARM_AT_ONCE);
+        waiting.retain(|made| {
+            if made.failed().is_some() {
+                return false;
+            }
+            let (true, Some(signature), Some(state)) = (held.len() < WARM_AT_ONCE, &made.signature, made.state().cloned()) else { return true };
+            // SAFETY: a signature of this device's, on an open list with both heaps set.
+            unsafe { list.SetComputeRootSignature(signature) };
+            // (By [`Made::set`], or a recording thread could set a new state at the same moment.)
+            if !made.set(&list) {
+                return true;
+            }
+            // SAFETY: the buffer holds one dispatch's arguments and the count, which is nought: nothing runs, and nothing bound is read.
+            unsafe { list.ExecuteIndirect(&orders, 1, &nought, 0, &nought, 0) };
+            held.push((made.clone(), state));
+            false
+        });
+        // SAFETY: an open list.
+        unsafe { list.Close() }.map_err(err("closing a list"))?;
+        if held.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        handed += 1;
+        // SAFETY: a closed list of the queue's kind; what it names is held until the fence says the card is through.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().map_err(err("a list to hand over"))?)]);
+            queue.Signal(&done, handed).map_err(err("a signal"))?;
+        }
+        let since = Instant::now();
+        // SAFETY: a plain question. (A lost device answers with the largest value there is.)
+        while unsafe { done.GetCompletedValue() } < handed {
+            if since.elapsed() > WARM_CARD {
+                // Nothing the card may still read is given back.
+                std::mem::forget((held, queue, allocator, list, heaps, orders, nought));
+                return Err("the card did not get through a list of the warm-up".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        set += held.len();
+    }
+    Ok(set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +703,13 @@ mod tests {
         for place in ["USED: usize = 0x98D_26D8;", "BUDGET: usize = 0x9C3_E060;"] {
             assert!(source.contains(&format!("pub const {place}")), "{place}");
         }
+    }
+
+    #[test]
+    fn pipelines_are_warmed_only_where_somebody_asks() {
+        assert!(!warmup_asked(None));
+        assert!(["0", "", "off", "what"].iter().all(|v| !warmup_asked(Some(v))));
+        assert!(["1", " on ", "True", "yes"].iter().all(|v| warmup_asked(Some(v))));
     }
 
     #[test]

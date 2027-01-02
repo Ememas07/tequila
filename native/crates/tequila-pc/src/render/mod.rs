@@ -8,7 +8,7 @@
 //! * [`pack`]: the finished PC programs and their binding data ([`bindings`]). [`rootsig`]: a pipeline's root signature and its plan, made
 //!   of that data. [`pipelines`]: all of it for a description, and the pipeline state from a thread of its own ([`values`] and [`joined`]: which
 //!   programs fit each other; [`formats`]: the engine's formats as the card has them). [`programs`]: the engine's pipeline objects.
-//! * [`card`]: which card, and its device. [`space`]: the title's memory on the card, [`buffers`]: what the engine puts into it. [`textures`], [`targets`], [`views`]: what is
+//! * [`wine`]: what Direct3D is told under Wine before there is a device. [`card`]: which card, and its device. [`space`]: the title's memory on the card, [`buffers`]: what the engine puts into it. [`textures`], [`targets`], [`views`]: what is
 //!   drawn into and read from; [`alias`]: which of it nothing is left of, and what can share memory. [`files`]: the textures of the game's files. [`rays`]: the structures rays are traced through.
 //! * [`amd_ags`]: the device by way of AMD's own library, where there is one.
 //! * [`device`]: what the engine takes for the console's device; [`objects`], [`resources`], [`samplers`]: what that gives it; [`sizes`], [`pace`],
@@ -234,6 +234,7 @@ mod vblanks;
 mod vram_tune_eh;
 mod waits;
 pub(crate) mod warp;
+mod wine;
 pub(crate) mod work;
 #[cfg(test)]
 pub(crate) mod testgpu;
@@ -250,6 +251,8 @@ pub use start::Places;
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
 pub fn card() -> Result<(), String> {
+    // (Before the first device: vkd3d-proton reads what it is told as it makes that one.)
+    wine::tells_vkd3d();
     let made = card::make().map_err(|e| format!("PC renderer: {e}"));
     driver_cache_eh::settled();
     made
