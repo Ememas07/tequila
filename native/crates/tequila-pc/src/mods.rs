@@ -54,6 +54,7 @@ use std::sync::OnceLock;
 pub(crate) mod bbc;
 mod homestead;
 mod host_name;
+mod image_alias;
 pub(crate) mod installed;
 pub(crate) mod profiles;
 pub(crate) mod vicehook;
@@ -1285,6 +1286,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     modhost_bridge::init(&folders, base, original_size_of_image);
     let job_code = job_code::Before::read(base);
     let title_watch = compat && title_watch::enabled();
+    let image_alias = image_alias::listed();
     // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
     let initial = pair_dir.as_deref().map_or_else(Vec::new, |dir| {
         start_fmp(dir, compat, base, original_size_of_image, original_entry_rva)
@@ -1354,12 +1356,15 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
             tracing::warn!(path = %path.display(), "mods: a proxy of this name is loaded from Tequila's folder already");
         }
         let watch = title_watch::before(path, title_watch);
+        // (After the watcher's, so its hook of the same import is there for ours to go on to.)
+        let alias = image_alias::before(&image_alias, path, base);
         let result = load_library_handle(path, compat).map(|handle| {
             if compat && (has_ext(path, "dll") || has_ext(path, "asi")) {
                 // SAFETY: this is the handle we just loaded and keep until process exit.
                 unsafe { bbc.consider(handle, path) };
             }
         });
+        drop(alias);
         if let Some(watch) = watch {
             // SAFETY: the title's mapping, and a mod that stays loaded until the process ends.
             unsafe { watch.after(path, result.is_ok(), base, mapped_size) };
