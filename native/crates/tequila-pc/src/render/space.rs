@@ -18,6 +18,8 @@
 //! frame's small things is that memory itself as far as the engine only writes there ([`Space::arena`]): nothing of it is copied. What it
 //! reads there too is ordinary memory, with a separate GPU-visible copy ([`super::cached`]).
 //! On shared-only devices the arena uses one write-back mapping. `LARP_PC_SPACE_SHARED_ARENA=0` restores the old allocation order and error handling.
+//! With local upload heaps on Windows, what the processor reads too is first tried as plain committed memory right behind the card's heap
+//! (`LARP_PC_ARENA_TAIL=0`: two heaps only). Where two heaps must lie in a row, the card's is a whole number of 512 KiB (`LARP_PC_ARENA_ROUND=0`: off).
 //!
 //! Where the processor does not reach the card's memory (`cvv.rs`, [`cvv::staged`]), a heap that is dealt out has as much ordinary memory beside it.
 //! The processor writes there, and what it wrote is copied to the card's in front of whatever is submitted next ([`Mapper::copy`]): those bytes and
@@ -45,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, A
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError, WIN32_ERROR};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Memory::*;
@@ -351,6 +354,56 @@ fn arena_attempts(bytes: u64, tuned: bool) -> u64 {
     (TRIED / bytes).min(if tuned { 4 } else { 64 })
 }
 
+/// The step of the arena's card part where a second heap has to lie behind it: behind a heap of an odd size none may ever lie in a row.
+/// Adapted from VODKA Continued #779 (GPL-3.0-or-later), https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/779
+const ARENA_STEP: u64 = 512 << 10;
+
+/// Granules of the arena that are the card's where it is made of heaps: whole [`ARENA_STEP`]s of the `exact` ones the processor only writes, of
+/// `tiles` in all. The rest of those, under 512 KiB, is ordinary memory that the card reads in place.
+fn arena_card(exact: u64, tiles: u64, round: bool) -> u64 {
+    let step = ARENA_STEP / GRANULE;
+    if round && exact < tiles && exact >= step { exact - exact % step } else { exact }
+}
+
+/// How often the card is asked for the arena's part until plain memory can be had right behind it ([`Space::tail_behind`]). Every heap that was
+/// not it is kept until the end, so fewer on a small card.
+fn tail_attempts(card: u64, tuned: bool) -> u64 {
+    (TRIED / card).min(if tuned { 8 } else { 64 })
+}
+
+/// Committed memory of the processor's alone right behind the arena's card part. The card never sees it: it reads a copy of these bytes.
+/// Adapted from VODKA Continued #1007 (GPL-3.0-or-later), https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/1007
+struct VirtualTail(usize);
+
+impl VirtualTail {
+    /// `bytes` of nought at exactly `at`, or Windows' error. [`ERROR_INVALID_ADDRESS`]: something else lies there.
+    fn at(at: usize, bytes: usize) -> Result<VirtualTail, WIN32_ERROR> {
+        // SAFETY: a new allocation. Windows refuses addresses that something lies at.
+        let got = unsafe { VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if got.is_null() {
+            // SAFETY: the calling thread's own last error.
+            return Err(unsafe { GetLastError() });
+        }
+        let tail = VirtualTail(got as usize);
+        if tail.0 != at {
+            return Err(ERROR_INVALID_ADDRESS);
+        }
+        // Have the pages now, and not one by one in the first frames.
+        for offset in (0..bytes).step_by(4096) {
+            // SAFETY: inside what was just committed for reading and writing.
+            unsafe { got.cast::<u8>().add(offset).write_volatile(0) };
+        }
+        Ok(tail)
+    }
+}
+
+impl Drop for VirtualTail {
+    fn drop(&mut self) {
+        // SAFETY: our own allocation, by its base address.
+        let _ = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
 /// Frames after which no list reads what was let go any more.
 const FRAMES: u64 = 6;
 /// A temporary copy may publish its tile before its ownership bit is set.
@@ -478,6 +531,8 @@ struct Arena {
     cached: Option<Cached>,
     /// The cached tail can fall back independently of the arena's first heap.
     copy_local: bool,
+    /// The processor's tail where it is not a heap. (Declared after `cached`, which points into it.)
+    _tail: Option<VirtualTail>,
 }
 
 /// A permanent range of low addresses. Its physical heap may be made later.
@@ -2682,9 +2737,30 @@ impl Space {
             return Err("something lies in the arena already".into());
         }
         // (The tile both kinds share is of the second.)
-        let card = (read / GRANULE).min(tiles);
-        let own = tiles - card;
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        let exact = (read / GRANULE).min(tiles);
+        // What the processor reads too.
+        let read_back = tiles - exact;
+        // Where heaps may not be mapped in a row, plain memory behind the card's one needs no second heap. Only with a copy on the card for it
+        // (`local_upload`), and not under Wine, which may not know what lies at an address.
+        let try_behind = self.local_upload
+            && exact != 0
+            && read_back != 0
+            && super::dlss_inputs::says("LARP_PC_ARENA_TAIL")
+            && !crate::panels::f1::base::rig::on_wine();
+        let behind = if try_behind {
+            self.tail_behind(exact * GRANULE, read_back * GRANULE, limit::tuned(capacity()), || self.heap(exact * GRANULE))
+        } else {
+            None
+        };
+        let (card, heaps, behind) = match behind {
+            Some((heap, tail)) => (exact, vec![(exact * GRANULE, heap)], Some(tail)),
+            None => {
+                let card = arena_card(exact, tiles, self.local_upload && super::dlss_inputs::says("LARP_PC_ARENA_ROUND"));
+                (card, self.in_a_row(card * GRANULE, (tiles - card) * GRANULE)?, None)
+            }
+        };
+        // Ordinary memory in front of what the processor reads too: the card reads it in place, and nothing has to be said about it.
+        let over = exact - card;
         let (_, first_heap) = heaps.first().ok_or("no heap for the frame arena")?;
         let cpu = first_heap.cpu;
         let upload = first_heap.gpu_upload;
@@ -2692,7 +2768,7 @@ impl Space {
         // Without card memory the processor can write, the copy would be ordinary memory too: the card reads the tail over the bus either way,
         // so it reads the engine's own bytes there, as it does in front of them.
         let direct = !self.local_upload && cvv::probe::shared() && direct_tail();
-        let copy = match (own != 0 && !direct).then(|| self.heap(own * GRANULE)).transpose() {
+        let copy = match (read_back != 0 && !direct).then(|| self.heap(read_back * GRANULE)).transpose() {
             Ok(copy) => copy,
             Err(why) => {
                 drop(b);
@@ -2702,15 +2778,17 @@ impl Space {
         };
         let copy_local = copy.as_ref().is_some_and(|h| h.local);
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (exact * GRANULE) as usize, c.cpu, (read_back * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
-        // (Where the processor's tail lies: behind the card's part in one shared heap, or in the last heap by itself.)
+        // (Where ordinary memory begins: behind the card's part in one shared heap, or in the last heap by itself. With plain memory behind
+        // the card's heap there is no such heap, nothing `over`, and always a copy.)
         let tail = if heaps.len() == 1 { (first, card) } else { (first + 1, 0) };
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
-        let second = if copy.is_some() { (b.heaps.len() as u32, 0) } else { tail };
+        let second = if copy.is_some() { (b.heaps.len() as u32, 0) } else { (tail.0, tail.1 + over) };
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
-        for ((heap, begins), tile, count) in [((first, 0), 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
+        let parts = [((first, 0), 0, card), (tail, card, over), (second, exact, read_back)];
+        for ((heap, begins), tile, count) in parts.into_iter().filter(|(.., count)| *count != 0) {
             runs.extend(split_window_runs(address, tile, count, heap).into_iter().map(|r| Run { from: r.from + begins as u32, ..r }));
             for t in 0..count {
                 let own = (begins + t) as u32;
@@ -2737,7 +2815,7 @@ impl Space {
         }
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, copy_local });
+        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, copy_local, _tail: behind });
         let first_len = (STEP - address % STEP).min(len);
         if first_len < len {
             super::overlap::frames_data_span(self.va(address), first_len, self.va(address + first_len), len - first_len, named, read);
@@ -2875,6 +2953,41 @@ impl Space {
         }
         known(n);
         place(n)
+    }
+
+    /// A heap of `card` bytes of the card's with `own` bytes of plain memory committed right behind its mapping. `None`: not to be had, and
+    /// nothing of the tries is left; the arena is then made of heaps ([`Self::in_a_row`]).
+    fn tail_behind(&self, card: u64, own: u64, tuned: bool, mut make: impl FnMut() -> Result<Heap, String>) -> Option<(Heap, VirtualTail)> {
+        let mut unused = Vec::new();
+        for attempt in 0..tail_attempts(card, tuned) {
+            let heap = match make() {
+                Ok(heap) => heap,
+                Err(why) => {
+                    tracing::warn!(why, "PC renderer: no card heap for the frame arena with plain memory behind it");
+                    break;
+                }
+            };
+            // A refused card heap lies in ordinary memory: the ordinary way decides what then.
+            match heap.local.then(|| VirtualTail::at(heap.cpu + card as usize, own as usize)) {
+                Some(Ok(tail)) => {
+                    tracing::info!("PC renderer: {} MiB of card with {} MiB of plain memory behind it, try {}", card >> 20, own >> 20, attempt + 1);
+                    self.discard_arena(unused);
+                    return Some((heap, tail));
+                }
+                // Something lies behind this heap. Keep it, so that the next one goes elsewhere.
+                Some(Err(ERROR_INVALID_ADDRESS)) => unused.push((card, heap)),
+                failed => {
+                    if let Some(Err(why)) = failed {
+                        tracing::warn!("PC renderer: no plain memory behind the frame arena's card heap (Windows error {})", why.0);
+                    }
+                    unused.push((card, heap));
+                    break;
+                }
+            }
+        }
+        // The ordinary way may need all the memory the tries took.
+        self.unaccount_arena(&unused);
+        None
     }
 
     /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
@@ -4844,6 +4957,56 @@ mod tests {
         assert!(!heaps[0].1.local && !heaps[0].1.gpu_upload);
         assert_eq!(space.bytes_on_card(), 0);
         assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn the_arenas_card_part_is_in_whole_steps_only_where_something_follows() {
+        assert_eq!((arena_card(1987, 3648, true), arena_card(1987, 3648, false), arena_card(1984, 3648, true)), (1984, 1987, 1984));
+        // Less than one step, or all of it the card's: as it is.
+        assert_eq!((arena_card(7, 3648, true), arena_card(1987, 1987, true), arena_card(0, 3648, true)), (7, 1987, 0));
+        assert_eq!((tail_attempts(124 << 20, true), tail_attempts(124 << 20, false), tail_attempts(1 << 30, true)), (8, 24, 3));
+    }
+
+    #[test]
+    fn plain_memory_lies_right_behind_the_cards_heap_or_nothing_is_left() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if !space.local_upload {
+            return;
+        }
+        let (card, own) = (3 * GRANULE, 2 * GRANULE);
+        match space.tail_behind(card, own, true, || space.heap(card)) {
+            Some((heap, tail)) => assert_eq!((tail.0, space.counts.heaps.load(Relaxed)), (heap.cpu + card as usize, card)),
+            None => assert_eq!((space.counts.heaps.load(Relaxed), space.bytes_on_card()), (0, 0)),
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn an_arena_with_an_odd_boundary_reads_as_one_piece() {
+        let Some(gpu) = Gpu::get() else { return };
+        let _alone = crate::render::overlap::frames_data_alone();
+        let space = Space::new(&gpu.device).expect("the space");
+        // What the processor only writes ends three granules past a whole step of 512 KiB.
+        let (address, len, read) = (0x2ff3_0000u64, 216u64 << 17, (100u64 << 17) + 3 * GRANULE);
+        let cpu = space.arena(address, len, 40 << 17, read).expect("the arena");
+        // Those granules are seen by the card without a word, in either kind of memory.
+        let at = read - 2 * GRANULE;
+        let bytes = bytes_of(79, GRANULE as u32);
+        // SAFETY: inside the arena's mapping.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (cpu + at as usize) as *mut u8, bytes.len()) };
+        let (window, place) = space.place(address + at).expect("a window");
+        assert!(gpu.read_buffer(window, place, GRANULE) == bytes, "the card read something else before the boundary");
+        // And behind the boundary, once the engine is done with it.
+        let own = cpu + read as usize;
+        // SAFETY: as above, and nobody else writes there.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, bytes.len());
+            space.written_back(own, bytes.len());
+        }
+        let (window, place) = space.place(address + read).expect("a window");
+        assert!(gpu.read_buffer(window, place, GRANULE) == bytes, "the card read something else behind the boundary");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
