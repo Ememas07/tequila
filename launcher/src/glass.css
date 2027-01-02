@@ -792,7 +792,13 @@ input[data-range-value]:disabled{cursor:default}
 #app-frame #rail-notes-btn{position:relative}
 #app-frame #rail-notes-btn[aria-current]{color:var(--accent)}
 #app-frame #nav-dot-notes{position:absolute;top:4px;right:4px}
-#app-frame .teq-fast-stream{margin-top:14px;border-radius:19px;max-width:100%;height:auto;min-height:50px;flex-wrap:wrap}
+#app-frame .teq-fast-stream{margin-top:14px;border-radius:19px;box-sizing:border-box;min-width:0;max-width:100%;height:auto;min-height:50px;flex-wrap:nowrap}
+/* One row at every window size: the bar takes both columns beside the shader drawer, and what still does not fit is cut short. */
+#app-frame #teq-hero > .teq-fast-stream{grid-column:1/-1}
+#app-frame .teq-fast-stream>*{flex:none;white-space:nowrap}
+#app-frame .teq-fast-stream>:is(.teq-fast-stream-head,.teq-fast-stream-folder){flex:0 1 auto;min-width:0}
+#app-frame :is(.teq-fast-stream-label,.teq-fast-stream-folder>span){min-width:0;overflow:hidden;text-overflow:ellipsis}
+#app-frame .teq-fast-stream-folder>svg{flex:none}
 #app-frame[data-tab=Play] .notice:not([hidden]){margin-top:var(--space)}
 #app-frame .fg-mode{border-radius:18px;background:color-mix(in srgb,var(--bg) 62%,transparent);backdrop-filter:blur(9px) saturate(135%)}
 #app-frame .fg-mode[aria-checked=true]{background:linear-gradient(var(--tint),var(--tint)),color-mix(in srgb,var(--bg) 62%,transparent)}

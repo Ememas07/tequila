@@ -71,39 +71,103 @@ pub fn check_rules(s: &str) -> Result<(), String> {
 pub fn rules(root: &Path) -> String {
     load_rules(root).0
 }
-/// The built-in rules with those of `ModLibrary/rules.txt` over them, and why that file was left out, if it was.
+/// The rules of the signed feed, as the launcher stores them: a `# serial N` line, then rows as in `rules.txt`.
+pub const OFFICIAL_RULES_FILE: &str = "ModLibrary/rules-official.txt";
+/// The newest feed serial the built-in rules already hold. A stored file that is not above it is older than they are and is
+/// left out, so that an old cache does not override them.
+pub const OFFICIAL_RULES_BASELINE: u64 = 0;
+const USER_RULES_FILE: &str = "ModLibrary/rules.txt";
+
+/// The built-in rules, with those of `rules-official.txt` over them and those of `ModLibrary/rules.txt` over both, and why
+/// a file was left out, if one was.
 pub fn load_rules(root: &Path) -> (String, Option<String>) {
-    let refused = |why: String| {
-        let why = format!("ModLibrary/rules.txt not used: {why}");
-        (DATA.to_owned(), Some(why))
+    let mut left_out = Vec::new();
+    let base = match official_rules(root) {
+        Ok(merged) => merged.unwrap_or_else(|| DATA.to_owned()),
+        Err(why) => {
+            left_out.push(format!("{OFFICIAL_RULES_FILE} not used: {why}"));
+            DATA.to_owned()
+        }
     };
-    let mut extra = String::new();
-    match fs::File::open(root.join("ModLibrary/rules.txt"))
-        .and_then(|f| f.take(262145).read_to_string(&mut extra))
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (DATA.into(), None),
-        Err(e) => return refused(e.to_string()),
-    }
+    let refused = |why: String| format!("{USER_RULES_FILE} not used: {why}");
+    let rules = match read_rules(root, USER_RULES_FILE) {
+        Ok(None) => base,
+        Err(why) => {
+            left_out.push(refused(why));
+            base
+        }
+        Ok(Some(extra)) => match overlay(&base, &extra) {
+            Ok(merged) => merged,
+            // The player's rules come before the official ones: where the two clash, those give way.
+            Err(_) => match overlay(DATA, &extra) {
+                Ok(merged) => {
+                    left_out.push(format!(
+                        "{OFFICIAL_RULES_FILE} not used: it clashes with {USER_RULES_FILE}"
+                    ));
+                    merged
+                }
+                Err(why) => {
+                    left_out.push(refused(why));
+                    base
+                }
+            },
+        },
+    };
+    (rules, (!left_out.is_empty()).then(|| left_out.join("; ")))
+}
+/// The serial a stored official file says it has, on its first line.
+pub fn official_serial(text: &str) -> Option<u64> {
+    let first = text.trim_start_matches('\u{feff}').lines().next()?;
+    first.strip_prefix("# serial ")?.trim().parse().ok()
+}
+/// Whether the rows of `extra` can go over the built-in rules. Text without a row changes nothing and passes.
+pub fn check_overlay(extra: &str) -> Result<(), String> {
     let extra = extra.trim_start_matches('\u{feff}');
-    if let Err(why) = check_rules(extra) {
-        return refused(why);
+    if has_rows(extra) {
+        overlay(DATA, extra)?;
     }
+    Ok(())
+}
+fn has_rows(text: &str) -> bool {
+    text.lines().any(|l| !l.is_empty() && !l.starts_with('#'))
+}
+/// The text of a rules file without a byte order mark; `None` when there is no such file.
+fn read_rules(root: &Path, file: &str) -> Result<Option<String>, String> {
+    let mut text = String::new();
+    match fs::File::open(root.join(file)).and_then(|f| f.take(262145).read_to_string(&mut text)) {
+        Ok(_) => Ok(Some(text.trim_start_matches('\u{feff}').to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+/// The built-in rules with the official ones over them; `None` when there are none to add.
+fn official_rules(root: &Path) -> Result<Option<String>, String> {
+    let Some(text) = read_rules(root, OFFICIAL_RULES_FILE)? else {
+        return Ok(None);
+    };
+    let serial = official_serial(&text).ok_or("the first line is not \"# serial N\"")?;
+    let newer = serial > OFFICIAL_RULES_BASELINE;
+    if !newer || !has_rows(&text) {
+        return Ok(None);
+    }
+    overlay(DATA, &text).map(Some)
+}
+/// `base` with the rows of `extra` in place of those with the same id.
+fn overlay(base: &str, extra: &str) -> Result<String, String> {
+    check_rules(extra)?;
     let ids: BTreeSet<_> = extra
         .lines()
         .filter_map(|s| s.split_once('|').map(|x| x.0))
         .collect();
-    let mut merged = DATA
+    let mut merged = base
         .lines()
         .filter(|s| s.split_once('|').is_none_or(|x| !ids.contains(x.0)))
         .collect::<Vec<_>>()
         .join("\n");
     merged.push('\n');
     merged.push_str(extra);
-    match check_rules(&merged) {
-        Ok(()) => (merged, None),
-        Err(why) => refused(format!("together with the built-in rules, {why}")),
-    }
+    check_rules(&merged).map_err(|why| format!("together with the built-in rules, {why}"))?;
+    Ok(merged)
 }
 /// Splits a row. `requires` may hold `a|b`, so the other fields are counted from both ends.
 fn fields(line: &str) -> Option<[&str; 8]> {
@@ -543,6 +607,84 @@ mod tests {
         let why = load_rules(&f.0).1.unwrap();
         assert!(why.contains("duplicate alias \"kerosene.asi\""), "{why}");
         assert_eq!(rules(&f.0), DATA);
+    }
+    fn row<'a>(rules: &'a str, id: &str) -> [&'a str; 8] {
+        let found: Vec<_> = rows(rules).filter(|r| r[0] == id).collect();
+        assert_eq!(found.len(), 1, "{id}");
+        found[0]
+    }
+    #[test]
+    fn official_rules_sit_between_built_in_and_user_rules() {
+        let f = Fixture::new();
+        f.put(
+            "ModLibrary/rules-official.txt",
+            "# serial 1\nkerosene|Official|kerosene.asi||8|||official\nnew|Official|new.asi||9|||official",
+        );
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(why, None);
+        assert_eq!(row(&merged, "kerosene")[1], "Official");
+        assert_eq!(row(&merged, "new")[4], "9");
+        assert_eq!(rows(&merged).count(), count() + 1);
+        f.put("ModLibrary/rules.txt", "new|Player|new.asi||7|||player");
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(why, None);
+        assert_eq!(row(&merged, "new")[1], "Player");
+        assert_eq!(row(&merged, "kerosene")[1], "Official");
+        f.put("mods/new.asi", "");
+        assert_eq!(f.scan()[0].profile.keys, [7]);
+    }
+    #[test]
+    fn a_stale_or_unmarked_official_file_is_left_out() {
+        let f = Fixture::new();
+        let rule = "new|Official|new.asi||9|||official";
+        f.put(
+            "ModLibrary/rules-official.txt",
+            &format!("# serial {OFFICIAL_RULES_BASELINE}\n{rule}"),
+        );
+        assert_eq!(load_rules(&f.0), (DATA.to_owned(), None));
+        f.put("ModLibrary/rules-official.txt", rule);
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(merged, DATA);
+        assert!(why.unwrap().contains("rules-official.txt not used"));
+        // A feed with advisories only leaves a file without rows.
+        f.put("ModLibrary/rules-official.txt", "# serial 3\n");
+        assert_eq!(load_rules(&f.0), (DATA.to_owned(), None));
+        assert_eq!(official_serial("\u{feff}# serial 12\r\nrest"), Some(12));
+        assert_eq!(official_serial("# serial x"), None);
+    }
+    #[test]
+    fn a_refused_rules_file_leaves_the_other() {
+        let f = Fixture::new();
+        f.put("ModLibrary/rules-official.txt", "# serial 1\nbroken");
+        f.put("ModLibrary/rules.txt", "new|Player|new.asi||7|||player");
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(row(&merged, "new")[1], "Player");
+        assert!(
+            why.unwrap()
+                .starts_with("ModLibrary/rules-official.txt not used")
+        );
+        f.put(
+            "ModLibrary/rules-official.txt",
+            "# serial 1\nnew|Official|new.asi||9|||official",
+        );
+        f.put("ModLibrary/rules.txt", "broken");
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(row(&merged, "new")[1], "Official");
+        assert!(why.unwrap().starts_with("ModLibrary/rules.txt not used"));
+        // The same file under another id: the player's rule stays.
+        f.put("ModLibrary/rules.txt", "mine|Player|new.asi||7|||player");
+        let (merged, why) = load_rules(&f.0);
+        assert_eq!(row(&merged, "mine")[1], "Player");
+        assert!(rows(&merged).all(|r| r[0] != "new"));
+        assert!(why.unwrap().contains("clashes"));
+    }
+    #[test]
+    fn overlays_are_checked() {
+        assert_eq!(check_overlay(""), Ok(()));
+        assert_eq!(check_overlay("# serial 1\n"), Ok(()));
+        assert_eq!(check_overlay("new|N|new.asi||9|||s"), Ok(()));
+        assert!(check_overlay("broken").is_err());
+        assert!(check_overlay("other|O|kerosene.asi|||||s").is_err());
     }
     #[test]
     fn hook_expands_among_alternatives() {

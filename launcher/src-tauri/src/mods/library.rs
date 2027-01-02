@@ -114,7 +114,7 @@ const STATE_LIMIT: u64 = 128 * 1024 * 1024;
 fn root_of(dir: &Path) -> Result<&Path> {
     dir.parent().context("No installation folder")
 }
-fn check(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(super) fn check(root: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(install::safe_path(rel)? == rel, "Invalid relative path");
     let mut path = root.to_path_buf();
     for (depth, part) in rel.split('/').enumerate() {
@@ -182,7 +182,7 @@ fn digest(p: &Path) -> Result<String> {
     std::io::copy(&mut fs::File::open(p)?, &mut h)?;
     Ok(hex::encode(h.finalize()))
 }
-fn atomic(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
+pub(super) fn atomic(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let parent = path.parent().context("No parent")?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -2596,6 +2596,7 @@ fn scanned(rel: &str) -> bool {
         || s.starts_with("mods/compat-auto-off/")
         || matches!(s, "vicehook.dll" | "vise_core.dll" | "enhancedgore.pack")
         || k == "modlibrary/rules.txt"
+        || k == "modlibrary/rules-official.txt"
         || s.strip_prefix("mods/")
             .is_some_and(|f| !f.contains('/') && f.ends_with(".txt"))
 }
@@ -2644,6 +2645,7 @@ fn new_warnings(
         }
     }
     let _ = copy_tree(root, to, "ModLibrary/rules.txt");
+    let _ = copy_tree(root, to, catalog::OFFICIAL_RULES_FILE);
     let before: Set<_> = compat::scan(&to.join("mods")).warnings.into_iter().collect();
     for rel in outgoing {
         let _ = fs::remove_file(to.join(rel));
@@ -2893,9 +2895,13 @@ fn describe_only(dir: &Path, only: Option<&str>) -> Result<Overview> {
     Ok(v)
 }
 fn fetch(url: &str, max: u64) -> Result<Vec<u8>> {
+    fetch_within(url, max, std::time::Duration::from_secs(90))
+}
+/// `url`, over https only, refused past `max` bytes or `timeout` for the whole transfer.
+pub(super) fn fetch_within(url: &str, max: u64, timeout: std::time::Duration) -> Result<Vec<u8>> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
-        .timeout(std::time::Duration::from_secs(90))
+        .timeout(timeout)
         .user_agent("Tequila-Manager/2")
         .build()?;
     let mut data = vec![];
@@ -2909,9 +2915,16 @@ fn fetch(url: &str, max: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 #[derive(Deserialize)]
-struct Envelope {
-    payload: String,
-    signature: String,
+pub(super) struct Envelope {
+    pub(super) payload: String,
+    pub(super) signature: String,
+}
+/// Refuses an envelope whose payload `key`, a hex Ed25519 public key, did not sign.
+pub(super) fn authentic(e: &Envelope, key: &str) -> Result<()> {
+    let public = hex::decode(key)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+        .verify(e.payload.as_bytes(), &hex::decode(&e.signature)?)
+        .map_err(|_| anyhow::anyhow!("Catalog signature mismatch"))
 }
 #[derive(Deserialize)]
 struct Feed {
@@ -2922,10 +2935,7 @@ struct Feed {
 }
 fn verify(bytes: &[u8], key: &str, last: u64) -> Result<Feed> {
     let e: Envelope = serde_json::from_slice(bytes)?;
-    let public = hex::decode(key)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
-        .verify(e.payload.as_bytes(), &hex::decode(e.signature)?)
-        .map_err(|_| anyhow::anyhow!("Catalog signature mismatch"))?;
+    authentic(&e, key)?;
     let feed: Feed = serde_json::from_str(&e.payload)?;
     ensure!(feed.serial > last, "No newer signed revision");
     ensure!(

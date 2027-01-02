@@ -5397,11 +5397,14 @@ function formatPlainLog(line: StoredLogLine): string {
   return `[${line.timestamp}] [${line.source}] ${line.text}\n`
 }
 
+/** What the shader translator writes to stderr as information, behind a program's hash. Nothing went wrong. */
+const SHADER_NOTE = /^\s*(?:RT-HOST|RT-DERIVE|HDR-JOIN) [0-9a-f]{16}:/
+
 function createLogRowElement(line: StoredLogLine): HTMLDivElement {
   const row = document.createElement('div')
   row.className = 'log-row'
   row.dataset.source = line.source
-  const level = logLevel(line.source, line.text)
+  const level = logLevel(line.source, line.text) ?? (SHADER_NOTE.test(line.text) ? 'info' : null)
   if (level) row.dataset.level = level
   row.dataset.category = line.category
 
@@ -5411,7 +5414,8 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
 
   const src = document.createElement('span')
   src.className = 'log-src'
-  src.textContent = line.source === 'stdout' ? 'OUT' : line.source === 'stderr' ? 'ERR' : 'SYS'
+  // The engine writes its whole log to stderr, so only what is not informational is marked ERR.
+  src.textContent = line.source === 'stdout' ? 'OUT' : line.source !== 'stderr' ? 'SYS' : level === 'info' ? 'LOG' : 'ERR'
 
   const msg = document.createElement('span')
   msg.className = 'log-msg'

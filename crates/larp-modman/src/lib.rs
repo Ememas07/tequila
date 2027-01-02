@@ -549,3 +549,4 @@ mod tests;
 
 pub mod compat;
 pub mod catalog;
+pub mod advisories;

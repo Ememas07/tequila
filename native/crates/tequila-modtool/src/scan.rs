@@ -1006,7 +1006,19 @@ pub fn scan_all(
             f.warnings.retain(|w| !w.starts_with("misplaced:"));
         }
     }
+    warn_advisories(root, &mut report);
     Ok(report)
+}
+
+/// Adds what `ModLibrary/advisories.json` says about the files. Warnings only: nothing is moved or held back.
+fn warn_advisories(root: &Path, report: &mut Report) {
+    let (advisories, why) = larp_modman::advisories::load(root);
+    report.notes.extend(why);
+    for f in &mut report.files {
+        // Tequila's version is this tool's own: they are released together.
+        let found = advisories.warnings(file_name(&f.path), &f.sha256, env!("CARGO_PKG_VERSION"));
+        f.warnings.extend(found);
+    }
 }
 
 /// Whether these are scripts in `lib` folders of different top folders (`mods`, `scripts`, ...), so each mod loads its own. A copy
@@ -1025,6 +1037,26 @@ fn separate_libraries(paths: &[String]) -> bool {
         roots.push(root);
         library
     })
+}
+
+/// Whether these are a UI kit sample in `scripts/examples` and the file of the same name in `scripts/lib`, which are meant
+/// to differ. Two versions on one side (the root against `native/`) still clash.
+fn ui_kit_sample(name: &str, files: &[(&str, String)]) -> bool {
+    if !(name.starts_with("ui_kit_") && name.ends_with(".luau")) {
+        return false;
+    }
+    let mut seen: [Option<&str>; 2] = [None, None];
+    for (hash, path) in files {
+        let lower = path.to_ascii_lowercase();
+        let relative = lower.strip_prefix("native/").unwrap_or(&lower);
+        let Some(side) = ["scripts/examples/", "scripts/lib/"].iter().position(|folder| relative.starts_with(folder)) else {
+            return false;
+        };
+        if *seen[side].get_or_insert(*hash) != *hash {
+            return false;
+        }
+    }
+    seen.iter().all(Option::is_some)
 }
 
 /// Gives the role `library` to `native-mod` DLLs that are known runtimes or that another file imports.
@@ -1378,7 +1410,7 @@ pub fn analyse(report: &mut Report) {
                         .any(|place| path.eq_ignore_ascii_case(place))
                 });
             standalone_vicehook |= valid;
-            !valid
+            !valid && !ui_kit_sample(name, files)
         })
         .map(|(name, files)| {
             let paths: Vec<String> = files.into_iter().map(|(_, path)| path).collect();
@@ -1900,6 +1932,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_ui_kit_sample_beside_its_library_is_no_clash() {
+        let clashes = |files: &[(&str, &[u8])]| {
+            let mut report = Report {
+                files: files.iter().map(|&(path, data)| info(path, data)).collect(),
+                ..Default::default()
+            };
+            analyse(&mut report);
+            report.collisions.len()
+        };
+        let sample = ("scripts/examples/ui_kit_menu.luau", b"sample".as_slice());
+        let library = ("scripts/lib/ui_kit_menu.luau", b"library".as_slice());
+        assert_eq!(clashes(&[sample, library]), 0);
+        assert_eq!(
+            clashes(&[sample, library, ("native/scripts/lib/ui_kit_menu.luau", b"library")]),
+            0
+        );
+        // Libraries that drifted apart, a copy anywhere else and other names still clash.
+        assert_eq!(
+            clashes(&[sample, library, ("native/scripts/lib/ui_kit_menu.luau", b"old")]),
+            1
+        );
+        assert_eq!(clashes(&[library, ("scripts/ui_kit_menu.luau", b"other")]), 1);
+        assert_eq!(
+            clashes(&[("scripts/examples/menu.luau", b"sample"), ("scripts/lib/menu.luau", b"library")]),
+            1
+        );
+    }
+
     fn marked(marker: &[u8]) -> Vec<u8> {
         let mut code = vec![0; 0x200];
         code[..marker.len()].copy_from_slice(marker);
@@ -2120,6 +2181,44 @@ mod tests {
             .find(|f| f.path == path)
             .unwrap()
             .warnings
+    }
+
+    #[test]
+    fn advisories_add_warnings() {
+        let hash = sha256(b"one");
+        let list = format!(
+            r#"{{"schema":1,"serial":1,"advisories":[
+                {{"id":"name","files":["A.luau"],"message":"By name."}},
+                {{"id":"build","files":["a.luau","b.luau"],"sha256":["{hash}"],"message":"By hash."}},
+                {{"id":"old","files":["a.luau"],"tequila_below":"0.1.0","message":"Fixed since."}},
+                {{"id":"new","files":["b.luau"],"tequila_below":"999.0.0","message":"Not fixed."}}
+            ]}}"#
+        );
+        let report = scanned(
+            "advisories",
+            &[
+                ("ModLibrary/advisories.json", list.as_str()),
+                ("scripts/a.luau", "one"),
+                ("scripts/b.luau", "two"),
+            ],
+        );
+        assert_eq!(
+            warnings_of(&report, "scripts/a.luau"),
+            ["advisory name: By name.", "advisory build: By hash."]
+        );
+        assert_eq!(
+            warnings_of(&report, "scripts/b.luau"),
+            ["advisory new: Not fixed."]
+        );
+        let damaged = scanned(
+            "advisories-damaged",
+            &[
+                ("ModLibrary/advisories.json", "{"),
+                ("scripts/a.luau", "one"),
+            ],
+        );
+        assert!(warnings_of(&damaged, "scripts/a.luau").is_empty());
+        assert!(damaged.notes.iter().any(|n| n.contains("advisories.json")));
     }
 
     #[test]

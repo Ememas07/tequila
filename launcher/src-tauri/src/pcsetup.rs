@@ -635,6 +635,28 @@ fn check_native(config: &Config) -> Option<Check> {
     })
 }
 
+/// NVIDIA's Super Resolution library, which a release does not bring: without it an RTX card has no DLSS. Looked for where
+/// the launcher points the engine (`dlss` and `streamline` beside `tequila.exe` or in the game's `bin`) and where the engine
+/// looks itself (`native/`'s `render::nvidia_files`). Nothing is said while it is there or DLSS is not the choice.
+fn check_dlss(facts: &Facts, config: &Config, upscaler: &str) -> Option<Check> {
+    // (Nothing saved is DLSS, the launcher's default.)
+    let wanted = matches!(upscaler.trim().to_ascii_lowercase().as_str(), "" | "dlss" | "auto" | "default");
+    let exe = &config.paths.larp_exe;
+    if facts.vendor != 0x10de || !facts.gpu.contains("RTX") || !wanted || !exe.is_file() {
+        return None;
+    }
+    let root = exe.parent()?;
+    let native = crate::native::folder(exe)?;
+    let bin = config.paths.game_dir.join("bin");
+    let mut folders = [root, &bin, &native].into_iter().flat_map(|base| [base.join("dlss"), base.join("streamline")]);
+    let has = |folder: &Path| folder.join("nvngx_dlss.dll").is_file();
+    if has(&native) || folders.any(|folder| has(&folder)) {
+        return None;
+    }
+    let detail = "nvngx_dlss.dll is missing, so DLSS cannot run. Install NVIDIA DLSS in the Runtimes tab.";
+    Some(Check::new("dlss", "DLSS files", Status::Warn, detail))
+}
+
 /// The size of the window onto the card's memory in `nvidia-smi -q -d MEMORY`, in MiB.
 fn bar1(text: &str) -> Option<u64> {
     let (_, after) = text.split_once("BAR1 Memory Usage")?;
@@ -1126,6 +1148,7 @@ pub fn quiet_checks(
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
+    checks.extend(check_dlss(&facts, config, upscaler));
     checks.extend(check_rebar(&facts));
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     checks.extend(check_d3ds_cache(&facts, &config.paths.cache_dir, local.as_deref()));
@@ -1759,6 +1782,27 @@ mod tests {
         let amd_res = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
         assert_eq!(amd_res.status, Status::Warn);
         assert!(amd_res.detail.contains("64 MiB"), "{}", amd_res.detail);
+    }
+
+    #[test]
+    fn a_missing_dlss_library_is_told_to_an_rtx_card_that_wants_dlss() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(temp.path());
+        config.paths.larp_exe = temp.path().join("tequila.exe");
+        config.paths.game_dir = temp.path().join("game");
+        fs::write(&config.paths.larp_exe, b"x").unwrap();
+        let rtx = Facts { vendor: 0x10de, gpu: "NVIDIA GeForce RTX 3080".into(), ..Facts::default() };
+        for upscaler in ["", "dlss", "DLSS"] {
+            assert_eq!(check_dlss(&rtx, &config, upscaler).unwrap().status, Status::Warn, "{upscaler}");
+        }
+        assert!(check_dlss(&rtx, &config, "fsr").is_none());
+        assert!(check_dlss(&Facts::default(), &config, "dlss").is_none());
+        for folder in [temp.path().join("dlss"), temp.path().join("game").join("bin").join("dlss"), temp.path().join("native")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("nvngx_dlss.dll"), b"x").unwrap();
+            assert!(check_dlss(&rtx, &config, "dlss").is_none(), "{}", folder.display());
+            fs::remove_file(folder.join("nvngx_dlss.dll")).unwrap();
+        }
     }
 
     #[test]

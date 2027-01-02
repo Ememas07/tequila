@@ -867,7 +867,7 @@ fn no_more(fields: &Object, what: &str) -> Result<(), String> {
     }
 }
 
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     /// As written: each field says what numbers it takes.
@@ -884,7 +884,7 @@ struct Reader<'a> {
 }
 
 impl Json {
-    fn parse(text: &str) -> Result<Json, String> {
+    pub(crate) fn parse(text: &str) -> Result<Json, String> {
         let mut reader = Reader { text, at: 0 };
         let value = reader.value(0)?;
         reader.space();

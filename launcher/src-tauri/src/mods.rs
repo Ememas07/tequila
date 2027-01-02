@@ -4,6 +4,7 @@
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
 mod compat;
+mod feed;
 pub(crate) mod ini;
 pub(crate) mod library;
 pub(crate) mod install;
@@ -305,9 +306,14 @@ pub fn list_mods(config: Config) -> Reply<ModList> {
 /// `list_mods` for the Mods page, off the window's thread.
 #[tauri::command]
 pub async fn mods_overview(config: Config) -> Reply<ModsOverview> {
-    tauri::async_runtime::spawn_blocking(move || reply(mods_dir(&config).map(page)))
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        reply(mods_dir(&config).map(|dir| {
+            feed::refresh_in_background(&dir);
+            page(dir)
+        }))
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
 }
 
 #[tauri::command]

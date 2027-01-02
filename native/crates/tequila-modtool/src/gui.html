@@ -935,11 +935,29 @@ function flash(node) {
   }, 1400);
 }
 function copyText(txt, label, node) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt)
-      .then(() => { flash(node); toast((label || "Text") + " copied", "ok"); })
-      .catch(() => toast("Could not copy", "danger"));
-  } else toast("Could not copy", "danger");
+  const done = () => { flash(node); toast((label || "Text") + " copied", "ok"); };
+  const fallback = () => { if (copyBySelection(txt)) done(); else toast("Could not copy", "danger"); };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, fallback);
+  else fallback();
+}
+/* WebView2 can refuse the async clipboard. Copying from a selected, off-screen textarea is the fallback. */
+function copyBySelection(txt) {
+  const back = document.activeElement;
+  const box = el("textarea", {readonly: "", tabindex: "-1", "aria-hidden": "true",
+    style: "position:fixed;left:-9999px;top:0;opacity:0;user-select:text"});
+  box.value = txt;
+  document.body.append(box);
+  let copied = false;
+  try {
+    box.focus({preventScroll: true});
+    box.select();
+    copied = document.execCommand("copy");
+  } catch (error) {
+    console.error(error);
+  }
+  box.remove();
+  if (back && back.focus) back.focus({preventScroll: true});
+  return copied;
 }
 
 window.__reply = (id, answer) => {
