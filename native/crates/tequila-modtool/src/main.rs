@@ -512,7 +512,7 @@ fn run(cli: Cli) -> Result<bool> {
             if json {
                 println!("{}", found.to_json().pretty());
             } else {
-                print!("{}", found.summary());
+                print!("{}", scan::anonymize_with_root(&found.summary(), &root));
             }
         }
         Commands::Scan {
@@ -525,7 +525,7 @@ fn run(cli: Cli) -> Result<bool> {
             if json {
                 println!("{}", report.to_json().pretty());
             } else {
-                print!("{}", report.table());
+                print!("{}", scan::anonymize_with_root(&report.table(), &root));
             }
         }
         Commands::Verify { file, json } => verify(&file, json)?,

@@ -1412,7 +1412,27 @@ pub fn analyse(report: &mut Report) {
         notes.push("VISE plugins are present and vise_core.dll is not".to_owned());
     }
     if has_role("vicehook-client") && !has_role("vicehook-host") && !has_role("vise-host") {
-        notes.push("ViceHook clients are present and ViceHook.dll is not".to_owned());
+        // List enabled clients and tell the user whether to enable a disabled host or install one.
+        let clients: Vec<&str> = active
+            .iter()
+            .filter(|f| f.role == "vicehook-client")
+            .map(|f| f.path.as_str())
+            .collect();
+        let fix = report
+            .files
+            .iter()
+            .find(|f| !f.enabled && f.role == "vicehook-host")
+            .map_or_else(
+                || {
+                    "Install ViceHook.dll where your loader expects it, or disable these clients."
+                        .to_owned()
+                },
+                |host| format!("Enable {}.", host.path),
+            );
+        notes.push(format!(
+            "ViceHook clients are present and ViceHook.dll is not: {}. {fix}",
+            clients.join(", ")
+        ));
     }
     // A package the launcher only keeps is not set up, so it clashes with nothing.
     let installed = || active.iter().filter(|f| !in_store(&f.path));
@@ -1685,6 +1705,7 @@ pub fn anonymize_with_root(text: &str, root: &Path) -> String {
 }
 
 /// Replaces the user's profile folder, and any other `<drive>:\Users\<name>`, with `%USERPROFILE%`.
+// Also redact doubled backslashes (e.g. JSON-escaped Windows paths).
 pub fn anonymize_text(text: &str, profile: Option<&str>) -> String {
     let mut out = text.to_owned();
     if let Some(profile) = profile {
@@ -1696,7 +1717,7 @@ pub fn anonymize_text(text: &str, profile: Option<&str>) -> String {
     let mut from = 0;
     loop {
         let lower = out.to_ascii_lowercase();
-        let Some((at, len)) = [":\\users\\", ":/users/"]
+        let Some((at, len)) = [":\\users\\", ":\\\\users\\\\", ":/users/"]
             .iter()
             .filter_map(|n| lower[from..].find(n).map(|at| (from + at, n.len())))
             .min()
@@ -2391,6 +2412,55 @@ mod tests {
             anonymize_text("E:\\home\\bob.smith", Some("E:\\home\\bob")),
             "E:\\home\\bob.smith"
         );
+    }
+
+    #[test]
+    fn vicehook_note_says_what_to_do() {
+        let client = build(&Spec {
+            imports: &[("ViceHook.dll", &["scriptRegister"])],
+            ..Default::default()
+        });
+        let host = build(&Spec {
+            exports: &["scriptRegister"],
+            ..Default::default()
+        });
+        let note = |host_path: Option<&str>| {
+            let mut files = vec![info("mods/a.asi", &client)];
+            files.extend(host_path.map(|path| info(path, &host)));
+            let mut report = Report {
+                files,
+                ..Default::default()
+            };
+            analyse(&mut report);
+            report
+                .notes
+                .into_iter()
+                .find(|n| n.starts_with("ViceHook clients are present"))
+        };
+        let prefix = "ViceHook clients are present and ViceHook.dll is not: mods/a.asi. ";
+        assert_eq!(
+            note(None),
+            Some(format!(
+                "{prefix}Install ViceHook.dll where your loader expects it, or disable these clients."
+            ))
+        );
+        assert_eq!(
+            note(Some("mods/.disabled/ViceHook.dll")),
+            Some(format!("{prefix}Enable mods/.disabled/ViceHook.dll."))
+        );
+        assert_eq!(note(Some("ViceHook.dll")), None);
+    }
+
+    #[test]
+    fn doubled_separators_are_hidden() {
+        for (from, to) in [
+            ("C:\\\\Users\\\\example\\\\mods", "%USERPROFILE%\\\\mods"),
+            ("c:\\\\users\\\\example\\\\mods", "%USERPROFILE%\\\\mods"),
+            ("at D:\\\\uSeRs\\\\Example\", done", "at %USERPROFILE%\", done"),
+        ] {
+            assert_eq!(anonymize_text(from, None), to);
+            assert_eq!(anonymize_text(from, Some("C:\\Users\\example")), to);
+        }
     }
 
     #[test]
