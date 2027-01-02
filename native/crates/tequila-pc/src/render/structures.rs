@@ -811,7 +811,8 @@ impl Renderer {
             if title >= crate::render::space::SPAN { return None }
             self.space.va(title)
         };
-        let (_, built) = self.rays.at(at)?;
+        // Programs send rays through a structure of instances only.
+        let (_, built) = self.rays.at(at).filter(|_| self.rays.top_at(at) == Some(Some(true)))?;
         Some((at, built?.sum))
     }
 }
@@ -902,7 +903,12 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    // (An empty one of the source's kind.)
+                    let mut of = Inputs::of_nothing();
+                    if r.rays.top_at(from) == Some(Some(true)) {
+                        of.kind = TOP;
+                    }
+                    self.structures(&[Job { of, to, again: false, size_to: 0, of_file: false }]);
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -922,7 +928,7 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it.
+    /// The structure of instances an entry of a table names. One that was never built, or is of geometry, is one with nothing in it.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
@@ -933,9 +939,12 @@ impl Recorder {
         // SAFETY: the caller's.
         let Some(at) = (unsafe { self.structure_named(n, i, entry) }) else { return r.rays.nothing };
         // Nerr / beef-71 0950df6 (GPL-3.0-or-later). Classify a single snapshot, preserving Tequila's diagnostics.
-        match r.rays.at(at) {
-            Some((_, Some(_))) => return at,
-            Some(_) if r.rays.on() => {
+        match r.rays.top_at(at) {
+            Some(Some(true)) => return at,
+            // An address that was given out again, say. Rays sent through a structure of geometry can take the card with it.
+            // (After Darner, https://git.gtahub.st/TrustNo1/Darner, and bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later.)
+            Some(Some(false)) => r.why("a structure of triangles where a program wants one of instances"),
+            Some(None) if r.rays.on() => {
                 r.rays.counts.early.fetch_add(1, Relaxed);
             }
             None if r.rays.on() => r.why_of("a structure for rays where none has memory", || format!("{at:#x}")),
@@ -988,7 +997,10 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        // (Of the kind the engine wanted: rays are not sent through one of the other.)
+                        let mut of = Inputs::of_nothing();
+                        of.kind = job.of.kind;
+                        let _ = self.prepare(&mut batch, &Job { of, to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }
@@ -1111,7 +1123,8 @@ impl Recorder {
         };
 
         // Where everything is, before anything is written down of it.
-        let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
+        // (An empty one of instances has no list of them.)
+        let instances = if top && job.of.at != 0 { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
         if top && job.of.count != 0 && instances == 0 {
             return Err("a structure whose instances are nowhere".into());
         }
@@ -1158,7 +1171,7 @@ impl Recorder {
         }
         let needs = notes + 512 + descriptions + scratch;
         // SAFETY: the caller's.
-        unsafe { self.make_room(batch, needs, job.to) }?;
+        unsafe { self.make_room(batch, needs, job.to, job.of.kind) }?;
         let bench = build_scratch(&mut self.bench)?;
         if reuse && batch.builds.capacity() == 0 {
             batch.builds = self.spare.groups.pop().unwrap_or_default();
@@ -1345,8 +1358,15 @@ impl Recorder {
         (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
-    /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
-    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+    /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other. `kind`: one of instances reads those
+    /// of geometry, so the two never go in one group.)
+    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64, kind: u32) -> Result<(), String> {
+        // Builds of a group run beside each other. (Those that wait for the list's end go on waiting, as a group of their own.)
+        // (After bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later.)
+        if batch.builds.last().is_some_and(|b| b.of.kind != kind) {
+            // SAFETY: the caller's.
+            unsafe { self.finish(batch) };
+        }
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
         let scan = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
         // With room already on the bench there is no fallible preparation left.

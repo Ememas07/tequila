@@ -387,6 +387,12 @@ pub(super) fn ran(list: u64) {
     }
 }
 
+/// A structure of geometry that is given back stays in the list of places, and its memory with it, until so many frames ended. The engine gives one back a
+/// frame or two after its last use, and the card may be two frames behind: a list of instances that was not built yet would lose it, and what it belonged to
+/// would be missing from that frame's reflections. The wait does not keep memory any longer: [`Field`] counts from the frame it was given back in.
+/// (After Darner, https://git.gtahub.st/TrustNo1/Darner, and bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later.)
+const FADES: u64 = 3;
+
 /// Memory of one structure.
 #[derive(Clone, Debug, Default)]
 struct Taken {
@@ -396,8 +402,11 @@ struct Taken {
     /// It lies among all others in place of a piece of the stretch that begins there ([`bvh_mem_eh`]), and goes with that at the latest.
     instead: Option<u64>,
     built: Option<Built>,
-    /// The lookup table publishes a geometry offset here (instances publish NOWHERE).
+    /// What was built is of geometry, not of instances: the lookup table publishes a geometry offset here (instances publish NOWHERE).
     geometry: bool,
+    /// The list of places leads from here to triangles in the pool (its own, or those that went along to its smaller copy), and instances are built with
+    /// that: given back, it is struck out late ([`FADES`]).
+    listed: bool,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
     /// Cached `UpdateScratchDataSizeInBytes` from the build's prebuild query.
@@ -568,6 +577,8 @@ pub(crate) struct Rays {
     shared_reads: bool,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// Given back, but still in the list of places: since which frame, where, and what it was.
+    fading: Mutex<Vec<(u64, u64, Taken)>>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
@@ -832,6 +843,7 @@ impl Rays {
             taken: RwLock::default(),
             shared_reads: super::dlss_inputs::says("LARP_PC_RT_SHARED_READS"),
             dealt: Mutex::default(),
+            fading: Mutex::default(),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -990,6 +1002,8 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
+        // The engine deals the place out again: what was given back there goes now, before something new is built over it.
+        self.fade(|_, from, long| from < at + bytes && at < from + long);
         if self.structures.back(at, bytes).is_err() {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
@@ -999,7 +1013,8 @@ impl Rays {
         let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
-            self.leaves(at, &t, self.frame.load(Relaxed));
+            // (Not struck out late: that would strike out the new one.)
+            self.leaves(at, &Taken { listed: false, ..t }, self.frame.load(Relaxed));
         }
         true
     }
@@ -1024,6 +1039,8 @@ impl Rays {
             let (at, bytes) = stretches.swap_remove(i);
             let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
+            // (The stretch's addresses are anybody's from here on: nothing in it is struck out late.)
+            self.fade(|_, from, _| (at..at + bytes).contains(&from));
             self.structures.leave_bare(at, bytes, now);
             return true;
         }
@@ -1062,18 +1079,36 @@ impl Rays {
         if t.built.is_some() && !t.geometry {
             self.tells(Change::Left(self.structures.va + at));
         }
+        if t.listed {
+            self.fading.lock().unwrap_or_else(|e| e.into_inner()).push((now, at, t.clone()));
+        } else {
+            self.goes(at, t, now);
+        }
+    }
+
+    /// Strikes out and lets go those given back that are `chosen` (since which frame, where, how long).
+    fn fade(&self, chosen: impl Fn(u64, u64, u64) -> bool) {
+        // (Locked until they are gone: who deals a place out again finds them here, or struck out.)
+        let mut fading = self.fading.lock().unwrap_or_else(|e| e.into_inner());
+        for (since, at, t) in fading.extract_if(.., |(since, at, t)| chosen(*since, *at, t.len)) {
+            self.goes(at, &t, since);
+        }
+    }
+
+    /// One given back in the frame `since` leaves the list of places, and its memory and what is kept for it go.
+    fn goes(&self, at: u64, t: &Taken, since: u64) {
         // (From here on no structure of instances is built with it.)
         self.places.put((at / ALIGN) as u32, NOWHERE);
         if let Some((place, bytes)) = t.beside {
-            self.pool.leave(place, bytes, now);
+            self.pool.leave(place, bytes, since);
         }
         for entry in t.unpacked_ibs.iter().flatten() {
-            self.ib_cache.leave(entry.off, entry.bytes, now);
+            self.ib_cache.leave(entry.off, entry.bytes, since);
         }
         if t.dealt {
-            self.structures.leave_memory(at, t.len, now);
+            self.structures.leave_memory(at, t.len, since);
         } else {
-            self.structures.leave(at, t.len, now);
+            self.structures.leave(at, t.len, since);
         }
     }
 
@@ -1092,6 +1127,15 @@ impl Rays {
             return None;
         }
         self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| (t.len, t.built)))
+    }
+
+    /// The kind of what is built at a structure's address. `None`: it has no memory. `Some(None)`: nothing is built there. `Some(Some(true))`: one of
+    /// instances (a TLAS). `Some(Some(false))`: one of geometry (a BLAS).
+    pub(super) fn top_at(&self, address: u64) -> Option<Option<bool>> {
+        if !self.holds(address) {
+            return None;
+        }
+        self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| t.built.map(|_| !t.geometry)))
     }
 
     /// For diagnostics: what lies at an address where no structure's memory begins.
@@ -1169,6 +1213,7 @@ impl Rays {
         t.built = Some(built);
         t.geometry = !varies;
         let place = t.beside.map(|(place, _)| place as u32);
+        t.listed = !varies && place.is_some();
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
         // given it, or the very one it builds, has every ray miss everything.)
         self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
@@ -1204,6 +1249,7 @@ impl Rays {
                 self.ib_cache.leave(entry.off, entry.bytes, now);
             }
             t.geometry = source.geometry;
+            t.listed = source.geometry && source.beside.is_some();
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
             (t.update_scratch, t.unpacked_ibs) = (source.update_scratch, source.unpacked_ibs);
         }
@@ -1313,6 +1359,7 @@ impl Rays {
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        self.fade(|since, _, _| since + FADES <= now);
         // Windows is asked at most once a frame, and only if one of them has memory to give back.
         let tight = LazyCell::new(super::field::pressure_trim);
         self.structures.collect(now, || *tight);
@@ -1480,6 +1527,41 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
     assert!(r.given_back(a, "test"));
     assert!(r.compaction(a, b).is_none());
     assert!(r.given_back(b, "test"));
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn a_given_back_blas_stays_listed_for_three_frames_unless_its_address_is_dealt_out_again() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let mapper = Mapper::new(&gpu.device).unwrap();
+    let r = Rays::new(&gpu.device, &mapper).unwrap();
+    // SAFETY: the test owns this mapping.
+    let listed = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let built = Built { flags: ALLOW_COMPACTION, sum: 42, small: false };
+    // The source of a smaller copy no longer has the triangles, but instances that name it still lead to them.
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    assert_eq!(r.top_at(a), Some(None));
+    let place = r.built(a, built, 256, false);
+    assert_eq!(r.top_at(a), Some(Some(false)));
+    r.made_small(a, b);
+    assert!(r.given_back(a, "test"));
+    assert_eq!((r.top_at(a), listed(a)), (None, place));
+    (1..FADES).for_each(|_| r.frame());
+    assert_eq!(listed(a), place);
+    r.frame();
+    assert_eq!(listed(a), NOWHERE);
+    // A place the engine deals out again is struck out at once, and nothing strikes out what is built there next.
+    let stretch = r.take_stretch(1 << 20).unwrap();
+    assert!(r.piece(stretch, 4096));
+    r.built(stretch, built, 256, false);
+    assert!(!r.given_back(stretch, "test"), "its first piece");
+    assert!(r.piece(stretch, 4096));
+    assert_eq!(listed(stretch), NOWHERE);
+    let next = r.built(stretch, built, 256, false);
+    (0..=FADES).for_each(|_| r.frame());
+    assert_eq!(listed(stretch), next);
+    r.built(b, built, 256, true);
+    assert_eq!((r.top_at(b), listed(b)), (Some(Some(true)), NOWHERE));
     assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
