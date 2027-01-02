@@ -2285,6 +2285,8 @@
         "setting.stretch.label": "Stretch",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",
         "setting.subsurface_scatter_quality.label": "Rozpraszanie podpowierzchniowe",
+        "setting.sun_shadow_sharpness.about": "Ostrzejsze krawędzie cieni słońca z ray tracingu, dla cienkich rzeczy jak ogrodzenia. Normalna to miękkość z gry. Wymaga LARP_RAW_SHADOWS=sun i Ray Reconstruction.",
+        "setting.sun_shadow_sharpness.label": "Ostrość cieni słońca",
         "setting.supersampling.about": "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080.",
         "setting.supersampling.label": "Supersampling",
         "setting.sync_interval.about": "Liczba odświeżeń ekranu na klatkę; ustala liczbę klatek tylko wtedy, gdy limit klatek wynosi 0.",

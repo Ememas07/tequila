@@ -2027,6 +2027,9 @@ Few rays of water find a lamp, and each that does would flash. With `LARP_RR_WAT
 
 They have no variables (`rr_glow.rs`, `raw_water.hlsl`). `LARP_RR_RAW_WATER_TRY=<file>` goes before them, for trying single numbers while the game runs.
 
+With raw shadows of the sun, `sun_shadow_sharpness` beside them makes the sun narrower than the title says, at once: half, a quarter or a twentieth as wide
+(`sharp`, `sharper`, `sharpest`). Edges are sharper then, and fewer rays disagree, so thin shadows such as a fence's hold together in motion.
+
 ## Light by paths (VIPT)
 
 `render/vipt.rs`, F10 > Ray Tracing > VIPT Path Tracing (`vipt`; off by default), after VIPT 0.4.2 by noasden. It is a hybrid: the engine draws its surfaces and

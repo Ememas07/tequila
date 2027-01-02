@@ -149,14 +149,20 @@ struct SunView
     // original Near Shadow TLAS, mask 0xE5), instead of unconditionally committing class-3
     // leaf triangles solid.
     bool leaf_mode;
+
+    // How wide the sun is, of what the game says: 1, or less for sharper edges (`sun_shadow_sharpness`).
+    float sun_width;
 };
 
-SunView sun_view(uint pass, uint title, bool leaf_mode)
+// `told`: bit 0 for leaf_mode, and in bits 8 to 15 by how many hundredths the sun is narrower than the game says.
+SunView sun_view(uint pass, uint title, uint told)
 {
     SunView v;
     v.pass = pass;
     v.title = title;
-    v.leaf_mode = WaveReadLaneFirst(leaf_mode);
+    told = WaveReadLaneFirst(told);
+    v.leaf_mode = (told & 1u) != 0u;
+    v.sun_width = saturate(1.0f - 0.01f * float((told >> 8u) & 255u));
 
     uint view_raw = sun_slot_u(pass, 128u);
     uint view_slot = min(view_raw, 999999u);
@@ -519,7 +525,7 @@ bool sun_surface_fast(SunView v, uint2 pixel, float depth, uint flags, bool laye
     s.tmin = max(0.001000000047497451305389404296875f, (start + start) + bias);
     float away_f = clamp(0.01666666753590106964111328125f * (distance - 140.0f), 0.0f, 1.0f);
     s.far_step = (away_f * (away_f * (3.0f - 2.0f * away_f))) * (-5.0f) + 8.5f;
-    s.disc = sqrt(max(0.0f, 1.0f - cosine * cosine));
+    s.disc = v.sun_width * sqrt(max(0.0f, 1.0f - cosine * cosine));
 
     // The far query looks at one side of the triangles, and with the distance at the opaque ones alone.
     uint sides = (0.0f < moves) ? 16u : 32u;
@@ -610,25 +616,33 @@ SunRay sun_aim(SunView v, SunPixel s, float3 base_u, uint r_idx)
 // Whether the sun can light the surface along this ray at all.
 bool sun_faces(SunPixel s, SunRay r) { return (s.back != 0.0f) || !(0.0f >= r.facing); }
 
-// Per-triangle barycentric vertex-UV alpha test for non-opaque foliage candidates in scene0
-// (matches trace_shadow_rays.hlsli:158-375; uses SUN_SAMPLER_FIBRE s2, the wrap linear sampler).
-bool sun_commits_vertex_uv(SunView v, uint rec, uint rec0, uint rec4, uint primitive, float2 bary)
+// Per-triangle barycentric vertex-UV alpha test for non-opaque candidates: cards of leaves, chain-link fences and gratings
+// (the reads match trace_shadow_rays.hlsli:158-375; uses SUN_SAMPLER_FIBRE s2, the wrap linear sampler).
+// Which of them may take the sun away is as in sun_leaf_alpha.hlsli, so that raw shadows have what the others have: leaves
+// (class 3) always; any other kind never with bit 9, and from behind only where bit 8 says that it has two sides. (Without
+// that a road marking, whose back the ray from the road meets, would shadow the road.)
+bool sun_commits_vertex_uv(SunView v, uint rec, uint rec0, uint rec4, uint primitive, float2 bary, bool front)
 {
-    if ((rec0 & (0x3C000u | 0x1000u | 0x0800u | 0x0200u)) != 0u)
+    bool leaf = (rec0 & 7u) == 3u;
+    if ((rec0 & 0x3C000u) != 0u)
+    {
+        return false;
+    }
+    if (!leaf && (((rec0 & 0x0200u) != 0u) || (!front && ((rec0 & 0x0100u) == 0u))))
     {
         return false;
     }
     float alpha_ref = asfloat(sun_load_fast(v.records_slot, v.records_shift, rec + 84u));
     if (!(0.0f < alpha_ref))
     {
-        return (rec0 & 7u) == 3u;
+        return leaf;
     }
     uint2 r12_16 = sun_load2_fast(v.records_slot, v.records_shift, rec + 12u);
     uint idx_slot = (r12_16.x << 5u) >> 5u;
     uint vtx_slot = (r12_16.y << 5u) >> 5u;
     if ((idx_slot == 0u) || (vtx_slot == 0u))
     {
-        return (rec0 & 7u) == 3u;
+        return leaf;
     }
 
     uint idx_buf_slot = min(idx_slot, 606782u);
@@ -694,16 +708,17 @@ bool sun_commits_vertex_uv(SunView v, uint rec, uint rec0, uint rec4, uint primi
 }
 
 // Fast alpha-test commit using hoisted buffer slots and shifts (zero table_lists/view_shifts loads per candidate).
-bool sun_commits_fast(SunView v, uint leg, uint record, uint instance, uint primitive, float2 bary, float3 at, SamplerState smp)
+bool sun_commits_fast(SunView v, uint record, uint instance, uint primitive, float2 bary, bool front, float3 at, SamplerState smp)
 {
     uint rec = record * 116u;
     uint rec4 = sun_load_fast(v.records_slot, v.records_shift, rec + 4u);
     if ((32u & rec4) == 0u)
     {
         uint rec0 = sun_load_fast(v.records_slot, v.records_shift, rec);
-        if (v.leaf_mode && (leg < 2u))
+        // (Near and far: a fence is as often among what the far query looks at.)
+        if (v.leaf_mode)
         {
-            return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary);
+            return sun_commits_vertex_uv(v, rec, rec0, rec4, primitive, bary, front);
         }
         return 3u == (7u & rec0);
     }
@@ -754,11 +769,11 @@ SunReach sun_reaches(SunView v, SunPixel s, SunRay r)
             if ((q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                 && sun_commits_fast(
                     v,
-                    leg,
                     q.CandidateGeometryIndex() + (16383u & q.CandidateInstanceContributionToHitGroupIndex()),
                     q.CandidateInstanceID(),
                     q.CandidatePrimitiveIndex(),
                     q.CandidateTriangleBarycentrics(),
+                    q.CandidateTriangleFrontFace(),
                     ray.Direction * q.CandidateTriangleRayT() + ray.Origin,
                     SUN_SAMPLER_ALPHA))
             {

@@ -236,6 +236,8 @@ pub enum Ours {
     WaterBrightness,
     /// From spread and smooth (0) to as the rays found them (4).
     WaterSharpness,
+    /// How wide the sun is for its raw shadows, in hundredths of what the title says (`render::raw_shadows`): less is sharper.
+    SunSharpness,
     /// Threads that compile pipelines before play (0: all but two).
     PreloadWorkers,
     /// The light of the finished picture on a screen in HDR, times this.
@@ -411,7 +413,7 @@ impl Ours {
         match self {
             Self::DolbyVision | Self::SteadyLight | Self::WaterSteady => "off",
             Self::WaterBrightness => "100%",
-            Self::WaterSharpness => "normal",
+            Self::WaterSharpness | Self::SunSharpness => "normal",
             Ours::PadFirstPerson | Ours::AntiLag2 => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -1893,6 +1895,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
         target: Target::Ours(Ours::WaterSharpness),
         choices: &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sun_shadow_sharpness",
+        page: Page::Picture,
+        label: "Sun shadow sharpness",
+        about: "Sharper edges on the sun's ray-traced shadows, for thin things such as fences. Normal is as soft as the game makes them. Needs LARP_RAW_SHADOWS=sun and Ray Reconstruction.",
+        target: Target::Ours(Ours::SunSharpness),
+        choices: &[c("normal", 100.0), c("sharp", 50.0), c("sharper", 25.0), c("sharpest", 5.0)],
         when: When::Now,
         env: None,
     },

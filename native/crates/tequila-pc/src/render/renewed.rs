@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 
 use super::desc::Stage;
 
+pub(super) mod fences;
 pub(super) mod leaves;
 pub(super) mod normals;
 
@@ -142,7 +143,7 @@ pub(super) fn named() -> super::compiled::Name {
     let stays = light_stays();
     let choice = light_choice(stays, steady_leaves(), super::raw::wanted(), straight());
     let base = named_for(choice);
-    normals::named(leaves::named(with_cones(base, use_signed_cones())))
+    fences::named(normals::named(leaves::named(with_cones(base, use_signed_cones()))))
 }
 
 fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {

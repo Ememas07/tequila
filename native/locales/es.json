@@ -2287,6 +2287,8 @@
     "setting.stretch.label": "Stretch",
     "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
     "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
+    "setting.sun_shadow_sharpness.about": "Bordes más nítidos en las sombras del sol con trazado de rayos, para cosas finas como vallas. Normal es tan suave como en el juego. Requiere LARP_RAW_SHADOWS=sun y Ray Reconstruction.",
+    "setting.sun_shadow_sharpness.label": "Nitidez de las sombras del sol",
     "setting.supersampling.about": "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080.",
     "setting.supersampling.label": "Supersampling",
     "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",

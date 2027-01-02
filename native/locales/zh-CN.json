@@ -2289,6 +2289,8 @@
         "setting.stretch.label": "拉伸画面",
         "setting.subsurface_scatter_quality.about": "low 低，medium 中，high 高，ultra 极高。 次表面散射质量（皮肤等材质）。",
         "setting.subsurface_scatter_quality.label": "次表面散射",
+        "setting.sun_shadow_sharpness.about": "让太阳的光线追踪阴影边缘更锐利，适合围栏等细小物体。“普通”与游戏原本的柔和度相同。需要 LARP_RAW_SHADOWS=sun 和 Ray Reconstruction。",
+        "setting.sun_shadow_sharpness.label": "太阳阴影锐度",
         "setting.supersampling.about": "off 关闭。 以更高分辨率渲染后缩小到目标分辨率。上限为 3840×2160，Series S 为 2560×1440。",
         "setting.supersampling.label": "超级采样",
         "setting.sync_interval.about": "每帧持续的屏幕刷新次数。仅在帧率上限为 0 时生效。",

@@ -891,6 +891,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::WaterSteady => crate::render::raw::ask_water_steady(value.unwrap_or(0.0) as u32),
         Ours::WaterBrightness => crate::render::raw::ask_water_brightness(value.unwrap_or(1.0)),
         Ours::WaterSharpness => crate::render::raw::ask_water_sharpness(value.unwrap_or(2.0) as u32),
+        Ours::SunSharpness => crate::render::raw_shadows::ask_sun_width(value.unwrap_or(100.0)),
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),

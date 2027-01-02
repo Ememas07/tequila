@@ -2285,6 +2285,8 @@
         "setting.stretch.label": "Stretch",
         "setting.subsurface_scatter_quality.about": "Kvalita podpovrchového rozptylu světla, například v kůži.",
         "setting.subsurface_scatter_quality.label": "Podpovrchový rozptyl světla",
+        "setting.sun_shadow_sharpness.about": "Ostřejší okraje stínů slunce sledovaných paprsky, pro tenké věci jako ploty. Normální je měkkost podle hry. Vyžaduje LARP_RAW_SHADOWS=sun a Ray Reconstruction.",
+        "setting.sun_shadow_sharpness.label": "Ostrost slunečních stínů",
         "setting.supersampling.about": "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080.",
         "setting.supersampling.label": "Supersampling",
         "setting.sync_interval.about": "Počet obnovení displeje na jeden snímek. Snímkovou frekvenci určuje pouze při nastavení limitu snímkové frekvence na 0.",

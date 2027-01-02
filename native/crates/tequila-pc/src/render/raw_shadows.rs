@@ -11,7 +11,7 @@
 //!
 //! From Tequila's `crates/larp-gpu/src/raw_shadows.rs`, which has it from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer, GPL-3.0-or-later).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 
 use super::pack::RAW_SHADOWS;
 use super::programs::Programs;
@@ -73,6 +73,34 @@ fn leaves() -> u32 {
         on
     });
     on.into()
+}
+
+/// By how many hundredths the sun is narrower for its raw shadows than the title says (`sun_shadow_sharpness`).
+static NARROWER: AtomicU32 = AtomicU32::new(0);
+
+/// The sun is `hundredths` as wide as the title says, for its raw shadows.
+pub(crate) fn ask_sun_width(hundredths: f64) {
+    NARROWER.store(100 - hundredths.round().clamp(0.0, 100.0) as u32, Relaxed);
+}
+
+/// Why the choice of it has no effect now, for its row in the menu.
+pub(crate) fn sun_status() -> &'static str {
+    if !mode().covers(Group::Sun) {
+        "No effect now: raw sun shadows are off (LARP_RAW_SHADOWS=sun)."
+    } else if !super::rr::on() {
+        "No effect now: Ray Reconstruction is off."
+    } else {
+        ""
+    }
+}
+
+/// The word the raw traces of the sun are told ([`add_word`]; `sun_view` in `shaders/replace/raw/sun_surface.hlsli` takes it apart).
+fn told() -> u32 {
+    word_of(leaves(), NARROWER.load(Relaxed))
+}
+
+fn word_of(leaves: u32, narrower: u32) -> u32 {
+    leaves | narrower.min(100) << 8
 }
 
 // ---- Whether Ray Reconstruction cleans the frame that is recorded ------------------------------------------------------------------------------
@@ -161,6 +189,15 @@ impl Group {
 #[cfg(test)]
 pub(super) fn all() -> Vec<(u64, u8)> {
     Group::ALL.into_iter().flat_map(Group::hashes).map(|hash| (hash, RAW_SHADOWS)).collect()
+}
+
+/// Gives the raw traces of the sun the word they are [`told`] of leaves and the sun's width in: the engine's own programs read nothing there, so a pack's lists do
+/// not name it. Without it they read nought, and then only leaves take the sun away, as solid cards, and fences never do.
+pub(super) fn add_word(hash: u64, to: &mut super::bindings::Bindings) {
+    use super::plan::Source;
+    if matches!(Part::of(hash), Some((Group::Sun, Part::Trace))) && to.words.iter().all(|w| w.0 != 0) {
+        to.words.push((0, Source::Constant { slot: 0, dword: 0 }));
+    }
 }
 
 /// The raw programs to be made at the start, by hash and form.
@@ -356,7 +393,7 @@ impl Chains {
         };
         match self.next(group, part, group.run(), decide) {
             None => Does::Nothing,
-            Some(true) if group.hashes().any(|h| h == hash) => Does::Raw((group == Group::Sun && part == Part::Trace).then(leaves)),
+            Some(true) if group.hashes().any(|h| h == hash) => Does::Raw((group == Group::Sun && part == Part::Trace).then(told)),
             Some(true) if part == Part::Packed => Does::Told,
             Some(_) => Does::AsBefore,
         }
@@ -608,6 +645,26 @@ mod tests {
         assert_eq!(asked, [Group::Sun, Group::Lamps]);
     }
 
+    #[test]
+    fn a_narrower_sun_stands_beside_the_leaves() {
+        assert_eq!([word_of(1, 0), word_of(0, 0), word_of(1, 95), word_of(0, 50), word_of(1, 900)], [1, 0, 0x5f01, 0x3200, 0x6401]);
+    }
+
+    #[test]
+    fn the_suns_traces_get_the_word_they_are_told_of_leaves_in() {
+        use super::super::{bindings::tests::{COMPUTE, Data}, plan::Source};
+        for (hash, group, part, _) in PROGRAMS {
+            let mut b = Data { words: vec![[4, 0, 2, 0], [7, 0, 0x10a, 0]], ..Data::of(COMPUTE) }.read().unwrap();
+            let before = (b.words.clone(), b.word_count());
+            add_word(hash, &mut b);
+            add_word(hash, &mut b);
+            let told = (group, part) == (Group::Sun, Part::Trace);
+            assert_eq!(b.words[..2], before.0[..], "{hash:016x}");
+            assert_eq!(b.words.get(2), told.then_some(&(0, Source::Constant { slot: 0, dword: 0 })), "{hash:016x}");
+            assert_eq!((b.words.len(), b.word_count()), (2 + usize::from(told), before.1), "{hash:016x}: once, and the signature stays as long");
+        }
+    }
+
     /// (`TEQUILA_TEST_PACK`.)
     #[test]
     fn the_pack_has_every_raw_form() {
@@ -618,7 +675,12 @@ mod tests {
         let pack = super::super::pack::Pack::open(&file).unwrap();
         for hash in Group::ALL.into_iter().flat_map(Group::hashes) {
             let form = pack.second(hash, super::super::desc::Stage::Compute, RAW_SHADOWS).unwrap_or_else(|| panic!("{hash:016x}"));
-            assert!(form.is_ok(), "{hash:016x}");
+            let words = &form.unwrap_or_else(|e| panic!("{hash:016x}: {e}")).bindings.words;
+            let told = words.iter().filter(|w| w.0 == 0).map(|w| w.1).collect::<Vec<_>>();
+            if matches!(Part::of(hash), Some((Group::Sun, Part::Trace))) {
+                // (What the recorder puts [`Does::Raw`]'s word in the place of.)
+                assert!(matches!(told[..], [super::super::plan::Source::Constant { dword: 0, .. }]), "{hash:016x}: it is not told of leaves: {words:?}");
+            }
         }
     }
 }

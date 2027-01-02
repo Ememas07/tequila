@@ -2289,6 +2289,8 @@
         "setting.stretch.label": "Stretch",
         "setting.subsurface_scatter_quality.about": "Qualität der Subsurface Scattering (Haut usw.).",
         "setting.subsurface_scatter_quality.label": "Subsurface Scattering",
+        "setting.sun_shadow_sharpness.about": "Schärfere Kanten der Raytracing-Schatten der Sonne, für Dünnes wie Zäune. Normal ist so weich wie im Spiel. Benötigt LARP_RAW_SHADOWS=sun und Ray Reconstruction.",
+        "setting.sun_shadow_sharpness.label": "Schärfe der Sonnenschatten",
         "setting.supersampling.about": "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080.",
         "setting.supersampling.label": "Supersampling",
         "setting.sync_interval.about": "Bildschirm-Refreshes pro Frame; wirkt nur bei FPS-Limit 0.",

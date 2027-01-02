@@ -169,7 +169,7 @@ pub(crate) mod programs;
 mod proton_eh;
 pub(crate) mod raw;
 mod raw_seen;
-mod raw_shadows;
+pub(crate) mod raw_shadows;
 mod raw_title;
 pub(crate) mod rays;
 mod rays_warm;

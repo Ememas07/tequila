@@ -800,7 +800,11 @@ impl Pack {
             _ => return None,
         };
         let entry = self.entry((hash, stage, form))?;
-        Some(self.bindings(entry).map(|bindings| Program { code: self.code(entry), bindings }))
+        let mut code = self.code(entry);
+        if form == RAW_SHADOWS && self.builtins.enabled && let Some(new) = super::renewed::fences::of(hash, stage, &code) {
+            code = Code(Source::Renewed(new));
+        }
+        Some(self.bindings(entry).map(|bindings| Program { code, bindings }))
     }
 
     fn binding_bytes(&self, entry: &Entry) -> &[u8] {
@@ -824,6 +828,9 @@ impl Pack {
             }
             if (stage, entry.form) == (Stage::Compute, USUAL) {
                 super::recorder::lamp_history::add_words(entry.hash, &mut read);
+            }
+            if (stage, entry.form) == (Stage::Compute, RAW_SHADOWS) {
+                super::raw_shadows::add_word(entry.hash, &mut read);
             }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }

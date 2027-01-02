@@ -139,7 +139,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "frame_generator" | "frame_generation" | "cutscene_gate" | "reflex" | "amd_anti_lag2" | "frame_warp" | "frame_warp_reach" => FRAME_GEN_PAGE,
 
         // 4. Ray Tracing
-        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "path_tracing"
+        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "sun_shadow_sharpness" | "path_tracing"
         | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
@@ -226,7 +226,7 @@ const UPSCALING_ORDER: &[&str] = &[
 /// Who makes them, how many, when they rest, then the delay.
 const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutscene_gate", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"];
 const RAY_TRACING_ORDER: &[&str] = &[
-    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness",
+    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness", "sun_shadow_sharpness",
     "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
@@ -532,7 +532,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
 
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
-    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures | Target::Ours(Ours::WaterSteady | Ours::WaterSharpness)) || (def.key == "vignette" && def.when == When::Now)
+    has_track(def) || matches!(def.target, Target::Reno4(_) | Target::Exposure | Target::SharperTextures | Target::Ours(Ours::WaterSteady | Ours::WaterSharpness | Ours::SunSharpness)) || (def.key == "vignette" && def.when == When::Now)
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -624,6 +624,7 @@ fn status(o: &Shown) -> String {
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         Target::Ours(what @ (Ours::WaterSteady | Ours::WaterBrightness | Ours::WaterSharpness)) => render::raw::water_status(what != Ours::WaterSteady).into(),
+        Target::Ours(Ours::SunSharpness) => render::raw_shadows::sun_status().into(),
         _ => String::new(),
     }
 }

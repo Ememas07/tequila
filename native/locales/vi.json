@@ -2285,6 +2285,8 @@
         "setting.stretch.label": "Stretch",
         "setting.subsurface_scatter_quality.about": "Chất lượng tán xạ dưới bề mặt (da và tương tự).",
         "setting.subsurface_scatter_quality.label": "Tán xạ dưới bề mặt",
+        "setting.sun_shadow_sharpness.about": "Cạnh bóng mặt trời dò tia sắc nét hơn, cho vật mảnh như hàng rào. Bình thường là mềm như trong trò chơi. Cần LARP_RAW_SHADOWS=sun và Ray Reconstruction.",
+        "setting.sun_shadow_sharpness.label": "Độ sắc nét bóng mặt trời",
         "setting.supersampling.about": "Draws a larger picture than the Resolution and brings it down to it. Only up to 3840x2160 (2560x1440 on Series S): 1.5 at 2560x1440, 2 at 1920x1080.",
         "setting.supersampling.label": "Supersampling",
         "setting.sync_interval.about": "Số lần làm mới màn hình cho mỗi khung hình; chỉ quyết định tốc độ khung hình khi giới hạn FPS là 0.",

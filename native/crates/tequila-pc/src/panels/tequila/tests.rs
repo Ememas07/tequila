@@ -990,8 +990,8 @@ fn the_start_shows_how_many_pipelines_there_are() {
 }
 
 #[test]
-fn the_lamps_in_water_are_set_below_max_ray_tracing() {
-    let keys = ["beer_rr", "water_steady", "water_brightness", "water_sharpness"];
+fn the_lamps_in_water_and_the_sun_are_set_below_max_ray_tracing() {
+    let keys = ["beer_rr", "water_steady", "water_brightness", "water_sharpness", "sun_shadow_sharpness"];
     let all = larp_game::settings::SETTINGS;
     let of = |key: &str| all.iter().find(|s| s.key == key).unwrap();
     assert!(keys.iter().all(|key| menu::page_of_key(key) == Some(menu::RAY_TRACING_PAGE)));
