@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Or
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use super::space::frame_pieces::Pieces;
+
 /// A line of a cache, and what the card's memory is best written in.
 const LINE: usize = 64;
 /// What the check looks at in one piece.
@@ -61,6 +63,8 @@ pub(crate) struct Cached {
     own: usize,
     card: usize,
     len: usize,
+    /// The copy has memory in pieces, and `card` is nothing.
+    parts: Option<Pieces>,
     small_copy: bool,
     /// One stretch (ONE) and the byte count per update, distributed over cache lines.
     sent: Box<[Sent]>,
@@ -109,11 +113,27 @@ impl Cached {
         let shards = if super::dlss_inputs::says("LARP_PC_CACHED_SHARDS") { SHARDS } else { 1 };
         Cached {
             own, card, len, pieces,
+            parts: None,
             small_copy: super::dlss_inputs::says("LARP_PC_CACHED_SMALL_COPY"),
             sent: (0..shards).map(|_| Sent::default()).collect(),
             counters: Counters::default(),
             watch: checked().then(|| Watch::new(len)),
         }
+    }
+
+    /// The same, where the copy gets its memory in pieces: the card reads the processor's bytes where it has none.
+    pub(crate) fn in_pieces_of(own: usize, len: usize) -> Cached {
+        // SAFETY: with pieces nothing is written at `card`.
+        Cached { parts: Some(Pieces::new(len)), ..unsafe { Cached::new(own, own % LINE, len) } }
+    }
+
+    pub(super) fn in_pieces(&self) -> Option<&Pieces> {
+        self.parts.as_ref()
+    }
+
+    /// Where the processor has it.
+    pub(super) fn own(&self) -> usize {
+        self.own
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -145,6 +165,8 @@ impl Cached {
     fn whole(&self, at: usize, bytes: usize, copy: impl Fn(usize, usize)) {
         let Some((off, n)) = self.inside(at, bytes) else { return };
         let began = Instant::now();
+        // (For [`Pieces::each`].)
+        std::sync::atomic::fence(SeqCst);
         let mut from = off;
         while from < off + n {
             let (block, to) = (&self.pieces[from / BLOCK], ((from / BLOCK + 1) * BLOCK).min(off + n));
@@ -175,8 +197,12 @@ impl Cached {
     /// `n` bytes at `off` are in here.
     unsafe fn copy(&self, off: usize, n: usize) {
         let from = (self.own + off) as *const u8;
-        // SAFETY: the caller's.
-        unsafe { send(from, (self.card + off) as *mut u8, n, self.small_copy) };
+        match &self.parts {
+            // SAFETY: the caller's.
+            None => unsafe { send(from, (self.card + off) as *mut u8, n, self.small_copy) },
+            // SAFETY: as above, and a piece has memory for all of itself.
+            Some(parts) => parts.each(off, n, |to, off, n| unsafe { send((self.own + off) as *const u8, to as *mut u8, n, self.small_copy) }),
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -271,6 +297,13 @@ impl Cached {
         all
     }
 
+    /// For the log: how much behind the frame heaps the engine was ever done with, piece by piece (the lasting data, which goes as a whole, not).
+    fn said_behind(&self, parts: &Pieces) -> String {
+        let behind = &self.pieces[(parts.behind_heaps() / BLOCK).min(self.pieces.len())..];
+        let said = behind.iter().filter(|p| p.load(Relaxed) != 0).count();
+        format!("{} of {} KiB behind the frame heaps were ever said to be done", (said * BLOCK) >> 10, (behind.len() * BLOCK) >> 10)
+    }
+
     /// Its bytes.
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -292,7 +325,7 @@ impl Cached {
             bytes >> 20,
             large >> 20,
             ns as f64 / 1e6
-        )
+        ) + &self.parts.as_ref().map_or(String::new(), |p| format!("; {}, {}", p.line(), self.said_behind(p)))
     }
 }
 

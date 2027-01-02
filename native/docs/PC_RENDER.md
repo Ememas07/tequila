@@ -147,6 +147,11 @@ six frames after the last one went (frames that count, see below). It is card me
   for the caches are small. We say it at the call (`draw_described`). `LARP_PC_RENDER_CACHED_CHECK=1` finds such things: it keeps what was said, and
   at each turn of the frame heaps looks whether what was written by the turn before has been said since, by whom how much, and now and then
   at all of the memory. What is left there are the links between the free pieces of the transforms' pools, which are the processor's own.
+* **The copy has memory only where the engine gets to** (`frame_pieces.rs`; `LARP_PC_FRAME_PIECES=0`: all of it). The three frame heaps in it have three
+  turns each, of 18, 2.5 and 10 MiB, and a frame used at most 8.4, 1.7 and 2.4 MiB of them in 122 runs. So the first 8 and 3 MiB of each turn of the
+  large ones have memory from the start, with all that is no frame heap, and the rest comes in pieces of 1 MiB when a frame comes within 1 MiB of it.
+  Where there is none yet the card is shown the processor's own bytes, so a frame that suddenly needs more is right at once, only slower to read. A
+  thread of its own makes the pieces, and one comes into use as its turn begins, when no list reads there. The log says how much has memory.
 * **The frame heaps' turn does not overtake the copying** (`turns.rs`). With each frame the engine counts on (`+0x302810`), starts that job, and soon
   after turns the heaps (`+0x26784B0`: its variables name the memory of the frame after). The job reads the variables as it comes to each heap, and
   nothing keeps the turn from being first; on the console the job was over in time. Copying takes longer: 0.7 ms a frame, and 34 ms in a build with
@@ -294,6 +299,7 @@ of the engine's says so. **Whatever has a fixed size and holds constants has to 
   the frames' data are to be at one place (`+0xA943918`) and how they are shared out from a list of numbers in KiB (the eighth of the first
   argument of `+0xCC8170`); both are raised before it reads them, and the block, the pool, its map and the views of all that come out right by
   themselves. When it is full all the same, everybody gets the same spare piece at its beginning: a wrong colour, not a wrong write.
+  The log has the bytes in use, and the steps of 256 with something in them: the second is what the pool runs out of first.
 * **Pages of the frames' memory** (216 of 128 KiB): a thread that finds none sleeps a millisecond at a time until the card is done with the oldest
   one. A street takes 65 a frame. The log says how long threads waited.
 * **The frame heaps** (draw records, transforms, lists of instances) stop the game when they run over; they hold no constants. The log has the

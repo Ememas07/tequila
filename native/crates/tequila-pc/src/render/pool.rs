@@ -33,6 +33,8 @@ pub(crate) struct Pool {
     tight: AtomicU64,
     shared: AtomicU64,
     most: AtomicU64,
+    /// The same in whole steps of 256 bytes.
+    most_steps: AtomicU64,
 }
 
 /// A block of the pool: where, and whether it is the spare piece, which everybody gets who comes when the pool is full.
@@ -130,6 +132,18 @@ impl Map {
         }
     }
 
+    /// Bytes of the steps of 256 with something in them, without the spare piece: with blocks on 256 that is what the pool runs out of.
+    fn steps_used(&self) -> u64 {
+        let first = self.up(self.spare, STEP);
+        let free = |u: u32| {
+            let (word, bit) = ((u / 32) as usize, u % 32);
+            let two = u64::from(self.bits[word].load(Relaxed)) | self.bits.get(word + 1).map_or(0, |b| u64::from(b.load(Relaxed))) << 32;
+            (two >> bit) as u16 == u16::MAX
+        };
+        let taken = (first..).step_by(STEP as usize).take_while(|u| u + STEP <= self.units).filter(|&u| !free(u)).count() as u64;
+        taken * u64::from(STEP) * UNIT
+    }
+
     /// Bytes somebody has, and bytes there are, without the spare piece.
     fn used(&self) -> (u64, u64) {
         let first = (self.spare / 32) as usize;
@@ -177,16 +191,21 @@ impl Pool {
     /// `base` is the engine's image.
     pub(crate) unsafe fn line(&self, base: usize) -> String {
         // SAFETY: the caller's.
-        let (used, all) = unsafe { Map::of(base) }.map_or((0, 0), |m| m.used());
+        let map = unsafe { Map::of(base) };
+        let (used, all) = map.as_ref().map_or((0, 0), |m| m.used());
+        let steps = map.as_ref().map_or(0, |m| m.steps_used());
+        let most_steps = self.most_steps.fetch_max(steps, Relaxed).max(steps);
         let most = self.most.fetch_max(used, Relaxed).max(used);
         format!(
-            "materials' constants: {} blocks taken on 256 bytes, {} for want of room on 16, {} the spare piece; {} of {} KiB in use, {} at the most",
+            "materials' constants: {} blocks taken on 256 bytes, {} for want of room on 16, {} the spare piece; {} of {} KiB in use, {} at the most; in steps of 256 bytes {} KiB, {} at the most",
             self.aligned.load(Relaxed),
             self.tight.load(Relaxed),
             self.shared.load(Relaxed),
             used >> 10,
             all >> 10,
-            most >> 10
+            most >> 10,
+            steps >> 10,
+            most_steps >> 10
         )
     }
 }
@@ -247,7 +266,7 @@ mod tests {
         assert_eq!(f.free(), 1000 - (12 + 16 + 17 + 3 + 1 + 42));
         assert_eq!(take(&f, 0), None);
         // SAFETY: as above.
-        assert!(unsafe { pool.line(f.base()) }.ends_with("1 of 13 KiB in use, 1 at the most"));
+        assert!(unsafe { pool.line(f.base()) }.ends_with("1 of 13 KiB in use, 1 at the most; in steps of 256 bytes 2 KiB, 2 at the most"));
         // What came back serves again once the search has been round, and only as a whole.
         for (at, bytes) in mine.drain(..) {
             f.give_back(at, bytes);

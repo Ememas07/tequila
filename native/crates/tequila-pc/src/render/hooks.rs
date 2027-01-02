@@ -28,6 +28,7 @@ use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, append_waiting, waiting};
 use super::sheet::Sheets;
+use super::space::frame_pieces;
 use super::stock::Stock;
 use super::submit::Submission;
 use super::tokens::{Kept, Left};
@@ -955,7 +956,10 @@ extern "system" fn frames_shared_out(sizes: *mut [u32; 8], a: u64, b: i32) -> u6
             unsafe { (*sizes)[7] += (MORE >> 10) as u32 };
         }
     });
-    original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b)
+    let done = original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b);
+    // SAFETY: the engine's image, and it has just written where its heaps are.
+    listening("the frame heaps' places", |s| s.r.space.frame_heaps_laid_out(unsafe { frame_pieces::turns(s.base) }));
+    done
 }
 
 /// A context takes a page of the frames' memory, and waits for it if the card still reads from the oldest one.
@@ -982,6 +986,8 @@ extern "system" fn heaps_turn() {
             *s.unsaid.lock().unwrap_or_else(|e| e.into_inner()) = text;
         }
     });
+    // SAFETY: the engine's image.
+    let used = unsafe { frame_pieces::used(s.base) };
     // SAFETY: the engine's image, and the function that was called here.
     unsafe {
         s.stock.heaps();
@@ -990,6 +996,8 @@ extern "system" fn heaps_turn() {
     }
     // SAFETY: as above.
     listening("the data of a frame", |s| unsafe { s.turns.turned(s) });
+    // SAFETY: as above.
+    listening("the pieces of the frame heaps", |s| s.r.space.frame_heaps_turned(used, unsafe { frame_pieces::places(s.base) }));
 }
 
 /// The memory of the frames' own data is set up: the processor writes right into the card's.
@@ -997,7 +1005,7 @@ extern "system" fn arena(base: usize, pages: u32, bytes: u32) -> u64 {
     let mut to = base;
     listening("the arena", |s| {
         // SAFETY: the engine calls this as the last step of setting the block up.
-        match unsafe { engine::move_frames(s.base, base, |address, len, named, read| s.r.space.arena(address, len, named, read)) } {
+        match unsafe { engine::move_frames(s.base, base, |address, len, named, read| s.r.space.arena_in_pieces(address, len, named, read)) } {
             Ok((new, len)) => {
                 tracing::info!("PC renderer: the frames' data ({pages} pages of {bytes} bytes at {base:#x}, {} MiB with the heaps behind) lies in memory of ours", len >> 20);
                 to = new;

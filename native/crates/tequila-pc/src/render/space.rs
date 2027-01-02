@@ -66,6 +66,9 @@ use crate::system::pieces;
 #[path = "../journal/taps/space.rs"]
 pub(crate) mod tap;
 
+#[path = "frame_pieces.rs"]
+pub(super) mod frame_pieces;
+
 /// Title addresses lie below this, as all of a program's do. (The title's own heaps lie where Windows puts them: terabytes up.)
 pub(crate) const SPAN: u64 = 1 << 47;
 /// How far apart the windows begin, and the longest thing that surely lies in one.
@@ -2692,7 +2695,9 @@ impl Space {
         // Without card memory the processor can write, the copy would be ordinary memory too: the card reads the tail over the bus either way,
         // so it reads the engine's own bytes there, as it does in front of them.
         let direct = !self.local_upload && cvv::probe::shared() && direct_tail();
-        let copy = match (own != 0 && !direct).then(|| self.heap(own * GRANULE)).transpose() {
+        // (In pieces: the card reads the processor's bytes until a piece is there, `frame_pieces.rs`.)
+        let in_pieces = own != 0 && !direct && self.local_upload && on_card != 0 && frame_pieces::asked();
+        let copy = match (own != 0 && !direct && !in_pieces).then(|| self.heap(own * GRANULE)).transpose() {
             Ok(copy) => copy,
             Err(why) => {
                 drop(b);
@@ -2700,9 +2705,12 @@ impl Space {
                 return Err(why);
             }
         };
-        let copy_local = copy.as_ref().is_some_and(|h| h.local);
+        let copy_local = in_pieces || copy.as_ref().is_some_and(|h| h.local);
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
-        let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        let mut cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
+        if in_pieces {
+            cached = Some(Cached::in_pieces_of(cpu + (card * GRANULE) as usize, (own * GRANULE) as usize));
+        }
         let first = b.heaps.len() as u32;
         // (Where the processor's tail lies: behind the card's part in one shared heap, or in the last heap by itself.)
         let tail = if heaps.len() == 1 { (first, card) } else { (first + 1, 0) };
