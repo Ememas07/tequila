@@ -64,6 +64,7 @@ pub(crate) mod guards;
 mod hair;
 mod hair_rays;
 mod hand_over;
+mod hidden_lamps;
 mod highfps_fixes;
 mod hotspots;
 mod tick_world;
@@ -75,6 +76,7 @@ mod job_wake;
 mod jobpool;
 pub(crate) mod joinwake;
 mod kind_lookup;
+mod lamp_hand;
 mod lamp_sort;
 mod light_halves;
 mod loads;
@@ -101,6 +103,7 @@ mod patch_pair;
 mod people;
 mod phone_exposure;
 mod photo_mode;
+mod picture_table;
 pub(crate) mod pipeline_eh;
 pub mod placement;
 mod poolfull;
@@ -249,6 +252,29 @@ unsafe fn mend(base: usize, switch: &str, rva: usize, old: &[u8], new: &[u8], wh
     }
 }
 
+/// Writes changes to the engine's code that only make sense together. Each of `places` (an offset in the program, and the bytes there) is compared first;
+/// then `write` is called for each, by its number. Where one does not fit or is refused, those before it are undone and the code stays as the engine
+/// has it (`false`). An error: undoing failed, and the program must not start half changed.
+///
+/// # Safety
+/// The program is mapped at `base`, nothing of it runs yet, and `write` changes no bytes but those of its place.
+unsafe fn all_or_none(base: usize, what: &str, places: &[(usize, &[u8])], mut write: impl FnMut(usize) -> Result<(), String>) -> Result<bool, String> {
+    if let Some((rva, _)) = places.iter().find(|&&(rva, old)| !image::matches(base, rva, old)) {
+        tracing::warn!("the engine: {what}: left out: other code at +{rva:#x}");
+        return Ok(false);
+    }
+    for (n, &(rva, _)) in places.iter().enumerate() {
+        let Err(why) = write(n) else { continue };
+        for &(done, old) in places[..n].iter().rev() {
+            let saved = patch_pair::SavedPatch { addr: base + done, orig: old.to_vec() };
+            // SAFETY: by contract; this place was written above.
+            unsafe { saved.restore() }.map_err(|e| format!("the engine: {what}: {why}, and undoing it failed: {e}"))?;
+        }
+        tracing::warn!("the engine: {what}: left out: +{rva:#x}: {why}");
+        return Ok(false);
+    }
+    Ok(true)
+}
 /// The calling thread's block of the program's thread-local data (nought: it has none).
 pub(crate) fn thread_block() -> usize {
     let array: usize;
@@ -444,6 +470,14 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (A walk the update tick waits for, and the order of a frame's lamps, unless `LARP_ANIM_WALK=0` and `LARP_LAMP_SORT=0`.)
     anim_walk::install(base);
     lamp_sort::install(base);
+    // (Light that is gone or wrong for a single frame. The first two are on unless `LARP_PICTURE_TABLE=0` and `LARP_LAMPS_STAY=0`, the third is off
+    // unless `LARP_LAMP_HAND=1`.)
+    // SAFETY: by contract.
+    unsafe {
+        picture_table::install(base)?;
+        hidden_lamps::install(base)?;
+        lamp_hand::install(base)?;
+    }
     kind_lookup::install(base);
     tick_4da0::install(base);
     addon_records::install(base);
