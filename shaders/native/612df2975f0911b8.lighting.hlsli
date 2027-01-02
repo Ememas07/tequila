@@ -300,6 +300,9 @@ uint packIrradiance(float3 c)
     return ((h.x << 17u) & 0xffc00000u) | ((h.y << 7u) & 0x003ff000u) | ((h.z >> 3u) & 0x00000ffcu);
 }
 
+#if !QUAD_MASK
+[earlydepthstencil]
+#endif
 void main(float4 position : SV_Position, out float4 o0 : SV_Target0, out uint o1 : SV_Target1)
 {
     o0 = 0.0f;

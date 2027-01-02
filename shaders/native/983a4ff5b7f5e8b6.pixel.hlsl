@@ -450,6 +450,9 @@ bool applySurface(Camera camera, uint2 pixel, uint sceneBias, uint motionBias, f
     return true;
 }
 
+#ifndef QUAD_MASK
+[earlydepthstencil]
+#endif
 void main(noperspective float4 position : SV_Position)
 {
     uint2 pixel = uint2(position.xy);
