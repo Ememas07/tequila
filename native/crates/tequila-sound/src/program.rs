@@ -54,6 +54,15 @@ places! {
 
 /// The one call that sets memory aside for the hardware. (Its function is an import's; the caller begins the whole mixer.)
 const HEAP: (usize, [u8; 5]) = (0x43A_D933, [0xE8, 0x68, 0x28, 0xB9, 0x01]);
+/// The one call that gives back the memory of a room's blocks. The engine does that before it ends the room, while a thread of ours may still be
+/// writing the last block's echo there. (After Darner `2fa53c64`, GPL-3.0-or-later; found by StayPRO.)
+const BLOCKS: (usize, [u8; 5]) = (0x116_5F8F, [0xE8, 0xBC, 0, 0, 0]);
+/// The function that call is to. It is given where the engine's room keeps the blocks ([`KEPT_AT`]); in that room are the reverb's number (below
+/// nought: none) and the handle ours gave it.
+const GIVE_BACK: usize = 0x116_6050;
+const KEPT_AT: usize = 0x98;
+const NUMBER_AT: usize = 0x60;
+const HANDLE_AT: usize = 0x70;
 /// The function that begins to play through Windows; it stays, called by ours. Its first instructions.
 const ENDPOINT: (usize, [u8; 12]) = (0x1E7_F580, [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]);
 /// Mixing a step begins with the lock of the output and a look whether it plays. If not, the function left by a way out that does not give the
@@ -63,7 +72,7 @@ const UNLOCK: (usize, [u8; 6], [u8; 6]) = (0x526_7747, [0x0F, 0x84, 0xAE, 0x05, 
 /// All places with what must be there.
 fn expected() -> Vec<(usize, &'static [u8])> {
     let mut all: Vec<_> = places().iter().map(|place| (place.rva, place.entry)).collect();
-    all.extend([(HEAP.0, &HEAP.1[..]), (CHANGED.0, &CHANGED.1), (ENDPOINT.0, &ENDPOINT.1), (UNLOCK.0, &UNLOCK.1)]);
+    all.extend([(HEAP.0, &HEAP.1[..]), (BLOCKS.0, &BLOCKS.1), (CHANGED.0, &CHANGED.1), (ENDPOINT.0, &ENDPOINT.1), (UNLOCK.0, &UNLOCK.1)]);
     all
 }
 
@@ -91,6 +100,7 @@ pub unsafe fn install(base: usize) -> Result<usize, String> {
     // SAFETY: as above; the displaced instructions are whole and none has an address in it.
     unsafe {
         larp_loader::call_site(base + HEAP.0, &HEAP.1, memory::heap as *const () as usize).map_err(failed(HEAP.0))?;
+        larp_loader::call_site(base + BLOCKS.0, &BLOCKS.1, give_blocks_back as *const () as usize).map_err(failed(BLOCKS.0))?;
         larp_loader::detour(base + ENDPOINT.0, &ENDPOINT.1, &[], endpoint::begin as *const () as usize, &endpoint::ENGINES)
             .map_err(failed(ENDPOINT.0))?;
         larp_loader::patch(base + UNLOCK.0, &UNLOCK.1, &UNLOCK.2).map_err(failed(UNLOCK.0))?;
@@ -101,6 +111,24 @@ pub unsafe fn install(base: usize) -> Result<usize, String> {
 /// Where something of the program is.
 fn at(rva: usize) -> usize {
     BASE.load(Acquire) + rva
+}
+
+/// In place of the call that gives a room's blocks back: no thread of ours is at them any more, and then the engine's own.
+///
+/// # Safety
+/// The engine's call, with where its room keeps the blocks.
+unsafe extern "system" fn give_blocks_back(kept: usize) {
+    let room = kept - KEPT_AT;
+    // SAFETY: the engine's room, which is there until it has ended.
+    let (number, handle) = unsafe { (((room + NUMBER_AT) as *const i32).read(), ((room + HANDLE_AT) as *const usize).read()) };
+    if number >= 0
+        && let Some(index) = handle.checked_sub(1)
+    {
+        // (It waits for a thread that is at this room, and a block still on its way is made silent while its memory is there.)
+        crate::guard((), || crate::sound().give_up_block(index));
+    }
+    // SAFETY: the function the call was to, with its argument.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize)>(at(GIVE_BACK))(kept) };
 }
 
 /// The engine's function that writes into its rings of samples.
@@ -198,6 +226,17 @@ mod tests {
             let at = |rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 6);
             assert!(places().iter().all(|place| at(place.rva)[0] == 0xE9), "a jump at each");
             assert!(at(HEAP.0)[0] == 0xE8 && at(HEAP.0)[1..5] != HEAP.1[1..]);
+            assert!(at(BLOCKS.0)[0] == 0xE8 && at(BLOCKS.0)[1..5] != BLOCKS.1[1..]);
+            // The engine's own still gets what it was given, for a room without a reverb and for one with a reverb that has no block on its way.
+            // (In its place: mov [rcx], rcx; ret.)
+            ((base + GIVE_BACK) as *mut u8).copy_from_nonoverlapping([0x48, 0x89, 0x09, 0xC3].as_ptr(), 4);
+            for (number, handle) in [(u32::MAX, 0), (0, 1)] {
+                let mut room = [0u64; 0x100 / 8];
+                (room[NUMBER_AT / 8], room[HANDLE_AT / 8]) = (number.into(), handle);
+                let kept = room.as_mut_ptr() as usize + KEPT_AT;
+                give_blocks_back(kept);
+                assert_eq!(std::hint::black_box(room)[KEPT_AT / 8], kept as u64);
+            }
             assert!(at(ENDPOINT.0)[0] == 0xE9 && endpoint::ENGINES.load(Relaxed) != 0);
             assert_eq!(at(UNLOCK.0), UNLOCK.2);
             // They lead to ours: memory asked for where the engine asks for it.
@@ -230,6 +269,13 @@ mod tests {
             assert!(matches!(file[at(rva) - 1], 0xCC | 0xC3), "+{rva:x} is no beginning");
         }
         assert_eq!(file[at(HANDS_OVER.0)..][..7], [&HANDS_OVER.1[..], &(PART as u32).to_le_bytes()].concat());
+        // The blocks' call is to the function that gives them back, and its room's fields are where the function around it reads them.
+        assert_eq!(BLOCKS.0 + 5 + u32::from_le_bytes(BLOCKS.1[1..].try_into().unwrap()) as usize, GIVE_BACK);
+        // push rsi; push rdi; sub rsp, 28h; mov rdi, [rcx]
+        assert_eq!(file[at(GIVE_BACK)..][..9], [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x39]);
+        assert_eq!(file[at(BLOCKS.0 - 7)..][..7], [0x48, 0x81, 0xC1, KEPT_AT as u8, 0, 0, 0], "add rcx, KEPT_AT");
+        assert_eq!(file[at(0x116_5FC8)..][..4], [0x48, 0x8B, 0x4E, HANDLE_AT as u8], "mov rcx, [room + HANDLE_AT]");
+        assert_eq!(file[at(0x116_5FD1)..][..4], [0x83, 0x7E, NUMBER_AT as u8, 0], "cmp dword [room + NUMBER_AT], 0");
         // The call goes where the jump through the heap function's address is.
         let to = HEAP.0 + 5 + i32::from_le_bytes(HEAP.1[1..].try_into().unwrap()) as usize;
         assert_eq!(file[at(to)..][..2], [0xFF, 0x25]);

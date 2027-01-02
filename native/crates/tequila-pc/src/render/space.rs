@@ -367,7 +367,16 @@ pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// How much of them we ask for, the first that is to be had.
-const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
+const SECOND: [u64; 7] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20, 96 << 20, MIN_SECOND];
+/// So many of those, from the first on, are large ones.
+const LARGE: usize = 5;
+/// The least a start makes do with: the tables' buffer and the view copies where little is set aside for good (40 and 32 MiB). By itself it takes
+/// 96 MiB (64 and 32).
+const MIN_SECOND: u64 = 72 << 20;
+/// In the first place they are taken from here on: what is below is left to the title's own 32-bit requests.
+const SECOND_FLOOR: u64 = 256 << 20;
+/// And never from below here.
+const LOWEST_FLOOR: u64 = 64 << 20;
 
 /// Memory of the card that the processor writes in place.
 const UPLOAD: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -1225,7 +1234,8 @@ fn second() -> Option<Second> {
 fn second() -> Option<Second> {
     let until = Instant::now() + std::time::Duration::from_secs(300);
     loop {
-        let found = take_or(&EARLY, low_addresses);
+        // (Only what is asked for first: a test waits for a large stretch, and does not make do with a small one from low down.)
+        let found = take_or(&EARLY, || reserved_within(SECOND_FLOOR, MEM_TOP_DOWN, &SECOND[..LARGE]));
         if found.is_some() || Instant::now() > until {
             return found;
         }
@@ -1233,21 +1243,86 @@ fn second() -> Option<Second> {
     }
 }
 
+/// From [`SECOND_FLOOR`] on in the first place. Where mods or overlays have cut up what is there: lower too, from the top and then from the
+/// bottom, and at last the largest free stretch there is. From VODKA Continued 436d603c, PR 920 (GPL-3.0-or-later).
 fn low_addresses() -> Option<Second> {
-    for bytes in SECOND {
+    let found = [(SECOND_FLOOR, MEM_TOP_DOWN), (LOWEST_FLOOR, MEM_TOP_DOWN), (LOWEST_FLOOR, 0)]
+        .into_iter()
+        .find_map(|(floor, flags)| reserved_within(floor, flags, &SECOND))
+        .or_else(largest_gap_reserved);
+    if let Some(second) = &found {
+        let (from, bytes) = (second.from, u64::from(second.granules) * GRANULE);
+        if from < SECOND_FLOOR || bytes < SECOND[LARGE - 1] {
+            tracing::warn!("PC renderer: only {} MiB of low addresses at {from:#x} are to be had", bytes >> 20);
+        }
+    }
+    found
+}
+
+/// The first of `sizes` that is to be had between `floor` and [`SHORT`].
+fn reserved_within(floor: u64, flags: u32, sizes: &[u64]) -> Option<Second> {
+    sizes.iter().find_map(|&bytes| {
         let mut within =
-            MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (256 << 20) as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
+            MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: floor as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
         parameter.Anonymous2.Pointer = (&raw mut within).cast();
         // SAFETY: a plain reservation; the parameters live for the call.
-        let at = unsafe { VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(MEM_TOP_DOWN), PAGE_NOACCESS.0, Some(&mut [parameter])) } as u64;
-        if at != 0 {
-            // (Reservations begin on granules.)
-            let granules = (bytes / GRANULE) as u32;
-            return Some(Second::new(at, granules));
+        let at = unsafe { VirtualAlloc2(None, None, bytes as usize, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(flags), PAGE_NOACCESS.0, Some(&mut [parameter])) } as u64;
+        // (Reservations begin on granules.)
+        (at != 0).then(|| Second::new(at, (bytes / GRANULE) as u32))
+    })
+}
+
+/// What lies at the addresses from [`LOWEST_FLOOR`] to [`SHORT`], as Windows has it: where each stretch begins and ends, and its state.
+fn low_regions() -> impl Iterator<Item = (u64, u64, VIRTUAL_ALLOCATION_TYPE)> {
+    let mut next = LOWEST_FLOOR;
+    std::iter::from_fn(move || {
+        if next >= SHORT {
+            return None;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a question about an address, with room for the answer.
+        if unsafe { VirtualQuery(Some(next as *const _), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return None;
+        }
+        let base = info.BaseAddress as u64;
+        let end = base.checked_add(info.RegionSize as u64).filter(|&end| end > next)?;
+        next = end;
+        Some((base, end, info.State))
+    })
+}
+
+/// The largest free stretch of `regions` between [`LOWEST_FLOOR`] and [`SHORT`], in whole granules: where it begins and its bytes. (Also one that
+/// is too small, so that it can be told what there was.)
+fn largest_gap(regions: impl IntoIterator<Item = (u64, u64, VIRTUAL_ALLOCATION_TYPE)>) -> (u64, u64) {
+    let mut best = (0, 0);
+    for (base, end, state) in regions {
+        if state != MEM_FREE || base >= SHORT {
+            continue;
+        }
+        let from = base.max(LOWEST_FLOOR).next_multiple_of(GRANULE);
+        let bytes = (end.min(SHORT) / GRANULE * GRANULE).saturating_sub(from);
+        if bytes > best.1 {
+            best = (from, bytes);
         }
     }
+    best
+}
+
+/// The largest free stretch, asked for by its address and without saying more (which is all some of Wine's versions take).
+fn largest_gap_reserved() -> Option<Second> {
+    let (from, free) = largest_gap(low_regions());
+    // (No more than is ever asked for, from the stretch's top.)
+    let bytes = free.min(SECOND[0]);
+    if bytes >= MIN_SECOND {
+        // SAFETY: reserves only. If another thread took the stretch meanwhile, it fails.
+        let at = unsafe { VirtualAlloc(Some((from + free - bytes) as *const _), bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        if at != 0 {
+            return Some(Second::new(at, (bytes / GRANULE) as u32));
+        }
+    }
+    tracing::warn!("PC renderer: no low addresses are to be had: the largest free stretch below 2 GiB is {} MiB", free >> 20);
     None
 }
 
@@ -4754,6 +4829,37 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn free_stretches_of_low_addresses_are_clipped_and_aligned_inwards() {
+        let floor = LOWEST_FLOOR;
+        assert_eq!(largest_gap([(0, floor + GRANULE + 1, MEM_FREE)]), (floor, GRANULE));
+        assert_eq!(largest_gap([(SHORT - GRANULE - 1, SHORT + GRANULE, MEM_FREE)]), (SHORT - GRANULE, GRANULE));
+        assert_eq!(largest_gap([(floor + 1, floor + 2 * GRANULE - 1, MEM_FREE)]), (0, 0));
+        assert_eq!(largest_gap([(SHORT, u64::MAX, MEM_FREE)]), (0, 0));
+        // Fragments are not joined, and what is taken is not free.
+        let regions = [
+            (64 << 20, 112 << 20, MEM_FREE),
+            (112 << 20, 256 << 20, MEM_RESERVE),
+            (256 << 20, 328 << 20, MEM_FREE),
+            (328 << 20, 512 << 20, MEM_COMMIT),
+            (512 << 20, 576 << 20, MEM_FREE),
+        ];
+        assert_eq!(largest_gap(regions), (256 << 20, 72 << 20));
+        // The walk over what is really there stays within the bounds.
+        let (from, bytes) = largest_gap(low_regions());
+        assert!(bytes == 0 || from >= LOWEST_FLOOR && from + bytes <= SHORT && from % GRANULE == 0 && bytes % GRANULE == 0, "{from:#x} {bytes}");
+    }
+
+    #[test]
+    fn the_smallest_low_reservation_holds_what_a_start_takes_where_little_is_set_aside() {
+        const { assert!(MIN_SECOND >= (40 << 20) + (32 << 20)) };
+        assert_eq!((SECOND.last(), SECOND[LARGE - 1]), (Some(&MIN_SECOND), 128 << 20));
+        assert!(SECOND.is_sorted_by(|larger, next| larger > next));
+        let mut smallest = Second::new(0, (MIN_SECOND / GRANULE) as u32);
+        assert_eq!(smallest.permanent((40 << 20) / GRANULE), Some(0));
+        assert_eq!(smallest.permanent((32 << 20) / GRANULE), Some(((40 << 20) / GRANULE) as u32));
     }
 
     #[test]

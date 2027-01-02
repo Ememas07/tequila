@@ -6,9 +6,15 @@ use super::*;
 const CODE: &[u8] = include_bytes!("../../shaders/raw_water.dxil");
 const NUMBERS: usize = 32;
 /// Two each, those of before and of now: the glow with its frames, one over how far away it is with the mean square of what each frame gave, and how the
-/// water sloped where it was found.
-type Kept = [ID3D12Resource; 6];
-const GLOW: [DXGI_FORMAT; 3] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT];
+/// water sloped where it was found; and a single texel for how bright the sky is that the water mirrors.
+type Kept = [ID3D12Resource; 8];
+const GLOW: [DXGI_FORMAT; 4] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT];
+
+fn keep(device: &ID3D12Device, size: [u32; 2]) -> Result<Kept, String> {
+    let [a, b, c, d, e, f, g, h] = [0, 1, 2, 3, 0, 1, 2, 3].map(|i: usize| texture(device, if i == 3 { [1, 1] } else { size }, GLOW[i]));
+    Ok([a?, b?, c?, d?, e?, f?, g?, h?])
+}
+
 /// A glow of so many frames ago is none. (How the camera moved since is known.)
 const OLD: u64 = 12;
 /// Two pictures of one frame are of one view if they are seen from places so near each other, in metres: the later is that of the next frame, whose
@@ -135,8 +141,7 @@ pub(in super::super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsComma
         Some(kept) => kept,
         None => {
             *last = None;
-            let [a, b, c, d, e, f] = [0, 1, 2, 0, 1, 2].map(|i: usize| texture(device, layer.size, GLOW[i]));
-            cache.install(layer.size, [a?, b?, c?, d?, e?, f?])
+            cache.install(layer.size, keep(device, layer.size)?)
         }
     };
     drop(cache);
@@ -155,7 +160,7 @@ pub(in super::super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsComma
 fn run(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, layer: &Layer, water: &Water, kept: &Kept, turn: usize, before: bool, views: Option<(View, View)>, how: How) -> Result<(), String> {
     let mut ours = held(&OURS);
     if ours.is_none() {
-        *ours = Some(Pass::with_buffers(device, CODE, NUMBERS as u32, 9, 5, 1)?);
+        *ours = Some(Pass::with_buffers(device, CODE, NUMBERS as u32, 10, 6, 1)?);
     }
     let pass = ours.as_mut().ok_or("no program for the water's glow")?;
     let [first, second] = layer.writes;
@@ -172,14 +177,14 @@ fn run(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, layer: &Layer, 
     }
     words[10..12].copy_from_slice(&[how.times, how.frames].map(f32::to_bits));
     words[24..29].copy_from_slice(&[water.stamp, how.spread.to_bits(), how.evenly.to_bits(), how.waves.to_bits(), how.gain.to_bits()]);
-    let at = |turn: usize| [0, 1, 2].map(|i| (&kept[3 * turn + i], GLOW[i]));
-    let ([glow, far, slope], [new_glow, new_far, new_slope]) = (at(1 - turn), at(turn));
+    let at = |turn: usize| [0, 1, 2, 3].map(|i| (&kept[4 * turn + i], GLOW[i]));
+    let ([glow, far, slope, sky], [new_glow, new_far, new_slope, new_sky]) = (at(1 - turn), at(turn));
     let reads = [
         Some(layer.samples), Some(layer.owners), Some((&water.surface[1], DXGI_FORMAT_R32_FLOAT)), Some((&water.rays[1], DXGI_FORMAT_R16_FLOAT)),
         Some((&water.rays[0], DXGI_FORMAT_R32G32B32A32_FLOAT)), Some(glow), Some(far),
-        Some((&water.surface[0], DXGI_FORMAT_R8G8B8A8_UNORM)), Some(slope),
+        Some((&water.surface[0], DXGI_FORMAT_R8G8B8A8_UNORM)), Some(slope), Some(sky),
     ];
-    let writes = [first, second, new_glow, new_far, new_slope];
+    let writes = [first, second, new_glow, new_far, new_slope, new_sky];
     let mut turned: Vec<_> = writes.iter().map(|w| (w.0, Is::Home, Is::Written)).collect();
     if first.0 == second.0 {
         turned.remove(1);
@@ -227,6 +232,12 @@ mod tests {
 
     /// Runs so many frames of water of a quarter, in which one ray of `rays_for_one` finds a lamp where `lamp` says one is mirrored, and that slopes as `slope` says. The light of all frames.
     fn frames_of(gpu: &Gpu, count: usize, rays_for_one: u32, how: How, view: impl Fn(usize) -> View, lamp: impl Fn(usize, usize) -> bool, slope: impl Fn(usize, usize) -> f32) -> Vec<Vec<f32>> {
+        let light = |n: usize, i: usize, random: u32| if random % rays_for_one == 0 && lamp(n, i % SIZE[0] as usize) { LAMP } else { 0.25 };
+        frames_with(gpu, count, how, view, light, |_| false, slope)
+    }
+
+    /// As [`frames_of`], with what each ray brings (`light`, which is given a number by chance) and which hit nothing but the sky.
+    fn frames_with(gpu: &Gpu, count: usize, how: How, view: impl Fn(usize) -> View, light_of: impl Fn(usize, usize, u32) -> f32, sky: impl Fn(usize) -> bool, slope: impl Fn(usize, usize) -> f32) -> Vec<Vec<f32>> {
         let device = &gpu.device;
         let [w, h] = SIZE.map(|n| n as usize);
         let make = |f| texture(device, SIZE, f).unwrap();
@@ -243,6 +254,9 @@ mod tests {
         let hit = make(DXGI_FORMAT_R16_FLOAT);
         // What is mirrored stands on a plane a hundred metres behind the water: to its side a ray goes further.
         let far: Vec<u8> = (0..w * h).flat_map(|i| {
+            if sky(i) {
+                return 0x7bffu16.to_le_bytes();
+            }
             let [x, y] = [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32].map(|v| v * 2.0 - 1.0);
             let metres = 100.0 * (1.0 + x * x + y * y / 4.0).sqrt();
             let (power, from) = if metres < 128.0 { (0x5400, 64.0) } else { (0x5800, 128.0) };
@@ -254,7 +268,7 @@ mod tests {
         gpu.copy_rows(&grid, &buffer, DXGI_FORMAT_R32G32B32A32_FLOAT, [64, 1], 1024, true);
         let rays = [grid, hit];
         let surface = [make(DXGI_FORMAT_R8G8B8A8_UNORM), depth.clone()];
-        let kept: Kept = [0, 1, 2, 0, 1, 2].map(|i: usize| make(GLOW[i]));
+        let kept = keep(device, SIZE).unwrap();
         let out = make(words);
         let mut state = 1u32;
         let mut random = || {
@@ -265,7 +279,7 @@ mod tests {
         };
         (0..count).map(|n| {
             let light: Vec<u8> = (0..w * h).flat_map(|i| {
-                let v = if random() % rays_for_one == 0 && lamp(n, i % w) { LAMP } else { 0.25 };
+                let v = light_of(n, i, random());
                 [v, v, v, 1.0].map(f32::to_le_bytes).concat()
             }).collect();
             let normals: Vec<u8> = (0..w * h).flat_map(|i| packed([slope(n, i), 0.0, 1.0])).collect();
@@ -301,7 +315,7 @@ mod tests {
         // From one picture to the next, a pixel of the lamp's.
         let step = last.windows(2).flat_map(|p| (0..SIZE[1] as usize).map(move |y| (p[0][y * 128 + 60] - p[1][y * 128 + 60]).abs())).sum::<f32>() / (64 * (last.len() - 1)) as f32;
         println!("light {there} of {light}, beside {beside}, from picture to picture {step}");
-        assert!((there / light - 1.0).abs() < 0.15, "{there} of {light}");
+        assert!((there / light - 1.0).abs() < 0.02, "{there} of {light}");
         assert!((beside - 0.25).abs() < 0.02, "{beside}");
         assert!(step < 0.06 * light, "{step} of {light}");
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
@@ -372,6 +386,43 @@ mod tests {
         };
         let (even, shaped) = (spots(0.0), spots(2.0));
         assert!(shaped < even + 0.3, "{even} and {shaped}");
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    /// A tree before the sky, with gaps of a few pixels between its leaves, and behind it a wall in the sun.
+    #[test]
+    fn a_tree_on_water_by_day_stays_as_it_came() {
+        let Some(gpu) = Gpu::get() else { return };
+        let how = How { times: 2.0, frames: 48.0, spread: 0.0, evenly: 0.0, waves: 3.5, gain: 4.0 };
+        let w = SIZE[0] as usize;
+        let open = |i: usize| i % w < 40 || ((i % w / 3) * 7 + (i / w / 3) * 5) % 4 == 0;
+        let wall = |i: usize| i % w >= 104 && i % 5 == 0;
+        // In the evening and at noon. (Each word of the picture keeps nine bits.)
+        for (sky, lit) in [(6.0f32, 10.0f32), (30.0, 150.0), (400.0, 4000.0)] {
+            let should = |i: usize| if wall(i) { lit } else if open(i) { sky } else { sky / 40.0 };
+            let all = frames_with(&gpu, 90, how, |_| view(0.0, [0.0; 3]), |_, i, _| should(i), |i| open(i) && !wall(i), |_, _| 0.0);
+            let worst = all.iter().enumerate().flat_map(|(n, p)| p.iter().enumerate().map(move |(i, v)| ((v / should(i) - 1.0).abs(), n, i))).fold((0.0, 0, 0), |a, b| if b.0 > a.0 { b } else { a });
+            println!("a sky of {sky}: at most {} off, in frame {} at {}", worst.0, worst.1, worst.2);
+            assert!(worst.0 < 0.01, "a sky of {sky}: {worst:?}");
+        }
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    /// The sky at night is no brighter than the water: with it or without, lamps have the same light.
+    #[test]
+    fn a_dark_sky_leaves_the_glow_as_it_was() {
+        let Some(gpu) = Gpu::get() else { return };
+        let how = How { times: 2.0, frames: 48.0, spread: 0.0, evenly: 0.0, waves: 3.5, gain: 4.0 };
+        let w = SIZE[0] as usize;
+        let run = |sky: bool| {
+            let all = frames_with(&gpu, 90, how, |_| view(0.0, [0.0; 3]), |_, i, random| if random % 40 == 0 && (40..80).contains(&(i % w)) { LAMP } else { 0.25 }, |i| sky && !(36..84).contains(&(i % w)), |_, _| 0.0);
+            let last = &all[60..];
+            let step = last.windows(2).flat_map(|p| (8..56).map(move |y| (p[0][y * w + 60] - p[1][y * w + 60]).abs())).sum::<f32>() / (48 * (last.len() - 1)) as f32;
+            (last.iter().map(|p| mean(p, 48..72)).sum::<f32>() / last.len() as f32, last.iter().map(|p| mean(p, 104..120)).sum::<f32>() / last.len() as f32, step)
+        };
+        let (without, with) = (run(false), run(true));
+        println!("the lamp's light, beside it, and from picture to picture: {without:?}, with a sky {with:?}");
+        assert!((with.0 / without.0 - 1.0).abs() < 0.01 && (with.1 - without.1).abs() < 0.01 && with.2 < 1.05 * without.2, "{without:?} and {with:?}");
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
 

@@ -17,7 +17,7 @@
 //! folders it is given, and NGX looks for its models in no others from then on: it gets those of [`super::nvidia_files`] too, behind its own.
 //!
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
-//! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
+//! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only if DLSS's pictures are asked for as they are made ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
 //! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
@@ -625,7 +625,7 @@ pub(super) fn init(device: &ID3D12Device) {
         load(device).inspect_err(|_| tries(|t| t.starts = 0))
     });
     match found {
-        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND)"),
+        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only if those are asked for as it is first shown (LARP_SL_ON_DEMAND)"),
         Ok(_) => tracing::info!("Streamline: ready; DLSS's generated pictures, Reflex and the window go through it"),
         Err(why) => tracing::info!("Streamline: not set up ({why}); DLSS's generated pictures are made through NGX, and Reflex is the driver's own"),
     }
@@ -639,8 +639,10 @@ pub(super) fn leave(why: &str) {
     }
 }
 
-/// `LARP_SL_ON_DEMAND=1`. With nothing generated each picture still goes into a texture of Streamline's first and from there, in a queue of its own that
-/// ours is held in step with, to the screen (DLSS-G's guide, 18, has the window's buffers made anew at each change for that).
+/// `LARP_SL_ON_DEMAND=1`: the window is Streamline's only if DLSS's pictures are asked for as its buffers are made ([`takes_window`]); they stay so, and asked
+/// for later they are NGX's ([`super::screen`]). With nothing generated each picture would go into a texture of Streamline's first and from there, in a queue of
+/// its own that ours is held in step with, to the screen. (DLSS-G's guide, 18, has the window's buffers made anew at each change, which the same window may
+/// refuse.)
 fn on_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::screen::on("LARP_SL_ON_DEMAND"))
@@ -1609,7 +1611,7 @@ pub(super) fn dlssg_state() -> Option<(u32, u32, u32)> {
     if VSYNC.swap(vsync, Relaxed) != vsync {
         tracing::info!(
             "Streamline: DLSS's pictures {} with V-Sync here{}",
-            if vsync == 2 { "go" } else { "do not go" },
+            if vsync == 2 { "can go" } else { "do not go" },
             if super::refresh::interval() != 0 { ", which is asked for" } else { "" }
         );
     }

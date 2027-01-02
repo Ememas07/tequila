@@ -78,6 +78,7 @@
 
 ### Fixes
 - **Launcher stats:** the play timer and frame statistics appear once the game starts. In Liquid Glass the numbers and labels have room to wrap on smaller windows.
+- **Reflections in water by day (Native, with Steady water lights, `Ememas07#179`):** the sky between the leaves of a mirrored tree was taken for lamps, smeared over the tree and shown too bright. By day the water now stays as it came. At night lamps are steadied as before. By **breakwinz**.
 - **High frame rates (Native, `dev#400`):** shallow water, ropes, rain drops, timed fades and the flash of the phone's camera go by the clock, and so do the timers of 32 more script functions. Not seen in the game yet. By **thefrizzynero**, after **EngineHook**.
 - **The graphics card no longer hangs at the start (Native, `recompdev#681`):** now and then the game stood still at its fifth frame with the card at 100%, and only a restart of Windows helped. By **ranyery**.
 - **A game that has ended but cannot be removed (Launcher, `recompdev#682`):** when a hung graphics driver holds its process, the launcher no longer waits for ever. It says after about 15 seconds that Windows has to be restarted. By **ranyery**.

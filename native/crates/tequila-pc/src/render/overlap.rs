@@ -225,6 +225,8 @@ pub(super) fn queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
 
 /// Ray Reconstruction, among the programs that read textures.
 pub(super) const RAYS: u64 = 1;
+/// The title's own copies of a depth buffer, among them as well: such a copy can take ours in its place ([`Instead::gate`]).
+pub(super) const COPIES: u64 = 2;
 
 /// What reads a texture.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -251,6 +253,9 @@ pub(super) struct Instead {
     /// Where the view is, and how it shows the texture.
     pub(super) at: D3D12_CPU_DESCRIPTOR_HANDLE,
     pub(super) words: [u32; 10],
+    /// It is no view but a copy of the title's, recorded twice: from ours as long as this word, in memory the card reads, is not nought, and else from the
+    /// texture. (Where the view is and what it shows then says nothing.) From Tequila-Faster `5399223` (GPL-3.0-or-later).
+    pub(super) gate: Option<(Arc<super::views::Mapped>, usize)>,
 }
 
 // SAFETY: a place in a heap of ours, and a texture.
@@ -259,6 +264,10 @@ unsafe impl Send for Instead {}
 impl Instead {
     /// The view shows the texture itself after all. (Lists read it when they run: tables of ours may change until then.)
     fn shows_itself(&self, device: &ID3D12Device) {
+        if let Some((_, word)) = &self.gate {
+            // SAFETY: a word of our own in memory that is kept with it; the card reads it when the list runs, which was not sent yet.
+            return unsafe { (*word as *mut u64).write_volatile(0) };
+        }
         let desc = as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&self.words);
         // SAFETY: a view of a live texture in our own heap, in a place no list that was sent reads.
         unsafe { device.CreateShaderResourceView(&self.tex.resource, Some(&desc), self.at) };
@@ -424,7 +433,9 @@ impl Touch {
 
     /// No program and no work of our own was in it so far.
     fn is_plain(&self) -> bool {
-        !self.programs && !self.ours && !self.looks_up && self.writes.is_empty() && self.instead.is_empty() && self.later.is_none() && self.reads.iter().all(|r| r.1 == By::Copy)
+        // (A copy that ours could stand in for is a copy still: it goes ahead of an end as before. One that ours does stand in for has `instead`.)
+        let copies = |r: &(u32, By)| matches!(r.1, By::Copy | By::View(COPIES));
+        !self.programs && !self.ours && !self.looks_up && self.writes.is_empty() && self.instead.is_empty() && self.later.is_none() && self.reads.iter().all(copies)
     }
 
     /// Only a rejection is final here. A candidate still needs the locked end's texture, byte and frame-heap checks. Diagnostics also
@@ -570,6 +581,8 @@ impl End {
         for i in &views {
             let id = i.tex.id;
             let of_now = self.copied.contains_key(&(Arc::as_ptr(&i.twin) as usize))
+                // (A copy of the title's takes the stencil too, which was not copied while Ray Reconstruction alone read ours.)
+                && (i.gate.is_none() || i.twin.whole.load(Relaxed))
                 && !touch.writes.contains(&id)
                 && match side {
                     Side::End => !i.twin.late && !self.writes.contains(&id),
@@ -940,6 +953,8 @@ pub(super) struct Twin {
     bytes: u64,
     /// The next frame's programs read it, not the end's.
     pub(super) late: bool,
+    /// The copy recorded last took all planes ([`Known::planes`]).
+    whole: AtomicBool,
 }
 
 /// Shared by all snapshots that can still hand this copy to a recorder.
@@ -966,7 +981,7 @@ pub(super) struct Known {
 impl Known {
     #[cfg(test)]
     pub(super) fn for_test(device: &ID3D12Device, tex: &Arc<Tex>, lists: TwinLists) -> Self {
-        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes(), late: false });
+        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes(), late: false, whole: AtomicBool::new(false) });
         Self { twins: Map::from_iter([(tex.id, Arc::new(Published { copy, lists }))]), readers: Set::from_iter([(tex.id, RAYS)]) }
     }
 
@@ -1187,7 +1202,7 @@ fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, la
         return Err(format!("no room for {bytes} bytes more"));
     }
     let lists = held(&QUEUE).as_ref().filter(|q| q.0 == device.as_raw() as usize).ok_or("no overlap queue on this device")?.2.clone();
-    let copy = Arc::new(Twin { of: Arc::downgrade(&tex), twin: like(device, &tex)?, bytes, late });
+    let copy = Arc::new(Twin { of: Arc::downgrade(&tex), twin: like(device, &tex)?, bytes, late, whole: AtomicBool::new(false) });
     Ok(Arc::new(Published { copy, lists }))
 }
 
@@ -1222,7 +1237,9 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, known: &Known, tex: &Arc<T
     // SAFETY: a plain query.
     let desc = unsafe { twin.GetDesc() };
     let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    for part in 0..u32::from(desc.MipLevels) * layers * known.planes(tex) {
+    let planes = known.planes(tex);
+    published.copy.whole.store(planes >= tex.planes, Relaxed);
+    for part in 0..u32::from(desc.MipLevels) * layers * planes {
         let place = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: it is there for the call; nobody counts it.
             pResource: unsafe { std::mem::transmute_copy(resource) },
@@ -1578,7 +1595,7 @@ mod tests {
         let textures = Textures::new(&gpu.device).unwrap();
         let live = textures.of(0x100, &[3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 10, 1, 0, 0, 5, 0]).unwrap();
         let twin = |of| Arc::new(Published {
-            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes(), late: false }),
+            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes(), late: false, whole: AtomicBool::new(false) }),
             lists: TwinLists::default(),
         });
         let snapshot = Arc::new(Known {
@@ -1619,6 +1636,47 @@ mod tests {
     fn picture(textures: &Textures) -> Arc<Tex> {
         let shape = crate::render::textures::Shape { dimension: 3, width: 16, height: 16, depth: 1, mips: 1, format: 28, samples: 1, flags: 0 };
         Arc::new(textures.make(shape).unwrap())
+    }
+
+    /// The word of a stand-in stays set only while ours is of now and has every plane; else the title's copy reads the texture, and the list says so.
+    #[test]
+    fn a_stand_in_for_a_copy_is_taken_back_when_ours_is_not_of_now() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let tex = picture(&textures);
+        let known = Known::for_test(&gpu.device, &tex, TwinLists::default());
+        let twin = known.twin(tex.id, RAYS).unwrap().clone();
+        let room = Arc::new(crate::render::views::Mapped::new(&gpu.device, 256).unwrap());
+        let sorted = |end: &End, side| {
+            // SAFETY: eight bytes of a mapping that lives as long as `room`, which no list reads.
+            unsafe { (room.cpu as *mut u64).write_volatile(1) };
+            let gate = Some((room.clone(), room.cpu));
+            let instead = Instead { tex: tex.clone(), twin: twin.clone(), program: COPIES, at: Default::default(), words: [0; 10], gate };
+            let mut touch = Touch { instead: vec![instead], ..Default::default() };
+            let (anew, _) = end.sorts_out(&gpu.device, &mut touch, side);
+            // SAFETY: as above.
+            (anew, unsafe { (room.cpu as *const u64).read_volatile() }, touch.reads)
+        };
+        let stays = (0, 1, Vec::new());
+        let taken_back = (1, 0, vec![(tex.id, By::View(COPIES))]);
+        let mut end = End::default();
+        end.copied(std::slice::from_ref(&twin));
+        assert_eq!(sorted(&end, Side::End), taken_back, "not all planes were copied");
+        twin.whole.store(true, Relaxed);
+        assert_eq!(sorted(&end, Side::End), stays);
+        assert_eq!(sorted(&end, Side::After), taken_back, "ours is of the frame before");
+        assert_eq!(sorted(&end, Side::Neither), taken_back);
+        end.writes.insert(tex.id);
+        assert_eq!(sorted(&end, Side::End), taken_back, "the end wrote the texture");
+        end.begin();
+        assert_eq!(sorted(&end, Side::End), taken_back, "ours was not copied for this end");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        // A list that only reads the depth buffer to copy it goes ahead of an end as it did; with the stand-in it stays.
+        let mut touch = touch(&[(tex.id, By::View(COPIES))], &[], &[], &[]);
+        assert!(touch.is_plain() && end.leaves_alone(&touch));
+        let gate = Some((room.clone(), room.cpu));
+        touch.instead.push(Instead { tex: tex.clone(), twin: twin.clone(), program: COPIES, at: Default::default(), words: [0; 10], gate });
+        assert!(!touch.is_plain() && !end.leaves_alone(&touch));
     }
 
     type State = Arc<RwLock<Option<Arc<Known>>>>;

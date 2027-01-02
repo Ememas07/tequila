@@ -13,15 +13,18 @@
 //!
 //! The places and the method are from EngineHook (GPL-3.0-or-later), written anew for Native.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use super::beat::Beat;
 use super::{Change, Place, TITLE_FRAME, place, put_in};
 
-const RUN: Place = place(0x15B_4D88, &[0xE8, 0x13, 0x67, 0xFE, 0x01]);
-const RUN_TITLE: usize = 0x359_B4A0;
+/// The start of the title's function that runs the program: push rsi; push rdi; push rbx; sub rsp, 30h. Its one caller is the lighting job's call at
+/// +0x15B4D88, so a hook at its entry is a hook at that call. The call itself stays the title's: [`crate::engine::light_halves`], which goes in after
+/// this, looks for it there and takes it, and a changed call would keep the lighting on one thread.
+const RUN: Place = place(0x359_B4A0, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30]);
+static TITLE_RUN: AtomicUsize = AtomicUsize::new(0);
 /// The start of the title's function: whether the drops are on, whether their
 /// texture is there, whether the game stands, and the note that it ran or not.
 const ASKS: Place = place(
@@ -96,8 +99,8 @@ extern "system" fn run() {
         .as_mut()
         .is_some_and(|drops| drops.rest(state, Instant::now()));
     if !rests {
-        // SAFETY: the title's function, which takes nothing and gives nothing.
-        unsafe { std::mem::transmute::<usize, extern "system" fn()>(base + RUN_TITLE)() }
+        // SAFETY: the title's function, which takes nothing and gives nothing; the hook is there only once this has it.
+        unsafe { std::mem::transmute::<usize, extern "system" fn()>(TITLE_RUN.load(Acquire))() }
     }
 }
 
@@ -110,8 +113,8 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         last: before,
         beat: Beat::default(),
     });
-    // SAFETY: by contract.
-    unsafe { put_in(base, &[ASKS, COUNTS], &[(RUN, Change::Call(run as *const () as usize))]) }
+    // SAFETY: by contract. The seven bytes are whole instructions, none relative to where they are, and nothing jumps into them.
+    unsafe { put_in(base, &[ASKS, COUNTS], &[(RUN, Change::Entry(run as *const () as usize, &TITLE_RUN))]) }
 }
 
 #[cfg(test)]
@@ -181,6 +184,28 @@ mod tests {
         assert_eq!(named(ASKS, 21, 26), STANDS);
         assert_eq!(named(ASKS, 30, 35), RAN);
         assert_eq!(named(COUNTS, 2, 6), FRESH);
-        assert_eq!(named(RUN, 1, 5), RUN_TITLE);
+        assert_eq!(RUN.at + RUN.bytes.len(), ASKS.at, "the entry, then what is only read");
+    }
+
+    /// The light halves go in after this fix, and stay off where one of their places is not the title's. (In 2.0.0 this fix took the job's call at
+    /// +0x15B4D88, and two threads never recorded the lighting.)
+    #[test]
+    fn nothing_the_light_halves_look_at_is_changed() {
+        let ours = RUN.at..RUN.at + RUN.bytes.len();
+        let theirs: Vec<_> = crate::engine::light_halves::looked_at().collect();
+        assert!(theirs.contains(&(0x15B_4D88..0x15B_4D8D)), "the call of the drops is one of theirs");
+        for theirs in theirs {
+            assert!(ours.end <= theirs.start || theirs.end <= ours.start, "{theirs:x?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the retail image (TEQUILA_TEST_PROGRAM)"]
+    fn retail_light_halves_find_their_calls_behind_this_fix() {
+        let base = crate::engine::program_tests::lay_out().base;
+        // SAFETY: a copy of the title, of which nothing runs.
+        unsafe { install(base) }.unwrap();
+        // SAFETY: the same.
+        assert_eq!(unsafe { crate::engine::light_halves::first_other(base) }, None);
     }
 }

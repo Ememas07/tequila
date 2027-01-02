@@ -881,6 +881,24 @@ unsafe fn other(base: usize, plan: &Plan) -> Option<usize> {
     differs.or_else(|| plan.code.iter().copied().flatten().find(|(at, bytes)| !is(*at, bytes)).map(|(at, _)| *at))
 }
 
+/// Every range of the program that a cut compares or changes, for the fixes that go in before (they must leave them all).
+#[cfg(test)]
+pub(super) fn looked_at() -> impl Iterator<Item = std::ops::Range<usize>> {
+    let plans: &'static [&Plan] = &PLANS;
+    let calls = plans.iter().flat_map(|plan| plan.steps).map(|step| step.0).chain([VIEW.0, QUEUES.0, ENDS.0, JOB.0]).map(|at| at..at + 5);
+    calls.chain(plans.iter().flat_map(|plan| plan.code.iter().copied().flatten()).map(|(at, bytes)| *at..*at + bytes.len()))
+}
+
+/// The first place any cut finds to be another than it knows.
+///
+/// # Safety
+/// The program is mapped at `base`.
+#[cfg(test)]
+pub(super) unsafe fn first_other(base: usize) -> Option<usize> {
+    // SAFETY: by contract.
+    PLANS.iter().find_map(|plan| unsafe { other(base, plan) })
+}
+
 /// Puts back what was there, the last first. Whether all of it is.
 fn undo(saved: Vec<SavedPatch>) -> bool {
     saved.into_iter().rev().fold(true, |all, was| {

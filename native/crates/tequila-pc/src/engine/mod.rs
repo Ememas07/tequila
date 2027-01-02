@@ -77,6 +77,7 @@ pub(crate) mod joinwake;
 mod kind_lookup;
 mod lamp_sort;
 mod light_halves;
+mod light_noise;
 mod loads;
 mod model_check;
 mod model_detail;
@@ -163,6 +164,7 @@ mod tree_reflections;
 pub(crate) mod ultra;
 mod update_profile;
 mod uploads;
+mod upscaler_masks;
 mod update_spin;
 mod vehicle_lod_distances;
 mod vehcontacts;
@@ -249,6 +251,29 @@ unsafe fn mend(base: usize, switch: &str, rva: usize, old: &[u8], new: &[u8], wh
     }
 }
 
+/// Writes changes to the engine's code that only make sense together. Each of `places` (an offset in the program, and the bytes there) is compared first;
+/// then `write` is called for each, by its number. Where one does not fit or is refused, those before it are undone and the code stays as the engine
+/// has it (`false`). An error: undoing failed, and the program must not start half changed.
+///
+/// # Safety
+/// The program is mapped at `base`, nothing of it runs yet, and `write` changes no bytes but those of its place.
+unsafe fn all_or_none(base: usize, what: &str, places: &[(usize, &[u8])], mut write: impl FnMut(usize) -> Result<(), String>) -> Result<bool, String> {
+    if let Some((rva, _)) = places.iter().find(|&&(rva, old)| !image::matches(base, rva, old)) {
+        tracing::warn!("the engine: {what}: left out: other code at +{rva:#x}");
+        return Ok(false);
+    }
+    for (n, &(rva, _)) in places.iter().enumerate() {
+        let Err(why) = write(n) else { continue };
+        for &(done, old) in places[..n].iter().rev() {
+            let saved = patch_pair::SavedPatch { addr: base + done, orig: old.to_vec() };
+            // SAFETY: by contract; this place was written above.
+            unsafe { saved.restore() }.map_err(|e| format!("the engine: {what}: {why}, and undoing it failed: {e}"))?;
+        }
+        tracing::warn!("the engine: {what}: left out: +{rva:#x}: {why}");
+        return Ok(false);
+    }
+    Ok(true)
+}
 /// The calling thread's block of the program's thread-local data (nought: it has none).
 pub(crate) fn thread_block() -> usize {
     let array: usize;
@@ -493,6 +518,12 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     }
     // (From EngineHook: Focus mode where the game's own upscaler draws less than it shows.)
     temporal_mask::install(base);
+    // (From Vilocity: the game's masks of glass, rain, lights and particles for the upscaler, unless `LARP_UPSCALER_MASKS=0`.)
+    // SAFETY: by contract.
+    unsafe { upscaler_masks::install(base) }?;
+    // (From PengVIn: the noise of the bounced light goes on past 32 frames, only with `LARP_LIGHT_NOISE_FREE=1`.)
+    // SAFETY: by contract.
+    unsafe { light_noise::install(base) };
     // (Only on AMD processors from Zen to Zen 4, and not with `LARP_MASKED_STORES=0`.)
     // SAFETY: by contract.
     unsafe { masked_stores::install(base) };

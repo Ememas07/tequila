@@ -4,7 +4,7 @@
 //! registers the store with [`gdeflate_loader::serve`], and feeds live streamed texture
 //! reads through a bounded below-normal background encoder into the store. What it packs them with is [`super::fast_codec`]'s choice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
@@ -247,7 +247,8 @@ fn encode_texture_job(
     let TextureGuard::Clean(current_order) = guard.check() else {
         return;
     };
-    if current_order != job.order {
+    // (A modded file may have come by this hash since the job was made.)
+    if current_order != job.order || modded(job.content.path) {
         return;
     }
     let Some(image) = tiles::layout(&job.key) else { return };
@@ -327,8 +328,22 @@ pub(super) fn stored_len(image: &Layout, mip: u32) -> Option<u32> {
 /// Which file a path hash of the engine's stands for, by [`crate::system::pools`]' name for it.
 static POOLS: RwLock<Option<HashMap<u32, PoolId>>> = RwLock::new(None);
 
+/// Path hashes of texture files that a mod changes: nothing of theirs is had from the store or put into it, by their own name there or by the
+/// path hash. It is for the whole session: another file that goes by the same hash is read live as well.
+static MODDED: RwLock<BTreeSet<u32>> = RwLock::new(BTreeSet::new());
+
+fn modded(path: u32) -> bool {
+    MODDED.read().unwrap_or_else(PoisonError::into_inner).contains(&path)
+}
+
 /// The engine told of a texture file: its path hash, and its object.
 pub(super) fn note_pool(path: u32, file: usize) {
+    if crate::system::pools::Pool::modded(file) {
+        if !modded(path) && MODDED.write().unwrap_or_else(PoisonError::into_inner).insert(path) {
+            tracing::info!("PC renderer: a mod changes the texture file of hash {path:#x}: the Fast-Stream Cache keeps from that file");
+        }
+        return;
+    }
     let Some(pool) = crate::system::pools::of(file) else { return };
     let known = |all: &Option<HashMap<u32, PoolId>>| all.as_ref().is_some_and(|all| all.get(&path) == Some(&pool));
     if known(&POOLS.read().unwrap_or_else(PoisonError::into_inner)) {
@@ -444,7 +459,7 @@ impl Bridge {
             return;
         }
         let Some(content) = content else { return };
-        if !eligible_layout(&key, layout) {
+        if modded(content.path) || !eligible_layout(&key, layout) {
             return;
         }
         let TextureGuard::Clean(order) = self.guard.check() else {
@@ -522,6 +537,10 @@ impl LoaderStore for Bridge {
             self.counters.modded.fetch_add(1, Relaxed);
             return LoaderFound::Modded;
         };
+        if modded(ask.content.path) {
+            self.counters.modded.fetch_add(1, Relaxed);
+            return LoaderFound::Modded;
+        }
         let Some(layout) = tiles::layout(&ask.key) else {
             self.counters.misses.fetch_add(1, Relaxed);
             return LoaderFound::Missing;
@@ -728,6 +747,62 @@ pub(super) mod tests {
         let key = described(3, 256, 256, 1, 5, 98);
         let ask = Ask { content: Content { path: 0x1234, index: 7 }, key, first: 0 };
         assert!(matches!(bridge.find(&ask), LoaderFound::Modded));
+        drop(bridge);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One modded texture file is read live, and every other one still comes from the store.
+    #[test]
+    fn a_modded_file_is_skipped_while_an_unmodded_one_still_hits() {
+        use crate::system::pools::{self, Pool};
+        let dir = temp_dir("per-file");
+        let store = Arc::new(DiskStore::open(&dir, Mode::Bounded(64 << 20)).unwrap().unwrap());
+        let order = [0x11u8; 32];
+        let bridge = Bridge::open(Format::GDeflate, dir.clone(), store.clone(), GuardMode::Fixed(TextureGuard::Clean(order)), None, false, false);
+        let key = described(3, 256, 256, 1, 5, 98);
+        let layout = tiles::layout(&key).unwrap();
+        // Two files as the engine has them open, one of which a mod changed.
+        let open = |name: &str, byte: u8| {
+            let path = dir.join(name);
+            fs::write(&path, pools::tests::made(&[(1, 0, 10, &[byte; 4096][..])])).unwrap();
+            pools::tests::opened_by_the_engine(&path)
+        };
+        let (stock, changed) = (open("stock.ttpf", 1), open("changed.ttpf", 2));
+        Pool::note_modded(changed);
+        let (stock_hash, changed_hash) = (0x6D0D_0001, 0x6D0D_0002);
+        note_pool(stock_hash, stock);
+        note_pool(changed_hash, changed);
+        let ask = |path, index| Ask { content: Content { path, index }, key, first: 0 };
+        // The store has every level by the names both would be looked for by: the modded one too, by its path hash alone.
+        for path in [stock_hash, changed_hash] {
+            let name = key_of(Format::GDeflate, order, ask(path, 0).content, &key);
+            for level in 0..layout.desc.mips {
+                store.put(name(level), 16, vec![7; 16]).unwrap();
+            }
+        }
+        store.flush().unwrap();
+        assert!(matches!(bridge.find(&ask(changed_hash, 0)), LoaderFound::Modded), "never the stock bytes for a modded file");
+        assert!(matches!(bridge.find(&ask(stock_hash, 0)), LoaderFound::Here(_)));
+        assert_eq!((bridge.counters.modded.load(Relaxed), bridge.counters.hits.load(Relaxed)), (1, 1));
+
+        // Nor is anything of the modded one packed for the store.
+        let job = TextureJob {
+            order,
+            content: ask(changed_hash, 1).content,
+            key,
+            offset: 0,
+            bytes: Arc::<[u8]>::from(vec![0; layout.size as usize]),
+            mips: (0..layout.desc.mips).collect(),
+        };
+        let state = EncoderState { stop: AtomicBool::new(false), ready: AtomicBool::new(true), queued_bytes: AtomicUsize::new(0) };
+        let mut reader = store.reader();
+        let guard = GuardMode::Fixed(TextureGuard::Clean(order));
+        encode_texture_job(Format::GDeflate, &job, &state, &store, &mut reader, guard, &bridge.counters, &|| false, &mut |_| {
+            panic!("a modded file's texture is packed for the store")
+        });
+        assert_eq!(bridge.counters.encoded_mips.load(Relaxed), 0);
+        drop(reader);
         drop(bridge);
         drop(store);
         let _ = fs::remove_dir_all(&dir);

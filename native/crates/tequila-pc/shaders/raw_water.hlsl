@@ -6,6 +6,10 @@
 // what is usual around it is taken from it and given to a glow, which gathers it over many frames and moves as what is mirrored does. The rest stays as
 // it came. The glow is that of all waves that went by; how the water slopes now, against how it sloped where rays found the lamp, says which of them has
 // how much of it. Where lamps are mirrored in earnest many rays find them, and what is usual there is bright.
+//
+// The sky is no lamp, nor is what it lights: between the leaves of a mirrored tree it is many times as bright as what is usual there, and as a glow it
+// would be smeared over them. The rays that hit nothing say how bright it is. By day the water stays as it came; at night the sky is dark, and every
+// lamp far brighter.
 cbuffer Set : register(b0) {
     uint2 extent;
     /// The engine writes two targets, and not one.
@@ -46,12 +50,15 @@ Texture2D<float2> old_near : register(t6);
 Texture2D<float4> surface : register(t7);
 /// The mean normal where rays found the light of the glow (the shorter, the more they differ), and how well the waves fitted it in the mean.
 Texture2D<float4> old_slope : register(t8);
-ByteAddressBuffer engine_groups : register(t9);
+/// How bright the sky is that the water mirrors (the logarithm), and for how many frames that was looked for; 1 in `b`: some of it was seen.
+Texture2D<float4> old_sky : register(t9);
+ByteAddressBuffer engine_groups : register(t10);
 RWTexture2D<uint> lit : register(u0);
 RWTexture2D<uint> second_lit : register(u1);
 RWTexture2D<float4> glow : register(u2);
 RWTexture2D<float2> near : register(u3);
 RWTexture2D<float4> slope : register(u4);
+RWTexture2D<float4> sky : register(u5);
 
 static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 
@@ -106,6 +113,37 @@ float usual(int2 p) {
 float3 held(float3 color, float most) {
     float bright = dot(color, LUMA);
     return bright > most ? color * (most / bright) : color;
+}
+
+static const float MISS = 65504.0;
+
+float4 rays_grid() {
+    return grid[uint2(0, 0)];
+}
+
+// (The next frame's lists may be recorded before the frame is counted: one off is still this frame.)
+bool is_traced(float4 info) {
+    return abs(info.z - float(stamp)) < 1.5 && all(info.xy > 0.0);
+}
+
+// How bright the sky is, from some of the rays that hit nothing, others in each frame. What is not seen now stays as it was.
+float4 look_at_sky(bool none) {
+    float4 old = (flags & 2u) != 0u ? old_sky[uint2(0, 0)] : 0.0;
+    float frame = min(old.g + 1.0, 255.0);
+    float4 info = rays_grid();
+    if (none || !is_traced(info)) return float4(old.r, frame, old.b, 0.0);
+    float sum = 0.0;
+    float count = 0.0;
+    uint2 off = uint2(stamp * 7u, stamp * 11u) % 16u;
+    [loop] for (uint i = 0u; i < 256u; ++i) {
+        int2 q = int2((uint2(i % 16u, i / 16u) * 16u + off) * extent / 256u);
+        float3 c;
+        if (!(hits[int2(uint2(q) * uint2(info.xy) / extent)] >= MISS) || !sample_at(q, c)) continue;
+        sum += log2(dot(c, LUMA) + 1e-4);
+        count += 1.0;
+    }
+    if (count < 4.0) return float4(old.r, frame, old.b, 0.0);
+    return float4(old.b > 0.0 ? lerp(old.r, sum / count, 0.1) : sum / count, frame, 1.0, 0.0);
 }
 
 // Where the light that comes from `ray`, one over `k` away, was in the picture before.
@@ -218,6 +256,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     uint word = owners[p];
     bool none = (flags & 1u) != 0u && any(engine_groups.Load3(0u) == 0u);
+    if (all(id.xy == 0u)) sky[uint2(0, 0)] = look_at_sky(none);
     if (none || word == 0xffffffffu) {
         glow[p] = 0.0;
         near[p] = 0.0;
@@ -231,14 +270,29 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float typical = usual(p);
     float most = typical >= 0.0 ? times * typical : 65504.0;
+    // What the sky lights is some times as bright as it at most, the brightest cloud more. (How bright it is is not known before a few frames.)
+    float4 above = (flags & 2u) != 0u ? old_sky[uint2(0, 0)] : 0.0;
+    [branch] if (above.g < 3.0) {
+        // Such a frame is none of the glow's: as one without light it would leave it darker for long.
+        glow[p] = 0.0;
+        near[p] = 0.0;
+        slope[p] = 0.0;
+        if (filled) return;
+        uint as_it_came = pack_title_rgb9e5(own);
+        lit[p] = as_it_came;
+        if (two != 0u) second_lit[p] = as_it_came;
+        return;
+    }
+    float heaven = above.b > 0.0 ? exp2(above.r) : 0.0;
+    most = heaven >= 48.0 ? 65504.0 : max(most, 2.0 * exp2(4.0 * smoothstep(16.0, 48.0, heaven)) * heaven);
+    float most_sky = max(most, 32.0 * heaven);
     float2 ndc = (float2(p) + 0.5) / float2(extent) * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float3 ray = float3(ndc / lens, -1.0);
     float inv_length = rsqrt(dot(ray, ray));
     float d = depths[p];
     float z = d > 0.0 && d <= 1.0 ? depth_ab.y / (d + depth_ab.x) : 0.0;
-    float4 info = grid[uint2(0, 0)];
-    // (The next frame's lists may be recorded before the frame is counted: one off is still this frame.)
-    bool traced = abs(info.z - float(stamp)) < 1.5 && all(info.xy > 0.0);
+    float4 info = rays_grid();
+    bool traced = is_traced(info);
 
     // What the rays around have too much, and how far away that is.
     float3 more = 0.0;
@@ -254,14 +308,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (!sample_at(q, c)) continue;
             float w = exp(-0.17 * float(x * x + y * y));
             weights += w;
-            float3 e = c - held(c, most);
+            if (!(dot(c, LUMA) > most)) continue;
+            float hit = traced ? hits[int2(uint2(q) * uint2(info.xy) / extent)] : 0.0;
+            float3 e = c - held(c, hit >= MISS ? most_sky : most);
             float l = w * dot(e, LUMA);
             if (l > 0.0) {
                 more += w * e;
                 bright += l;
                 found += l * normal_at(q);
-                float hit = traced ? hits[int2(uint2(q) * uint2(info.xy) / extent)] : 0.0;
-                k += hit > 0.0 && hit < 65504.0 && z > 0.0 ? l * rcp(z + hit * inv_length) : 0.0;
+                k += hit > 0.0 && hit < MISS && z > 0.0 ? l * rcp(z + hit * inv_length) : 0.0;
                 told += hit > 0.0 && z > 0.0 ? l : 0.0;
             }
         }
@@ -390,6 +445,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // A glow of few frames flashes as the rays do: it comes up slowly.
     // (What a lone ray has just given shows when it is spread: from the next frame on.)
     float3 seen = lerp(sum, wide.rgb, few);
+    if (traced && hits[int2(uint2(p) * uint2(info.xy) / extent)] >= MISS) most = most_sky;
     uint packed = pack_title_rgb9e5(held(own, most) + gain * shape * seen * saturate(n / min(8.0, frames)));
     lit[p] = packed;
     if (two != 0u) second_lit[p] = packed;

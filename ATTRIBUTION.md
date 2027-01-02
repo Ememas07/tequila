@@ -14,7 +14,7 @@ The names below are the people who submitted the pull requests. Some changes wer
 - **albiiced** — #124, #134, #162, #163, #167, #169, #170, #172
 - **Alfex (AlfexDev)** — #133
 - **zadyma (aspyr1g)** — #83, #174
-- **breakwinz** — #158, #161
+- **breakwinz** — #158, #161, #179
 - **freshdyn0** — #159, #166, #173
 - **itsvynys** — #171
 - **KevinParnell** — #99
@@ -521,3 +521,31 @@ Two standalone fixes in `native/crates/tequila-pc/src/engine/`, all GPL-3.0-or-l
 
 - **Xiaohu** (v4.0.3, v4.1.0; `native/crates/xiaohu-native-pc/src/engine/stale_job.rs`): the title's job worker leaves out a job whose object is gone (`stale_job.rs`).
 - **Cobalt** 1.0.5 (`crates/hustler-pc/src/engine/sun.rs`), which names **Peacerabbit** (`Peacerabbit/lmb-sun-shadow-fix`) as the one who found the place: the sun's shadows are worked out for every pixel on beaches, coast roads and motorways as well (`sun_every_pixel.rs`).
+
+### Wave 2 engine, rendering, and shader fixes (GPL-3.0-or-later)
+
+- **Mandy** (`git.gtahub.st/Mandy/tequila`, GPL-3.0-or-later):
+  - Stream completion check while queued reads have not been handed in (`098fd181e`, `native/crates/tequila-pc/src/system/streams.rs`).
+  - Engine crash guard groups (`70c8afec0`, `954b6f84`, `native/crates/larp-loader/src/title_faults.rs`).
+  - RDNA2 ray-traced sun shadow hold (`7867340ce`, `native/crates/tequila-pc/src/settings/held.rs`).
+  - Intel Arc legacy UAV barrier after ray builds and skipping texture fetch-back (`8fa267192`, `445d62521`, `native/crates/tequila-pc/src/render/rays.rs`, `render/files_card.rs`).
+  - Lower memory-pressure hold (`47da4f9ed`, `native/crates/tequila-pc/src/render/card.rs`, with WingVIn `fbc70cfd`).
+  - Reflection fade noise stepping (`649b2a69a`, `f0c91b4d2578f5bf`).
+  - Cable shadow radius upper limit removal (`4fc9fdc39`, `crates/larp-shader/src/emit/by_hash/code.rs`).
+  - **OreoFR** (`7260e9967`, `0363e6393`): group-memory fence in 17 shader programs where lanes read what others write under a branch (`crates/larp-shader/src/emit/by_hash/group_fences.rs`, `emit/by_hash.rs`, `emit/lower.rs`).
+- **Darner** (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later):
+  - Task queue ended flag checked under the port lock (`d7bd9cc7`, `native/crates/tequila-pc/src/system/tasks.rs`).
+  - Reverb block free hook (`2fa53c64`, `native/crates/tequila-sound/src/program.rs`).
+  - Reaction guard (`16d20f43`, `native/crates/tequila-pc/src/engine/guards.rs`).
+  - View lookup moved off lock (`b988c26b`, `native/crates/tequila-pc/src/render/views.rs`).
+  - HDD read-ahead hint (`dff893f8`, `native/crates/tequila-pc/src/render/pack.rs`).
+  - Stale large render-target residency priority (`daa6ec58`, `9a0c55f3`, `native/crates/tequila-pc/src/render/textures.rs`).
+  - `rt_directional_shadows` change waits for the next start (`de0b2afd`, `native/crates/larp-game/src/settings.rs`, `native/crates/tequila-pc/src/panels/f1/base/settings.rs`).
+  - Narrow glass pane reflection fixes (`6c096d55`, corrected by `44476212`, `shaders/replace/34992f2b65a789a5.compute.hlsl`).
+- **Vilocity** (`git.gtahub.st/Voidopcode/Vilocity`, GPL-3.0-or-later):
+  - Open spots keep bounced light (cone start `-1` to `0`, `cf67219`, `2dc364df5d3278b8`, `940c2635dc1312f4`, `crates/larp-shader/src/emit/by_hash/code.rs`).
+  - Engine draws its upscaler masks of glass, rain, lights and particles (`1d92b50`, `native/crates/tequila-pc/src/engine/upscaler_masks.rs`).
+- **Cobalt** 1.0.6 (`git.gtahub.st/diesel/cobalt`, `a47d90d`, GPL-3.0-or-later): skin light sampling rewritten in HLSL (`shaders/native/e070816c3b889df0.pixel.hlsl`).
+- **PengVIn** 0.3.4 (`058be65`, GPL-3.0-or-later): continuous light noise option (`native/crates/tequila-pc/src/engine/light_noise.rs`).
+- **VODKA Continued** (`git.gtahub.st/ClemEsBot1/vodka-continued`, `436d603c`, PR 920, GPL-3.0-or-later): additional low-address reservation fallbacks (`native/crates/tequila-pc/src/render/space.rs`).
+- **Tequila-Faster** (`git.gtahub.st/duck912/tequila-faster`, `5399223`, GPL-3.0-or-later): DLAA depth-copy stand-in predication (`native/crates/tequila-pc/src/render/overlap.rs`, `render/transfer.rs`).

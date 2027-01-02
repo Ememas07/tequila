@@ -10,6 +10,10 @@
 //!
 //! (From Mandy, `crates/leonida-loader/src/title_faults.rs`, GPL-3.0-or-later, without the places other parts of ours are for. The bytes are written
 //! out here, and the three places of the ground also take a list that goes while it is walked.)
+//!
+//! (The groups "copy", "collector", "chain", "helper", "dirt", "look", "absent" and "still" are from Mandy as of commits `70c8afec0` and `954b6f84`,
+//! by underlight3d ("copy", "dirt", "look", "absent") and OreoFR ("collector", "chain", "helper", "still"), GPL-3.0-or-later. Its places for a road
+//! junction and for a part that is gone at `+0xF4_E711` are `tequila-pc`'s `junctionguard` and `crashguard`.)
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -51,12 +55,22 @@ fn r12(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R12
 }
 
+fn r14(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.R14
+}
+
 /// What is wrong at a place.
 enum Fault {
     /// A read at `field` behind this register, which holds nothing.
     Reads(Register, u64),
     /// The same, and only where this is so.
     ReadsWhere(Register, u64, fn(&CONTEXT) -> bool),
+    /// A read at a field (the second number) behind this register, which holds what the engine made of nothing (the first).
+    ReadsBehind(Register, u64, u64),
+    /// The same, and only where this is so.
+    ReadsBehindWhere(Register, u64, u64, fn(&CONTEXT) -> bool),
+    /// A read at a field behind this register, which holds either of these.
+    ReadsEither(Register, [u64; 2], u64),
     /// A read in a list that is not there: the register that should have its address, the one that has how far into it, and the field.
     ReadsList(Register, Register, u64),
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the program's.
@@ -70,8 +84,19 @@ const LIST_MOST: u64 = 0xFFFF * 0x40 + 0x20;
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the engine's reads can ask for.
 #[repr(C, align(64))]
-struct Bytes([u8; 64]);
-static NOUGHTS: Bytes = Bytes([0; 64]);
+struct Bytes([u8; 0x180]);
+static NOUGHTS: Bytes = Bytes([0; 0x180]);
+
+/// The part with a vehicle's items as the engine makes it new, before it is filled in from the vehicle's model: noughts, but for none of the looks its
+/// model has (`+0x64`) and how far away it changes (`+0x1A4`).
+#[repr(C, align(64))]
+struct Items([u32; 0x330 / 4]);
+static NEW_ITEMS: Items = {
+    let mut items = [0; 0x330 / 4];
+    items[0x64 / 4] = u32::MAX;
+    items[0x1A4 / 4] = 1000_f32.to_bits();
+    Items(items)
+};
 
 /// How the engine goes on.
 enum Answer {
@@ -81,6 +106,10 @@ enum Answer {
     ByAnswer(usize, usize),
     /// With the same read, of [`NOUGHTS`].
     Noughts,
+    /// With the same read, in [`NEW_ITEMS`]: as far into them as the register is behind nothing.
+    AsNew,
+    /// At this place behind the call that led to the fault, which is left out: the stack is as it was before it.
+    WithoutTheCall(usize),
     /// At this place, once whoever asked for a name to be put into a full set has been told that the name is not new.
     NameLeftOut(usize),
 }
@@ -98,7 +127,7 @@ struct Place {
 }
 
 /// The groups, and what happened there, for the log.
-pub const TITLE_FAULTS: [(&str, &str); 9] = [
+pub const TITLE_FAULTS: [(&str, &str); 17] = [
     ("ground", "a character's list of what it touches was gone while its count was not: it stands on nothing"),
     ("legs", "a character's shape was gone as its legs were set on uneven ground: height 0"),
     ("pair", "one of two fast bodies was gone before their meeting was worked out: no meeting"),
@@ -108,6 +137,14 @@ pub const TITLE_FAULTS: [(&str, &str); 9] = [
     ("scripts", "a pool of the scripts' objects still had some as the session ended: taken down all the same"),
     ("slot", "an object had no slot in its parent this frame: the first one"),
     ("names", "a set of names was full: the name is left out"),
+    ("copy", "a new object that gets an old one's look, or the old one, had no part to be drawn by: it goes on without that look"),
+    ("collector", "the scripts' collector met an object without a kind: passed over"),
+    ("chain", "the last of the things that hang on each other had lost its object: the way up ends there"),
+    ("helper", "a thread came to help with moving bodies when that work was over and gone: it leaves again"),
+    ("dirt", "a vehicle had not the part with its items as dirt was made or put on it: it gets none"),
+    ("look", "a vehicle had not the part with its items as its look was made: as before, or as with a new one"),
+    ("absent", "an object that was not there was asked for what it has in a table: nothing"),
+    ("still", "the ground under a wheel was gone as its speed was asked: it stands still"),
 ];
 
 const fn legs(at: usize, code: &'static [Code]) -> Place {
@@ -132,6 +169,56 @@ fn parent_has_room<const PARTS: bool>(ctx: &CONTEXT) -> bool {
     count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
 }
 
+/// A read of the part with a vehicle's items, which the engine's look-up gives from 0x10 on: without one it gives 0x10.
+const fn dirt(at: usize, field: u64, code: &'static [Code]) -> Place {
+    Place { group: "dirt", at, fault: Fault::ReadsBehind(rax, 0x10, field), answer: Answer::Noughts, code }
+}
+
+/// A read of that part as a vehicle's look is kept up, through a register that is `holds` behind where it would be.
+const fn look(at: usize, register: Register, holds: u64, field: u64, code: &'static [Code]) -> Place {
+    Place { group: "look", at, fault: Fault::ReadsBehind(register, holds, field), answer: Answer::AsNew, code }
+}
+
+/// What a part has of a kind, as a job asks it that makes a new object with the look of an old one; and where its two questions return to, about the
+/// old one and about the new one.
+const COPY_AT: usize = 0x507_05D0;
+const OF_THE_OLD: usize = 0x389_7466;
+const OF_THE_NEW: usize = 0x389_7472;
+
+/// Whether it is that question of the job which is asked. (What the job calls for it leaves nothing on the stack.)
+fn asked_by_that_job<const BACK: usize>(ctx: &CONTEXT) -> bool {
+    let back = ctx.Rip.wrapping_add(BACK.wrapping_sub(COPY_AT) as u64);
+    ctx.Rdx as u32 == 0x15 && diagnostic_bytes(ctx.Rsp as usize).map(u64::from_le_bytes) == Some(back)
+}
+
+const COPY: &[Code] = &[
+    // mov rax, [rcx+10h]; mov r8d, 1; shlx r8d, r8d, edx; shr rax, 1Fh; test r8d, eax
+    (
+        COPY_AT,
+        &[
+            0x48, 0x8B, 0x41, 0x10, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC4, 0x42, 0xE9, 0xF7, 0xC0, 0x48, 0xC1, 0xE8, 0x1F, 0x41,
+            0x85, 0xC0,
+        ],
+    ),
+    // add rcx, 18h; mov edx, 15h; jmp: what the job calls
+    (0x4F5_6F90, &[0x48, 0x83, 0xC1, 0x18, 0xBA, 0x15, 0x00, 0x00, 0x00, 0xE9, 0x32, 0x96, 0x11, 0x00]),
+    // the job: both questions, the copy (left out), and what it does with the new object behind that
+    (
+        0x389_7453,
+        &[
+            0x80, 0x7E, 0x10, 0x01, 0x75, 0x24, 0x48, 0x8B, 0x46, 0x60, 0x48, 0x8B, 0x48, 0x28, 0xE8, 0x2A, 0xFB, 0x6B, 0x01, 0x48,
+            0x8B, 0x4F, 0x28, 0x48, 0x89, 0xC6, 0xE8, 0x1E, 0xFB, 0x6B, 0x01, 0x48, 0x89, 0xC1, 0x48, 0x89, 0xF2, 0xE8, 0x53, 0x83,
+            0x6E, 0xFD, 0x8B, 0x15, 0x6D, 0xE9, 0x2A, 0x07, 0x48, 0x89, 0xF9, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0xE8, 0x1F, 0x4C,
+            0x80, 0x01,
+        ],
+    ),
+];
+
+const fn copy(so: fn(&CONTEXT) -> bool) -> Place {
+    let fault = Fault::ReadsBehindWhere(rcx, 0x18, 0x10, so);
+    Place { group: "copy", at: COPY_AT, fault, answer: Answer::WithoutTheCall(0x389_747D), code: COPY }
+}
+
 const PAIR: &[Code] = &[
     // movzx r9d, [rcx]; shl r9d, 4; mov rdx, [rdx+r9]; cmp byte [rdx+156h], 3; je; cmp byte [r8+156h], 3; jne; mov rdx, [rdx+20h]; mov r8b, 1
     (
@@ -145,7 +232,19 @@ const PAIR: &[Code] = &[
     (0x51C_3534, &[0xE8, 0x17, 0x01, 0x00, 0x00, 0x90, 0x48, 0x81, 0xC4, 0xB0, 0x00, 0x00, 0x00, 0x5B, 0x5F, 0x5E, 0xC3]),
 ];
 
-static PLACES: [Place; 19] = [
+/// cmp byte [r14+156h], 2; mov ebp, [rsp+190h]; jne
+const STILL_AT: Code = (
+    0x26_E903,
+    &[0x41, 0x80, 0xBE, 0x56, 0x01, 0x00, 0x00, 0x02, 0x8B, 0xAC, 0x24, 0x90, 0x01, 0x00, 0x00, 0x0F, 0x85, 0xE0, 0x00, 0x00, 0x00],
+);
+/// mov rcx, r14; call; mov r15, rax; vxorps xmm6; jmp
+const STILL_ON: Code =
+    (0x26_E9F8, &[0x4C, 0x89, 0xF1, 0xE8, 0xA0, 0x64, 0x05, 0x00, 0x49, 0x89, 0xC7, 0xC5, 0xC8, 0x57, 0xF6, 0xE9, 0x27, 0x01, 0x00, 0x00]);
+/// cmp byte [r15+156h], 2; vxorps xmm0; jne
+const STILL_END: Code =
+    (0x26_EBD2, &[0x41, 0x80, 0xBF, 0x56, 0x01, 0x00, 0x00, 0x02, 0xC5, 0xF8, 0x57, 0xC0, 0x0F, 0x85, 0x8F, 0x01, 0x00, 0x00]);
+
+static PLACES: [Place; 34] = [
     // The ground under a character: the list of what it touches is gone while its count is not yet 0. The three searches in it answer as for a
     // character that touches nothing.
     Place {
@@ -320,6 +419,138 @@ static PLACES: [Place; 19] = [
             ),
         ],
     },
+    // A job makes a new object that gets the look of an old one and copies the look without asking whether the new one has its part to be drawn by:
+    // none is made while the model is not loaded. The copy alone is left out. (The old one may have lost its part since the job was queued.)
+    copy(asked_by_that_job::<OF_THE_NEW>),
+    copy(asked_by_that_job::<OF_THE_OLD>),
+    // The scripts' collector marks what is still in use. An object whose first word is empty, or has nothing but the mark (2), has no kind to look up:
+    // it leaves the function by its end.
+    Place {
+        group: "collector",
+        at: 0x6E_03DB,
+        fault: Fault::ReadsEither(rax, [0, 2], 8),
+        answer: Answer::At(0x6E_039A, None),
+        code: &[
+            // mov rbx, [rax+8]
+            (0x6E_03DB, &[0x48, 0x8B, 0x58, 0x08]),
+            // the function's end
+            (0x6E_039A, &[0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xC3]),
+        ],
+    },
+    // Of things that hang on each other the last one's object is gone: the bit asked of it is then not set.
+    Place {
+        group: "chain",
+        at: 0x73_6546,
+        fault: Fault::Reads(rax, 0x1A),
+        answer: Answer::Noughts,
+        code: &[
+            // test byte [rax+1Ah], 20h
+            (0x73_6546, &[0xF6, 0x40, 0x1A, 0x20]),
+        ],
+    },
+    // A thread comes to share the work on moving bodies after that work was ended and taken away: it leaves as one does that comes too late.
+    Place {
+        group: "helper",
+        at: 0x4BA_E4FB,
+        fault: Fault::Reads(rdi, 0x170),
+        answer: Answer::At(0x4BA_E5FF, None),
+        code: &[
+            // mov eax, [rdi+170h]
+            (0x4BA_E4FB, &[0x8B, 0x87, 0x70, 0x01, 0x00, 0x00]),
+            (0x4BA_E5FF, &[0x8B, 0x05, 0x27, 0xA5, 0x25, 0x02]),
+        ],
+    },
+    // The dirt on a vehicle is made and put on by way of the part with its items, which is not looked for. With 0 chance begins at 1, and the engine
+    // takes its own way for a vehicle that gets no dirt.
+    dirt(
+        0x96_79B9,
+        0x1C,
+        // call; mov edx, [rax+1Ch]; lea r14, [rsp+20h]; mov rcx, r14; call
+        &[(
+            0x96_79B4,
+            &[
+                0xE8, 0x47, 0x82, 0xAC, 0x04, 0x8B, 0x50, 0x1C, 0x4C, 0x8D, 0x74, 0x24, 0x20, 0x4C, 0x89, 0xF1, 0xE8, 0x17, 0xAA, 0x4E,
+                0x04,
+            ],
+        )],
+    ),
+    // call; cmp qword [rax+10h], 0; je
+    dirt(0x96_7AF3, 0x10, &[(0x96_7AEE, &[0xE8, 0x0D, 0x81, 0xAC, 0x04, 0x48, 0x83, 0x78, 0x10, 0x00, 0x74, 0x3B])]),
+    dirt(0x96_7C4E, 0x10, &[(0x96_7C49, &[0xE8, 0xB2, 0x7F, 0xAC, 0x04, 0x48, 0x83, 0x78, 0x10, 0x00, 0x74, 0x67])]),
+    // The look of such a vehicle. As it is made, what was there before stays; the reads that keep it up find the part as it would be new.
+    Place {
+        group: "look",
+        at: 0x82_D167,
+        fault: Fault::ReadsBehind(rdx, 0x10, 0x54),
+        answer: Answer::At(0x82_D215, None),
+        code: &[
+            // push rsi; push rdi; push rbx; sub rsp, 20h; mov edi, [rdx+54h]
+            (0x82_D160, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x7A, 0x54]),
+            // the function's end
+            (0x82_D215, &[0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xE9, 0xAF, 0x99, 0x88, 0x04]),
+        ],
+    },
+    // call; mov rax, [rdi+10h]; test rax, rax; je
+    look(0x374_BB68, rdi, 0x10, 0x10, &[(0x374_BB63, &[0xE8, 0xF8, 0x15, 0x0E, 0xFD, 0x48, 0x8B, 0x47, 0x10, 0x48, 0x85, 0xC0, 0x74, 0x20])]),
+    look(
+        0x1D_B5C5,
+        rcx,
+        0x60,
+        0x144,
+        // push rsi; sub rsp, 20h; vmovss xmm0, [rcx+144h]; mov edx, [rcx+130h]
+        &[(0x1D_B5C0, &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xFA, 0x10, 0x81, 0x44, 0x01, 0x00, 0x00, 0x8B, 0x91, 0x30, 0x01, 0x00, 0x00])],
+    ),
+    look(
+        0x4E6_80F7,
+        rax,
+        0,
+        0x324,
+        // call; mov esi, [rax+324h]; mov rdi, [rax+328h]
+        &[(0x4E6_80F2, &[0xE8, 0x59, 0x00, 0x00, 0x00, 0x8B, 0xB0, 0x24, 0x03, 0x00, 0x00, 0x48, 0x8B, 0xB8, 0x28, 0x03, 0x00, 0x00])],
+    ),
+    // An object found by its number may not be there; asked for what it has in a table, it has nothing.
+    Place {
+        group: "absent",
+        at: 0x501_EE55,
+        fault: Fault::Reads(rcx, 0x58C),
+        answer: Answer::At(0x501_EF2C, None),
+        code: &[
+            // push rsi; sub rsp, 20h; test byte [rcx+58Ch], 1; jne; mov r8d, [rcx+588h]; cmp r8, 1FFFFh; je
+            (
+                0x501_EE50,
+                &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0xF6, 0x81, 0x8C, 0x05, 0x00, 0x00, 0x01, 0x75, 0x56, 0x44, 0x8B, 0x81, 0x88, 0x05, 0x00,
+                    0x00, 0x49, 0x81, 0xF8, 0xFF, 0xFF, 0x01, 0x00, 0x0F, 0x84, 0xBA, 0x00, 0x00, 0x00,
+                ],
+            ),
+            // xor eax, eax; jmp
+            (0x501_EF2C, &[0x31, 0xC0, 0xE9, 0x7B, 0xFF, 0xFF, 0xFF]),
+            // add rsp, 20h; pop rsi; ret
+            (0x501_EEAE, &[0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]),
+        ],
+    },
+    // How fast the ground under a wheel moves: it is looked up several times, and the last look is not tested. An object of noughts is fixed to nothing
+    // and has no body: the answer is then 0. (`tequila-pc`'s `wheelguard` is for the empty entry before this function.)
+    Place {
+        group: "still",
+        at: 0x26_EA7A,
+        fault: Fault::Reads(r14, 0x38),
+        answer: Answer::Noughts,
+        code: &[
+            // inc word [rsi]; mov r15, [r14+38h]; test r15, r15; je
+            (0x26_EA77, &[0x66, 0xFF, 0x06, 0x4D, 0x8B, 0x7E, 0x38, 0x4D, 0x85, 0xFF, 0x0F, 0x84, 0x7C, 0xFE, 0xFF, 0xFF]),
+            STILL_AT,
+            STILL_ON,
+            STILL_END,
+        ],
+    },
+    Place {
+        group: "still",
+        at: 0x26_E903,
+        fault: Fault::Reads(r14, 0x156),
+        answer: Answer::Noughts,
+        code: &[STILL_AT, STILL_ON, STILL_END],
+    },
 ];
 
 /// Where the image is, 0 without it; the places that are on, a bit each; the answers so far at each.
@@ -364,17 +595,26 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     if on == 0 || !matches!(fault.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_BREAKPOINT) {
         return false;
     }
-    let Some(n) = PLACES.iter().position(|place| is_at(place, base, fault, ctx)) else { return false };
-    if on >> n & 1 == 0 {
+    // (More than one place may be for the same instruction: then it goes by who asks.)
+    let here = PLACES.iter().enumerate().filter(|(_, place)| is_at(place, base, fault, ctx)).fold(0, |bits, (n, _)| bits | 1u64 << n) & on;
+    if here == 0 {
         return false;
     }
     // The engine's code goes on as if nothing had happened: its last error too.
     // SAFETY: this thread's last error only.
     let last = unsafe { GetLastError() };
-    let goes_on = gets_on(n, Instant::now()) && answer(&PLACES[n], base, fault, ctx, stands);
-    if goes_on {
-        COUNTS[n].fetch_add(1, Relaxed);
-    }
+    let before = *ctx;
+    let goes_on = match (0..PLACES.len()).find(|&n| here >> n & 1 != 0 && answer(&PLACES[n], base, fault, ctx, stands)) {
+        Some(n) if gets_on(n, Instant::now()) => {
+            COUNTS[n].fetch_add(1, Relaxed);
+            true
+        }
+        Some(_) => {
+            *ctx = before;
+            false
+        }
+        None => false,
+    };
     // SAFETY: as above.
     unsafe { SetLastError(last) };
     goes_on
@@ -399,6 +639,12 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
     match *kind {
         Fault::Reads(register, field) => read_failed(fault, field) && *register(ctx) == 0,
         Fault::ReadsWhere(register, field, so) => read_failed(fault, field) && *register(ctx) == 0 && so(ctx),
+        Fault::ReadsBehind(register, holds, field) => read_failed(fault, holds + field) && *register(ctx) == holds,
+        Fault::ReadsBehindWhere(register, holds, field, so) => read_failed(fault, holds + field) && *register(ctx) == holds && so(ctx),
+        Fault::ReadsEither(register, holds, field) => {
+            let held = *register(ctx);
+            holds.contains(&held) && read_failed(fault, held + field)
+        }
         Fault::ReadsList(list, into, field) => {
             let into = *into(ctx);
             into <= LIST_MOST && read_failed(fault, into + field) && *list(ctx) == 0
@@ -429,9 +675,17 @@ fn answer(place: &Place, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEX
         }
         Answer::ByAnswer(none, some) => ctx.Rip = (base + if ctx.Rax as u32 == 0 { none } else { some }) as u64,
         Answer::Noughts => {
-            let (Fault::Reads(register, _) | Fault::ReadsWhere(register, ..)) = place.fault else { return false };
+            let (Fault::Reads(register, _) | Fault::ReadsWhere(register, ..) | Fault::ReadsBehind(register, ..)) = place.fault else {
+                return false;
+            };
             *register(ctx) = NOUGHTS.0.as_ptr() as u64;
         }
+        Answer::AsNew => {
+            let Fault::ReadsBehind(register, holds, _) = place.fault else { return false };
+            *register(ctx) = NEW_ITEMS.0.as_ptr() as u64 + holds;
+        }
+        // (The fault is right behind the call: of it there is the return address alone.)
+        Answer::WithoutTheCall(then) => (ctx.Rip, ctx.Rsp) = ((base + then) as u64, ctx.Rsp.wrapping_add(8)),
         // `rax` is where the answer goes, `rdx` the set's count of groups of 16 and `r9` the first of them: the end of the set, and not new.
         Answer::NameLeftOut(then) => {
             let end = (ctx.Rdx as u32).wrapping_mul(16).to_le_bytes();
@@ -488,6 +742,7 @@ mod tests {
         // SAFETY: plain numbers and addresses.
         let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
         (ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rdi, ctx.R8, ctx.R12) = (0x7777, 0x7777, 0x7777, 0x7777, 0x7777, 0x7777);
+        ctx.R14 = 0x7777;
         ctx.Rip = (AT + place.at) as u64;
         fault.ExceptionAddress = ctx.Rip as *mut _;
         (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_ACCESS_VIOLATION, 2);
@@ -501,6 +756,14 @@ mod tests {
                 fault.ExceptionInformation[1] = 0x60 + field as usize;
             }
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
+            Fault::ReadsBehind(register, holds, field) | Fault::ReadsBehindWhere(register, holds, field, _) => {
+                *register(&mut ctx) = holds;
+                fault.ExceptionInformation[1] = (holds + field) as usize;
+            }
+            Fault::ReadsEither(register, holds, field) => {
+                *register(&mut ctx) = holds[0];
+                fault.ExceptionInformation[1] = (holds[0] + field) as usize;
+            }
             Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
         }
         (fault, ctx)
@@ -611,14 +874,15 @@ mod tests {
 
     #[test]
     fn any_other_fault_stays_a_crash() {
-        for place in PLACES.iter().filter(|place| !matches!(place.group, "slot" | "names")) {
+        // (Those that look at more than registers have tests of their own.)
+        for place in PLACES.iter().filter(|place| !matches!(place.group, "slot" | "names" | "copy")) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
             assert!(!answer(place, AT, &fault, &mut { ctx }, |_, _| false), "other code there");
             let refused = |change: &dyn Fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
                 let (mut fault, mut ctx) = faulting(place);
                 change(&mut fault, &mut ctx);
-                let now = |ctx: &CONTEXT| (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rdi, ctx.R8, ctx.R12);
+                let now = |ctx: &CONTEXT| (ctx.Rip, ctx.Rsp, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rdi, ctx.R8, ctx.R12, ctx.R14);
                 let before = now(&ctx);
                 assert!(!answer(place, AT, &fault, &mut ctx, there), "{:#x}", place.at);
                 assert_eq!(before, now(&ctx), "nothing changed");
@@ -634,7 +898,9 @@ mod tests {
                 refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
                 refused(&|fault, _| fault.ExceptionInformation[1] += 8);
             }
-            if let Fault::Reads(register, _) | Fault::ReadsList(register, ..) = place.fault {
+            if let Fault::Reads(register, _) | Fault::ReadsList(register, ..) | Fault::ReadsBehind(register, ..) | Fault::ReadsEither(register, ..) =
+                place.fault
+            {
                 refused(&|_, ctx| *register(ctx) = 0x1000);
             }
             if let Fault::ReadsList(_, into, field) = place.fault {
@@ -643,6 +909,76 @@ mod tests {
                     fault.ExceptionInformation[1] = (LIST_MOST + 0x40 + field) as usize;
                 });
             }
+        }
+    }
+
+    /// A new object or an old one without its part, for the one job that does not ask: the copy is left out, with the stack as it was before the call.
+    /// For everybody else, and where a part was there once, it stays a crash.
+    #[test]
+    fn an_object_without_its_part_gets_or_gives_no_copy() {
+        let asked = |holds: u64, address: u64, kind: u64, back: usize| {
+            let stack = [(AT + back) as u64, 0];
+            let copies: Vec<_> = PLACES.iter().filter(|place| place.group == "copy").collect();
+            assert_eq!(copies.len(), 2);
+            [0, 1].map(|n: usize| {
+                let (mut fault, mut ctx) = faulting(copies[n]);
+                (ctx.Rcx, ctx.Rdx, ctx.Rsp) = (holds, kind, stack.as_ptr() as u64);
+                fault.ExceptionInformation[1] = address as usize;
+                let goes = answer(copies[n], AT, &fault, &mut ctx, there);
+                let (at, up) = if goes { (0x389_747D, 8) } else { (COPY_AT, 0) };
+                assert_eq!((ctx.Rip, ctx.Rsp), ((AT + at) as u64, stack.as_ptr() as u64 + up));
+                goes
+            })
+        };
+        assert_eq!(asked(0x18, 0x28, 0x15, OF_THE_NEW), [true, false]);
+        assert_eq!(asked(0x18, 0x28, 0x15, OF_THE_OLD), [false, true]);
+        for (holds, address, kind, back) in [
+            (0x18, 0x28, 0x14, OF_THE_NEW), // another kind
+            (0x18, 0x28, 0x15, 0x390_E03A), // another caller
+            (0, 0x10, 0x15, OF_THE_NEW),
+            (0x1018, 0x1028, 0x15, OF_THE_NEW), // a part that was there once
+        ] {
+            assert_eq!(asked(holds, address, kind, back), [false; 2], "{holds:#x} {kind:#x} {back:#x}");
+        }
+    }
+
+    /// A vehicle without the part with its items: the dirt's reads are 0x10 behind nothing and find 0; those of the look find the part as new.
+    #[test]
+    fn a_vehicle_without_its_items_gets_no_dirt_and_looks_as_new() {
+        let noughts = NOUGHTS.0.as_ptr() as u64;
+        for at in [0x96_79B9, 0x96_7AF3, 0x96_7C4E] {
+            let (fault, mut ctx) = faulting(place(at));
+            assert!(answer(place(at), AT, &fault, &mut ctx, there), "{at:#x}");
+            assert_eq!((ctx.Rip as usize - AT, ctx.Rax), (at, noughts), "the same read again, of noughts");
+        }
+        assert_eq!(goes_on(0x82_D167).0, 0x82_D215);
+        let new = NEW_ITEMS.0.as_ptr() as u64;
+        for (at, register, holds) in [(0x374_BB68, rdi as Register, 0x10), (0x1D_B5C5, rcx, 0x60), (0x4E6_80F7, rax, 0)] {
+            let (fault, mut ctx) = faulting(place(at));
+            assert!(answer(place(at), AT, &fault, &mut ctx, there), "{at:#x}");
+            assert_eq!((ctx.Rip as usize - AT, *register(&mut ctx)), (at, new + holds), "{at:#x}");
+        }
+        let word = |at: usize| NEW_ITEMS.0[at / 4];
+        assert_eq!((word(0x64), f32::from_bits(word(0x1A4))), (u32::MAX, 1000.0));
+        assert_eq!((word(0x20), word(0x190), word(0x324), word(0x328)), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn what_else_is_gone_goes_on_where_the_engine_has_its_answer() {
+        assert_eq!(goes_on(0x6E_03DB).0, 0x6E_039A);
+        assert_eq!(goes_on(0x4BA_E4FB).0, 0x4BA_E5FF);
+        assert_eq!(goes_on(0x501_EE55).0, 0x501_EF2C);
+        // (The collector's word may have the mark alone, and nothing else.)
+        for (holds, goes) in [(2u64, true), (1, false), (0x1_0000, false)] {
+            let (mut fault, mut ctx) = faulting(place(0x6E_03DB));
+            (ctx.Rax, fault.ExceptionInformation[1]) = (holds, holds as usize + 8);
+            assert_eq!(answer(place(0x6E_03DB), AT, &fault, &mut ctx, there), goes, "{holds:#x}");
+        }
+        for (at, register, field) in [(0x73_6546, rax as Register, 0x1A), (0x26_EA7A, r14, 0x38), (0x26_E903, r14, 0x156)] {
+            let (fault, mut ctx) = faulting(place(at));
+            assert!(answer(place(at), AT, &fault, &mut ctx, there), "{at:#x}");
+            assert_eq!((ctx.Rip as usize - AT, *register(&mut ctx)), (at, NOUGHTS.0.as_ptr() as u64), "the same read again, of noughts");
+            assert!(field + 8 <= size_of::<Bytes>(), "{at:#x}: as far as there are noughts");
         }
     }
 
@@ -660,11 +996,12 @@ mod tests {
         assert!(PLACES.len() <= 64, "a bit each");
         for (n, place) in PLACES.iter().enumerate() {
             assert!(TITLE_FAULTS.iter().any(|(group, _)| *group == place.group), "{}", place.group);
-            assert!(PLACES[..n].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);
+            let twice = |other: &Place| other.at == place.at && (other.group, place.group) != ("copy", "copy");
+            assert!(!PLACES[..n].iter().any(twice), "{:#x} twice", place.at);
             let mut on = match place.answer {
-                Answer::At(at, _) | Answer::NameLeftOut(at) => vec![at],
+                Answer::At(at, _) | Answer::NameLeftOut(at) | Answer::WithoutTheCall(at) => vec![at],
                 Answer::ByAnswer(none, some) => vec![none, some],
-                Answer::Noughts => vec![],
+                Answer::Noughts | Answer::AsNew => vec![],
             };
             on.push(place.at);
             for (at, code) in place.code {
@@ -685,7 +1022,7 @@ mod tests {
         let base = unsafe {
             let base = VirtualAlloc(std::ptr::null(), 0x520_0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
             assert_ne!(base, 0);
-            for (rva, code) in ["halves", "job"].into_iter().flat_map(title_fault_code) {
+            for (rva, code) in ["halves", "job", "copy"].into_iter().flat_map(title_fault_code) {
                 std::ptr::copy_nonoverlapping(code.as_ptr(), (base + rva) as *mut u8, code.len());
             }
             base
@@ -709,6 +1046,14 @@ mod tests {
         assert!(recover(&job, &mut ctx));
         let halves = TITLE_FAULTS.iter().position(|(group, _)| *group == "halves").unwrap();
         assert_eq!(title_faults_passed()[halves], 1);
+        // Two places are for one instruction: the one that is answered goes by who asks, here about the old object.
+        assert!(enable_title_faults("copy", TITLE_HASH, base));
+        let stack = [(base + OF_THE_OLD) as u64, 0];
+        let (mut of_copy, mut ctx) = self::faulting(place(COPY_AT));
+        (ctx.Rip, of_copy.ExceptionAddress) = ((base + COPY_AT) as u64, (base + COPY_AT) as *mut _);
+        (ctx.Rcx, ctx.Rdx, ctx.Rsp, of_copy.ExceptionInformation[1]) = (0x18, 0x15, stack.as_ptr() as u64, 0x28);
+        assert!(recover(&of_copy, &mut ctx));
+        assert_eq!((ctx.Rip as usize, ctx.Rsp), (base + 0x389_747D, stack.as_ptr() as u64 + 8));
         // Code that somebody changed meanwhile.
         // SAFETY: in the test's memory.
         unsafe { *((base + 0x131_AB2A) as *mut u8) ^= 1 };

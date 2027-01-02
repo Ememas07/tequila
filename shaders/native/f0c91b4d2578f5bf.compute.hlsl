@@ -263,7 +263,9 @@ bool eval_rt_stochastic(
     bool gbufBit3, float3 V, float3 specN,
     float specRoughAdj, float roughCurve, float4 rtCurve)
 {
-    float ign = eval_ign(pCenter, (float)((frameIdx5504 & 7u) + 4u));
+    // One noise stepped by a fixed part each frame: no standing grain at any upscaler jitter length.
+    // Mandy 649b2a69a by OreoFR (GPL-3.0-or-later).
+    float ign = frac(eval_ign(pCenter, 4.0f) + (float)(frameIdx5504 * 0x4D2891EFu) * 2.3283064365386963e-10f);
     float ndv = dot(V, specN);
     float2 sc = gbufBit3 ? rtCurve.xy : rtCurve.zw;
     float t1 = saturate(mad(ndv + specRoughAdj, sc.x, sc.y)) * roughCurve;

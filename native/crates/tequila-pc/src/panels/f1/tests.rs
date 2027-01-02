@@ -211,7 +211,7 @@ fn every_shared_setting_offers_the_same_choices() {
 #[test]
 fn lighting_that_breaks_when_changed_during_play_waits_for_the_next_start() {
     use super::base::game::settings::DARNERS;
-    for key in ["rt_local_shadows", "global_illumination_quality"] {
+    for key in ["rt_local_shadows", "global_illumination_quality", "rt_directional_shadows"] {
         let shown = SETTINGS.iter().find(|s| s.key == key).unwrap();
         let table = DARNERS.iter().find(|s| s.key == key).unwrap();
         assert!(matches!(shown.when, When::Start(_)), "{key}");

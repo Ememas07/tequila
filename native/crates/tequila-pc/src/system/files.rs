@@ -8,12 +8,12 @@
 
 mod dgtex;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -509,9 +509,40 @@ pub(super) static AGAIN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether any `.ttpf` texture pool opened in this session was replaced, overlaid, or extended by a DGTX mod.
 static MODDED_TTPF: AtomicBool = AtomicBool::new(false);
+/// Where the engine's objects of those are, by which the Fast-Stream Cache keeps from them alone. (An object is there for good.)
+static MODDED_OBJECTS: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
 
+/// `LARP_FAST_STREAM_WHOLE_GUARD=1`: one modded texture file keeps the whole session from the Fast-Stream Cache.
+fn whole_guard() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var("LARP_FAST_STREAM_WHOLE_GUARD").is_ok_and(|value| value.trim() == "1"))
+}
+
+/// Whether a modded texture file keeps the session as a whole from the Fast-Stream Cache. By itself it does not: the cache keeps from that file
+/// alone ([`super::pools::Pool::modded`]).
 pub(crate) fn has_modded_ttpf() -> bool {
-    MODDED_TTPF.load(Relaxed)
+    MODDED_TTPF.load(Relaxed) && whole_guard()
+}
+
+/// Notes the engine's object of a file if that is a texture file which a mod `changed`, or which loose DGTX files go into.
+fn note_if_modded(name: &str, changed: bool, file: &'static GameFile) {
+    if (changed || file.file.textures.get().is_some()) && name.to_ascii_lowercase().ends_with(".ttpf") {
+        super::pools::Pool::note_modded(std::ptr::from_ref(file) as usize);
+    }
+}
+
+// (Here and not with `Pool`: this is where the files are opened.)
+impl super::pools::Pool {
+    /// From here on the engine's object `file` is one of a modded texture file.
+    pub(crate) fn note_modded(file: usize) {
+        MODDED_TTPF.store(true, Relaxed);
+        MODDED_OBJECTS.write().unwrap_or_else(PoisonError::into_inner).insert(file);
+    }
+
+    /// Whether the engine's object `file` is of a texture file that a mod replaced, overlaid or extended.
+    pub(crate) fn modded(file: usize) -> bool {
+        MODDED_OBJECTS.read().unwrap_or_else(PoisonError::into_inner).contains(&file)
+    }
 }
 
 /// Whether loose DGTX files go into `.ttpf` pools, as far as is known before one is opened.
@@ -861,13 +892,13 @@ fn opened(path: *const c_char) -> *const GameFile {
             return std::ptr::null();
         }
     };
-    if (replaced || file.overlay.is_some()) && path.to_ascii_lowercase().ends_with(".ttpf") {
-        MODDED_TTPF.store(true, Relaxed);
-    }
+    let changed = replaced || file.overlay.is_some();
     listed(format_args!("{path} has {} bytes", file.bytes));
     match GameFile::new(file) {
         Ok(file) => {
             let file: &'static GameFile = Box::leak(Box::new(file));
+            // (Before the engine has the object, and so before anything of it is asked of the cache.)
+            note_if_modded(&path, changed, file);
             if crate::render::gdeflate_loader::on() {
                 super::pools::opened(file);
             }
@@ -963,6 +994,27 @@ pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, stora
     replace("a file", 0x28C_8BE0, &[0x56, 0x48, 0x81, 0xEC, 0x30, 0x02, 0x00, 0x00], open as *const () as usize)?;
     replace("many files", 0x28C_9CD0, &MANY, open_many as *const () as usize)?;
     replace("reading", 0x31_3FC0, &MANY, read as *const () as usize)
+}
+
+#[cfg(test)]
+mod modded_tests {
+    use super::super::pools::Pool;
+    use super::tests::Folder;
+    use super::*;
+
+    /// A modded texture file is marked by itself: the stock one beside it is not, and the session stays open to the Fast-Stream Cache.
+    #[test]
+    fn only_the_changed_texture_file_is_marked() {
+        let folder = Folder::new("modded-ttpf");
+        let open = |name: &str| folder.file(name, b"any bytes at all");
+        let (stock, changed, other) = (open("a.ttpf"), open("b.ttpf"), open("c.bin"));
+        note_if_modded(r"g:\data\ttdb\a.ttpf", false, stock);
+        note_if_modded(r"g:\data\ttdb\ui\Platform.TTPF", true, changed);
+        note_if_modded(r"g:\data\c.bin", true, other);
+        let marked = |file: &GameFile| Pool::modded(std::ptr::from_ref(file) as usize);
+        assert_eq!([marked(stock), marked(changed), marked(other)], [false, true, false]);
+        assert_eq!(has_modded_ttpf(), whole_guard());
+    }
 }
 
 #[cfg(test)]

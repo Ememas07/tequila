@@ -342,9 +342,9 @@ fn a_photo_is_without_the_panels_and_the_next_frame_has_them_again() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-/// The window changes over from one queue to the other and back, and nothing is lost.
+/// The window keeps the queue its buffers were made for, and takes the other one only with new buffers; nothing is lost.
 #[test]
-fn a_window_gets_its_own_queue_and_loses_it() {
+fn a_window_keeps_its_queue_until_its_buffers_are_made_anew() {
     static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
@@ -355,10 +355,16 @@ fn a_window_gets_its_own_queue_and_loses_it() {
     let _held = texture(&gpu, &textures, scene, [64, 32], 28, |x, y| 0xff00_0000 | x << 8 | y);
     for n in 0..8 {
         APART.store(n / 2 % 2 == 1, std::sync::atomic::Ordering::Relaxed);
+        // New buffers are made for the queue that is to be then.
+        if n == 6 {
+            let mut s = lock(&screen.0);
+            s.settle().unwrap();
+            s.chain.take().unwrap().retire();
+        }
         // SAFETY: a picture of the test's, there for the call.
         unsafe { screen.show(1, &plane(&scene, 0)) };
         let s = lock(&screen.0);
-        assert_eq!((s.presents.is_some(), s.shown), (n / 2 % 2 == 1, n + 1), "{:?}", s.whys);
+        assert_eq!((s.presents.is_some(), s.shown), (n >= 6, n + 1), "{:?}", s.whys);
     }
     assert!(lock(&every.0).iter().all(|shot| at(shot, 40, 20) == 0xff00_2814));
     let said = gpu.complaints();
@@ -562,7 +568,8 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-/// An overlay keeps a reference while the window switches presentation queues.
+/// A window keeps its swap chain while another queue would be its own. Where its buffers are made anew all the same and an overlay holds the chain, the
+/// new one goes through DirectComposition.
 #[test]
 fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {
     static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -588,17 +595,52 @@ fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {
         assert_eq!((chain.composition.is_some(), chain.size), (composed, [64, 32]));
         assert!(!composed || !chain.tears);
     };
+    let chain = || lock(&screen.0).chain.as_ref().unwrap().swap.clone();
+    // The next present makes new buffers.
+    let anew = || {
+        let mut s = lock(&screen.0);
+        s.settle().unwrap();
+        s.chain.take().unwrap().retire();
+    };
     show(0, false);
-    let held = lock(&screen.0).chain.as_ref().unwrap().swap.clone();
-    show(1, true);
-    // SAFETY: a live chain, held only by this test.
-    assert_eq!(unsafe { held.GetDesc1() }.unwrap().Width, 8);
+    let first = chain();
+    // Another queue would be its own now: that is no reason for another chain.
+    show(1, false);
+    assert_eq!(chain(), first);
+    // Held by this test while new buffers are made: a new chain, which the window refuses.
+    anew();
     show(2, true);
-    drop(held);
-    show(3, false);
+    // SAFETY: a live chain, held only by this test.
+    assert_eq!(unsafe { first.GetDesc1() }.unwrap().Width, 8);
+    show(3, true);
+    drop(first);
+    anew();
+    show(4, false);
     lock(&screen.0).settle().unwrap();
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Whose the window's buffers are stays, whatever is asked for later ([`one_chain`]).
+#[test]
+fn a_window_keeps_its_swap_chain_however_frame_generation_is_switched() {
+    use Hands::{Intels, Streamlines, Windows};
+    // The first buffers go to whoever takes the window then; so do those that follow Intel's.
+    for has in [None, Some(Intels(1))] {
+        assert_eq!(one_chain(has, true, true, true), (true, false));
+        assert_eq!(one_chain(has, false, false, true), (false, false));
+    }
+    // Streamline's stay with DLSS's pictures off (on demand it would not take the window now), and with them on.
+    assert_eq!(one_chain(Some(Streamlines), false, false, true), (true, false));
+    assert_eq!(one_chain(Some(Streamlines), true, true, true), (true, false));
+    // Given up on: they stay until NGX is to make DLSS's pictures.
+    assert_eq!(one_chain(Some(Streamlines), false, false, false), (true, false));
+    assert_eq!(one_chain(Some(Streamlines), false, true, false), (false, false));
+    // Windows' stay: where DLSS's pictures are asked for later, Streamline is left and NGX makes them.
+    assert_eq!(one_chain(Some(Windows), true, true, true), (false, true));
+    // Without them nothing is left (`LARP_SL_ON_DEMAND=0`, where Streamline would take the window at any time), nor where it was left before.
+    assert_eq!(one_chain(Some(Windows), true, false, true), (false, false));
+    assert_eq!(one_chain(Some(Windows), false, true, false), (false, false));
 }
 
 /// The present's draw into a target of the test's own, which is read back.
@@ -1654,11 +1696,12 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let count = || lock(&screen.0).chain.as_ref().map(|c| (c.count, c.targets.len()));
     let is = |dlss| Some((proxied_buffers(dlss), proxied_buffers(dlss) as usize));
     generate::ask_generator(Some(1));
-    // Made while nothing is asked for: with the third buffer, and with new buffers as the first pictures are.
+    // Where Streamline takes the window while nothing is asked for (without `LARP_SL_ON_DEMAND=1`): made then, with the third buffer, and with new buffers as the
+    // first pictures are. On demand such a window would be Windows' and stay that ([`one_chain`]): there the first pictures make it.
     generate::ask(0);
-    let none = shows(Round { what: "before any", ..one.clone() });
-    assert!(none.told.is_none_or(|[on, ..]| on == 0) && none.between == 0, "{none:?}");
     if streamline::takes_window(false, false) {
+        let none = shows(Round { what: "before any", ..one.clone() });
+        assert!(none.told.is_none_or(|[on, ..]| on == 0) && none.between == 0, "{none:?}");
         assert_eq!(count(), is(false));
     }
     generate::ask(each);
@@ -1691,13 +1734,11 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     // Off for longer than anything of them is kept, and on again.
     generate::ask(0);
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
-    assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
-    // (That alone makes no new ones.)
-    if streamline::takes_window(false, false) {
-        assert_eq!(count(), is(true));
-    }
+    // (The window keeps Streamline's buffers.)
+    assert!(off.told.is_some_and(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
+    assert_eq!(count(), is(true));
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false, false) { asked_anew } else { new }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), asked_anew, 2);
     assert_eq!(count(), is(true));
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {

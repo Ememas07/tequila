@@ -5306,7 +5306,7 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
                 None
             }
             Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                say(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
                 Some(q)
             }
             Err(e) => {
@@ -5363,9 +5363,15 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     })
 }
 
-/// One line about program `hash` in the log.
+/// One line in the log about program `hash` keeping its own walks, on stderr.
 pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
+}
+
+/// The same for what went as meant, on stdout: the launcher shows stderr as errors unless it
+/// knows the line.
+fn say(hash: u64, what: &str) {
+    println!("RT-HOST {hash:016x}: {what}");
 }
 
 

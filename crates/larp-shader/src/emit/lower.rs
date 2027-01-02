@@ -4336,6 +4336,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
+/// That of a fence of the group's memory with no wait (`by_hash::GROUP_FENCES`).
+const GROUP_FENCE_MODE: u32 = 8;
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
@@ -11679,6 +11681,20 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             exchanges::stat(|s| s.barriers += 1);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        // A program of `by_hash::GROUP_FENCES` that runs as one host wave has no meeting before
+        // its LDS accesses: a fence of the group's memory goes there, with no wait for its
+        // threads. From Mandy 0363e6393 (https://git.gtahub.st/Mandy/Mandy), GPL-3.0-or-later.
+        if !self.split_lds
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && super::by_hash::current_lowering().group_fence
+        {
+            self.close_span();
+            let mode = self.s.m.i32(GROUP_FENCE_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -25426,5 +25442,45 @@ mod w1_h4_lowering_tests {
         assert_eq!(found_dyn.reads.get(&(1, 2)), Some(&(0, 7)));
         assert_eq!(found_dyn.ors.get(&(1, 1)), Some(&(0, true)));
         assert!(found_dyn.elide_ors.is_empty());
+    }
+}
+
+/// The fences of a group's memory (`by_hash::GROUP_FENCES`).
+#[cfg(test)]
+mod group_fence_tests {
+    use super::int_image_load_tests::{dxil_names, emit_program, image_program};
+    use super::*;
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+    use crate::ir;
+    use crate::native::{ComputeIo, StageIo};
+
+    /// A program of one host wave has no barrier of its own before an LDS access; one that
+    /// `by_hash::GROUP_FENCES` names has a fence there. After Mandy 0363e6393
+    /// (https://git.gtahub.st/Mandy/Mandy), GPL-3.0-or-later.
+    #[test]
+    fn a_named_program_of_one_host_wave_fences_its_group_memory() {
+        // (the read takes the dword the write put there: the clean-up drops a write no read
+        // takes, and then the fence with it)
+        let words = [
+            0x7E02_0280_u32, // v_mov_b32 v1, 0
+            0xD834_0000,
+            0x0000_0101, // ds_write_b32 v1, v1
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, s[8:11]: what was read is kept
+        ];
+        let mut native = image_program(&words);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 7 << 1, threads: [32, 1, 1] });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let fenced = |group_fence: bool| {
+            let _rule = enter_lowering(Lowering { group_fence, ..Lowering::default() });
+            let host = TEST_HOST_WAVE32.replace(Some(true));
+            let dxil = emit_program(&native, &p);
+            TEST_HOST_WAVE32.set(host);
+            dxil_names(&dxil).iter().any(|n| n == "dx.op.barrier")
+        };
+        assert!(!fenced(false));
+        assert!(fenced(true));
     }
 }

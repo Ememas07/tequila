@@ -24,7 +24,7 @@ use super::met::Met;
 use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
-use super::pipelines::{Pipelines, kept_here};
+use super::pipelines::{KEPT, Pipelines, kept_here};
 use super::slow;
 use super::preload::{Preload, likely};
 use super::prepare;
@@ -191,12 +191,24 @@ fn rest_near(one_queue: bool, amds: bool, asked: Option<&str>) -> bool {
         }
 }
 
+/// How many pipeline states stay, and whether that is held down for the card. `said`: `LARP_PC_RENDER_PIPELINES`; `roomy`: what the PC's memory has
+/// room for ([`super::pipelines::roomier`]). AMD's driver has some 70 KiB of the card's memory for each state, so on an AMD card of 12 GB or less no
+/// more than [`KEPT`] stay, whatever memory the PC has (from Mandy 9f21f55fe by OreoFR, GPL-3.0-or-later; by players' logs).
+fn pipelines_kept(said: Option<usize>, roomy: usize, amd: bool, card_memory: u64) -> (usize, bool) {
+    match said {
+        Some(most) => (most, false),
+        // (A card of 12 GB says a little less than that, one of 16 GB some 16.)
+        None if amd && card_memory < 13 << 30 => (roomy.min(KEPT), true),
+        None => (roomy, false),
+    }
+}
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
 /// `base` is where the build all of this is for is mapped, for good, and none of its code has run. Behind [`super::card`].
 pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
-    let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
+    let card::Card { device, graphics, memory, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
@@ -218,7 +230,12 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::map_resolution::install(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
-    let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| super::pipelines::roomier(kept_here(), super::pipelines::memory_here()));
+    let said = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok());
+    let roomy = super::pipelines::roomier(kept_here(), super::pipelines::memory_here());
+    let (most, capped) = pipelines_kept(said, roomy, card::radeon().is_some(), *memory);
+    if capped {
+        tracing::info!("PC renderer: an AMD card of 12 GB or less: no more than {most} pipeline states stay (LARP_PC_RENDER_PIPELINES=<n> for another count)");
+    }
     let preload = Preload::asked(most);
     let most = preload.stays(most);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
@@ -233,7 +250,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?
         .at_most(most)
-        .drawn_stay(!evicts)
+        // (Where the card caps them, those drawn with go too, or the cap would not hold.)
+        .drawn_stay(!evicts && !capped)
         .keep_graphics(keep_graphics)
         .compute_stays(super::pipelines::compute_stays_asked())
         .without(broken(&device, folder.as_deref()));
@@ -579,6 +597,20 @@ mod tests {
         for place in ["USED: usize = 0x98D_26D8;", "BUDGET: usize = 0x9C3_E060;"] {
             assert!(source.contains(&format!("pub const {place}")), "{place}");
         }
+    }
+
+    #[test]
+    fn an_amd_card_of_12_gb_or_less_keeps_no_more_than_the_least() {
+        let gib = 1u64 << 30;
+        for roomy in [KEPT, 2 * KEPT, 3 * KEPT, 4 * KEPT] {
+            for memory in [8 * gib, 10 * gib, 12 * gib - (100 << 20)] {
+                assert_eq!(pipelines_kept(None, roomy, true, memory), (KEPT, true), "{roomy} {memory}");
+                assert_eq!(pipelines_kept(None, roomy, false, memory), (roomy, false), "another maker's");
+                assert_eq!(pipelines_kept(Some(12_000), roomy, true, memory), (12_000, false), "the player's word");
+            }
+            assert_eq!(pipelines_kept(None, roomy, true, 16 * gib - (100 << 20)), (roomy, false));
+        }
+        assert_eq!(pipelines_kept(None, 500, true, 8 * gib), (500, true), "never more than there was room for");
     }
 
     #[test]

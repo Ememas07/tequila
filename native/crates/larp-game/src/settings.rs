@@ -1764,7 +1764,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    // The title takes a live change of this but keeps the passes it had until something else makes them anew, so
+    // `low` against `high` compared in a running game shows one and the same. Found by Darner (de0b2afd, issue 1368,
+    // GPL-3.0-or-later), which has the passes made anew; here the change waits for the next start.
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Start("a running game keeps its old sun shadow passes")),
     // The scene these are traced in (0x84CEA58) is made once, at the start, with 33 instance lists above Low and
     // one at Low. The title reads the field again at any frame reset (0x5B28110): turned up, the passes read past
     // the one list (0x4EAB820); turned down, the bit lists shrink to Low's size (0x5B28160) under a scene that still
@@ -2735,6 +2738,8 @@ mod tests {
     fn tequilas_rows_come_first_and_are_the_truth() {
         // Its renderer reads these once, at the start; here they count at once, and say so.
         let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
+        // The other way round: its table has these at once, here they wait for the next start (see the row).
+        let waits = ["rt_directional_shadows"];
         // Which files are wanted (Frame Warp needs none here), that it is changed at once, and what ANR does.
         let said_otherwise =
             ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach", "upscaler", "ray_reconstruction", "beer_rr", "frame_generation"];
@@ -2762,6 +2767,8 @@ mod tests {
             assert_eq!(mine, values, "{key}");
             if live.contains(&key) {
                 assert_eq!(ours.when, When::Now, "{key}");
+            } else if waits.contains(&key) {
+                assert!(matches!(ours.when, When::Start(_)) && ours.about == theirs.about, "{key}");
             } else {
                 assert_eq!(format!("{:?}", ours.when), format!("{:?}", theirs.when), "{key}");
                 assert!(said_otherwise.contains(&key) || ours.about == theirs.about, "{key}");

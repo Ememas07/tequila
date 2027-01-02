@@ -20,6 +20,53 @@ use super::super::{rings, shelf};
 use super::super::textures::{GRAPHICS, Rows, Shape, Tex, UNORDERED};
 use super::*;
 
+/// A copy of ours that a copy of the title's takes in place of a depth buffer, and the word that says so ([`overlap::Instead::gate`]).
+///
+/// From Tequila-Faster `5399223` (GPL-3.0-or-later).
+struct StandIn {
+    twin: Arc<overlap::Twin>,
+    room: Arc<Mapped>,
+    at: u64,
+}
+
+/// `LARP_PC_STAND_IN_COPIES=0`: the title's copies always take the depth buffer itself. With DLAA it copies the one it draws with at the end of a frame,
+/// and the next frame, which begins by writing it, waited for all of that end.
+fn stands_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_STAND_IN_COPIES"))
+}
+
+impl StandIn {
+    /// `room`, `at`: eight bytes on a multiple of eight, which no list reads yet. The word says "ours" until [`overlap::End::sorts_out`] finds otherwise.
+    fn new(twin: Arc<overlap::Twin>, (room, at): (Arc<Mapped>, u64)) -> StandIn {
+        // SAFETY: eight bytes of our own in mapped memory.
+        unsafe { ((room.cpu + at as usize) as *mut u64).write_volatile(1) };
+        StandIn { twin, room, at }
+    }
+
+    fn instead(&self, tex: &Arc<Tex>) -> overlap::Instead {
+        let gate = Some((self.room.clone(), self.room.cpu + self.at as usize));
+        overlap::Instead { tex: tex.clone(), twin: self.twin.clone(), program: overlap::COPIES, at: Default::default(), words: [0; 10], gate }
+    }
+
+    /// Records a copy: from the texture (`copy(None)`), or, with a stand-in, once from either, of which the card runs one.
+    ///
+    /// # Safety
+    /// `list` is an open list for draws with no predication set, and `copy` records nothing but copies that are right for it.
+    unsafe fn copies(this: Option<&StandIn>, list: &ID3D12GraphicsCommandList7, mut copy: impl FnMut(Option<&ID3D12Resource>)) {
+        let Some(s) = this else { return copy(None) };
+        // (What stands behind is left out where the word is as the call says.)
+        // SAFETY: the caller's; a word in memory that lives until the card is through with the frame.
+        unsafe {
+            list.SetPredication(&s.room.resource, s.at, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            copy(Some(&s.twin.twin));
+            list.SetPredication(&s.room.resource, s.at, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            copy(None);
+            list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        }
+    }
+}
+
 /// Memory the processor puts the bytes of its own copies into: pieces that go round.
 const CHUNK: u64 = 4 << 20;
 /// Frames after which no list reads such a piece.
@@ -919,6 +966,17 @@ impl Recorder {
         }
     }
 
+    /// What a copy at the end of a frame may take in place of this depth buffer, which the next frame begins to write at once. When the list is recorded
+    /// nobody knows whether it belongs to an end: so the copy is recorded from both, and [`overlap::End::sorts_out`] says which one runs.
+    fn stand_in(&mut self, from: &Side) -> Option<StandIn> {
+        let Side::Ours(t) = from else { return None };
+        if !t.depth() || self.compute_queue || !overlap::live() || !stands_in() || self.touch().is_none() {
+            return None;
+        }
+        let twin = self.known.1.twin(t.id, overlap::COPIES).filter(|twin| !twin.late).cloned()?;
+        Some(StandIn::new(twin, self.shared().uploads.take(8, 8).ok()?))
+    }
+
     /// Rows of the processor's into a texture.
     unsafe fn rows_in(&mut self, to: usize, from: usize) -> Result<(), String> {
         // SAFETY: the caller's; the processor's rows are there for the call.
@@ -996,7 +1054,9 @@ impl Recorder {
             {
                 let whole = |s: &Side| parts(u32::MAX, s.shape());
                 let sides = [(&to_side, whole(&to_side)), (&from_side, whole(&from_side))];
-                self.visit(&sides)?.CopyResource(&a.resource, &b.resource);
+                let stands = self.stand_in(&from_side);
+                let list = self.visit_for(&sides, stands.as_ref())?;
+                StandIn::copies(stands.as_ref(), &list, |ours| list.CopyResource(&a.resource, ours.unwrap_or(&b.resource)));
                 self.wrote(&to_side);
                 self.leave(&sides);
                 return Ok(());
@@ -1050,13 +1110,18 @@ impl Recorder {
                 }
                 cut => cut,
             };
-            let list = self.visit(&sides)?;
+            let stands = self.stand_in(&from_side);
+            let list = self.visit_for(&sides, stands.as_ref())?;
             if matches!(to_side, Side::Rows(..)) {
                 self.release_for_write(Some(&list));
             }
-            for (a, b) in &spots {
-                list.CopyTextureRegion(a, x, y, 0, b, cut.as_ref().map(std::ptr::from_ref));
-            }
+            StandIn::copies(stands.as_ref(), &list, |ours| {
+                for (a, b) in &spots {
+                    // (Ours has the same parts as the texture it is a copy of, whose number the place names.)
+                    let instead = ours.map(|resource| Spot { resource, rows: None, part: b.Anonymous.SubresourceIndex }.api());
+                    list.CopyTextureRegion(a, x, y, 0, instead.as_ref().unwrap_or(b), cut.as_ref().map(std::ptr::from_ref));
+                }
+            });
             if reuse {
                 give_back(&SPOTS, spots);
             }
@@ -1189,12 +1254,22 @@ impl Recorder {
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
     fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Result<ID3D12GraphicsCommandList7, &'static str> {
+        self.visit_for(sides, None)
+    }
+
+    /// The same, where a second side is what is copied from: `stands` takes its place in what the list is said to read.
+    fn visit_for(&mut self, sides: &[(&Side, [[u32; 2]; 3])], stands: Option<&StandIn>) -> Result<ID3D12GraphicsCommandList7, &'static str> {
         let list = self.list().ok_or("no list for a texture copy")?;
-        for (side, part) in sides {
+        let compute = self.compute_queue;
+        for (n, (side, part)) in sides.iter().enumerate() {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
-                if let Some(touch) = self.touch() {
-                    touch.reads(t.id, By::Copy);
+                let Some(touch) = self.touch() else { continue };
+                match stands.filter(|_| n == 1) {
+                    Some(s) => touch.instead.push(s.instead(t)),
+                    // (Whoever keeps the next frame waiting is told by this what could stand in for it.)
+                    None if n == 1 && t.depth() && !compute && stands_in() => touch.reads(t.id, By::View(overlap::COPIES)),
+                    None => touch.reads(t.id, By::Copy),
                 }
             }
         }
@@ -1559,6 +1634,37 @@ mod tests {
                 assert_eq!(gpu.complaints(), Vec::<String>::new());
             }
         }
+    }
+
+    /// The card runs one of the two copies: the stand-in's while its word is set, and the texture's once the word is taken back.
+    #[test]
+    fn a_stand_in_is_copied_from_only_while_its_word_is_set() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let shape = Shape { dimension: 3, width: 16, height: 16, depth: 1, mips: 1, format: 28, samples: 1, flags: 0 };
+        let [from, to] = [(); 2].map(|_| Arc::new(textures.make(shape).unwrap()));
+        let known = overlap::Known::for_test(&gpu.device, &from, Default::default());
+        let twin = known.twin(from.id, overlap::RAYS).unwrap().clone();
+        let rows = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+        let fill = |texture: &ID3D12Resource, byte: u8| {
+            gpu.write_buffer(&rows, 0, &[byte; 4096]);
+            gpu.copy_rows(texture, &rows, DXGI_FORMAT_R8G8B8A8_UNORM, [16, 16], 256, true);
+        };
+        fill(&from.resource, 1);
+        fill(&twin.twin, 2);
+        let room = Arc::new(Mapped::new(&gpu.device, 256).unwrap());
+        let stands = StandIn::new(twin.clone(), (room, 8));
+        for (taken_back, expected) in [(false, 2u8), (true, 1)] {
+            if taken_back {
+                let mut touch = overlap::Touch { instead: vec![stands.instead(&from)], ..Default::default() };
+                overlap::End::default().sorts_out(&gpu.device, &mut touch, overlap::Side::Neither);
+            }
+            // SAFETY: textures of one shape, all at home.
+            gpu.run(|list| unsafe { StandIn::copies(Some(&stands), list, |ours| list.CopyResource(&to.resource, ours.unwrap_or(&from.resource))) });
+            gpu.copy_rows(&to.resource, &rows, DXGI_FORMAT_R8G8B8A8_UNORM, [16, 16], 256, false);
+            assert!(gpu.read_buffer(&rows, 0, 4096).chunks(256).all(|row| row[..64] == [expected; 64]), "taken back: {taken_back}");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

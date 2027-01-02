@@ -69,7 +69,7 @@ fn a_run_without_tracking_warns_and_does_not_leak_into_the_next_run() {
     let known = overlap::Known::for_test(&d.gpu.device, &tex, Default::default());
     let twin = known.twin(tex.id, overlap::RAYS).unwrap();
     let replacement = || overlap::Instead {
-        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10],
+        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10], gate: None,
     };
     assert_warns("without an open list", || assert!(d.rec.copy_bytes(RESULTS, HIGH, 4).is_err()));
     // SAFETY: this desk owns the context and records on this thread.

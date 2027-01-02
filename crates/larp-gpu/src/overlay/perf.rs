@@ -19,6 +19,8 @@
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second a worker makes and draws the panel from the recorded times, the
 //! frame line's figures ([`second`]), and the system's memory queries.
+//! `LARP_F9_GPU_GRAPH=1`: the graph is of the times between the frames the GPU
+//! finished instead, where they are told ([`gpu_completed`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -451,6 +453,7 @@ fn frame_gen_value(backend: &str, presented: f64, title: f64) -> Option<String> 
 }
 
 pub(crate) use sampler::frame;
+pub use sampler::gpu_completed;
 pub(super) use sampler::{drawn, off_present};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
@@ -519,6 +522,53 @@ mod sampler {
     /// The samples of the presents' count the presented rate is over (~1 s).
     const PRESENT_SAMPLES: usize = 5;
 
+    /// With none told for this long nobody follows the GPU (low latency is off): the graph is the presents' again.
+    const COMPLETED_STALE: Duration = Duration::from_secs(1);
+
+    /// The times between the frames the GPU finished, milliseconds, oldest first, at most a graph's worth, and when the last was told.
+    #[derive(Default)]
+    struct Completed {
+        times: VecDeque<f32>,
+        last: Option<Instant>,
+    }
+
+    impl Completed {
+        fn note(&mut self, now: Instant, ms: f32) {
+            // (What was told before a long pause says nothing of the frames now.)
+            if self.last.is_some_and(|at| now.saturating_duration_since(at) >= COMPLETED_STALE) {
+                self.times.clear();
+            }
+            self.last = Some(now);
+            self.times.push_back(ms);
+            while self.times.len() > GRAPH {
+                self.times.pop_front();
+            }
+        }
+
+        /// The graph's bars: these while they come, else the `presents`'.
+        fn graph(&self, now: Instant, presents: &VecDeque<f32>) -> Vec<f32> {
+            let come = self.last.is_some_and(|at| now.saturating_duration_since(at) < COMPLETED_STALE);
+            let times = if come { &self.times } else { presents };
+            times.iter().copied().collect()
+        }
+    }
+
+    static COMPLETED: Mutex<Completed> = Mutex::new(Completed { times: VecDeque::new(), last: None });
+
+    fn completed() -> MutexGuard<'static, Completed> {
+        COMPLETED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The GPU finished a frame `after` the one before it: the native renderer's tick hold, which follows its fence, tells of each. Kept only with
+    /// `LARP_F9_GPU_GRAPH=1`: the graph, and the jitter beside it, are of these then, in place of the times between the returns of `Present`, which the CPU
+    /// can see unevenly although the GPU's work comes evenly. The rate and the lows stay the presents'.
+    pub fn gpu_completed(after: Duration) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("LARP_F9_GPU_GRAPH").is_ok_and(|v| v.trim() == "1")) {
+            completed().note(Instant::now(), after.as_secs_f32() * 1000.0);
+        }
+    }
+
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
@@ -578,6 +628,11 @@ mod sampler {
             self.toggles = toggles;
             // Force refresh on the very next present without discarding samples.
             self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
+        }
+
+        /// The graph's times, milliseconds, oldest first ([`Completed::graph`]).
+        fn graph(&self) -> Vec<f32> {
+            completed().graph(self.last, &self.times)
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -1052,7 +1107,6 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let title_rate = if n > 0 { f64::from(n) * 1000.0 / f64::from(sum) } else { 0.0 };
             if n > 0 && sum > 0.0 {
                 let fps = (n as f32 * 1000.0 / sum).to_bits();
@@ -1096,12 +1150,13 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
+            let times = self.graph();
+            let longest = times.iter().copied().fold(0.0f32, f32::max);
+            let mut sorted = times.clone();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
-            let bars = self
-                .times
+            let bars = times
                 .iter()
                 .map(|&ms| {
                     let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
@@ -1240,7 +1295,7 @@ mod sampler {
                 _ => None,
             };
 
-            let frame_times_ms: Vec<f32> = self.times.iter().copied().collect();
+            let frame_times_ms = self.graph();
             let jitter_ms = compute_jitter_ms(&frame_times_ms);
             let (low_1pct_ms, low_01pct_ms, longest_ms) = match super::frame_lows(self.lows.iter().copied()) {
                 Some([one, tenth, max]) => (Some(one), Some(tenth), Some(max)),
@@ -1557,6 +1612,23 @@ mod sampler {
                     assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
                 }
             }
+        }
+
+        #[test]
+        fn the_graph_is_of_the_gpus_frames_while_they_are_told() {
+            let t0 = Instant::now();
+            let presents = VecDeque::from([20.0, 13.0]);
+            let mut gpu = Completed::default();
+            assert_eq!(gpu.graph(t0, &presents), [20.0, 13.0]);
+            for _ in 0..GRAPH + 5 {
+                gpu.note(t0, 16.5);
+            }
+            assert_eq!(gpu.graph(t0, &presents), [16.5; GRAPH]);
+            // Nobody follows the GPU any more.
+            assert_eq!(gpu.graph(t0 + COMPLETED_STALE, &presents), [20.0, 13.0]);
+            // And follows it again: what was before is gone.
+            gpu.note(t0 + COMPLETED_STALE, 8.0);
+            assert_eq!(gpu.graph(t0 + COMPLETED_STALE, &presents), [8.0]);
         }
 
         #[test]

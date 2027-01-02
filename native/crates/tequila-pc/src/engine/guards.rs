@@ -1,7 +1,8 @@
-//! Faults of the engine's that are put right as they happen, by the handler of crashes (`larp_loader`): nothing of its code is changed for them.
-//! Each is on unless its variable turns it off, as in Tequila (`apps/larp/src/run.rs`).
+//! Faults of the engine's that are put right as they happen, by the handler of crashes (`larp_loader`): nothing of its code is changed for them,
+//! but for two small ones at the end of [`install`]. Each is on unless its variable turns it off, as in Tequila (`apps/larp/src/run.rs`).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed}};
 
 fn off(name: &str) -> bool {
     is_off(std::env::var(name).ok().as_deref())
@@ -59,6 +60,78 @@ pub(super) fn install(base: usize) {
             Err(error) => tracing::warn!(%error, "the engine: skipping entity field guard"),
         }
     }
+    // A reaction to a hit, for a person that has nothing to take it: the title reads through nothing (+0x871CD2).
+    if off("LARP_REACTION_GUARD") {
+        tracing::info!("the engine: a reaction for nobody: left to crash (LARP_REACTION_GUARD=0)");
+    } else {
+        // SAFETY: before the title starts; the function's start is compared first.
+        unsafe { catch_lost_reactions(base) };
+    }
+}
+
+/// The title's function that hands a reaction (what it makes when something hits a person) to the part of that person that takes them:
+/// `(receiver, holder)`.
+const HAND_AT: usize = 0x0087_1CB0;
+/// Its start, up to the first read through the receiver: without a holder it leaves at once, and with an empty one it only gives the holder's place
+/// back. The first ten bytes (push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 60h) make room for the jump.
+const HAND: [u8; 34] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60, // the prologue
+    0x48, 0x85, 0xD2, 0x0F, 0x84, 0x01, 0x02, 0x00, 0x00, // test rdx, rdx; jz out
+    0x48, 0x8B, 0x3A, 0x48, 0x89, 0xD6, // mov rdi, [rdx]; mov rsi, rdx
+    0x48, 0x85, 0xFF, 0x0F, 0x84, 0xFE, 0x01, 0x00, 0x00, // test rdi, rdi; jz give the place back
+];
+static HAND_OVER: AtomicUsize = AtomicUsize::new(0);
+static THROWN: AtomicU64 = AtomicU64::new(0);
+
+type Hand = extern "system" fn(*mut u8, *mut *mut u8);
+/// A reaction begins with its table of functions; the first takes it down (1: and gives its memory back).
+type TakeDown = extern "system" fn(*mut u8, u32);
+
+/// Puts [`hand`] before the title's function. Where something has changed it before us, it stays as it is.
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet.
+unsafe fn catch_lost_reactions(base: usize) {
+    if !super::image::matches(base, HAND_AT, &HAND) {
+        tracing::warn!("the engine: what hands reactions over at +{HAND_AT:#x} is other code; left as it is");
+        return;
+    }
+    // SAFETY: by contract; whole instructions, compared, none relative to where they are and none jumped into.
+    match unsafe { larp_loader::detour(base + HAND_AT, &HAND[..10], &[], hand as *const () as usize, &HAND_OVER) } {
+        Ok(()) => tracing::info!("the engine: a reaction for nobody is thrown away (+{HAND_AT:#x})"),
+        Err(why) => tracing::warn!("the engine: reactions for nobody are not caught: {why}"),
+    }
+}
+
+extern "system" fn hand(receiver: *mut u8, held: *mut *mut u8) {
+    // SAFETY: the title's function, kept by the detour before anything leads here.
+    let title = unsafe { std::mem::transmute::<usize, Hand>(HAND_OVER.load(Acquire)) };
+    // SAFETY: what the title handed us.
+    unsafe { hand_to(title, receiver, held) }
+}
+
+/// With no receiver the reaction is taken down, as the title does itself with one that is not wanted, and the title is left the empty holder.
+/// (After Darner `16d20f43`, GPL-3.0-or-later.)
+///
+/// # Safety
+/// `held` is nought, or a holder of the title's whose first word is nought or a reaction that nobody else has.
+unsafe fn hand_to(title: Hand, receiver: *mut u8, held: *mut *mut u8) {
+    if receiver.is_null() && !held.is_null() {
+        // SAFETY: by contract.
+        unsafe {
+            let reaction = held.read();
+            if !reaction.is_null() {
+                let take_down = reaction.cast::<*const TakeDown>().read().read();
+                take_down(reaction, 1);
+                held.write(std::ptr::null_mut());
+                let times = THROWN.fetch_add(1, Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::info!("the engine: a reaction for somebody who cannot have one was thrown away ({times} so far)");
+                }
+            }
+        }
+    }
+    title(receiver, held)
 }
 
 /// Whether `names` (with commas between them) has `name`.
@@ -132,6 +205,51 @@ mod tests {
     fn a_guard_is_on_unless_its_variable_is_nought() {
         assert!(is_off(Some("0")) && is_off(Some(" 0 ")));
         assert!([None, Some(""), Some("1"), Some("00")].iter().all(|&v| !is_off(v)));
+    }
+
+    #[test]
+    fn a_reaction_for_nobody_is_thrown_away_and_every_other_is_handed_over() {
+        use std::sync::atomic::AtomicU32;
+        static TAKEN_DOWN: AtomicU32 = AtomicU32::new(0);
+        /// What the title's function was given last: the receiver, and what the holder held by then.
+        static GIVEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        extern "system" fn take_down(_: *mut u8, and_its_memory: u32) {
+            TAKEN_DOWN.fetch_add(and_its_memory, Relaxed);
+        }
+        extern "system" fn title(receiver: *mut u8, held: *mut *mut u8) {
+            GIVEN[0].store(receiver as usize, Relaxed);
+            // SAFETY: the test's own holder, or none.
+            GIVEN[1].store(if held.is_null() { 0 } else { unsafe { held.read() as usize } }, Relaxed);
+        }
+        let given = || [0, 1].map(|i| GIVEN[i].load(Relaxed));
+        let table: [TakeDown; 1] = [take_down];
+        let mut reaction = [table.as_ptr() as usize, 7];
+        let reaction = reaction.as_mut_ptr().cast::<u8>();
+        let mut person = [0u8; 16];
+        let person = person.as_mut_ptr();
+        let mut held = reaction;
+        // SAFETY: a holder and a reaction of the test's.
+        unsafe {
+            hand_to(title, person, &mut held);
+            assert_eq!((TAKEN_DOWN.load(Relaxed), given()), (0, [person as usize, reaction as usize]), "as the title does it");
+            hand_to(title, std::ptr::null_mut(), &mut held);
+            assert_eq!((TAKEN_DOWN.load(Relaxed), given()), (1, [0, 0]), "taken down once, and the title gives the empty holder's place back");
+            assert!(held.is_null());
+            // (No reaction in it, and no holder at all: the title deals with both.)
+            hand_to(title, std::ptr::null_mut(), &mut held);
+            hand_to(title, std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(TAKEN_DOWN.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
+    fn the_program_hands_reactions_over_as_the_guard_knows_it() {
+        let laid = super::super::program_tests::lay_out();
+        assert!(super::super::image::matches(laid.base, HAND_AT, &HAND));
+        // Where the two short ways lead: out, and to the holder's place given back.
+        let to = |at: usize, bytes: usize| HAND_AT + at + bytes + u32::from_le_bytes(HAND[at + bytes - 4..at + bytes].try_into().unwrap()) as usize;
+        assert_eq!((to(13, 6), to(28, 6)), (0x0087_1EC4, 0x0087_1ED0));
     }
 
     #[test]

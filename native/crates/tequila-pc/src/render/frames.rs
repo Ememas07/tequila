@@ -142,7 +142,14 @@ mod caps {
             }
             known.and_then(|(_, refresh)| refresh)
         });
-        own(asked, refresh.flatten(), each(super::super::generate::wanted().unwrap_or(0), map_fix(), || with_generated().is_some()))
+        let wanted = super::super::generate::wanted().unwrap_or(0);
+        own(asked, refresh.flatten(), each(active(wanted, shown_each), map_fix(), || with_generated().is_some()))
+    }
+
+    /// How many generated pictures to go by with each of the engine's where `wanted` are asked for: as many as are `shown`, and those asked for
+    /// while nobody knows.
+    pub(super) fn active(wanted: u32, shown: impl FnOnce() -> Option<u32>) -> u32 {
+        if wanted == 0 { 0 } else { shown().unwrap_or(wanted) }
     }
 
     /// How many generated pictures come with each of the engine's: none where nothing is generated although it is on. (On the map and in the menus 60
@@ -289,6 +296,23 @@ impl Given {
         self.old(now);
         self.0.iter().any(|&(_, generated)| generated).then_some(self.0.len() as u32)
     }
+
+    /// How many generated pictures came with one of the engine's in the last second, as with most of those that had any. None: none had any. (It
+    /// need not be what is asked for: the MFG Unlocker's own menu has a number of its own.)
+    fn each(&mut self, now: Instant) -> Option<u32> {
+        self.old(now);
+        // (`had[n]`: how many of the engine's came behind `n` generated ones.)
+        let (mut had, mut before) = ([0u32; 16], 0);
+        for &(_, generated) in &self.0 {
+            if generated {
+                before += 1;
+            } else if before > 0 {
+                had[usize::min(before, 15)] += 1;
+                before = 0;
+            }
+        }
+        (1..16).filter(|&n| had[n] > 0).max_by_key(|&n| had[n]).map(|n| n as u32)
+    }
 }
 
 /// How far apart the window was given its pictures since the log last said so, in microseconds.
@@ -375,6 +399,11 @@ pub(super) fn first_made(now: Instant) {
 /// How many pictures it was given in the last second, the generated ones too (none: there were none of those).
 pub fn with_generated() -> Option<u32> {
     GIVEN.lock().unwrap_or_else(PoisonError::into_inner).rate(Instant::now())
+}
+
+/// How many generated ones came with each of the engine's in the last second ([`Given::each`]).
+fn shown_each() -> Option<u32> {
+    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).each(Instant::now())
 }
 
 /// How long one takes lately (nought: nobody knows yet).
@@ -708,6 +737,25 @@ mod tests {
         // 30, 40 and 60 one right after the other; and with time between them.
         assert!(Changed::to(60, 40, Some(changed(30, 40)), 104).is_stale(us(33_333), 110));
         assert!(!Changed::to(60, 40, Some(changed(30, 40)), 109).is_stale(us(33_333), 110));
+    }
+
+    #[test]
+    fn a_cap_of_all_pictures_goes_by_how_many_are_shown_with_each() {
+        use caps::{Shown::Fixed, active, each, own};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut given = Given(VecDeque::new());
+        assert_eq!(given.each(at(0)), None, "nothing is known yet");
+        // 2x is asked for and 4x shown: three generated ones before each of the engine's. Some of a menu behind them say nothing.
+        (0..40).for_each(|i| given.one(at(i * 5), i % 4 != 3));
+        (40..45).for_each(|i| given.one(at(i * 5), false));
+        let shown = given.each(at(230));
+        assert_eq!(shown, Some(3));
+        let cap = |shown: Option<u32>| own(Fixed(60_000), None, each(active(1, || shown), true, || true));
+        assert_eq!((cap(shown), cap(None)), (Some(15), Some(30)), "what is shown, and what is asked for while that is not known");
+        // None are asked for: what was shown a moment ago does not count.
+        assert_eq!(active(0, || Some(3)), 0);
+        assert_eq!(given.each(at(5000)), None);
     }
 
     #[test]

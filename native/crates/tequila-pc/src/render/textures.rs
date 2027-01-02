@@ -95,6 +95,15 @@ pub(super) const COLD_MIN_BYTES: u64 = 1 << 20;
 const COLD_LOOK: u64 = 60;
 const COLD_BATCH_TARGETS: usize = 2;
 const COLD_BATCH_TARGETS_URGENT: usize = 6;
+/// So often it is looked which large targets are surely over with ([`Textures::rank_stale`]). In so many frames a picture of the frame's size that is
+/// none of the frame's is over with, and any other target that another was written over; written within [`STALE_LATELY`] counts as lately.
+const RANK_LOOK: u64 = 60;
+const STALE_OLD_PICTURE: u32 = 1200;
+const STALE_OLD: u32 = 3600;
+const STALE_LATELY: u32 = 600;
+/// A size so many were written in lately is one of the frame's pictures, from this width on; what is square is as a rule a map of shadows or of the world.
+const STALE_PICTURES: usize = 8;
+const STALE_WIDE: u64 = 640;
 /// Active world-play rest windows before cold reclamation:
 /// - `< 10 GiB` cards: 1,200 world frames (~40–45 s), or 900 (~30–35 s) when `Pressure::Tight`.
 /// - `>= 10 GiB` cards: 1,800 world frames (~60 s, matching `IDLE`), or 900 when `Pressure::Tight`.
@@ -232,17 +241,50 @@ struct Sweep {
 
 /// A large target or depth texture counts for more than what Direct3D gives it by itself when the card has not enough for everybody: what is
 /// drawn to in ordinary memory stalls every frame. `LARP_PC_RT_RESIDENCY_PRIORITY=0`: as Direct3D made it. (If it fails it counts as it did.)
+/// (Once nothing of the picture is in it any more it counts least instead: [`Textures::rank_stale`].)
 fn keep_target(device: &ID3D12Device10, resource: &ID3D12Resource, bytes: u64) {
     static ON: OnceLock<bool> = OnceLock::new();
     if bytes < KEEP_TARGET_BYTES || !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY")) {
         return;
     }
-    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else { return };
-    // SAFETY: a live resource of this device's; both lists live for the call.
-    let raised = unsafe { device.SetResidencyPriority(1, &Some(memory), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    let raised = prioritize(device, resource, D3D12_RESIDENCY_PRIORITY_HIGH);
     #[cfg(test)]
-    tests::KEPT_TARGETS.set(tests::KEPT_TARGETS.get() + u32::from(raised.is_ok()));
+    tests::KEPT_TARGETS.set(tests::KEPT_TARGETS.get() + u32::from(raised));
     let _ = raised;
+}
+
+/// `false`: it counts as it did.
+fn prioritize(device: &ID3D12Device10, resource: &ID3D12Resource, how: D3D12_RESIDENCY_PRIORITY) -> bool {
+    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else { return false };
+    // SAFETY: a live resource of this device's; both lists live for the call.
+    unsafe { device.SetResidencyPriority(1, &Some(memory), &how) }.is_ok()
+}
+
+/// Which of these targets are surely no part of the picture any more (Darner's `over_with`, `daa6ec58` and `9a0c55f3`, GPL-3.0-or-later). Of each: its
+/// size and the frames of the world since something used it, and in `lies` where the engine has it and when it was last written. `now`: [`alias::now`].
+///
+/// * it is as large as the pictures a frame is made of, and is none of them;
+/// * or another was written since in the same memory of the engine's, so on the console nothing of it is left.
+///
+/// All others may be read without being written: maps of shadows and of the world are.
+fn over_with(seen: &[([u64; 2], u64)], lies: &[Lies], now: u32) -> Vec<bool> {
+    let unwritten = |l: &Lies| if l.written == 0 { u32::MAX } else { now.saturating_sub(l.written) };
+    // (The second set of the frame's pictures is rounded up to 32: 3840x2176 beside a frame of 3840x2160.)
+    let rounded = |size: [u64; 2]| size.map(|n| n.next_multiple_of(32));
+    let wide = |[width, height]: [u64; 2]| width >= STALE_WIDE && width != height;
+    let mut sizes: Vec<([u64; 2], usize)> = Vec::new();
+    for (&(size, _), _) in seen.iter().zip(lies).filter(|((size, _), l)| wide(*size) && unwritten(*l) < STALE_LATELY) {
+        match sizes.iter_mut().find(|(s, _)| *s == rounded(size)) {
+            Some((_, n)) => *n += 1,
+            None => sizes.push((rounded(size), 1)),
+        }
+    }
+    let over = |(&(size, quiet), l): (&([u64; 2], u64), &Lies)| {
+        let idle = |frames: u32| quiet >= u64::from(frames) && unwritten(l) >= frames;
+        let picture = wide(size) && sizes.iter().any(|&(s, n)| s == rounded(size) && n >= STALE_PICTURES);
+        (picture && idle(STALE_OLD_PICTURE)) || (idle(STALE_OLD) && alias::written_over(lies, l))
+    };
+    seen.iter().zip(lies).map(over).collect()
 }
 
 /// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
@@ -516,6 +558,8 @@ pub(crate) struct Tex {
     pub(crate) in_alias_pool: bool,
     /// A window has shown it: it stays for good.
     pub(crate) presented: AtomicBool,
+    /// It counts least for Windows ([`Textures::rank_stale`]).
+    least: AtomicBool,
     /// It may be given back when it is idle ([`may_rest`] or cold alias-pool reclamation).
     pub(crate) rests: bool,
     /// The last frame something used it.
@@ -1487,6 +1531,8 @@ pub(crate) struct Textures {
     in_play: AtomicBool,
     /// Lock-free table of `play_frame` stamps indexed by `tex.id % USED_RING` for ready-table borrows.
     used_by_id: Box<[AtomicU64]>,
+    /// Targets that are over with count least ([`Self::rank_stale`]).
+    stale_first: bool,
     /// Per-object backoff and recurrence-pinning state for cold alias-pool target reclamation.
     cold_meta: Mutex<Map<usize, ColdMeta>>,
     #[cfg(test)]
@@ -1633,6 +1679,7 @@ impl Textures {
             play_frame: AtomicU64::new(1),
             in_play: AtomicBool::new(true),
             used_by_id: (0..USED_RING).map(|_| AtomicU64::new(0)).collect(),
+            stale_first: on("LARP_PC_RT_RESIDENCY_PRIORITY") && on("LARP_PC_STALE_TARGETS_FIRST"),
             cold_meta: Mutex::default(),
             #[cfg(test)]
             test_alias_objects: Mutex::default(),
@@ -1850,6 +1897,7 @@ impl Textures {
             address: 0,
             in_alias_pool: false,
             presented: AtomicBool::new(false),
+            least: AtomicBool::new(false),
             rests: false,
             used: AtomicU64::new(0),
             play_used: AtomicU64::new(self.play_frame.load(Relaxed)),
@@ -2693,6 +2741,44 @@ impl Textures {
         if t.play_used.load(Relaxed) != play {
             t.play_used.store(play, Relaxed);
         }
+        if t.least.load(Relaxed) {
+            self.rank(t, false);
+        }
+    }
+
+    /// `least`: from here on it leaves a full card first; else it counts as it was made ([`keep_target`]). Nothing of it is lost either way.
+    fn rank(&self, t: &Tex, least: bool) {
+        if t.least.swap(least, Relaxed) == least {
+            return;
+        }
+        let how = if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
+        prioritize(&self.cards.device, &t.resource, how);
+        // (Somebody may have used it meanwhile, and raised it before this lowered it.)
+        if least && !t.least.load(Relaxed) {
+            prioritize(&self.cards.device, &t.resource, D3D12_RESIDENCY_PRIORITY_HIGH);
+        }
+    }
+
+    /// When there is not enough of the card's memory for everybody, Windows puts away what counts least, and a large target counts high
+    /// ([`keep_target`]). So what is surely over with ([`over_with`]) counts least instead. It counts high again with its next use ([`Self::used`]), or at
+    /// the next look. `LARP_PC_STALE_TARGETS_FIRST=0`: each large target counts high as long as it is there.
+    fn rank_stale(&self) {
+        let all = self.all();
+        let play = self.play_frame.load(Relaxed);
+        let seen: Vec<_> = all.iter().map(|(_, t)| ([t.title.width, t.title.height.into()], play.saturating_sub(self.last_touched(t)))).collect();
+        let lies: Vec<Lies> = all
+            .iter()
+            .map(|(object, t)| {
+                let (at, bytes) = *t.lies_at.get_or_init(|| Self::place_of(*object).unwrap_or_default());
+                Lies { at, bytes, pages: None, written: t.watch.written() }
+            })
+            .collect();
+        for ((_, t), over) in all.iter().zip(over_with(&seen, &lies, alias::now())) {
+            // (Of those that were raised where they were made: not one that shares its memory, nor one the title's processor reads in place.)
+            if t.flags & (TARGET | DEPTH) != 0 && t.own_bytes >= KEEP_TARGET_BYTES && t.shares.is_none() && t.in_place.is_none() {
+                self.rank(t, over && !t.presented.load(Relaxed));
+            }
+        }
     }
 
     /// Lock-free touch from ready-table borrows (`Views::write_entry`) where only `Tex::id` is at hand.
@@ -3243,6 +3329,9 @@ impl Textures {
         alias::frame_ended();
         if in_world && now.is_multiple_of(DEAD_LOOK) && self.dead.any() {
             self.dead_go(self.dead, card::short() || limit::pressure() == Pressure::Tight);
+        }
+        if in_world && now.is_multiple_of(RANK_LOOK) && self.stale_first {
+            self.rank_stale();
         }
         if alias::enabled() {
             self.take_turns(now, in_world);
@@ -4758,6 +4847,48 @@ mod tests {
         assert_eq!(raised(2, 2048, DEPTH, 40), on);
         assert_eq!(raised(3, 64, TARGET, 28), 0);
         assert_eq!(raised(4, 2048, UNORDERED, 28), 0);
+    }
+
+    #[test]
+    fn targets_surely_over_with_are_told_from_those_that_may_be_read() {
+        let now = 5 * STALE_OLD;
+        let (frame, second, map) = ([3840, 2160], [3840, 2176], [2048, 2048]);
+        let (old, quiet) = (now - STALE_OLD_PICTURE, u64::from(STALE_OLD_PICTURE));
+        let long = u64::from(STALE_OLD);
+        let lies = |at: u64, written: u32| Lies { at, bytes: if at == 0 { 0 } else { 0x1000 }, pages: None, written };
+        // The frame's own, written lately. Then each with the answer for it.
+        let mut all = vec![((frame, 0), lies(0, now), false); STALE_PICTURES];
+        all.extend([
+            ((second, quiet), lies(0, old), true),
+            ((second, quiet - 1), lies(0, old), false),
+            ((second, quiet), lies(0, old + 1), false),
+            ((map, long), lies(0, 1), false),
+            // Too few of this size are written for it to be one of the frame's.
+            (([1920, 1080], long), lies(0, 1), false),
+            // Another was written over it since; and one that nobody wrote over.
+            ((map, long), lies(0x10_0000, now - STALE_OLD), true),
+            ((map, 0), lies(0x10_0800, now), false),
+            ((map, long), lies(0x20_0000, 1), false),
+        ]);
+        let seen: Vec<_> = all.iter().map(|a| a.0).collect();
+        let at: Vec<_> = all.iter().map(|a| a.1.clone()).collect();
+        assert_eq!(over_with(&seen, &at, now), all.iter().map(|a| a.2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_target_that_counted_least_counts_as_before_with_its_next_use() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).unwrap();
+        let t = all.of(1, &words(3, 2048, 2048, 1, 1, 28, 1, TARGET)).unwrap();
+        all.rank(&t, true);
+        assert!(t.least.load(Relaxed));
+        all.used(&t);
+        assert!(!t.least.load(Relaxed));
+        // (Nothing of one that was just made is over with.)
+        all.rank(&t, true);
+        all.rank_stale();
+        assert!(!t.least.load(Relaxed));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     fn cases_first() -> [u32; 14] {

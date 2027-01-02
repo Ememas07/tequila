@@ -161,7 +161,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     float v187 = v186 ? 0.0f : v183;
     uint v188 = countbits(v182);
     float v189 = round(v187);
-    bool v190 = 5u > v188;
+    // A group with few glass blocks is read whole, not every second texel on a moving grid, so narrow
+    // panes keep their reflection. Darner 6c096d55 as kept by 44476212 (GPL-3.0-or-later).
+    bool v190 = false;
     uint v191 = uint(v189);
     uint v192 = v190 ? 2u : 1u;
     uint v193 = WaveReadLaneFirst(v192);
@@ -628,7 +630,8 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint v623 = 4294967291u + v188;
     float v624 = mad(v478, 2.0f, -1.0f);
     float v625 = mad(v622, 2.0f, -1.0f);
-    bool v626 = 3u >= v623;
+    // Signed: fewer than five blocks takes the five-to-eight filter, not the more-than-eight one.
+    bool v626 = int(v623) <= 3;
     float v627 = mad(v405.w, v625, v617.x);
     float v628 = mad(v617.z, v625, v617.w);
     float v629 = mad(v625, v607.y, v607.z);

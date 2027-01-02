@@ -373,6 +373,23 @@ fn make_chain<T>(hands: Hands, mut make: impl FnMut(Hands) -> Result<T, String>,
     }
 }
 
+/// A window keeps its first swap chain. A second one for the same window may be refused (E_ACCESSDENIED, while something still holds the first), and the
+/// window is shown through DirectComposition then: other programs' overlays are not drawn over that, and its frames come unevenly. So whoever made the
+/// buffers keeps them when what is asked for changes. `has`: whose hands they are in, if there are any. `takes`: Streamline would take the window for what
+/// is asked now ([`streamline::takes_window`]). `dlss`: DLSS's pictures are asked for. `active`: Streamline is not left alone.
+/// Whether the buffers are Streamline's from here on, and whether it is to be left alone for the rest of this start.
+fn one_chain(has: Option<Hands>, takes: bool, dlss: bool, active: bool) -> (bool, bool) {
+    match has {
+        // With DLSS's pictures off they stay Streamline's, which passes each picture on then ([`Through::asked`]). Where it was given up on, NGX's
+        // pictures need Windows' buffers.
+        Some(Hands::Streamlines) => (active || !dlss, false),
+        // Windows' stay Windows'. DLSS's pictures are NGX's then, and Reflex is the driver's.
+        Some(Hands::Windows) => (false, takes && dlss),
+        // None yet, or Intel's, which are of another kind and are made anew as before.
+        None | Some(Hands::Intels(_)) => (takes, false),
+    }
+}
+
 /// The queue the window's buffers belong to.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Whose {
@@ -463,33 +480,35 @@ impl State {
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         let dlss = request.0 > 0 && request.1 == generate::Generator::Dlss;
-        let proxied = !intel && streamline::takes_window(dlss, request.0 > 0 && request.1 == generate::Generator::Fsr);
+        let takes = !intel && streamline::takes_window(dlss, request.0 > 0 && request.1 == generate::Generator::Fsr);
+        let has = self.chain.as_ref().map(Chain::hands);
+        let (proxied, leaves) = if intel { (false, false) } else { one_chain(has, takes, dlss, streamline::active()) };
+        if leaves {
+            streamline::leave("DLSS's pictures were asked for after the window's buffers were made without it, and a window keeps its first ones");
+        }
         // A cutscene pause (Ok(0)) keeps the same chain. An unavailable generator leaves the ordinary canvas alone.
         let fit = request.0 != 0 && borderless() && (intel || dlss && proxied || generate::wanted_by(request).is_ok());
         let canvas = present_canvas(picture_is, meant, self.inside, fit);
         let size = canvas.size;
         let hands = match (intel, proxied) {
             (true, _) => Hands::Intels(request.0),
-            (_, true) => Hands::Streamlines,
+            // (Streamline's buffers kept although it is left alone are made anew as Windows'.)
+            (_, true) if streamline::active() => Hands::Streamlines,
             _ => Hands::Windows,
         };
-        // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
-        // generate::copied, the window list and Present, then the next frame's writes.
-        let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
         let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
-        let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && !resize(c));
+        let as_ever = self.chain.as_ref().is_some_and(|c| !another(c) && !resize(c));
         let mut ended = lists.filter(|l| l.at_the_end());
         if !(as_ever && overlap::ready() && !intel) {
             ended.take().inspect(|l| l.goes_on());
         }
-        if self.chain.as_ref().is_some_and(|c| wanted != self.whose || another(c)) {
-            // (Buffers stay with the queue they were made for.)
+        if self.chain.as_ref().is_some_and(another) {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
-            // Switching FG off and back on can move presents to a different queue.
+            // New buffers can move presents to a different queue.
             // These fences belong to the old queue, which has already drained.
             self.generated.forget_completed_reads();
             if let Some(chain) = self.chain.take() {
@@ -505,6 +524,10 @@ impl State {
             None => {
                 let window = (self.window)(meant).ok_or("there is no window")?;
                 window::shows(meant);
+                // Only new buffers take another queue: a change of it alone is no reason for them.
+                // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
+                // generate::copied, the window list and Present, then the next frame's writes.
+                let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
                 self.whose = wanted;
                 self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
                 self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
@@ -1462,6 +1485,15 @@ impl Chain {
         }
         self.bright = hdr::dress(&self.swap, self.format);
         Ok(())
+    }
+
+    /// Whose hands the buffers are in. (How many pictures Intel's make is not kept.)
+    fn hands(&self) -> Hands {
+        match (&self.intel, &self.streamline) {
+            (Some(_), _) => Hands::Intels(0),
+            (_, Some(_)) => Hands::Streamlines,
+            _ => Hands::Windows,
+        }
     }
 
     /// Whether DLSS's pictures are asked for and Streamline has more buffers than it is to have for them: then the window gets new ones. (Resizing says it

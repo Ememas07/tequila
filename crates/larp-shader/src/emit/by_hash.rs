@@ -22,7 +22,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`CUBE_ARRAYS`], [`DECAL_GUARDED_RECIPROCALS`], [`STRIPPED_GONE`], [`LOOPS_OPEN`],
+//!   [`CUBE_ARRAYS`], [`DECAL_GUARDED_RECIPROCALS`], [`GROUP_FENCES`], [`STRIPPED_GONE`], [`LOOPS_OPEN`],
 //!   with [`TILED_SHADOW_PAIRS`] and [`HAIR_SHADOWS`] for the tiled shadow switches): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`], [`loops_open`]: the lists' analyses are general, the
@@ -975,6 +975,13 @@ const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[
     (0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0]),
 ];
 
+/// Compute programs of one host wave in which some lanes write group memory under a branch and
+/// others read it where the branch has joined, with nothing between: the console's wave does one
+/// after the other, a driver may read first. A fence of the group's memory, with no wait for its
+/// threads, goes ahead of each access (`lower`). From Mandy 0363e6393
+/// (https://git.gtahub.st/Mandy/Mandy), GPL-3.0-or-later.
+const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -1021,6 +1028,8 @@ pub(super) struct Lowering {
     pub rain_fade: bool,
     /// [`REFLECTED_RAYS`].
     pub ray_holes: bool,
+    /// [`GROUP_FENCES`].
+    pub group_fence: bool,
 }
 
 /// The two ray-tile radix sorts (CS_SortRayTiles: a1bf269d5b19f025 without skips, and its
@@ -1053,6 +1062,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         rain_width: RAIN_CARDS.contains(&h) && rain_width(),
         rain_fade: RAIN_PICTURES.contains(&h) && rain_width(),
         ray_holes: h == REFLECTED_RAYS,
+        group_fence: GROUP_FENCES.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
@@ -1148,6 +1158,7 @@ thread_local! {
             rain_width: false,
             rain_fade: false,
             ray_holes: false,
+            group_fence: false,
         }) };
 }
 
@@ -1791,7 +1802,7 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
             lds_title_bounds, cube_array_sample, decal_guarded_reciprocals, own_walks, water_cells, steady_windows, ray_holes,
-            rain_width, rain_fade,
+            rain_width, rain_fade, group_fence,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1855,6 +1866,9 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         }
         if own_walks {
             f.u64(u64::from_le_bytes(*b"own_walk"));
+        }
+        if group_fence {
+            f.u64(u64::from_le_bytes(*b"grp_fenc"));
         }
         any = true;
     }
@@ -2349,7 +2363,8 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 26] = [
+        let tables: [(&str, Vec<u64>); 27] = [
+            ("GROUP_FENCES", GROUP_FENCES.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
@@ -3175,5 +3190,115 @@ mod cable_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shade_and_cable_shadow_tests {
+    use super::{CODE, Code};
+
+    /// The first instruction of `words`, as the decoder writes it.
+    fn said(words: &[u32]) -> String {
+        // (the decoder reads up to an s_endpgm)
+        let words = words.iter().copied().chain([0xbf81_0000]);
+        let bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
+        crate::gfx10::decode(&bytes).unwrap()[0].text(true)
+    }
+
+    /// The one rule for the code of this length and key.
+    fn only_rule(len: usize, fnv: u64) -> &'static Code {
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| (r.len, r.fnv) == (len, fnv))
+            .collect();
+        let [rule] = rules[..] else {
+            panic!("{} rules for {fnv:#018x}", rules.len())
+        };
+        rule
+    }
+
+    /// The gather of the bounced light starts a pixel that nothing covers at 0, open to its half of
+    /// the world, not at -1: one word in each of the eight programs with cones, on every host.
+    /// After Vilocity cf67219 (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+    #[test]
+    fn open_pixels_keep_the_even_part_of_the_bounced_light() {
+        // The length and the key of the code; where the start stands, and its register.
+        const PROGRAMS: [(usize, u64, usize, u32); 8] = [
+            (10496, 0xfc9b_b845_c03e_e037, 0x1520, 34),
+            (11712, 0xee5b_259c_b04f_ddfb, 0x14ec, 36),
+            (10816, 0x638b_dce2_5f48_23f6, 0x151c, 38),
+            (12032, 0xa1ab_917d_7c8f_ea9b, 0x1548, 39),
+            (13888, 0xddb4_18e1_38bb_adfb, 0x1f4c, 39),
+            (15040, 0xcb34_1252_a146_2e36, 0x1f40, 41),
+            (14208, 0x7afd_b391_ad4c_18ce, 0x1f58, 42),
+            (15360, 0x8512_46f2_3c76_9329, 0x1f54, 44),
+        ];
+        for (len, fnv, at, register) in PROGRAMS {
+            let rule = only_rule(len, fnv);
+            assert_eq!(
+                (rule.from, rule.to, rule.every_host),
+                (at, at + 4, true),
+                "{fnv:#018x}"
+            );
+            assert_eq!(rule.words.len(), 1, "{fnv:#018x}");
+            assert_eq!(
+                said(rule.words),
+                format!("v_mov_b32 v{register}, 0"),
+                "{fnv:#018x}"
+            );
+            // The title's word is the same move of -1.0 (source 243 in the place of 128).
+            let title = (rule.words[0] & !0x1ff) | 243;
+            assert_eq!(
+                said(&[title]),
+                format!("v_mov_b32 v{register}, -1.0"),
+                "{fnv:#018x}"
+            );
+        }
+    }
+
+    /// The overhead cables in the sun's shadow maps have a radius of 3 cm at least, not of 2 cm at
+    /// most: one instruction and its literal in each of the three mesh programs, on every host.
+    /// After Mandy 4fc9fdc39 (https://git.gtahub.st/Mandy/Mandy), GPL-3.0-or-later.
+    #[test]
+    fn cable_shadows_are_at_least_three_centimetres_in_radius() {
+        // The length and the key of the code; where the instruction stands; what it writes and reads.
+        const PROGRAMS: [(usize, u64, usize, &str, &str); 3] = [
+            (1856, 0xb123_78ff_e9f0_4728, 0x460, "v5", "v5"),
+            (3648, 0x3387_be80_88dd_650d, 0x464, "v15", "v4"),
+            (3648, 0x29ee_ed3d_a617_c470, 0x464, "v15", "v4"),
+        ];
+        for (len, fnv, at, out, radius) in PROGRAMS {
+            let rule = only_rule(len, fnv);
+            assert_eq!(
+                (rule.from, rule.to, rule.every_host),
+                (at, at + 8, true),
+                "{fnv:#018x}"
+            );
+            assert_eq!(rule.words.len(), 2, "{fnv:#018x}");
+            let least = 0.03f32.to_bits();
+            let ours = format!("v_max_f32 {out}, lit(0x{least:08x}), {radius}");
+            assert_eq!(said(rule.words), ours, "{fnv:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_fence_tests {
+    use super::{GROUP_FENCES, NO_RULES, lowering_of, rules_for_tune};
+    use crate::dxbc::Container;
+
+    /// Each listed program asks for the fence and takes a key of its own.
+    #[test]
+    fn the_listed_programs_fence_their_groups_memory() {
+        assert_eq!(GROUP_FENCES.len(), 17);
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24] = 32;
+        let container = Container::parse(&bytes).unwrap();
+        for &hash in GROUP_FENCES {
+            assert!(lowering_of(hash).group_fence, "{hash:016x}");
+            assert_ne!(rules_for_tune(&container, hash, None), NO_RULES, "{hash:016x}");
+        }
+        assert!(!lowering_of(0).group_fence);
     }
 }

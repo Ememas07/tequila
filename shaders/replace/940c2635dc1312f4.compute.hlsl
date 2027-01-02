@@ -574,7 +574,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float3 shDir   = N;
     float  aoFinal = bentLen;
-    float  coneCos = -1.0f;
+    // Unoccluded is the hemisphere (0); -1 dropped the L0 term and left black grain in shade.
+    // Vilocity cf67219 (GPL-3.0-or-later).
+    float  coneCos = 0.0f;
     if (bentLen < 1.0f)
     {
         float2 cbMain224 = asfloat(cbMain_d[14].xy);

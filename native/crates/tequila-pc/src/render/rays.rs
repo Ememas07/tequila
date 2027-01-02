@@ -663,6 +663,7 @@ pub(super) fn build_barrier(list: &ID3D12GraphicsCommandList7, edge: Edge, compu
     static SCOPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SCOPED.get_or_init(|| super::dlss_inputs::says("LARP_PC_RAYS_SCOPED_BARRIER")) {
         emit(list, &[scoped(edge, compute)]);
+        the_old_way(list);
     } else {
         barrier(list);
     }
@@ -683,6 +684,7 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
     emit(list, &[memory, structures]);
+    the_old_way(list);
 }
 
 /// Narrow barrier after unpacking compute passes (`Triangles`, `Corners`, `Instances`): makes UAV
@@ -696,6 +698,65 @@ pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
         AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
     };
     emit(list, &[unpacked]);
+    the_old_way(list);
+}
+
+/// Behind the waits around builds ([`barrier`], [`build_barrier`], [`barrier_after_unpack`]) stands one of the older kind, for all that was written through
+/// views, on Intel Arc with Intel's own driver: without it an Arc B580 with rays on was lost within seconds at every try (from Mandy 8fa267192 by OreoFR,
+/// GPL-3.0-or-later). `LARP_PC_RAY_OLD_WAIT=0`: without it, `=1`: on every card.
+fn the_old_way(list: &ID3D12GraphicsCommandList7) {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| old_wait_asked(std::env::var("LARP_PC_RAY_OLD_WAIT").ok().as_deref()));
+    if waits_the_old_way(asked, on_intel_arc, super::proton_eh::on_wine) {
+        // SAFETY: an open list of the caller's; the barrier names no resource.
+        unsafe { super::pt::reservoir::uav_barrier(list) };
+    }
+}
+
+fn old_wait_asked(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
+fn waits_the_old_way(asked: Option<bool>, arc: impl FnOnce() -> bool, wine: impl FnOnce() -> bool) -> bool {
+    asked.unwrap_or_else(|| arc() && !wine())
+}
+
+/// Whether the renderer's card is an Intel Arc. (`false` while there is none.)
+pub(super) fn on_intel_arc() -> bool {
+    static ARC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ARC.get().copied().unwrap_or_else(|| {
+        super::figures::card_ids().is_some_and(|(vendor, device, _)| *ARC.get_or_init(|| intel_arc(vendor, device)))
+    })
+}
+
+/// The Arc A and B series and the Arc graphics inside Core Ultra processors, by a card's maker and number (the families of Mandy's `render/card.rs`).
+fn intel_arc(vendor: u32, device: u32) -> bool {
+    vendor == 0x8086 && matches!(device & 0xff00, 0x5600 | 0x7d00 | 0x6400 | 0xe200)
+}
+
+/// Whether the renderer's card is of AMD's RDNA 2 (the RX 6000 cards, and graphics of that generation inside AMD's processors) with AMD's own driver:
+/// not under Wine. For the hold on the sun's ray-traced shadows (`settings/held.rs`).
+pub(crate) fn on_rdna2_under_windows() -> bool {
+    super::card::radeon() == Some(Radeon::Rdna2) && !super::proton_eh::on_wine()
+}
+
+#[test]
+fn the_older_wait_is_for_intel_arc_alone() {
+    // An A770, a B580, and the Arc graphics of two kinds of Core Ultra.
+    assert!([0x56a0, 0xe20b, 0x7d55, 0x64a0].iter().all(|&device| intel_arc(0x8086, device)));
+    // Intel's older graphics, and other makers with such numbers.
+    for (vendor, device) in [(0x8086, 0x9a49), (0x8086, 0x4680), (0x10de, 0x5600), (0x1002, 0x7d55), (0x1002, 0x73ff)] {
+        assert!(!intel_arc(vendor, device), "{vendor:#x} {device:#x}");
+    }
+    // (On every other card nothing further is asked.)
+    assert!(!waits_the_old_way(None, || false, || unreachable!()));
+    assert!(waits_the_old_way(None, || true, || false) && !waits_the_old_way(None, || true, || true));
+    assert!(waits_the_old_way(Some(true), || false, || false) && !waits_the_old_way(Some(false), || true, || false));
+    assert_eq!([None, Some(" 0 "), Some("1"), Some("yes")].map(old_wait_asked), [None, Some(false), Some(true), None]);
 }
 
 pub(super) fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {

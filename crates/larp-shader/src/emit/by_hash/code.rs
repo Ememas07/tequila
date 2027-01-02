@@ -3533,5 +3533,41 @@ const _: () = {
         every_host: true,
         words: &[0xbf800000, 0xbf800000, 0xbf800000],
     },
+    // CS_FinalGather, the eight with cones: each pixel sums its bounced light from the light points
+    // around it for the part of the world that nothing near covers. A pixel that nothing covers at
+    // all (cone length 1 or more) skips that sum and keeps its start, -1: open to its back too.
+    // There the even part of the light is nothing and only the lean to one side is left, so what
+    // faces away from the light turned black, in grainy patches where the length wavers around 1.
+    // The start is 0, the half in front, as just below 1.
+    // From Vilocity cf67219 by Voidopcode (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+    Code { len: 10496, fnv: 0xfc9b_b845_c03e_e037, every_host: true, from: 0x1520, to: 0x1524,
+        words: &[0x7E44_0280] }, // v_mov_b32 v34, 0 (-1.0)
+    Code { len: 11712, fnv: 0xee5b_259c_b04f_ddfb, every_host: true, from: 0x14ec, to: 0x14f0,
+        words: &[0x7E48_0280] }, // v_mov_b32 v36, 0 (-1.0)
+    Code { len: 10816, fnv: 0x638b_dce2_5f48_23f6, every_host: true, from: 0x151c, to: 0x1520,
+        words: &[0x7E4C_0280] }, // v_mov_b32 v38, 0 (-1.0)
+    Code { len: 12032, fnv: 0xa1ab_917d_7c8f_ea9b, every_host: true, from: 0x1548, to: 0x154c,
+        words: &[0x7E4E_0280] }, // v_mov_b32 v39, 0 (-1.0)
+    Code { len: 13888, fnv: 0xddb4_18e1_38bb_adfb, every_host: true, from: 0x1f4c, to: 0x1f50,
+        words: &[0x7E4E_0280] }, // v_mov_b32 v39, 0 (-1.0)
+    Code { len: 15040, fnv: 0xcb34_1252_a146_2e36, every_host: true, from: 0x1f40, to: 0x1f44,
+        words: &[0x7E52_0280] }, // v_mov_b32 v41, 0 (-1.0)
+    Code { len: 14208, fnv: 0x7afd_b391_ad4c_18ce, every_host: true, from: 0x1f58, to: 0x1f5c,
+        words: &[0x7E54_0280] }, // v_mov_b32 v42, 0 (-1.0)
+    Code { len: 15360, fnv: 0x8512_46f2_3c76_9329, every_host: true, from: 0x1f54, to: 0x1f58,
+        words: &[0x7E58_0280] }, // v_mov_b32 v44, 0 (-1.0)
+    // The overhead cables' sun shadows. MSNC_VS_Cable_Cascade and the two builds of
+    // MSTS_VS_PNTri_Cascade (programs 7eefb872d56bb1d8, 86d06db88ef27ba7, 926e959229415c17) draw
+    // the cables into the sun's shadow maps and hold a cable's radius to 2 cm at most
+    // (`v_min_f32 radius, 0.02, radius`), which the programs that draw the cable itself do not:
+    // past the first cascade that is thinner than a texel of the map, and the shadow comes out in
+    // dashes, then not at all. The radius is held to 3 cm at least instead.
+    // From Mandy 4fc9fdc39 by Tweek (https://git.gtahub.st/Mandy/Mandy), GPL-3.0-or-later.
+    Code { len: 1856, fnv: 0xb123_78ff_e9f0_4728, every_host: true, from: 0x460, to: 0x468,
+        words: &[0x200A_0AFF, 0x3CF5_C28F] }, // v_max_f32 v5, lit(0.03), v5
+    Code { len: 3648, fnv: 0x3387_be80_88dd_650d, every_host: true, from: 0x464, to: 0x46c,
+        words: &[0x201E_08FF, 0x3CF5_C28F] }, // v_max_f32 v15, lit(0.03), v4
+    Code { len: 3648, fnv: 0x29ee_ed3d_a617_c470, every_host: true, from: 0x464, to: 0x46c,
+        words: &[0x201E_08FF, 0x3CF5_C28F] }, // v_max_f32 v15, lit(0.03), v4
 ]
 }

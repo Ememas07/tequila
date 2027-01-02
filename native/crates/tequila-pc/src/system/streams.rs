@@ -219,7 +219,9 @@ extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
 extern "system" fn done(_device: usize, this: *mut Stream) -> u8 {
     // SAFETY: the engine's stream.
     let stream = unsafe { stream(this) };
-    if !stream.handed_in || !stream.left.none() {
+    // (A stream that is through counts as handed in until somebody waits for it. Reads added since are not counted in `left` yet: to start over here
+    // would have `hand_in` leave them, and what waits for them would not get them.)
+    if !stream.handed_in || !stream.new.is_empty() || !stream.left.none() {
         stream.left.ask();
         return 0;
     }
@@ -271,3 +273,29 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 #[path = "streams_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod added_reads_tests {
+    use super::super::files::tests::threads;
+    use super::*;
+
+    /// A stream that is through still counts as handed in. Reads added to it then are not there because somebody asks, and go out once.
+    /// (After Mandy `098fd181e`, GPL-3.0-or-later.)
+    #[test]
+    fn reads_added_to_a_stream_that_is_through_are_not_lost_by_asking() {
+        threads();
+        let s = make(0, 0x100, 0, 0, 1);
+        let piece = Piece { stored: 16, step: 16, bytes: 16, packed: false };
+        for says in [*b"first read bytes", *b"other read bytes"] {
+            // (Through, and nobody has waited.)
+            assert_eq!((hand_in(0, s), done(0, s)), (1, 1));
+            let mut out = [0xCCu8; 16];
+            // SAFETY: the stream made above, and memory of the test's that stays until it is waited for.
+            unsafe { stream(s) }.add_piece(says.as_ptr() as usize, 0, out.as_mut_ptr() as usize, piece);
+            assert_eq!([done(0, s), done(0, s)], [0, 0]);
+            assert_eq!((hand_in(0, s), wait(0, s)), (1, 1));
+            assert_eq!(out, says);
+        }
+        end(0, s);
+    }
+}

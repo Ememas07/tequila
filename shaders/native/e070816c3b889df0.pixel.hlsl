@@ -1,12 +1,16 @@
-// e070816c3b889df0, pixel. The diffuse light of skin, gathered under its surface: four or eight places around the pixel on a spiral, weighted by
+// e070816c3b889df0, pixel. The diffuse light of skin, gathered under its surface: eight or twelve places around the pixel, weighted by
 // how far light of each colour gets through this kind of skin, and then the colour of the skin itself. The tiles it is
 // drawn for hold other surfaces too, which only take their colour.
 //
 // Against the title's program: the kind of surface comes out of a table and not out of 26 questions in a row, what the
-// kinds share is worked out once, the places in the view heap and the mip are looked up before the loop, two places are
-// read at a time, and two depths and all that hung on them are not read: they only ever told whether a number is above
-// nought that cannot be otherwise. The sums keep their order; one word of the half precision target in some hundred
-// thousand is a single step off.
+// kinds share is worked out once, the places in the view heap are looked up before the loop, two places are read at a
+// time, and two depths and all that hung on them are not read: they only ever told whether a number is above nought
+// that cannot be otherwise.
+//
+// The gather differs from the title's on purpose, after the `skin` change of Cobalt (GPL-3.0-or-later), written anew
+// here: without red and green dots along shadow edges, and with sharp pores. The places lie a golden section of a turn
+// apart, evenly on all sides and only beyond the pixel's own spot; far ones are read from coarser mips; the pixel's own
+// light counts by the share that stays within it, for each colour; and it starts at a spread of three pixels.
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo e070816c3b889df0.pixel.dxil shaders/native/e070816c3b889df0.pixel.hlsl
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo e070816c3b889df0.quad-mask-pixel.dxil shaders/native/e070816c3b889df0.pixel.hlsl
 #ifndef QUAD_MASK
@@ -225,14 +229,20 @@ Output main(Input input)
         float span = 0.019860262f * spread;
         float2 pixels = float2(int2(size.xy * float2(guarded(span, scale.x), guarded(span, scale.y))));
         uint radius = uint(sqrt(mad(pixels.x, pixels.x, pixels.y * pixels.y)));
-        uint4 limits = gather[zero];
-        [branch] if (limits.x < radius) {
-            uint limit = all ? 0u : kind29 ? gather[1u + zero].x : limits.w;
-            bool few = float(radius) <= float(limit);
-            float weight = few ? saturate(mad(float(radius), asfloat(limits.y), asfloat(limits.z))) : 1.0f;
-            const uint count = few ? 4u : 8u;
-            const float part = few ? 0.25f : 0.125f;
+        [branch] if (3u < radius) {
+            const uint count = radius > 24u ? 12u : 8u;
+            const float part = 1.0f / float(count);
             float3 thin = float3(guarded(skin.x, over(reach)), guarded(skin.y, over(reach)), guarded(skin.z, over(reach)));
+
+            // Burley's profile at the pixel's own radius: the share of each colour that leaves the pixel.
+            float across = size.x * scale.x;
+            float3 edge = (-398.942292f / across) * thin;
+            float3 leaves = mad(exp2(edge * 0.4808984f), 0.75f, exp2(edge * 1.442695f) * 0.25f);
+            float widest = max(max(leaves.x, leaves.y), leaves.z);
+            float fades = saturate((float(radius) - 3.0f) * (1.0f / 6.0f));
+            fades = (fades * fades) * mad(fades, -2.0f, 3.0f);
+            float3 share = leaves * fades;
+            float dense = (((across * across) * widest) / float(count)) * 0.000707106781f;
 
             uint table = (root[2u + zero].y >> 5u) << 2u;
             uint slotDepth = views.Load(table + 24u) & 0xfffffffu, slotMark = views.Load(table + 20u) & 0xfffffffu;
@@ -240,11 +250,8 @@ Output main(Input input)
             uint4 rest = gather[2u + zero];
             uint4 grid = gather[1u + zero];
             float2 place = float2(uint2(size.xy * (size.zw * middle)));
-            float start = mad(gradient(float((rest.x + 9u) & 63u), place), 0.20000002f, 0.4f);
+            float start = mad(gradient(float((rest.x + 9u) & 63u), place), 0.9f, 0.05f);
             float turn = gradient(float((rest.x + 5u) & 63u), place);
-            float area = 1.0000001e-06f * (spread * spread), taps = 0.0625f * float(count);
-            float each = over(guarded(guarded(area, scale.x), scale.y));
-            float mip = min(max(max(-0.5f * log2(guarded(taps, each)), min(2.0f, 0.15f * scale.x)), 0.0f), 4.0f);
             float3 rowX = camera.Load<float3>(16u + s129), rowY = camera.Load<float3>(28u + s129), rowZ = camera.Load<float3>(40u + s129);
             float3 here = away * float3(dotRow(rowX, ndc), dotRow(rowY, ndc), dotRow(rowZ, ndc));
             uint2 markLast = 0u;
@@ -262,8 +269,8 @@ Output main(Input input)
             // whether they count: a place outside the lit tiles adds nothing.
             [loop] for (uint i = 0u; i != count; i += 2u) {
                 float2 n = float(i) + float2(0.0f, 1.0f);
-                float2 x = mad(-(start + n), part, 1.0f), x2 = x * x;
-                float2 angle = frac(mad(n, part, turn));
+                float2 x = mad(-(start + n), part, 1.0f) * widest, x2 = x * x;
+                float2 angle = frac(mad(n, 0.6180339887f, turn));
                 angle = select(angle >= 1.0f, 0.99999994f, angle);
                 angle = (angle - round(angle)) * 6.2831855f;
                 float2 four = 4.0f * x;
@@ -280,7 +287,11 @@ Output main(Input input)
                     p[k] = float2(mad(guarded(c[k], scale.x), r[k], size.z * middle.x), mad(guarded(s[k], scale.y), r[k], size.w * middle.y));
                     cell[k] = uint2(floor(p[k] * float2(grid.yz)));
                     counts[k] = (lit.Load(int3(cell[k] >> 2u, 0)).x & (1u << (((cell[k].y << 2u) & 12u) | (cell[k].x & 3u)))) != 0u;
-                    texels[k] = around.SampleLevel(samp0, p[k], mip);
+                    // A mip as large as the piece of the spot this place stands for.
+                    float square = g[k] * g[k];
+                    float area = ((square * g[k]) * (spread * 25.13274f)) / (mad(16.0f, x2[k], square) * four[k]);
+                    float level = mad(log2((area * r[k]) * dense), 0.5f, -0.5f);
+                    texels[k] = around.SampleLevel(samp0, p[k], min(max(level, 0.0f), 3.0f));
                 }
                 float2 worth = 1.0f;
                 [branch] if (all || kind29) {
@@ -304,6 +315,9 @@ Output main(Input input)
                             weights = w + weights;
                         }
                         seen = worth[k] + seen;
+                    } else {
+                        // A place in a tile without skin does not darken the sum.
+                        seen = seen + 1.0f;
                     }
                 }
             }
@@ -311,7 +325,7 @@ Output main(Input input)
             float3 gathered = even * sum;
             float3 found = float3(weights.x == 0.0f ? own.x : guarded(gathered.x, over(weights.x)), weights.y == 0.0f ? own.y : guarded(gathered.y, over(weights.y)),
                                   weights.z == 0.0f ? own.z : guarded(gathered.z, over(weights.z)));
-            own = mad(found - own, weight, own);
+            own = mad(found - own, share, own);
         }
     }
 #ifdef QUAD_MASK

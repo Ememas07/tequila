@@ -2025,7 +2025,7 @@ Few rays of water find a lamp, and each that does would flash. With `LARP_RR_WAT
 | `water_brightness` | shows that light up to four times as bright, and nothing else of the water |
 | `water_sharpness` | `softest` spreads the light of few rays along the reflection, `sharpest` leaves it as the waves shape it, with more spots |
 
-They have no variables (`rr_glow.rs`, `raw_water.hlsl`). `LARP_RR_RAW_WATER_TRY=<file>` goes before them, for trying single numbers while the game runs.
+The sky is no lamp, nor is what it lights: the rays that hit nothing say how bright it is, and by day the water stays as it came. They have no variables (`rr_glow.rs`, `raw_water.hlsl`). `LARP_RR_RAW_WATER_TRY=<file>` goes before them, for trying single numbers while the game runs.
 
 ## Light by paths (VIPT)
 

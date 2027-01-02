@@ -846,6 +846,8 @@ impl Hold {
             }
             self.lend.done(dry);
             keep(&mut self.periods, took / frames, PERIODS);
+            // (For F9's graph, which `LARP_F9_GPU_GRAPH=1` makes one of these.)
+            tequila_overlay::overlay::perf::gpu_completed(Duration::from_micros((took / frames).max(0) as u64));
             keep(&mut self.works, (took - dry).max(0) / frames, PERIODS);
             // Its lists stood behind the present before it, and its
             // recording behind the one before that.

@@ -155,7 +155,7 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
         Some(budget) => budget.read()[0],
         None => query_memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
     };
-    local.map(limited)
+    local.map(gone_by)
 }
 
 /// The same without what is asked for just now ([`super::limit::ask`]): for whoever asked.
@@ -169,6 +169,72 @@ pub(super) fn given() -> Option<[u64; 2]> {
 
 fn limited([used, room]: [u64; 2]) -> [u64; 2] {
     [used, super::limit::of(room)]
+}
+
+/// [`limited`], of what Windows gives held low for a while after it fell ([`steady`]): what the game goes by. (What is asked of it just now,
+/// [`super::limit::ask`], is not held: that comes and goes by our own wish.)
+fn gone_by([used, room]: [u64; 2]) -> [u64; 2] {
+    limited([used, steady(room)])
+}
+
+/// What Windows gives us of the card, held low for a while after it fell.
+///
+/// Another program that takes memory of the card's (an overlay, a video) lowers it at once, and what we have beyond it then goes out while the
+/// picture stands. Such programs come and go. Whoever fills the card again as soon as one has gone is over the limit again with the next.
+/// After Mandy 47da4f9ed (GPL-3.0-or-later; `Steady` there, after WingVIn fbc70cfd).
+struct Steady {
+    /// The most there was in each of the last three half seconds, the newest first, and when that one began: a limit that is lower for less than
+    /// this has not fallen, it only wavers.
+    steps: [u64; 3],
+    began: Option<Instant>,
+    level: u64,
+    low: Option<(u64, Instant)>,
+}
+
+const WAVERS: Duration = Duration::from_millis(500);
+const FELL: u64 = 64 << 20;
+const STAYS_LOW: Duration = Duration::from_secs(120);
+
+impl Steady {
+    const NEW: Steady = Steady { steps: [0; 3], began: None, level: 0, low: None };
+
+    /// What to go by at `now`, with a limit of `room`: never more than that.
+    fn step(&mut self, room: u64, now: Instant) -> u64 {
+        match self.began.map(|began| now.saturating_duration_since(began)) {
+            Some(passed) if passed < WAVERS => self.steps[0] = self.steps[0].max(room),
+            Some(passed) if passed < 3 * WAVERS => (self.steps, self.began) = ([room, self.steps[0], self.steps[1]], Some(now)),
+            _ => (self.steps, self.began) = ([room; 3], Some(now)),
+        }
+        let level = self.steps.into_iter().max().unwrap_or(room);
+        let fell = level.saturating_add(FELL) <= std::mem::replace(&mut self.level, level);
+        self.low = match self.low {
+            low if fell => Some((low.map_or(level, |(low, _)| low.min(level)), now)),
+            Some((low, since)) if now.saturating_duration_since(since) < STAYS_LOW => Some((low.min(level), since)),
+            _ => None,
+        };
+        self.low.map_or(room, |(low, _)| low.min(room))
+    }
+}
+
+/// The limit to go by where Windows gives `room`. `LARP_PC_CARD_STEADY=0`: that of the moment.
+pub(super) fn steady(room: u64) -> u64 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static HELD: Mutex<Steady> = Mutex::new(Steady::NEW);
+    // (Nought is no limit but the lack of an answer.)
+    if room == 0 || !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_CARD_STEADY")) {
+        return room;
+    }
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let was = held.low.is_some();
+    let goes_by = held.step(room, Instant::now());
+    let is = held.low.is_some();
+    drop(held);
+    if is != was {
+        let (room, goes_by) = (room >> 20, goes_by >> 20);
+        let why = if is { " for two minutes: it fell" } else { " again" };
+        tracing::info!("PC renderer: Windows gives {room} MiB of the card; the game goes by {goes_by}{why}");
+    }
+    goes_by
 }
 
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
@@ -282,7 +348,7 @@ pub(super) fn look() {
     let local_over = raw_local.filter(|&[_, room]| room != 0).map_or(0, |[used, room]| used.saturating_sub(room));
     let nonlocal_over = raw_nonlocal.filter(|&[_, room]| room != 0).map_or(0, |[used, room]| used.saturating_sub(room));
     OVERAGE.store(local_over.max(nonlocal_over), Relaxed);
-    let memory = raw_local.map(limited);
+    let memory = raw_local.map(gone_by);
     governor::frame(now, memory);
     let refused = {
         let until = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -374,7 +440,7 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
 /// includes intentional allocations and is not a count of demoted local heaps.
 pub(super) fn memory() -> Option<[u64; 3]> {
     let [local, [beside, _]] = paired()?;
-    let [used, room] = limited(local);
+    let [used, room] = gone_by(local);
     Some([used, room, beside])
 }
 
@@ -773,6 +839,23 @@ mod tests {
         assert!(shares_memory(true, Some([[2 << 30, 1 << 30], [14 << 30, 0]])));
         // A 2 GiB BIOS UMA carveout where DXGI places all unified memory in LOCAL (`non_local_room == 0`).
         assert!(shares_memory(false, Some([[8 << 30, 5 << 30], [0, 0]])));
+    }
+
+    #[test]
+    fn a_limit_that_fell_counts_for_two_minutes_and_one_that_wavers_does_not() {
+        let begins = Instant::now();
+        let mut seen = Steady::NEW;
+        // Asked every tenth of a second.
+        let mut until = |room: u64, from: u64, to: u64| (from..to).map(|t| seen.step(room << 20, begins + Duration::from_millis(100 * t)) >> 20).last().unwrap();
+        assert_eq!(until(6000, 0, 100), 6000);
+        assert_eq!(until(5800, 100, 102), 5800, "never more than there is");
+        assert_eq!(until(6000, 102, 200), 6000, "that was nothing");
+        assert_eq!(until(5500, 200, 300), 5500);
+        assert_eq!(until(6000, 300, 1300), 5500, "back, and not gone by yet");
+        assert_eq!(until(5300, 1300, 1400), 5300);
+        assert_eq!(until(6000, 1400, 2500), 5300, "anew from the second fall");
+        assert_eq!(until(6000, 2500, 2700), 6000);
+        assert_eq!(until(6400, 2700, 2800), 6400, "more is taken at once");
     }
 
     #[test]

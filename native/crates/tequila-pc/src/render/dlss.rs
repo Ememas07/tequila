@@ -297,7 +297,15 @@ pub(super) fn install(device: &ID3D12Device) {
     let models = super::nvidia_files::folders();
     match prepare(device, &models) {
         Ok(path) => tracing::info!("DLSS: ready ({path}; models: {models:?})"),
-        Err(why) => tracing::warn!("DLSS: not to be had: {why}"),
+        Err(why) => {
+            tracing::warn!("DLSS: not to be had: {why}");
+            // (Only an RTX card can do it: elsewhere a missing file says nothing.)
+            let rtx = super::figures::card_name().is_some_and(|name| name.contains("RTX"));
+            if rtx && !models.iter().any(|folder| folder.join("nvngx_dlss.dll").is_file()) {
+                tracing::warn!("DLSS: nvngx_dlss.dll is in none of these folders: {models:?}. Install NVIDIA DLSS in the launcher's Runtimes tab, or set LARP_DLSS_PATH to the folder that has it.");
+                crate::panels::notice("DLSS", "nvngx_dlss.dll is missing: get DLSS in the launcher's Runtimes tab.");
+            }
+        }
     }
 }
 

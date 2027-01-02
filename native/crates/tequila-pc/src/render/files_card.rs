@@ -1864,6 +1864,11 @@ impl Card {
         if crate::panels::f1::base::rig::on_wine() {
             return;
         }
+        static ASKED: OnceLock<Option<String>> = OnceLock::new();
+        let asked = ASKED.get_or_init(|| std::env::var("LARP_PC_FETCH_BACK").ok());
+        if !comes_back(super::rays::on_intel_arc(), asked.as_deref()) {
+            return;
+        }
         let sample = super::strayed::sample();
         let at = Instant::now();
         let mut back = lock(&self.back);
@@ -5611,6 +5616,14 @@ mod tests {
     }
 
     #[test]
+    fn textures_come_back_by_themselves_but_not_on_intel_arc() {
+        for asked in [None, Some(""), Some("0"), Some("yes")] {
+            assert!(comes_back(false, asked) && !comes_back(true, asked), "{asked:?}");
+        }
+        assert!(comes_back(true, Some(" 1 ")) && comes_back(false, Some("1")));
+    }
+
+    #[test]
     fn fetch_back_respects_beside_reserve_and_aborts_when_room_drops() {
         let at = Instant::now();
         let room = 8 << 30;
@@ -5744,6 +5757,13 @@ fn live_recovery(now: Back, sample: Option<super::strayed::Sample>, at: Instant)
     } else {
         None
     }
+}
+
+/// Whether textures Windows moved out come back ([`Card::fetch_back`]). On Intel Arc they stay outside: of 15 lost Intel cards whose players sent the log
+/// 4 had laid the files' textures into new memory, and 3 were in the middle of it; none of 13 of other makes had (from Mandy 445d62521 by OreoFR,
+/// GPL-3.0-or-later). `LARP_PC_FETCH_BACK=1` does it there as well.
+fn comes_back(arc: bool, asked: Option<&str>) -> bool {
+    !arc || asked.is_some_and(|v| v.trim() == "1")
 }
 
 /// The budget recovery may go by under the memory governor: none of it while the governor is tight, and never more than its cache may take.

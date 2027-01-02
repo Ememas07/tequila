@@ -50,6 +50,16 @@ const LAMPS_ON_RADEON: Rule = Rule {
     why: "above it Radeon cards can stop answering",
 };
 
+/// Above low a Radeon RX 6000 loses the device: all nine logs of one that ran the sun's ray-traced shadows higher ended so, eight within a minute (from
+/// Mandy 7867340ce by underlight3d, GPL-3.0-or-later). Graphics of the same generation inside AMD's processors are held too, and so is the level the
+/// engine has by itself. Under Wine another driver runs the card. Held until the cause is found.
+const SUN_ON_RDNA2: Rule = Rule {
+    key: "rt_directional_shadows",
+    free: "LARP_RT_SUN_SHADOWS_ABOVE_LOW",
+    held: Held::AtMost(0.0),
+    why: "above it Radeon RX 6000 cards can stop answering",
+};
+
 /// Trees above the engine's own level are safe: whoever mends the engine's code for that says so ([`trees_mended`]).
 static TREES: AtomicBool = AtomicBool::new(false);
 
@@ -66,7 +76,7 @@ fn yes(name: &str) -> bool {
 fn opted_in(name: &str, value: &str) -> bool {
     match name {
         "LARP_RT_GI_ULTRA" | "LARP_TREES_ABOVE_RETAIL"
-        | "LARP_THIN_LIGHT_ABOVE_RETAIL" | "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" => value.trim() == "1",
+        | "LARP_THIN_LIGHT_ABOVE_RETAIL" | "LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL" | "LARP_RT_SUN_SHADOWS_ABOVE_LOW" => value.trim() == "1",
         _ => ["1", "true", "on", "yes"].contains(&value.trim().to_ascii_lowercase().as_str()),
     }
 }
@@ -102,6 +112,9 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     // (The card is chosen long before the engine makes its first settings current, and this one only counts then.)
     if key == LAMPS_ON_RADEON.key {
         return lamps(crate::render::is_radeon(), chosen, own, |free| switch(free, yes));
+    }
+    if key == SUN_ON_RDNA2.key {
+        return sun(crate::render::rays::on_rdna2_under_windows(), chosen, own, |free| switch(free, yes));
     }
     let trees = TREES.load(Acquire) && matches!(key, "tree_quality" | "imposter_quality");
     let now = by_rules(key, chosen, own, |free| trees || switch(free, yes));
@@ -215,6 +228,11 @@ fn by_rules(key: &str, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'st
 /// How far the lamps' shadows are traced ([`LAMPS_ON_RADEON`]).
 fn lamps(radeon: bool, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
     if radeon { by_rule(&LAMPS_ON_RADEON, chosen, own, free) } else { chosen }
+}
+
+/// How high the sun's ray-traced shadows go ([`SUN_ON_RDNA2`]).
+fn sun(rdna2: bool, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
+    if rdna2 { by_rule(&SUN_ON_RDNA2, chosen, own, free) } else { chosen }
 }
 
 fn by_rule(rule: &Rule, chosen: Option<f64>, own: Option<f64>, free: impl Fn(&'static str) -> bool) -> Option<f64> {
@@ -412,6 +430,25 @@ mod tests {
         // What the engine has by itself, or the player leaves alone, stays.
         assert_eq!([lamps(true, Some(0.0), Some(0.0), |_| false), lamps(true, None, Some(0.0), |_| false)], [Some(0.0), None]);
         assert!(opted_in(LAMPS_ON_RADEON.free, "1") && ["0", "on", "yes", "true"].iter().all(|v| !opted_in(LAMPS_ON_RADEON.free, v)));
+    }
+
+    #[test]
+    fn the_sun_s_ray_traced_shadows_stay_low_on_an_rx_6000_only() {
+        let key = "rt_directional_shadows";
+        let low = |s: &larp_game::settings::Setting| s.choices.iter().any(|c| c.text == "low" && c.value == 0.0);
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key && low(s)) && SUN_ON_RDNA2.key == key);
+        for level in [1.0, 2.0, 3.0] {
+            assert_eq!(sun(true, Some(level), Some(0.0), |_| false), Some(0.0), "{level}");
+            // Also where the engine has more by itself, and the player says nothing.
+            assert_eq!(sun(true, None, Some(level), |_| false), Some(0.0), "{level}");
+            assert_eq!(sun(false, Some(level), Some(0.0), |_| false), Some(level), "{level}");
+            assert_eq!(sun(false, None, Some(level), |_| false), None, "{level}");
+            // The switch lets them run, and only its own.
+            assert_eq!(sun(true, Some(level), Some(0.0), |free| free == "LARP_RT_SUN_SHADOWS_ABOVE_LOW"), Some(level), "{level}");
+            assert_eq!(sun(true, Some(level), Some(0.0), |free| free != "LARP_RT_SUN_SHADOWS_ABOVE_LOW"), Some(0.0), "{level}");
+        }
+        assert_eq!([sun(true, Some(0.0), Some(0.0), |_| false), sun(true, None, Some(0.0), |_| false)], [Some(0.0), None]);
+        assert!(opted_in(SUN_ON_RDNA2.free, "1") && ["0", "on", "yes", "true"].iter().all(|v| !opted_in(SUN_ON_RDNA2.free, v)));
     }
 
     #[test]
