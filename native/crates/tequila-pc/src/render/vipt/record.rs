@@ -13,6 +13,12 @@ use super::*;
 use crate::render::plan::TableView;
 use std::sync::LazyLock;
 
+/// Where our memory has how much the light changed, which "settings" of `trace.hlsl` lets die away (by 0.85 a frame) and from which it and `hints.hlsli`
+/// say for how many frames light is remembered.
+const CHANGE_AT: u64 = 992;
+/// What it is told while the light of the game's world still follows a jump of its clock: cells of the light cache then begin again at two to three frames.
+const HOUR_CHANGES: f32 = 0.25;
+
 /// What was done in the part of the engine's list that is recorded now ([`Recorder::segment`]). (Lists are recorded side by side, also those of two
 /// frames: no count of frames says this.)
 #[derive(Default)]
@@ -283,6 +289,12 @@ impl Recorder {
                 let list = self.list().ok_or("no list to be had")?;
                 tracer::all_is_seen(&list);
                 list.WriteBufferImmediate(words.len() as u32, words.as_ptr(), None);
+            } else if begins.sooner {
+                // As if lamps had gone on: what is kept counts for a few frames only, and grows old again by itself. The tick goes on.
+                let word = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: tracer.world_at() + CHANGE_AT, Value: HOUR_CHANGES.to_bits() };
+                let list = self.list().ok_or("no list to be had")?;
+                tracer::all_is_seen(&list);
+                list.WriteBufferImmediate(1, &word, None);
             }
             let [x, y] = begins.groups;
             let every = [x, y, 1];

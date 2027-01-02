@@ -22,7 +22,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`CUBE_ARRAYS`], [`DECAL_GUARDED_RECIPROCALS`], [`STRIPPED_GONE`], [`LOOPS_OPEN`],
+//!   [`CUBE_ARRAYS`], [`DECAL_GUARDED_RECIPROCALS`], [`FENCED_MEETINGS`], [`STRIPPED_GONE`], [`LOOPS_OPEN`],
 //!   with [`TILED_SHADOW_PAIRS`] and [`HAIR_SHADOWS`] for the tiled shadow switches): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`], [`loops_open`]: the lists' analyses are general, the
@@ -975,6 +975,14 @@ const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[
     (0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0]),
 ];
 
+/// Programs that run as two host waves and tell the other groups, by a count in a buffer, that
+/// their buffer writes are done: where the two host waves meet before an LDS access, the
+/// group's buffer writes are waited for too (`lower::Lower::meeting_mode`), as the console's own
+/// order makes them. Without it the last group could read counts that lacked another group's
+/// adds, and the far trees vanished for a frame. From Vilocity 0a0fe79
+/// (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -1021,6 +1029,8 @@ pub(super) struct Lowering {
     pub rain_fade: bool,
     /// [`REFLECTED_RAYS`].
     pub ray_holes: bool,
+    /// [`FENCED_MEETINGS`].
+    pub fenced_meetings: bool,
 }
 
 /// The two ray-tile radix sorts (CS_SortRayTiles: a1bf269d5b19f025 without skips, and its
@@ -1053,6 +1063,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         rain_width: RAIN_CARDS.contains(&h) && rain_width(),
         rain_fade: RAIN_PICTURES.contains(&h) && rain_width(),
         ray_holes: h == REFLECTED_RAYS,
+        fenced_meetings: FENCED_MEETINGS.contains(&h),
         cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
@@ -1148,6 +1159,7 @@ thread_local! {
             rain_width: false,
             rain_fade: false,
             ray_holes: false,
+            fenced_meetings: false,
         }) };
 }
 
@@ -1791,7 +1803,7 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
             lds_title_bounds, cube_array_sample, decal_guarded_reciprocals, own_walks, water_cells, steady_windows, ray_holes,
-            rain_width, rain_fade,
+            rain_width, rain_fade, fenced_meetings,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1855,6 +1867,9 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         }
         if own_walks {
             f.u64(u64::from_le_bytes(*b"own_walk"));
+        }
+        if fenced_meetings {
+            f.u64(u64::from_le_bytes(*b"fence_mt"));
         }
         any = true;
     }
@@ -2349,7 +2364,8 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 26] = [
+        let tables: [(&str, Vec<u64>); 27] = [
+            ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
@@ -3148,32 +3164,69 @@ mod aberration_tests {
 mod cable_tests {
     use super::{CODE, Code};
 
-    /// A power cable keeps its own width in this frame and in the last, and its coverage counts twice: one word each, on
-    /// every host, and nothing else of these programs is touched.
+    /// A power cable is at least a pixel wide in this frame and in the last, and its coverage counts twice: one word
+    /// each, on every host, and nothing else of these programs is touched.
     #[test]
-    fn cables_keep_their_width_and_most_of_their_pixels() {
-        const S_WAITCNT_LGKMCNT: u32 = 0xbf8c_c07f;
-        // The length and the key of the code; where the word stands, the title's, and ours.
-        const PROGRAMS: [(usize, u64, &[(usize, u32, u32)]); 4] = [
-            (2240, 0x9843_5f7c_a605_b139, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
-            (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
-            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x563e_2c80), (0x724, 0x5624_3ef0, 0x5624_3e80)]),
-            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x5640_2680), (0x768, 0x5668_34f0, 0x5668_3480)]),
+    fn cables_are_at_least_a_pixel_wide_and_keep_most_of_their_pixels() {
+        // The length and the key of the code; where the word stands, ours, and what it says.
+        const PROGRAMS: [(usize, u64, &[(usize, u32, &str)]); 4] = [
+            (2240, 0x9843_5f7c_a605_b139, &[(0x50, 0x060e_0f07, "v_add_f32 v7, v7, v7")]),
+            (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, 0x060e_0f07, "v_add_f32 v7, v7, v7")]),
+            (2880, 0x1ad5_558d_f03f_1eee, &[
+                (0x538, 0x203e_3ef2, "v_max_f32 v31, 1.0, v31"),
+                (0x724, 0x2024_24f2, "v_max_f32 v18, 1.0, v18"),
+            ]),
+            (4096, 0xa3b5_3569_7c89_38e3, &[
+                (0x530, 0x2040_40f2, "v_max_f32 v32, 1.0, v32"),
+                (0x768, 0x2068_68f2, "v_max_f32 v52, 1.0, v52"),
+            ]),
         ];
         for (len, fnv, words) in PROGRAMS {
             let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
             assert_eq!(rules.len(), words.len(), "{fnv:#018x}");
-            for (rule, &(at, title, ours)) in rules.iter().zip(words) {
+            for (rule, &(at, ours, text)) in rules.iter().zip(words) {
                 assert_eq!((rule.from, rule.to, rule.words, rule.every_host), (at, at + 4, &[ours][..], true), "{fnv:#018x}");
-                if title == S_WAITCNT_LGKMCNT {
-                    // v_add_f32 of one register (the coverage) to itself, right behind where it is interpolated.
-                    let register = ours >> 17 & 0xff;
-                    assert_eq!((ours >> 25, ours & 0x1ff, ours >> 9 & 0xff), (3, 0x100 | register, register), "{fnv:#018x}");
-                } else {
-                    // v_fmac_f32: 0 in the place of 0.5; what it adds to stays as it is.
-                    assert_eq!((title >> 9, title & 0x1ff, ours & 0x1ff), (ours >> 9, 0xf0, 0x80), "{fnv:#018x}");
-                }
+                let bytes: Vec<u8> = [ours, 0xbf81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+                assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(true), text, "{fnv:#018x}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod far_tree_tests {
+    use super::{CODE, Code, FENCED_MEETINGS, NO_RULES, lowering_of, rules_for_tune};
+    use crate::dxbc::Container;
+
+    /// The six programs that list the far trees: their hash, the length and key of their code, and where the halves
+    /// of the wave wait for each other before the counts are divided.
+    const PROGRAMS: [(u64, usize, u64, usize); 6] = [
+        (0x1c4b_3c05_47e3_e6fa, 21376, 0x0d55_91d8_3a5a_8bcb, 0x51fc),
+        (0x651c_3e09_4924_61e5, 11136, 0x0454_e1ad_b35e_9aac, 0x29e0),
+        (0x038b_dace_6570_bb21, 8832, 0x3038_4946_b5c4_c819, 0x20d8),
+        (0x508b_d37c_5156_bbe2, 8832, 0x9b23_a084_7bc3_2624, 0x20d8),
+        (0xa808_75c4_2562_d595, 19584, 0x3f88_2082_9385_7e16, 0x4afc),
+        (0x6798_8243_e32a_d516, 19584, 0xf37f_3f88_02d6_64ce, 0x4af4),
+    ];
+
+    #[test]
+    fn far_tree_programs_wait_for_both_halves() {
+        assert_eq!(FENCED_MEETINGS, PROGRAMS.map(|p| p.0));
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24] = 32;
+        let container = Container::parse(&bytes).unwrap();
+        let wait: Vec<u8> = [0xbf8a_0000_u32, 0xbf81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(crate::gfx10::decode(&wait).unwrap()[0].text(true), "s_barrier");
+        for (hash, len, fnv, at) in PROGRAMS {
+            assert!(lowering_of(hash).fenced_meetings, "{hash:016x}");
+            assert!(!lowering_of(hash ^ 1).fenced_meetings, "{hash:016x}");
+            assert_ne!(rules_for_tune(&container, hash, None), NO_RULES, "{hash:016x}");
+            assert_eq!(rules_for_tune(&container, hash ^ 1, None), NO_RULES, "{hash:016x}");
+            let rules: Vec<&Code> = CODE.iter().filter(|r| (r.len, r.fnv) == (len, fnv)).collect();
+            let [rule] = rules[..] else { panic!("one stretch: {hash:016x}") };
+            // (only on hosts of 32-lane waves: the console's wave of 64 does the one, then the other)
+            assert_eq!((rule.from, rule.to, rule.words, rule.every_host), (at, at + 4, &[0xbf8a_0000][..], false), "{hash:016x}");
         }
     }
 }

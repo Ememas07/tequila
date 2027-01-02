@@ -107,7 +107,7 @@ pub fn head<M: Memory, T: Tangent>(m: &M, title: &T, world: &World, s: u64) -> H
     let v4e8 = m.f32(s + scene::ANGLE_D);
     let near = m.f32(s + scene::NEAR);
     let extent = m.f32(s + scene::EXTENT);
-    let v4ec = title.tan(v4e8 * RADIANS);
+    let v4ec = world.batch_tangent.unwrap_or_else(|| title.tan(v4e8 * RADIANS));
 
     let v238 = clamped(scale(m, world, m.i32(s + scene::SCALE_A)), m.f32(s + scene::ANGLE_A));
     let v578 = title.tan(v238 * RADIANS);

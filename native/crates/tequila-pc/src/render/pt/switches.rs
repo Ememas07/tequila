@@ -98,6 +98,21 @@ pub(super) fn pt_sun_plant_shadows_enabled() -> bool {
     p.enable_sun && p.plant_shadows
 }
 
+/// Whether VIPT's rays need every plant in the scene: while its light is on the screen. The engine keeps of the plants in a few metres' square the largest
+/// alone; palms and small trees beside it were not there for a ray, and had the blocky shade of the title's own picture of what casts one, or none.
+/// `LARP_VIPT_PLANTS=0` or `LARP_PT_PLANT_SHADOWS=0`: as the title asks.
+pub fn vipt_needs_every_plant() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    crate::render::vipt::runs()
+        && *ASKED.get_or_init(|| vipt_plants_asked(|var| std::env::var(var).ok()))
+}
+
+fn vipt_plants_asked(read: impl Fn(&str) -> Option<String>) -> bool {
+    ["LARP_VIPT_PLANTS", "LARP_PT_PLANT_SHADOWS"]
+        .iter()
+        .all(|var| !read(var).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 pub fn bindless_hit_scene_needed() -> bool {
     frontdoor::owns_indirect() && (scene::hit_probe_enabled() || real_bounce_enabled())
 }
@@ -223,4 +238,18 @@ pub fn request_retire_probe_resolve(on: bool) {
 
 pub fn retire_probe_resolve_epoch() -> u64 {
     RETIRE_PROBE_RESOLVE_EPOCH.load(Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vipt_plants_asked;
+
+    #[test]
+    fn vipt_wants_every_plant_unless_told() {
+        assert!(vipt_plants_asked(|_| None));
+        assert!(vipt_plants_asked(|_| Some("1".into())));
+        for off in ["LARP_VIPT_PLANTS", "LARP_PT_PLANT_SHADOWS"] {
+            assert!(!vipt_plants_asked(|var| (var == off).then(|| " Off ".into())), "{off}");
+        }
+    }
 }

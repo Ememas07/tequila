@@ -11678,7 +11678,7 @@ impl<'a> Lower<'a> {
             self.met();
             #[cfg(test)]
             exchanges::stat(|s| s.barriers += 1);
-            let mode = self.s.m.i32(MEETING_MODE);
+            let mode = self.meeting_mode();
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -11858,6 +11858,14 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
+    /// The mode of a meeting before an LDS access: [`MEETING_MODE`] (9), with a wait for buffer
+    /// writes (`UAVFenceGlobal`, 2: 11) in the programs of `by_hash::FENCED_MEETINGS`. From
+    /// Vilocity 0a0fe79 (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+    fn meeting_mode(&mut self) -> V {
+        let writes = if super::by_hash::current_lowering().fenced_meetings { 2 } else { 0 };
+        self.s.m.i32(MEETING_MODE | writes)
+    }
+
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
@@ -11865,7 +11873,7 @@ impl<'a> Lower<'a> {
         self.met();
         #[cfg(test)]
         exchanges::stat(|s| s.barriers += 1);
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.meeting_mode();
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -25426,5 +25434,56 @@ mod w1_h4_lowering_tests {
         assert_eq!(found_dyn.reads.get(&(1, 2)), Some(&(0, 7)));
         assert_eq!(found_dyn.ors.get(&(1, 1)), Some(&(0, true)));
         assert!(found_dyn.elide_ors.is_empty());
+    }
+}
+
+/// The far trees' meetings (`by_hash::FENCED_MEETINGS`).
+#[cfg(test)]
+mod fenced_meeting_tests {
+    use super::int_image_load_tests::{dxil_records, emit_program, image_program};
+    use super::*;
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+    use crate::ir;
+    use crate::native::{ComputeIo, StageIo};
+
+    /// A 64-lane console wave run as two host waves, which meet before its LDS accesses: in a
+    /// program `by_hash::FENCED_MEETINGS` names, a meeting waits for the group's buffer writes
+    /// too (`dx.op.barrier` mode 11 in the place of [`MEETING_MODE`], 9), as another group may
+    /// be told that they are done. After Vilocity 0a0fe79
+    /// (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+    #[test]
+    fn a_named_programs_halves_wait_for_its_buffer_writes_where_they_meet() {
+        // (the add comes before the meetings, as the far trees add to their counts: in a program
+        // with no buffer access the clean-up takes the wait for buffer writes off again)
+        let words = [
+            0xE0C8_0000_u32,
+            0x8002_0000, // buffer_atomic_add v0, s[8:11]
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000,
+            0x0000_0101, // ds_write_b32 v1, v1
+            0xD8D8_0000,
+            0x0200_0001, // ds_read_b32 v2, v1
+            0xE070_0000,
+            0x8002_0200, // buffer_store_dword v2, s[8:11]: what was read is kept
+        ];
+        // (`image_program` brings the buffer's descriptor in s[8:11] and the `s_endpgm`)
+        let mut native = image_program(&words);
+        native.wave64 = true;
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 7 << 1, threads: [64, 1, 1] });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        // the meetings, and whether a barrier waits for the group's memory alone (mode 9)
+        let meetings = |fenced_meetings: bool| {
+            let _rule = enter_lowering(Lowering { fenced_meetings, ..Lowering::default() });
+            let host = TEST_HOST_WAVE32.replace(Some(true));
+            let dxil = emit_program(&native, &p);
+            let barriers = exchanges::stats().barriers;
+            TEST_HOST_WAVE32.set(host);
+            let mut nine = false;
+            // (a CST_CODE_INTEGER record holds a positive number shifted left by one)
+            dxil_records(&dxil, |block, code, ops| nine |= (block, code) == (11, 4) && ops[0] == 9 << 1);
+            (barriers, nine)
+        };
+        assert_eq!(meetings(false), (2, true), "before the write and before the read");
+        assert_eq!(meetings(true), (2, false), "both wait for buffer writes too");
     }
 }

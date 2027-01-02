@@ -3,8 +3,11 @@
 //! Hooks the title's main RT scene fill (`INSERT_CALL` -> `INSERT`) so that while path traced sun
 //! shadows are active (`LARP_PT_PLANT_SHADOWS`, default on), the inserted BVH settings disable
 //! plant cell culling (`PLANT_CELL = 0.0`) and enable plant wind BLAS updates out to 48 m
-//! (`PLANT_WIND_ON = 1`, `PLANT_WIND_REACH = 48.0`). Restores the title's requested BVH settings
-//! when path traced sun shadows turn off.
+//! (`PLANT_WIND_ON = 1`, `PLANT_WIND_REACH = 48.0`). While VIPT's light is on the screen
+//! (`LARP_VIPT_PLANTS`, default on) they disable the culling alone and keep the wind as the title
+//! asks for it: VIPT takes the trees in its rays' scene to stand still and looks for their swaying
+//! shade in the title's own picture. Restores the title's requested BVH settings when neither
+//! needs every plant.
 
 use std::sync::atomic::{
     AtomicBool, AtomicUsize,
@@ -12,7 +15,7 @@ use std::sync::atomic::{
 };
 
 use super::image;
-use crate::render::pt::plants;
+use crate::render::pt::{plants, vipt_needs_every_plant};
 
 const MAIN_SCENE: usize = 0x0852_7dc8;
 const REQUESTED_BVH_SETTINGS: usize = 0x140;
@@ -75,13 +78,35 @@ impl PlantSettings {
     }
 }
 
-unsafe fn shape_plants(scene: usize, sun_needs_every_plant: bool) -> PlantSettings {
+/// What the rays need of the plants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Needs {
+    /// What the title asks for.
+    Asked,
+    /// VIPT: every one of them, swaying only where the title asks for that.
+    Every,
+    /// Path traced sun shadows: every one of them, swaying out to [`PLANT_WIND_METRES`].
+    EverySwaying,
+}
+
+fn needs(sun: bool, vipt: bool) -> Needs {
+    if sun {
+        Needs::EverySwaying
+    } else if vipt {
+        Needs::Every
+    } else {
+        Needs::Asked
+    }
+}
+
+unsafe fn shape_plants(scene: usize, needs: Needs) -> PlantSettings {
     // SAFETY: caller holds the live main scene before INSERT reads INSERTED_BVH_SETTINGS.
     unsafe {
-        let plants = if sun_needs_every_plant {
-            PlantSettings::EVERY_PLANT_SWAYING
-        } else {
-            PlantSettings::of(scene + REQUESTED_BVH_SETTINGS)
+        let asked = PlantSettings::of(scene + REQUESTED_BVH_SETTINGS);
+        let plants = match needs {
+            Needs::Asked => asked,
+            Needs::Every => PlantSettings { cell: 0.0, ..asked },
+            Needs::EverySwaying => PlantSettings::EVERY_PLANT_SWAYING,
         };
         plants.store(scene + INSERTED_BVH_SETTINGS);
         plants
@@ -101,13 +126,13 @@ unsafe extern "system" fn insert(scene: usize) {
             original(scene);
             return;
         }
-        let sun = plants::sun_needs_every_plant();
-        let applied = if sun {
+        let wanted = needs(plants::sun_needs_every_plant(), vipt_needs_every_plant());
+        let applied = if wanted != Needs::Asked {
             PLANTS_OVERRIDDEN.store(true, Relaxed);
-            Some(shape_plants(scene, true))
+            Some(shape_plants(scene, wanted))
         } else {
             if PLANTS_OVERRIDDEN.load(Relaxed) && PLANTS_OVERRIDDEN.swap(false, Relaxed) {
-                shape_plants(scene, false);
+                shape_plants(scene, Needs::Asked);
                 plants::clear_wind_override();
             }
             None
@@ -145,7 +170,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
     // SAFETY: verified original call, matching signature, no running title threads.
     match unsafe { larp_loader::call_site(base + INSERT_CALL, &CALL, insert as *const () as usize) } {
         Ok(()) => tracing::info!(
-            "RT plants: hooked scene fill for path traced plant shadows and wind (LARP_PT_PLANT_SHADOWS=0 to disable)"
+            "RT plants: hooked scene fill for path traced plant shadows and wind (LARP_PT_PLANT_SHADOWS=0 to disable; for VIPT's shadows also LARP_VIPT_PLANTS=0)"
         ),
         Err(why) => tracing::warn!("RT plants: keeping original scene fill: {why}"),
     }
@@ -173,15 +198,28 @@ mod tests {
         // SAFETY: `scene` is large enough for both BVH settings blocks.
         unsafe {
             requested.store(base + REQUESTED_BVH_SETTINGS);
-            let applied = shape_plants(base, true);
+            let applied = shape_plants(base, Needs::EverySwaying);
             assert_eq!(applied, PlantSettings::EVERY_PLANT_SWAYING);
             assert_eq!(PlantSettings::of(base + INSERTED_BVH_SETTINGS), PlantSettings::EVERY_PLANT_SWAYING);
             assert_eq!(PlantSettings::of(base + REQUESTED_BVH_SETTINGS), requested);
 
-            let restored = shape_plants(base, false);
+            // VIPT: every plant, with the title's own wind.
+            let every = shape_plants(base, Needs::Every);
+            assert_eq!(every, PlantSettings { cell: 0.0, ..requested });
+            assert_eq!(PlantSettings::of(base + INSERTED_BVH_SETTINGS), every);
+
+            let restored = shape_plants(base, Needs::Asked);
             assert_eq!(restored, requested);
             assert_eq!(PlantSettings::of(base + INSERTED_BVH_SETTINGS), requested);
         }
+    }
+
+    #[test]
+    fn path_traced_sun_comes_before_vipt() {
+        assert_eq!(
+            [(true, true), (true, false), (false, true), (false, false)].map(|(sun, vipt)| needs(sun, vipt)),
+            [Needs::EverySwaying, Needs::EverySwaying, Needs::Every, Needs::Asked]
+        );
     }
 
     #[test]

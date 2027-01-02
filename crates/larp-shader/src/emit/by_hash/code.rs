@@ -3006,15 +3006,20 @@ const _: () = {
         ],
     },
     // Power cables, drawn as a strip of triangles along the wire. The mesh programs make a thin one up to
-    // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one), and the
-    // pixel programs take pixels back out of it by a noise that changes with every frame, against its
-    // coverage. The console's own TAA smooths that; DLSS, FSR and XeSS get loose pixels for a wire and make
-    // a frayed, crawling rope of them. Here a cable keeps its own width, and its coverage counts twice: from
-    // a half on no pixel goes, and what is thinner still, far away, fades as the title has it. The mirror's,
-    // the forward pass's (which blends by the coverage) and the shadows' programs stay as they are.
-    // After PengVIn c9d6c639 (crates/pengvin-gpu/src/d3d12x/cables.rs), GPL-3.0-or-later, which patches the
-    // pipelines' own copies of these programs and keeps every pixel (far away that is a dark band, of cables
-    // thinner than a pixel); the places were found anew in these.
+    // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one; w is the
+    // cable's width in pixels), and the pixel programs take pixels back out of it by a noise that changes with
+    // every frame, against its coverage. The console's own TAA smooths that; DLSS, FSR and XeSS get loose
+    // pixels for a wire and make a frayed, crawling rope of them. A wire narrower than a pixel is also missed
+    // by some of the upscaler's jittered frames (Native draws these without the title's conservative
+    // rasterization, `tequila-pc` `render/cables.rs`) and breaks into dashes that come and go. Here a cable is
+    // at least one pixel wide (`w = max(w, 1)` in the place of what is added), and its coverage, still made
+    // from its own width, counts twice: from half a pixel on it is a whole line, and what is thinner still, far
+    // away, fades as the title has it. The mirror's, the forward pass's (which blends by the coverage) and the
+    // shadows' programs stay as they are.
+    // After PengVIn c9d6c639 (https://git.gtahub.st/joshdude/PengVIn, crates/pengvin-gpu/src/d3d12x/cables.rs),
+    // GPL-3.0-or-later, which patches the pipelines' own copies of these programs; the places were found anew
+    // in these. The least width of one pixel is WingVIn's (1298c470, https://git.gtahub.st/wingvindev/WingVIn,
+    // GPL-3.0-or-later), which thins the cable to it in the pixel program instead.
     // PS_Cable_Deferred (d42a2d8a9d2c954a, and ff25dd14b2e3c94b for the tessellated ones).
     Code {
         len: 2240,
@@ -3032,14 +3037,15 @@ const _: () = {
         every_host: true,
         words: &[0x060E_0F07], // v_add_f32 v7, v7, v7
     },
-    // MSNC_VS_Cable (38ad582f523fd7cf) and MSTS_VS_PNTri, the tessellated one (124a1580cd80cde1).
+    // MSNC_VS_Cable (38ad582f523fd7cf) and MSTS_VS_PNTri, the tessellated one (124a1580cd80cde1): each word
+    // is `v_max_f32 w, 1.0, w` in the place of the title's `v_fmac_f32 w, 0.5, sat_w`.
     Code {
         len: 2880,
         fnv: 0x1ad5_558d_f03f_1eee,
         from: 0x538,
         to: 0x53c,
         every_host: true,
-        words: &[0x563E_2C80], // v_fmac_f32 v31, 0, v22 (0.5: this frame's width)
+        words: &[0x203E_3EF2], // v_max_f32 v31, 1.0, v31 (this frame's width)
     },
     Code {
         len: 2880,
@@ -3047,7 +3053,7 @@ const _: () = {
         from: 0x724,
         to: 0x728,
         every_host: true,
-        words: &[0x5624_3E80], // v_fmac_f32 v18, 0, v31 (0.5: the last frame's)
+        words: &[0x2024_24F2], // v_max_f32 v18, 1.0, v18 (the last frame's)
     },
     Code {
         len: 4096,
@@ -3055,7 +3061,7 @@ const _: () = {
         from: 0x530,
         to: 0x534,
         every_host: true,
-        words: &[0x5640_2680], // v_fmac_f32 v32, 0, v19
+        words: &[0x2040_40F2], // v_max_f32 v32, 1.0, v32
     },
     Code {
         len: 4096,
@@ -3063,7 +3069,7 @@ const _: () = {
         from: 0x768,
         to: 0x76c,
         every_host: true,
-        words: &[0x5668_3480], // v_fmac_f32 v52, 0, v26
+        words: &[0x2068_68F2], // v_max_f32 v52, 1.0, v52
     },
     // Light probes: the program that places them and sends out their rays. It asks whether one of the eight cells about a point is free, in two places,
     // and gives the flags 8 if so. The title's compiler has written that question out for every way the eight can be inside, outside, used and free, which
@@ -3533,5 +3539,26 @@ const _: () = {
         every_host: true,
         words: &[0xbf800000, 0xbf800000, 0xbf800000],
     },
+    // The six programs that list the far trees of a batch by distance (one console wave of 64 lanes a
+    // group). The last group of a batch fills each list up to a multiple of 16 with entries that draw
+    // nothing: lanes 0..15, 16..31, 32..47 and 48..63 read the counts of lists 0 to 3 and write behind
+    // them. Then the first lanes divide every count by 16. The console's wave does the one, then the
+    // other; of two host waves of 32 the lower could divide while the upper still read, and up to 16
+    // trees of the lists farther away were written over: trees that blinked out. The halves wait for
+    // each other in between, at a wait all lanes reach (s_barrier for its s_waitcnt lgkmcnt(0)).
+    // From Vilocity e5d1fb2 by Voidopcode (https://git.gtahub.st/Voidopcode/Vilocity), GPL-3.0-or-later.
+    // (The race of their count of groups still at work is `by_hash::FENCED_MEETINGS`.)
+    Code { len: 21376, fnv: 0x0d55_91d8_3a5a_8bcb, every_host: false, from: 0x51fc, to: 0x5200,
+        words: &[0xBF8A_0000] }, // CS_Slod_BatchCull (1c4b3c0547e3e6fa)
+    Code { len: 11136, fnv: 0x0454_e1ad_b35e_9aac, every_host: false, from: 0x29e0, to: 0x29e4,
+        words: &[0xBF8A_0000] }, // .._ImposterOnly (651c3e09492461e5)
+    Code { len: 8832, fnv: 0x3038_4946_b5c4_c819, every_host: false, from: 0x20d8, to: 0x20dc,
+        words: &[0xBF8A_0000] }, // CS_Slod_BatchCullReflect (038bdace6570bb21)
+    Code { len: 8832, fnv: 0x9b23_a084_7bc3_2624, every_host: false, from: 0x20d8, to: 0x20dc,
+        words: &[0xBF8A_0000] }, // CS_Slod_BatchNoCull (508bd37c5156bbe2)
+    Code { len: 19584, fnv: 0x3f88_2082_9385_7e16, every_host: false, from: 0x4afc, to: 0x4b00,
+        words: &[0xBF8A_0000] }, // .._ValidateInst (a80875c42562d595)
+    Code { len: 19584, fnv: 0xf37f_3f88_02d6_64ce, every_host: false, from: 0x4af4, to: 0x4af8,
+        words: &[0xBF8A_0000] }, // .._ValidateInstInv (67988243e32ad516)
 ]
 }

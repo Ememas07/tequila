@@ -100,6 +100,8 @@ pub(super) struct Begins {
     pub(super) profile: &'static Profile,
     /// Nothing that is kept of earlier frames counts.
     pub(super) anew: bool,
+    /// What is kept stays, and counts for little: the hour of the game's clock still changes ([`Follows::Sooner`]).
+    pub(super) sooner: bool,
 }
 
 /// What it did since the start.
@@ -156,14 +158,23 @@ struct Last {
     profile: usize,
 }
 
-/// The game's clock went to another hour then, and what was kept went so many times since.
+/// The game's clock went to another hour then, and so many of [`FOLLOWS`] were done about it since.
 struct Jumped {
     at: Instant,
     times: usize,
 }
 
-/// When that goes, in milliseconds after such a jump.
+/// When something is done about such a jump, in milliseconds after it.
 const FOLLOWS: [u64; 6] = [0, 1500, 4000, 8000, 14000, 22000];
+
+/// What is done about it then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follows {
+    /// What is kept is of another hour: it goes.
+    Anew,
+    /// The sky and the lamps still follow the clock: what is kept stays, and counts for little for a few frames.
+    Sooner,
+}
 
 pub(super) struct Here {
     /// An engine is there, and nothing that lasts stands against it.
@@ -533,12 +544,14 @@ impl Here {
         let mut last = held(&self.last);
         let same = last.size == size && last.profile == profile;
         *last = Last { size, profile, times: if last.size == size { last.times.saturating_add(1) } else { 1 } };
+        let hour = self.hour_follows(Instant::now());
         // (The programs see themselves that a picture has another size than the last one.)
-        let anew = self.hour_is_new(Instant::now()) | !same | !self.runs(frames);
+        let anew = hour == Some(Follows::Anew) || !same || !self.runs(frames);
         if anew {
             self.counts.count(&self.counts.anew);
         }
-        Ok(Begins { groups: world::cover(size), profile: &PROFILES[profile], anew })
+        let sooner = !anew && hour == Some(Follows::Sooner);
+        Ok(Begins { groups: world::cover(size), profile: &PROFILES[profile], anew, sooner })
     }
 
     /// Groups of 8 x 8 for passes in other lists than the gather's, which may be of the frame before it or after: as few as cover the picture once its size
@@ -572,17 +585,24 @@ impl Here {
         }
     }
 
-    /// Whether what is kept has to go for that. The game's sky and lamps take a while to follow its clock, so it goes several times ([`FOLLOWS`]).
-    fn hour_is_new(&self, now: Instant) -> bool {
+    /// What is to be done about that now, if anything. The game's sky and lamps take a while to follow its clock, so it is done several times
+    /// ([`FOLLOWS`]): the first time all that is kept goes; after that it stays, for a frame that begins from nothing shows what is in the shade dark.
+    fn hour_follows(&self, now: Instant) -> Option<Follows> {
         let mut jumped = held(&self.jumped);
-        let Some(j) = jumped.as_mut() else { return false };
+        let j = jumped.as_mut()?;
         let due = FOLLOWS.iter().take_while(|&&ms| now.saturating_duration_since(j.at) >= Duration::from_millis(ms)).count();
-        let anew = due > j.times;
+        let follows = (due > j.times).then_some(if j.times == 0 { Follows::Anew } else { Follows::Sooner });
         j.times = due;
         if due == FOLLOWS.len() {
             *jumped = None;
         }
-        anew
+        follows
+    }
+
+    /// Whether anything is to be done about it now.
+    #[cfg(test)]
+    fn hour_is_new(&self, now: Instant) -> bool {
+        self.hour_follows(now).is_some()
     }
 
     /// The gather of a frame has the light of ours, or why it has not.

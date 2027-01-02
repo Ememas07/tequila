@@ -58,6 +58,12 @@ unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 static CHARACTER_GUIDES: LazyLock<bool> = LazyLock::new(|| super::super::dlss_inputs::says("LARP_VIPT_CHARACTER_GUIDES"));
+/// Debug overrides from 0 to 1 for [`settings::QUICK`] and [`settings::RELIEF`].
+fn part_asked(name: &str, usual: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(usual)
+}
+static QUICK_PART: LazyLock<f32> = LazyLock::new(|| part_asked("LARP_VIPT_QUICK", settings::QUICK));
+static RELIEF_PART: LazyLock<f32> = LazyLock::new(|| part_asked("LARP_VIPT_RELIEF", settings::RELIEF));
 /// What lists on their way may still use, and those that are to come.
 static OLD: Mutex<Vec<Leaves<Made>>> = Mutex::new(Vec::new());
 
@@ -93,7 +99,7 @@ fn words([w, h]: [u32; 2], mask: bool, view: Option<&View>, respect_split: bool,
     let part = |v: f32, at: u32| ((v * 255.0) as u32).min(255) << at;
     let mut words = [0u32; WORDS];
     (words[0], words[1]) = (w, h);
-    words[2] = HIT | DROWNS | if mask { MASK } else { 0 } | QUICK | part(settings::QUICK, 8) | part(settings::RELIEF, 24);
+    words[2] = HIT | DROWNS | if mask { MASK } else { 0 } | QUICK | part(*QUICK_PART, 8) | part(*RELIEF_PART, 24);
     if respect_split {
         words[2] |= RESPECT_SPLIT;
     }

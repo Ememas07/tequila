@@ -192,7 +192,7 @@ fn as_the_engines<T>(base: usize, kind: u32, f: impl FnOnce() -> T) -> T {
         let ready = [1u64; 4];
         let mut list = [0usize; INDEX + 1];
         (list[0], list[INDEX]) = (copy, ready.as_ptr() as usize);
-        put(Places::at(base, 0, false).thread_index as u64, INDEX as u32);
+        put(Places::at(base, 0, None, false).thread_index as u64, INDEX as u32);
         std::arch::asm!("mov gs:[0x58], {}", in(reg) list.as_ptr(), options(nostack));
         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         std::arch::asm!("mov gs:[0x58], {}", in(reg) array, options(nostack));

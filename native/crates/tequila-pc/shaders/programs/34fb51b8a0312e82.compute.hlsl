@@ -31,7 +31,8 @@
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_leaves.dxil
 // The same light, faster on an RTX 50 (see GLOSS_STRAIGHT below):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D GLOSS_STRAIGHT=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_straight.dxil
-// Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold):
+// Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold; of the hold's rules for
+// vehicles it has the look beside a still surface, the foreground's rejection there and the like pixels' mean where the history goes):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_short.dxil
 
 #ifndef SHORT_HISTORY
@@ -602,7 +603,7 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
         for (uint ring = 0u; ring < rings / 8u; ring++)
         {
             float radius = RING[ring] * HOLD_REACH * metre;
-            float reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)ring, 160.0f);
+            float reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)ring, select(inner, 160.0f, (float)(40u << ring)));
             [unroll]
             for (uint k = 0u; k < 8u; k++)
             {
@@ -629,7 +630,7 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
         int2 p = clamp(pix + int2(round(AT[(2u * i) & 7u] * reach)), 0, last);
 #else
         float  radius = RING[i / 8u] * HOLD_REACH * metre;
-        float  reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)(i / 8u), 160.0f);
+        float  reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)(i / 8u), select(inner, 160.0f, (float)(40u << (i / 8u))));
         int2   p = clamp(pix + int2(round(AT[i & 7u] * reach)), 0, last);
 #endif
         float2 at = (float2(p) + 0.5f) * screenParams.zw;
@@ -1626,7 +1627,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
         bool4 nearer = and(tapValid, and(gPrevDepth < linearZ, disocc >= 1.0f));
         float covered = dot(select(nearer, bilinW, 0.0f), 1.0f);
         bool solid = (matFlags & 8u) == 0u;
-        if (held & solid & nearbyMotion)
+#if SHORT_HISTORY
+        // The short history looks for what moves beside a still surface before it takes the four pixels: the road a car
+        // drives off must not keep its shade, and showed this frame's grain as a flicker where it did not. The eight
+        // places of hold_beside's near and far ring; no hold_wake further off.
+        [branch]
+        if (receiver & solid)
+        {
+            hold_beside(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
+                        viewStep, linearZ, metre, holdRests, view, ownStep, true, nearbyMotion);
+        }
+#endif
+        if ((held | SHORT_HISTORY) & solid & nearbyMotion)
         {
             covered = dot(select(and(tapValid, gPrevDepth < linearZ), bilinW * disocc, 0.0f), 1.0f);
         }
@@ -1639,7 +1651,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             wSum = 0.0f;
         }
         bool uncovered = (covered > 0.0f) & solid & !wider;
-        if (nearbyMotion & held & solid)
+        if (nearbyMotion & (held | SHORT_HISTORY) & solid)
         {
             plane = float3(dot(float3(cam8.z, cam24.y, cam40.x), N) * (2.0f * screenParams.z),
                            dot(float3(cam8.w, cam24.z, cam40.y), N) * (-2.0f * screenParams.w), dot(rayDir, N));
@@ -1853,29 +1865,24 @@ void main(uint3 dtid : SV_DispatchThreadID)
             steadyBlended = true;
 #if SHORT_HISTORY
             // The pack's ordinary history can still blend a dark footprint into bright road. Only
-            // look for close motion when the pixel has history and has actually brightened.
+            // where something moves close by, and the pixel has history and has actually brightened.
+            // (`nearbyMotion` is only set on a still surface, above, where `plane` was worked out too.)
             float old = hold_level(prevDiff);
             [branch]
-            if (receiver & solid & (effHistCount > 1) & (hold_level(curDiff) > 1.1f * old + 0.0001f))
+            if (nearbyMotion & (effHistCount > 1) & (hold_level(curDiff) > 1.1f * old + 0.0001f))
             {
-                hold_beside(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
-                            viewStep, linearZ, metre, holdRests, view, ownStep, true, nearbyMotion);
-                [branch]
-                if (nearbyMotion)
+                float3 mean, spread;
+                float n;
+                float2 limits;
+                steady_moments(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy,
+                               surfaceClass, expCur.x, mean, spread, n, plane);
+                if (local_rise(curDiff, mean, spread, n, old, limits) &&
+                    contact_light(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), linearZ, cam8.xy,
+                                  surfaceClass, expCur.x, limits, plane))
                 {
-                    plane = float3(dot(float3(cam8.z, cam24.y, cam40.x), N) * (2.0f * screenParams.z),
-                                   dot(float3(cam8.w, cam24.z, cam40.y), N) * (-2.0f * screenParams.w), dot(rayDir, N));
-                    float3 mean, spread;
-                    float n;
-                    float2 limits;
-                    steady_moments(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy,
-                                   surfaceClass, expCur.x, mean, spread, n, plane);
-                    if (local_rise(curDiff, mean, spread, n, old, limits) &&
-                        contact_light(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), linearZ, cam8.xy,
-                                      surfaceClass, expCur.x, limits, plane))
-                    {
-                        effHistCount = 1;
-                    }
+                    effHistCount = 1;
+                    // One frame's rays alone are grain that flickers: as under the hold, the like pixels' mean.
+                    curUse = steady_expand(mean);
                 }
             }
             holdStored = effHistCount;
@@ -2208,9 +2215,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // The half-size picture of section 8 keeps this length; the three lights of a whole history at rest are
             // blended over HOLD_FRAMES.
             holdBlend = blendFactor;
-            blendFactor = select(holdLong, max(blendFactor, 1.0f - 1.0f / select(holdStored < HOLD_WHOLE, HOLD_SIX,
-                                                                                         (float)HOLD_FRAMES)),
-                                 blendFactor);
+            float most = select(holdRests, (float)HOLD_FRAMES,
+                clamp((float)HOLD_FRAMES * HOLD_VIEW * rsqrt(max(dot(viewStep, viewStep), 1.0e-6f)), (float)STEADY_FRAMES, (float)HOLD_FRAMES));
+            blendFactor = select(holdLong,
+                min(max(blendFactor, 1.0f - 1.0f / select(holdStored < HOLD_WHOLE, HOLD_SIX, (float)HOLD_FRAMES)), 1.0f - 1.0f / most),
+                blendFactor);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 blended  = lerp(curComp, prevComp, blendFactor);
@@ -2225,9 +2234,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // No history at all (off screen last frame, or just uncovered): the same average.
+    // No history at all (off screen last frame, or just uncovered): the same average. (The short history only beside
+    // something that moves: what a vehicle has just uncovered.)
     [branch]
-    if (!SHORT_HISTORY & !asTitle & !steadyBlended)
+    if ((!SHORT_HISTORY | nearbyMotion) & !asTitle & !steadyBlended)
     {
         diffOut = steady_fill(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy, surfaceClass, expCur.x, plane);
     }

@@ -15,8 +15,8 @@
 //! One thing is not the engine's: of several gates or doors in one entity each is posed or not for itself (`parts::poses`; `LARP_RT_POSES=0`: not).
 //!
 //! It goes in at the walk's entry, so `pt_plants`, which has the one call of it, calls this. All code of the engine that is written again here is
-//! compared first ([`REPLACED`]): where another change is in it, the engine's walk stays, as that change would be lost. One such change is known and
-//! followed: the least factor of a tree's distance ([`LEAST_LOAD`]).
+//! compared first ([`REPLACED`]): where another change is in it, the engine's walk stays, as that change would be lost. Two such changes are known and
+//! followed: the least factor of a tree's distance ([`LEAST_LOAD`]) and the tangent for a batch of trees ([`BATCH_LOAD`]).
 //!
 //! Alone, on one thread, this walk is not faster than the engine's: it goes over each record twice. (Beside the engine's own code, over a made-up scene
 //! of 10,000 entities that is in no cache, `program::how_long_the_walk_takes`: a tenth to a fifth slower alone, and with the second thread about seven
@@ -92,9 +92,14 @@ const WALK_HEAD: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
 /// keep their meshes farther into reflections. Its displacement is not compared but followed.
 const LEAST_LOAD: usize = 0x326_49B9;
 const LEAST_CODE: [u8; 4] = [0xC5, 0xFA, 0x10, 0x15];
+/// The walk's multiply by the batch tree tangent (`0x326_5CDA`), optionally patched by `tree_reflections` (`LARP_MIRROR_TREES`) to read a smaller
+/// constant via `[rip + d]` followed by a `nop`.
+const BATCH_LOAD: usize = 0x326_5CDA;
+const BATCH_STOCK: [u8; 9] = [0xC5, 0xFA, 0x59, 0x84, 0x24, 0x4C, 0x02, 0x00, 0x00];
+const BATCH_OURS: [u8; 4] = [0xC5, 0xFA, 0x59, 0x05];
 
 /// The engine's functions that are written again here and not called: where, how long, and the BLAKE3 of their bytes (of the walk's with
-/// [`LEAST_LOAD`]'s displacement as zeros).
+/// [`LEAST_LOAD`]'s displacement as zeros and the title's own instruction at [`BATCH_LOAD`]).
 const REPLACED: [(usize, usize, &str); 12] = [
     (WALK, 0x408B, "b0314f7c71525dfdd2dca1d63dd3793bda7e6aeffe519b69026fa5e37a7b09d7"),
     // The calls of "find or make the geometry" and "add an instance" for one piece.
@@ -157,13 +162,15 @@ macro_rules! places {
             $($(#[$doc])* $name: usize,)*
             /// What [`LEAST_LOAD`] loads.
             body_least: usize,
+            /// Address of a patched [`BATCH_LOAD`] constant (`LARP_MIRROR_TREES`), if installed.
+            batch_tangent: Option<usize>,
             /// The fade's getters are the ones a helper knows.
             fades_known: bool,
         }
 
         impl Places {
-            fn at(base: usize, body_least: usize, fades_known: bool) -> Self {
-                Self { $($name: base + $rva,)* body_least, fades_known }
+            fn at(base: usize, body_least: usize, batch_tangent: Option<usize>, fades_known: bool) -> Self {
+                Self { $($name: base + $rva,)* body_least, batch_tangent, fades_known }
             }
         }
     };
@@ -323,6 +330,7 @@ impl Places {
             marked_rows: at(self.marked_rows),
             mark_scale: m.f32(at(self.mark_scale)),
             body_least: m.f32(at(self.body_least)),
+            batch_tangent: self.batch_tangent.map(|addr| m.f32(at(addr))),
             scene_geometry: at(self.scene_geometry),
             row1: [m.f32(at(self.row1)), m.f32(at(self.row1) + 4)],
             row2: [m.i32(at(self.row2)), m.i32(at(self.row2) + 4)],
@@ -407,6 +415,12 @@ fn known(base: usize, (at, len, hash): (usize, usize, &str)) -> bool {
     if let Some(load) = LEAST_LOAD.checked_sub(at).and_then(|from| code.get_mut(from..from + 8)) {
         load[4..].fill(0);
     }
+    if let Some(batch) = BATCH_LOAD.checked_sub(at).and_then(|from| code.get_mut(from..from + 9))
+        && batch[..4] == BATCH_OURS
+        && batch[8] == 0x90
+    {
+        batch.copy_from_slice(&BATCH_STOCK);
+    }
     blake3::hash(&code).to_hex().as_str() == hash
 }
 
@@ -420,6 +434,18 @@ fn least(base: usize) -> Option<usize> {
     let at = (LEAST_LOAD + 8).checked_add_signed(to as isize).filter(|at| at + 4 <= image::BYTES)?;
     let mut factor = [0; 4];
     (image::read(base + at, &mut factor) && f32::from_le_bytes(factor) >= 1.0).then_some(base + at)
+}
+
+/// Address of the patched [`BATCH_LOAD`] constant when `tree_reflections` replaced the stack load (`LARP_MIRROR_TREES`).
+fn batch_tangent(base: usize) -> Option<usize> {
+    let mut load = [0; 9];
+    if !image::read(base + BATCH_LOAD, &mut load) || load[..4] != BATCH_OURS || load[8] != 0x90 {
+        return None;
+    }
+    let away = i32::from_le_bytes([load[4], load[5], load[6], load[7]]);
+    let addr = (base + BATCH_LOAD + 8).checked_add_signed(away as isize)?;
+    let mut value = [0; 4];
+    (image::read(addr, &mut value) && f32::from_le_bytes(value) > 0.0).then_some(addr)
 }
 
 /// Last of what is put into the walk's code, and before the hint for its loop ([`super::hotspots`]), which is of no use to this one.
@@ -459,7 +485,8 @@ fn compared(base: usize) -> Result<Places, String> {
         return Err(format!("other code at +{at:#x}"));
     }
     let least = least(base).ok_or_else(|| format!("no factor at +{LEAST_LOAD:#x}"))?;
-    Ok(Places::at(base, least, FADE_GETTERS.into_iter().all(|function| known(base, function))))
+    let batch = batch_tangent(base);
+    Ok(Places::at(base, least, batch, FADE_GETTERS.into_iter().all(|function| known(base, function))))
 }
 
 /// # Safety
@@ -645,7 +672,7 @@ mod tests {
     /// The code that is compared holds all the engine's code this is written again from, and none of what is called.
     #[test]
     fn what_is_called_is_not_among_what_is_compared() {
-        let places = Places::at(0, 0, true);
+        let places = Places::at(0, 0, None, true);
         let called = [
             places.handle_flag, places.level_for, places.geometry, places.instance, places.near, places.tail, places.tagged, places.build_record,
             places.kind_record, places.body_geometry_own, places.body_geometry_of, places.kind_0, places.composite, places.simple_model, places.curve,
@@ -657,6 +684,29 @@ mod tests {
         assert!((WALK..WALK + REPLACED[0].1).contains(&LEAST_LOAD) && REPLACED[0].0 == WALK);
         // The stock load: the engine's 1.0.
         assert_eq!(places.one, 0x5FC_6ED8);
+    }
+
+    /// The batch trees' load of `tree_reflections` is taken for the title's own where the walk is compared, and its number is read from where the load
+    /// reads it.
+    #[test]
+    fn the_patched_batch_load_is_followed() {
+        // (Memory of ours in the place of the program's: the instruction, and its number behind it.)
+        let mut code = vec![0u8; 16];
+        let at = code.as_ptr() as usize;
+        code[..9].copy_from_slice(&crate::engine::tree_reflections::batch_load(at, at + 12).unwrap());
+        code[12..].copy_from_slice(&0.5f32.to_le_bytes());
+        let base = (code.as_ptr() as usize).checked_sub(BATCH_LOAD).unwrap();
+        let stock = blake3::hash(&BATCH_STOCK).to_hex();
+        let compared = (BATCH_LOAD, 9, stock.as_str());
+        assert_eq!(batch_tangent(base), Some(at + 12));
+        assert!(known(base, compared));
+        // Without its `nop` it is another instruction.
+        code[8] = 0;
+        assert_eq!(batch_tangent(base), None);
+        assert!(!known(base, compared));
+        code[..9].copy_from_slice(&BATCH_STOCK);
+        assert_eq!(batch_tangent(base), None);
+        assert!(known(base, compared));
     }
 
     /// (Which threads are in which walk: `program::at_its_entry_only_a_thread_that_records_is_in_the_walk_here`.)

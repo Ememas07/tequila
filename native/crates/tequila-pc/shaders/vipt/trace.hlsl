@@ -783,7 +783,9 @@ float lampGapOf(uint i)
 {
     if (!FIX(FIX_NEAR)) return LAMP_GAP;
     float ends = f16tof32((world.Load(OFF_BEAM + i * 32u + 28u) >> 8) & 65535u);
-    return ends >= 0.0 && ends < 100.0 ? max(ends, 0.005) : LAMP_GAP;
+    ends = ends >= 0.0 && ends < 100.0 ? max(ends, 0.005) : LAMP_GAP;
+    // A point lamp's globe lies around it, and the title may exclude that shell by a box VIPT does not read.
+    return FIX(FIX_GLOBE) && world.Load(OFF_LAMP + i * LAMP_SIZE + 28u) == 0u ? max(ends, LAMP_GAP) : ends;
 }
 float lampGap1(float span, float own) { return FIX(FIX_NEAR) ? max(span - own, 0.01) : -1.0; }
 // Whether this pixel is indoors by the title's stencil ("place"), where the lamp lights the outdoors alone: the title's
@@ -1565,7 +1567,9 @@ float2 blown(uint record, uint prim, float2 bary, float3 p)
 bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p)
 {
     uint4 head = recordWord4(record, 0);
-    if (head.y & 32u) { float s = silhouette(instance, p); return s >= 0.0 && s >= asfloat(recordWord(record, 84)); }
+    // (A simplified tree is a sheet of a few triangles: only where the title's picture of it has something, also where its record names no least value,
+    // else the whole sheet casts a shade of its own shape. Not known, -1: none.)
+    if (head.y & 32u) return silhouette(instance, p) >= max(asfloat(recordWord(record, 84)), 0.05);
     if (head.x & SEE_THROUGH) return false;
     if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
     // Trees far off as the eye sees them: the ones above cast their shade.

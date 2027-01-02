@@ -3,9 +3,9 @@
 //! A cable is a strip of triangles. Of its pipelines the one that draws it in the picture's G-buffer without culling asks for conservative
 //! rasterization: every pixel the strip only touches is drawn, one to 1.4 pixels more across, however thin the cable is. In the game as it is its
 //! pixel program takes most of a thin one's pixels out again by its coverage. The programs of our pack keep them, as upscalers need it
-//! (`larp-shader`'s `by_hash/code.rs`, "Power cables"), and mean a strip of the cable's own width. With that state half a pixel of cable came out as
-//! 1.8 where the game has 1.0, and nothing was thinner than that. So it is left out here. A cable thinner than a pixel is in some of an upscaler's
-//! jittered pictures only, like any other thin thing.
+//! (`larp-shader`'s `by_hash/code.rs`, "Power cables"), and make a strip of the cable's own width, one pixel at the least, which no jittered picture
+//! of an upscaler misses. With that state such a strip would come out two pixels wide or more. So it is left out here, and a cable is as wide on the
+//! screen as those programs make it.
 //!
 //! `LARP_PC_CABLE_WIDTH=0`: the engine's state stays. (The two kinds of pipeline have their own names on disk.)
 //!

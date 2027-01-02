@@ -75,7 +75,7 @@ float3 seen(int2 p, float2 size) {
 
 // The light the lamps were held down by, the same everywhere.
 float3 evenly() {
-    return max(cells[WHOLE].rgb - cells[CELLS].rgb, 0.0);
+    return clamp(cells[WHOLE].rgb - cells[CELLS].rgb, 0.0, cells[CELLS].rgb);
 }
 
 RWTexture2D<float3> radiance : register(u0);
