@@ -254,6 +254,81 @@ pub(super) fn sums_exposure(program: Option<u64>) -> bool {
         && *ON.get_or_init(|| !std::env::var("LARP_EXPOSURE_UAV_BARRIER").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
 }
 
+/// The other programs that measure how bright the picture is: sums in blocks, the counters emptied, what comes of them, and the grid of brightness. Each reads what one before it wrote, and
+/// the engine does not ask for a wait everywhere: each waits as [`Wait::SUMS`] does. (After bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, and Cobalt 1.0.0, GPL-3.0-or-later.)
+const BRIGHTNESS: [u64; 7] = [
+    0x5e43_6c09_d90e_d218,
+    0xfc37_7576_bf88_0c30,
+    0x9229_8455_bb30_ed0e,
+    0xd511_f57a_b09c_0a90,
+    0xe622_b718_b6d9_b057,
+    0xfd46_5200_3220_8bed,
+    0x3fe8_21a8_916a_4564,
+];
+
+/// The pixel programs of the two draws that show the picture by what was measured. They wait for it ([`MEASURED`]), and get their constants as they are when the draw is recorded, in memory of
+/// ours ([`Recorder::held`]): the card reads the engine's own only when it comes to the draw, and for one frame now and then found others there. (After bloody-native,
+/// https://git.gtahub.st/bloodyguy/bloody-native, and Cobalt 1.0.0, GPL-3.0-or-later.)
+const LAST_STEPS: [u64; 2] = [0x00fa_e014_69d3_945d, 0x7c64_9c42_2f62_08e4];
+
+/// What dispatches wrote is there for the shaders of a draw of [`LAST_STEPS`].
+const MEASURED: Wait = Wait {
+    sync: [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32],
+    access: [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32],
+};
+
+/// `LARP_PC_EXPOSURE_WAITS=0`: no waits for [`BRIGHTNESS`] and [`LAST_STEPS`] and no constants of ours for the latter. The sums keep their own wait ([`sums_exposure`]).
+fn exposure_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_EXPOSURE_WAITS"))
+}
+
+fn measures_brightness(program: Option<u64>) -> bool {
+    program.is_some_and(|hash| BRIGHTNESS.contains(&hash))
+}
+
+fn last_step(pixel: Option<u64>) -> bool {
+    pixel.is_some_and(|hash| LAST_STEPS.contains(&hash))
+}
+
+/// `CS_DistanceWindowEmissivesCulling`: picks the lit windows of far buildings, and writes their list and how many are drawn. The engine puts no barrier around it, so on a PC it could run
+/// together with what clears its counts and with the draws that read them: too many windows, and now and then one frame with the right ones, a blink. It waits for everything, and what comes
+/// behind it waits for it. (After bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later.) `LARP_WINDOW_FENCE=0`: as the engine asks, here too.
+const FAR_WINDOWS: u64 = 0xa1f6_cdf8_8749_60a9;
+
+/// The mesh programs of the power lines and of their shadows in lamps, and of the plants a car throws up in the crop fields. RDNA 3 cards were lost at their draws (RX 7900 XT); a wait between
+/// the draws stops that. The plants wait in front of each draw, the lines in front of every [`LINES_EVERY`]th: a wait at each of theirs cost 7 % of the frames, one at every eighth less than 1 %.
+/// (After bloody-native, https://git.gtahub.st/bloodyguy/bloody-native, GPL-3.0-or-later.)
+const LINES: [u64; 2] = [0x38ad_582f_523f_d7cf, 0x32c5_e0e6_2380_b489];
+const PLANTS: u64 = 0xb092_3317_5cb8_6373;
+const LINES_EVERY: u32 = 8;
+
+/// What comes behind it waits for the shaders of the draws before it. Unordered access on both sides: a write behind a write, which waits whatever a driver makes of reads, and no target's
+/// access, whose caches would be written back each time.
+const DRAWN: Wait = Wait {
+    sync: [(D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0) as u32; 2],
+    access: [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32; 2],
+};
+
+/// Whether mesh draws wait at all: on RDNA 3 alone. `LARP_RDNA3_DRAW_WAIT=0`: not there either.
+fn rdna3_draw_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::card::radeon() == Some(super::card::Radeon::Rdna3) && *ON.get_or_init(|| super::dlss_inputs::says("LARP_RDNA3_DRAW_WAIT"))
+}
+
+/// Whether a draw with this mesh program waits there. `lines` counts the draws of the power lines.
+fn mesh_draw_waits(mesh: Option<u64>, lines: &mut u32) -> bool {
+    match mesh {
+        Some(PLANTS) => true,
+        Some(hash) if LINES.contains(&hash) => {
+            let due = lines.is_multiple_of(LINES_EVERY);
+            *lines = lines.wrapping_add(1);
+            due
+        }
+        _ => false,
+    }
+}
+
 /// What the engine says of textures' states and of memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Said {
@@ -1268,6 +1343,10 @@ pub(crate) struct Recorder {
     lamps: lamp_history::Dispatch,
     /// How the chains of shadows go ([`raw_shadows`]).
     shadows: raw_shadows::Chains,
+    /// The draw whose arguments are being set is one of [`LAST_STEPS`].
+    last_step: bool,
+    /// The draws of the power lines so far ([`mesh_draw_waits`]).
+    line_draws: u32,
     vipt: paths::Segment,
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
@@ -1480,6 +1559,8 @@ impl Recorder {
             first_word: None,
             lamps: Default::default(),
             shadows: Default::default(),
+            last_step: false,
+            line_draws: 0,
             vipt: paths::Segment::default(),
             bench: None,
             batch: Default::default(),
@@ -2345,16 +2426,29 @@ impl Recorder {
             if vipt::open() {
                 self.vipt_lamps(work);
             }
-            if !self.arguments(list, Pipe::Graphics, made, quad) {
+            let last = last_step(self.hashes()[2]) && exposure_waits();
+            self.last_step = last;
+            let there = self.arguments(list, Pipe::Graphics, made, quad);
+            self.last_step = false;
+            if !there {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            if last {
+                self.wait(MEASURED);
             }
             if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
             if waits_for_blocks(self.hashes(), false) {
                 self.tracker.memory();
+            }
+            if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. })
+                && rdna3_draw_wait()
+                && mesh_draw_waits(self.program.as_ref().and_then(|(_, p)| p.mesh()), &mut self.line_draws)
+            {
+                self.wait(DRAWN);
             }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
@@ -2617,10 +2711,11 @@ impl Recorder {
             }
             self.dispatched(pipe, made, hash, groups[0], indirect);
             self.writes_depth(pipe, groups, indirect.is_none());
-            if sums_exposure(self.hashes()[0]) {
+            if sums_exposure(hash) || measures_brightness(hash) && exposure_waits() {
                 self.wait(Wait::SUMS);
             }
-            if waits_for_blocks(self.hashes(), true) {
+            let far_windows = hash == Some(FAR_WINDOWS) && window_fence_enabled();
+            if far_windows || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
             let Some(cmd) = commands(&self.open, list) else { return };
@@ -2690,6 +2785,10 @@ impl Recorder {
             }
             self.worked = true;
             self.tracker.shaders(false, false, false, indirect.is_some(), &made.plan);
+            if far_windows {
+                // (In front of the next command of this list, or at its end.)
+                self.tracker.memory();
+            }
             self.tally.dispatches += 1;
             self.given_dispatch(pipe, made, &groups, indirect.is_some());
             if rr::on() {
@@ -3456,7 +3555,7 @@ impl Recorder {
             // SAFETY: as for structure_of, on the current list.
             unsafe { self.traces() };
         }
-        let cache = n == 0 && made.plan.reno4.is_none() && self.dedup && self.opt2 && !self.has_touch() && !listing::on() && !prove::on()
+        let cache = n == 0 && !self.last_step && made.plan.reno4.is_none() && self.dedup && self.opt2 && !self.has_touch() && !listing::on() && !prove::on()
             && !(map_resolution::current().is_some() && self.hashes()[2] == Some(map_resolution::COMPOSITE));
         let signature_id = signature.as_raw() as usize;
         // SetPipelineState leaves root bindings intact. A second PSO with the
@@ -4006,6 +4105,34 @@ impl Recorder {
         }
     }
 
+    /// The card's address of a copy of the constants of an entry of a table for graphics as they are now, made for one draw ([`LAST_STEPS`]), with
+    /// noughts behind them up to byte `end` where the program reads so far. `None`: they are no constants, or have no memory.
+    ///
+    /// # Safety
+    /// As [`Self::beside`].
+    unsafe fn held(&mut self, i: usize, entry: u32, end: u32) -> Option<u64> {
+        // SAFETY: the caller's: a record the engine wrote, and bytes the card would read; the room is this long.
+        unsafe {
+            let record = self.cell(0, i, entry).record;
+            let (address, size) = (record != 0).then(|| Views::constants_at(record)).flatten()?;
+            if address == 0 || size == 0 {
+                return None;
+            }
+            let size = size.min(65536);
+            let all = padded(size, end).max(size);
+            let address = self.r.space.title_address(address);
+            let (at, to) = self.room(u64::from(all), 256);
+            let to = to.cast::<u8>();
+            if !self.r.space.read(address, to, u64::from(size)) {
+                return None;
+            }
+            to.add(size as usize).write_bytes(0, (all - size) as usize);
+            self.tally.beside += 1;
+            self.tally.beside_bytes += u64::from(all);
+            Some(self.r.views.tables.va + at)
+        }
+    }
+
     /// A copy of constants of the title's on a multiple of 256 bytes: its address on the card, and the short one. It serves until their memory
     /// is written again ([`Kept`]); where nobody sees that it is one of this list's, in the tables' buffer. `None`: they have no memory.
     unsafe fn copy_constants(&mut self, address: u64, size: u32) -> Option<(u64, u64)> {
@@ -4361,10 +4488,15 @@ impl Recorder {
             for v in &stage.cbvs {
                 let table = slots.table_at(v.slot);
                 let stamp = table.map_or(0, |i| self.tables[n][i].source(r.source_cache));
-                if self.sets[n].source(v.param, stamp, v.entry, v.end).is_some() {
+                // A draw of [`LAST_STEPS`] gets them as they are now, and nothing of that is remembered for the next.
+                let held = if n == 0 && self.last_step { table.and_then(|i| self.held(i, v.entry, v.end)) } else { None };
+                if held.is_none() && self.sets[n].source(v.param, stamp, v.entry, v.end).is_some() {
                     continue;
                 }
-                let (va, reusable) = table.map_or((0, false), |i| self.cbv_va(n, i, v.entry, v.end));
+                let (va, reusable) = match held {
+                    Some(va) => (va, false),
+                    None => table.map_or((0, false), |i| self.cbv_va(n, i, v.entry, v.end)),
+                };
                 if va == 0 {
                     let c = table.map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
                     let says = c.and_then(|c| Views::constants_at(c.record));
@@ -4890,6 +5022,35 @@ mod pipeline_wait_tests {
         assert!(due(&next, every));
         assert!(!due(&next, every));
     }
+}
+
+#[test]
+fn the_waits_of_measured_and_mesh_draws_are_taken_as_they_are() {
+    for wait in [MEASURED, DRAWN] {
+        assert_eq!(Wait::of(wait.sync, wait.access), Some(wait));
+    }
+}
+
+#[test]
+fn the_plants_wait_at_each_draw_and_the_power_lines_at_every_eighth() {
+    let mut lines = 0;
+    let due: Vec<u32> = (0..20u32).filter(|&i| mesh_draw_waits(Some(LINES[i as usize % 2]), &mut lines)).collect();
+    assert_eq!(due, [0, 8, 16]);
+    assert!(mesh_draw_waits(Some(PLANTS), &mut lines) && mesh_draw_waits(Some(PLANTS), &mut lines));
+    assert!(!mesh_draw_waits(Some(1), &mut lines) && !mesh_draw_waits(None, &mut lines));
+    assert_eq!(lines, 20, "only the power lines are counted");
+}
+
+#[test]
+fn only_rdna_3_waits_between_mesh_draws() {
+    use super::card::{Radeon, TEST_RADEON};
+    let before = TEST_RADEON.replace(Some(Radeon::Rdna3));
+    assert_eq!(rdna3_draw_wait(), super::dlss_inputs::says("LARP_RDNA3_DRAW_WAIT"));
+    for other in [Radeon::Rdna2, Radeon::Later] {
+        TEST_RADEON.set(Some(other));
+        assert!(!rdna3_draw_wait());
+    }
+    TEST_RADEON.set(before);
 }
 
 #[cfg(test)]
