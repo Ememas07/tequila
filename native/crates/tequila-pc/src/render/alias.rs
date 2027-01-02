@@ -343,14 +343,16 @@ impl Pool {
         Pool { tier_2: enabled() && tier_2(device), ..Default::default() }
     }
 
-    /// Whether targets may share now: all that uses them runs on one queue, one thing after the other. (The end of a frame that runs beside the next
-    /// one reads targets while others are written, and knows nothing of who shares: [`super::overlap`].)
+    /// Whether targets may share now. The engine's queues wait for each other on the card where they do in the engine ([`super::submit`]), and the
+    /// engine lays these targets over one another itself, so asynchronous compute is no obstacle. (What a list for another queue than the graphics
+    /// queue writes stays alone all the same: [`super::layouts`]. The end of a frame that runs beside the next one reads targets while others are
+    /// written, and knows nothing of who shares: [`super::overlap`].)
     pub(super) fn ready(&self) -> bool {
         #[cfg(test)]
         if TEST_ON.get() {
             return self.tier_2;
         }
-        self.tier_2 && enabled() && crate::engine::threads::expanded() && !super::overlap::wanted()
+        self.tier_2 && enabled() && !super::overlap::wanted()
     }
 
     /// These are to lie in one heap when they are made again.
@@ -457,7 +459,7 @@ impl Pool {
             self.shared[0].load(Relaxed),
             self.shared[1].load(Relaxed) >> 20,
             self.parted.load(Relaxed),
-            if self.ready() { "" } else { ", at rest: more than one queue, or no tier 2" }
+            if self.ready() { "" } else { ", at rest: the end of a frame runs beside the next, or no tier 2" }
         )
     }
 }
