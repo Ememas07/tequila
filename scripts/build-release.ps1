@@ -25,6 +25,11 @@ A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/
 "tequila pipeline-list --carry <file> <render.pipelines>". With it a player's first native session has
 them compiled before play; without it only those that need no list, and the first session stutters. It
 holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
+.PARAMETER PgoProfile
+A merged LLVM profile (.profdata) for profile-guided optimisation of tequila.exe and the native version's
+programs. The launcher is built without it. Train on a build of the same source, features and codegen units
+(crates/larp-core/src/pgo.rs); the compiler warns of functions the profile does not cover. Give a new
+profile a new file name, so that Cargo builds everything again. Defaults to LARP_PGO_USE.
 .PARAMETER BuildId
 Explicit build ID (<commit12>-<yyyyMMddHHmmss>) to stamp in build mode or require in -SkipBuild mode.
 When omitted, build mode generates a fresh UTC timestamp and -SkipBuild accepts any ID matching HEAD.
@@ -51,6 +56,7 @@ param(
     [string]$DirectStorageDir = $env:TEQUILA_DIRECTSTORAGE_DIR,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [string]$PgoProfile = $env:LARP_PGO_USE,
     [string]$BuildId = '',
     [string]$TestPasswordFile = '',
     [switch]$IncludeVIrage,
@@ -264,6 +270,13 @@ if ($PipelineList) {
     $PipelineList = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PipelineList)
     if (-not (Test-Path -LiteralPath $PipelineList -PathType Leaf)) { throw "Missing '$PipelineList' (-PipelineList)." }
 }
+$pgoFlags = @()
+if ($PgoProfile -and -not $SkipBuild) {
+    # (absolute: Cargo does not run the compiler in this script's folder)
+    $PgoProfile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfile)
+    if (-not (Test-Path -LiteralPath $PgoProfile -PathType Leaf)) { throw "Missing '$PgoProfile' (-PgoProfile)." }
+    $pgoFlags = @("-Cprofile-use=$PgoProfile", '-Cllvm-args=-pgo-warn-missing-function')
+}
 $nativeFiles = [ordered]@{
     'native/tequila_native.dll' = Join-Path $nativeOutput 'tequila_native.dll'
     'native/tequila-native.exe' = Join-Path $nativeOutput 'tequila-native.exe'
@@ -379,7 +392,7 @@ if ($SkipBuild) {
     $nativeEnv = @{
         DXC = $dxc
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo (@('-C', 'target-cpu=x86-64-v3') + $pgoFlags)
         CARGO_TARGET_DIR = $nativeTargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
@@ -404,7 +417,7 @@ if ($SkipBuild) {
         TEQUILA_NATIVE_D3D12 = $D3D12Core
         DXC = $dxc
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo (@('-C', 'target-cpu=x86-64-v3') + $pgoFlags)
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
@@ -672,4 +685,5 @@ try {
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
 $listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId.$ltoNote$listNote"
+$pgoNote = if ($pgoFlags) { " Built with the profile $(Split-Path -Leaf $PgoProfile)." } else { '' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId.$ltoNote$listNote$pgoNote"
