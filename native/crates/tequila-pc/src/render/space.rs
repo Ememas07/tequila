@@ -1961,8 +1961,7 @@ impl Space {
         let (mut at, mut allocation) = (from, None);
         while at < to {
             let mut m = MEMORY_BASIC_INFORMATION::default();
-            // SAFETY: a plain query into our own structure.
-            let known = unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) } != 0;
+            let known = crate::system::region_cache::virtual_query(at as *const _, &mut m) != 0;
             let good = known && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == PAGE_PROTECTION_FLAGS(0);
             if !good || *allocation.get_or_insert(m.AllocationBase) != m.AllocationBase {
                 return Err(format!("no committed memory of the title's in one piece at {address:#x}, {} bytes ({from:#x} to {to:#x})", end - address));

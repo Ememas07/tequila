@@ -23,6 +23,7 @@ pub(crate) mod pieces;
 pub mod program;
 mod quiet;
 mod reads;
+pub(crate) mod region_cache;
 mod saves;
 pub(crate) use saves::last_autosave;
 pub mod story_events;
