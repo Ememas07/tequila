@@ -180,6 +180,10 @@ impl Slot {
         Some(Slot { heap: heap?, bytes, turns: Mutex::default(), switches: AtomicU64::new(0), broken: AtomicBool::new(false) })
     }
 
+    pub(super) fn heap(&self) -> &ID3D12Heap {
+        &self.heap
+    }
+
     /// A segment begins to write texture `id` in frame `now`. Which of two comes first within a frame is not known here, so one that was there in the
     /// same frame as this one was last counts as later.
     pub(super) fn turn(&self, id: u32, now: u32) -> Turn {

@@ -232,12 +232,12 @@ struct Sweep {
 
 /// A large target or depth texture counts for more than what Direct3D gives it by itself when the card has not enough for everybody: what is
 /// drawn to in ordinary memory stalls every frame. `LARP_PC_RT_RESIDENCY_PRIORITY=0`: as Direct3D made it. (If it fails it counts as it did.)
-fn keep_target(device: &ID3D12Device10, resource: &ID3D12Resource, bytes: u64) {
+fn keep_target(device: &ID3D12Device10, what: &impl Interface, bytes: u64) {
     static ON: OnceLock<bool> = OnceLock::new();
     if bytes < KEEP_TARGET_BYTES || !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_RESIDENCY_PRIORITY")) {
         return;
     }
-    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else { return };
+    let (Ok(device), Ok(memory)) = (device.cast::<ID3D12Device1>(), what.cast::<ID3D12Pageable>()) else { return };
     // SAFETY: a live resource of this device's; both lists live for the call.
     let raised = unsafe { device.SetResidencyPriority(1, &Some(memory), &D3D12_RESIDENCY_PRIORITY_HIGH) };
     #[cfg(test)]
@@ -1802,7 +1802,11 @@ impl Textures {
             copies.request(original, own_bytes);
         }
         if flags & (TARGET | DEPTH) != 0 {
-            keep_target(&self.cards.device, &resource, own_bytes);
+            // (A texture in a heap cannot be asked for by itself: trying takes the card's device. The heap is asked for.)
+            match &shares {
+                Some(shares) => keep_target(&self.cards.device, shares.slot.heap(), own_bytes),
+                None => keep_target(&self.cards.device, &resource, own_bytes),
+            }
         }
         // (What the engine makes while it starts is one of a kind, or all of the kind at once.)
         if let Some((spares, recipe)) = spares.filter(|_| as_asked && self.frame.load(Relaxed) >= REST_START) {
@@ -4758,6 +4762,29 @@ mod tests {
         assert_eq!(raised(2, 2048, DEPTH, 40), on);
         assert_eq!(raised(3, 64, TARGET, 28), 0);
         assert_eq!(raised(4, 2048, UNORDERED, 28), 0);
+    }
+
+    /// Targets large enough to be raised, in one heap: asking that of one of them takes the card's device.
+    #[test]
+    fn large_targets_that_share_memory_leave_the_card_there() {
+        let Some(gpu) = Gpu::get() else { return };
+        alias::TEST_ON.set(true);
+        let all = Textures::new(&gpu.device).unwrap();
+        let shape = words(3, 2048, 2048, 1, 1, 28, 1, TARGET);
+        let objects = [0x2000usize, 0x3000];
+        let get = || objects.map(|object| all.of(object, &shape).unwrap());
+        for (n, t) in get().iter().enumerate() {
+            all.lay_on_pages(objects[n], &[7, 8 + n as u64]);
+            t.watch.is_calm();
+            t.watch.begins(alias::now());
+        }
+        all.gather_now();
+        let both = get();
+        alias::TEST_ON.set(false);
+        // SAFETY: a plain query.
+        assert!(unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok(), "the card's device is gone");
+        // (Resource heap tier 1 shares nothing.)
+        assert!(both.iter().all(|t| t.shares.is_some()) || both.iter().all(|t| t.shares.is_none()));
     }
 
     fn cases_first() -> [u32; 14] {
